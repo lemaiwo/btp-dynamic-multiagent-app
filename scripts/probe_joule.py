@@ -28,7 +28,8 @@ Endpoints:
   POST /a2a, /a2a/agents/probe   JSON-RPC ``message/send``: a ``completed`` task
        ``probe ok <n>``; with a push config holding a ``url``: a ``working`` task,
        then after ``PROBE_PUSH_DELAY`` seconds ONE ``completed`` task POSTed to that
-       url, only when its host is in ``PROBE_WEBHOOK_HOSTS`` and it is https.
+       url, only when its host is in ``PROBE_WEBHOOK_HOSTS`` and it is https on port
+       443 without userinfo. No redirect is followed: a 3xx is the recorded status.
        Every other method: ``-32601``.
   POST /mcp   minimal streamable HTTP (JSON answers): 401 with
        ``WWW-Authenticate: Bearer resource_metadata=...`` without ``Authorization``;
@@ -44,7 +45,8 @@ is one of a fixed list, whether a user claim is there, and counts. For
 ``message/send`` the key names of ``params``, ``params.configuration`` and
 ``params.message`` and the webhook's host. It NEVER prints a token, a header
 value, another claim value, the user's text, an e-mail or a name. On SIGTERM
-(``cf stop``) or Ctrl-C it prints the summary block, one ``KEY value`` per line.
+(``cf stop``) or Ctrl-C it waits up to 12 s for a scheduled push, then prints
+the summary block, one ``KEY value`` per line (a push still pending: ``scheduled``).
 
 Settings (environment): ``PORT`` (default 8080), ``PROBE_PUBLIC_URL`` (the app's
 https route, used in the card and the resource metadata), ``PROBE_PUSH_DELAY``
@@ -67,6 +69,7 @@ import re
 import signal
 import sys
 import threading
+import time
 import urllib.error
 import urllib.request
 import uuid
@@ -232,7 +235,8 @@ def token_facts(token: str) -> TokenFacts:
         claim_keys=_keys(claims),
         iss_host=_host_of(iss) if isinstance(iss, str) else "none",
         issuer=issuer_kind(iss) if isinstance(iss, str) else "other",
-        grant_type=(grant if grant in GRANT_TYPES else "other") if grant is not None else "none",
+        grant_type=("none" if grant is None else
+                    grant if isinstance(grant, str) and grant in GRANT_TYPES else "other"),
         user=any(claims.get(k) for k in USER_CLAIMS),
         scopes=len(scope) if isinstance(scope, list) else 0,
         aud_count=len(aud) if isinstance(aud, list) else (1 if isinstance(aud, str) else 0),
@@ -287,8 +291,13 @@ class ProbeState:
         self.pushes: list[threading.Thread] = []
 
     def join_pushes(self, timeout: float) -> None:
+        """Wait for scheduled pushes, at most ``timeout`` seconds in total."""
+        deadline = time.monotonic() + timeout
         for thread in list(self.pushes):
-            thread.join(timeout)
+            thread.join(max(0.0, deadline - time.monotonic()))
+
+    def push_pending(self) -> bool:
+        return any(t.is_alive() for t in self.pushes)
 
 
 def _token_answers(calls: int, tokens: list[TokenFacts]) -> tuple[str, str]:
@@ -308,7 +317,8 @@ def summary_lines(state: ProbeState) -> list[str]:
             "WEB_USER_TOKEN": web_user,
             "WEB_TOKEN_ISSUER": web_iss,
             "WEB_PUSH_CONFIG_KEYS": ",".join(sorted(state.push_keys)) or "none",
-            "WEB_PUSH_POSTED": state.push_posted or "untested",
+            "WEB_PUSH_POSTED": state.push_posted or (
+                "scheduled" if state.push_pending() else "untested"),
             "WEB_TASKID_ON_FOLLOWUP": taskid,
             "DESKTOP_DISCOVERY": ("yes" if state.discovery else
                                   ("no" if state.mcp_calls else "untested")),
@@ -346,17 +356,35 @@ def _task(task_id: str, context_id: str, state: str, text: str | None) -> dict:
     return task
 
 
-def _post_push(state: ProbeState, url: str, token, task: dict) -> None:
-    """Send ONE completed task to the webhook; print and record only the status."""
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """Follow nothing: the default opener re-sends a redirected POST as a GET to any
+    host, custom headers (the push token) included. A 3xx is the recorded status."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: PLR0913
+        return None
+
+
+_OPENER = urllib.request.build_opener(_NoRedirect)
+
+
+def _send_push(url: str, token, task: dict) -> str:
+    """POST the task once, no redirect followed; the HTTP status as text."""
     req = urllib.request.Request(url, data=json.dumps(task).encode(), method="POST",
                                  headers={"Content-Type": "application/json"})
     if isinstance(token, str) and token:
         req.add_header("X-A2A-Notification-Token", token)
     try:
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            outcome = str(resp.status)
+        with _OPENER.open(req, timeout=10) as resp:
+            return str(resp.status)
     except urllib.error.HTTPError as err:
-        outcome = str(err.code)
+        err.close()
+        return str(err.code)
+
+
+def _post_push(state: ProbeState, url: str, token, task: dict) -> None:
+    """Send ONE completed task to the webhook; print and record only the status."""
+    try:
+        outcome = _send_push(url, token, task)
     except Exception as err:  # noqa: BLE001 - the class is the evidence
         emit(f"PUSH failed error={type(err).__name__}")
         with state.lock:
@@ -369,9 +397,15 @@ def _post_push(state: ProbeState, url: str, token, task: dict) -> None:
 
 def _schedule_push(state: ProbeState, push: dict, task: dict) -> None:
     url = push.get("url")
-    parts = urlsplit(url) if isinstance(url, str) else None
-    host = (parts.hostname or "").lower() if parts else ""
-    if not parts or parts.scheme != "https" or host not in state.settings.webhook_hosts:
+    try:
+        parts = urlsplit(url) if isinstance(url, str) else None
+        host = (parts.hostname or "").lower() if parts else ""
+        port = parts.port if parts else None
+    except ValueError:
+        parts, host, port = None, "", None
+    if (not parts or parts.scheme != "https" or port not in (None, 443)
+            or parts.username is not None or parts.password is not None
+            or host not in state.settings.webhook_hosts):
         emit("PUSH skipped reason=host_not_allowed")
         with state.lock:
             if state.push_posted is None:
@@ -507,7 +541,24 @@ class ProbeHandler(BaseHTTPRequestHandler):
         return (rpc, 200) if isinstance(rpc, dict) else (None, 400)
 
     # -- verbs --
+    def _guarded(self, verb) -> None:
+        """Whatever a request holds, the probe answers: a fixed line and a 500."""
+        try:
+            verb()
+        except Exception:  # noqa: BLE001 - nothing of the request is printed
+            emit(f"REQ {self.command} {self._path()} error=handler")
+            try:
+                self._answer(500, {"error": "probe_failed"})
+            except Exception:  # noqa: BLE001 - headers may already be out
+                pass
+
     def do_GET(self) -> None:  # noqa: N802
+        self._guarded(self._get)
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._guarded(self._post)
+
+    def _get(self) -> None:
         path, state = self._path(), self.server.state
         emit(self._line(path, None, []))
         if path in CARD_PATHS:
@@ -523,7 +574,7 @@ class ProbeHandler(BaseHTTPRequestHandler):
         else:
             self._answer(404, {"error": "not_found"})
 
-    def do_POST(self) -> None:  # noqa: N802
+    def _post(self) -> None:
         path, state = self._path(), self.server.state
         rpc, status = self._read_rpc()
         facts: list[str] = []
@@ -569,6 +620,16 @@ class ProbeHandler(BaseHTTPRequestHandler):
             self._answer(404, {"error": "not_found"})
 
 
+PUSH_WAIT_SECONDS = 12.0
+
+
+def finish(state: ProbeState, wait: float = PUSH_WAIT_SECONDS) -> list[str]:
+    """The summary, after waiting (bounded) for pushes still scheduled; a push that
+    did not go out in that time reads ``scheduled``."""
+    state.join_pushes(wait)
+    return summary_lines(state)
+
+
 def make_server(port: int, settings: Settings, host: str = "0.0.0.0") -> ProbeServer:
     return ProbeServer((host, port), ProbeState(settings))
 
@@ -599,7 +660,7 @@ def main(env=os.environ) -> int:
     finally:
         server.server_close()
         emit("SUMMARY")
-        for line in summary_lines(server.state):
+        for line in finish(server.state):
             emit(line)
     return 0
 

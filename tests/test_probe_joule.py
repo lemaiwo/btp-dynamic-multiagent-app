@@ -141,7 +141,7 @@ def test_client_credentials_token_is_no_user(server, capsys):
 
 def test_push_to_host_not_allowed_is_skipped(server, capsys, monkeypatch):
     calls = []
-    monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **k: calls.append(a))
+    monkeypatch.setattr(probe, "_OPENER", _FakeOpener(calls))
     config = {"blocking": False, "pushNotificationConfig": {
         "url": "https://evil.example.test/hook", "token": PUSH_TOKEN,
         "authentication": {"schemes": ["Bearer"]}}}
@@ -161,6 +161,15 @@ def test_push_to_host_not_allowed_is_skipped(server, capsys, monkeypatch):
                for ln in lines)
 
 
+class _FakeOpener:
+    def __init__(self, calls):
+        self.calls = calls
+
+    def open(self, req, timeout=None):
+        self.calls.append(req)
+        return _Resp()
+
+
 class _Resp:
     status = 200
 
@@ -177,11 +186,7 @@ class _Resp:
 def test_push_to_allowed_host_posts_once(server, capsys, monkeypatch):
     calls = []
 
-    def fake_urlopen(req, timeout=None):
-        calls.append(req)
-        return _Resp()
-
-    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(probe, "_OPENER", _FakeOpener(calls))
     config = {"pushNotificationConfig": {"url": "https://hook.example.test/a2a/x",
                                          "token": PUSH_TOKEN}}
     _send(server, USER_JWT, configuration=config)
@@ -311,3 +316,150 @@ def test_imports_nothing_from_the_app():
     assert not re.search(r"^\s*(from|import)\s+agents\b", source, re.M)
     imported = set(re.findall(r"^\s*(?:from|import)\s+([A-Za-z_][\w]*)", source, re.M))
     assert imported <= set(sys.stdlib_module_names) | {"__future__"}
+
+
+# --- fix round 1 -----------------------------------------------------------------------
+
+
+def test_webhook_redirect_is_not_followed():
+    """A 3xx is the recorded status; nothing is followed (the push token stays put)."""
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    hits = []
+
+    class Hook(BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            return
+
+        def _any(self):
+            hits.append((self.command, self.path))
+            if self.path == "/hook":
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{port}/elsewhere")
+            else:
+                self.send_response(200)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        do_GET = do_POST = _any
+
+    srv = HTTPServer(("127.0.0.1", 0), Hook)
+    port = srv.server_address[1]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        outcome = probe._send_push(f"http://127.0.0.1:{port}/hook", PUSH_TOKEN,
+                                   {"kind": "task"})
+    finally:
+        srv.shutdown()
+        srv.server_close()
+    assert outcome == "302"
+    assert hits == [("POST", "/hook")]
+
+
+def test_redirect_recorded_through_post_push(capsys, monkeypatch):
+    state = probe.ProbeState(probe.Settings())
+
+    class Redirecting:
+        def open(self, req, timeout=None):
+            raise urllib.error.HTTPError(req.full_url, 302, "Found", {}, None)
+
+    monkeypatch.setattr(probe, "_OPENER", Redirecting())
+    probe._post_push(state, "https://hook.example.test/x", PUSH_TOKEN, {"kind": "task"})
+    assert "PUSH posted status=302" in capsys.readouterr().out
+    assert "WEB_PUSH_POSTED 302" in probe.summary_lines(state)
+
+
+@pytest.mark.parametrize("url", [
+    "http://hook.example.test/x",            # not https
+    "https://hook.example.test:8443/x",      # off port
+    "https://u:p@hook.example.test/x",       # userinfo
+    "https://[x/hook",                       # unparseable
+])
+def test_push_url_refused(server, capsys, monkeypatch, url):
+    calls = []
+    monkeypatch.setattr(probe, "_OPENER", _FakeOpener(calls))
+    status, _, body = _send(server, USER_JWT,
+                            configuration={"pushNotificationConfig": {"url": url}})
+    assert status == 200 and body["result"]["status"]["state"] == "working"
+    server.state.join_pushes(5)
+    assert calls == []
+    out = capsys.readouterr().out
+    assert "PUSH skipped" in out
+    assert "u:p" not in out
+    assert "WEB_PUSH_POSTED skipped" in probe.summary_lines(server.state)
+
+
+def test_https_on_443_is_allowed(server, monkeypatch):
+    calls = []
+    monkeypatch.setattr(probe, "_OPENER", _FakeOpener(calls))
+    _send(server, USER_JWT,
+          configuration={"pushNotificationConfig": {"url": "https://hook.example.test:443/x"}})
+    server.state.join_pushes(5)
+    assert len(calls) == 1
+
+
+def test_hostile_claim_types_do_not_crash(server, capsys):
+    token = _jwt({"grant_type": ["client_credentials"], "iss": ["x"],
+                  "scope": {"a": 1}, "aud": 7, "email": EMAIL})
+    status, _, body = _send(server, token)
+    assert status == 200 and _text_of(body["result"]) == "probe ok 1"
+    out = capsys.readouterr().out
+    assert "grant_type=other" in out and "iss_host=none" in out
+    _assert_clean(out)
+
+
+def test_handler_failure_is_a_fixed_500(server, capsys, monkeypatch):
+    def boom(rpc):
+        raise RuntimeError(TEXT)
+
+    monkeypatch.setattr(probe, "handle_mcp", boom)
+    status, _, _ = _call(server, "POST", "/mcp", {"jsonrpc": "2.0", "id": 1,
+                                                 "method": "tools/list"},
+                         {"Authorization": f"Bearer {USER_JWT}"})
+    assert status == 500
+    out = capsys.readouterr().out
+    assert "REQ POST /mcp error=handler" in out
+    _assert_clean(out)
+
+
+def test_summary_waits_for_a_pending_push(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(probe, "_OPENER", _FakeOpener(calls))
+    state = probe.ProbeState(probe.Settings(push_delay=0.2,
+                                            webhook_hosts=frozenset({"hook.example.test"})))
+    probe._schedule_push(state, {"url": "https://hook.example.test/x"}, {"kind": "task"})
+    assert "WEB_PUSH_POSTED scheduled" in probe.summary_lines(state)
+    lines = probe.finish(state, wait=5)
+    assert "WEB_PUSH_POSTED 200" in lines and len(calls) == 1
+
+
+def test_main_prints_summary_on_sigterm():
+    import os
+    import signal
+    import subprocess
+
+    env = {**os.environ, "PORT": "0", "PROBE_PUBLIC_URL": "https://probe.example.test"}
+    proc = subprocess.Popen([sys.executable, str(ROOT / "scripts" / "probe_joule.py")],
+                            env=env, stdout=subprocess.PIPE, text=True)
+    try:
+        first = proc.stdout.readline()
+        port = int(re.search(r"port=(\d+)", first).group(1))
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/a2a", method="POST",
+            data=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "message/send",
+                             "params": {"message": {"parts": []}}}).encode(),
+            headers={"Authorization": f"Bearer {USER_JWT}",
+                     "Content-Type": "application/json"})
+        with REAL_URLOPEN(req, timeout=5) as resp:
+            assert resp.status == 200
+        proc.send_signal(signal.SIGTERM)
+        out, _ = proc.communicate(timeout=20)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+    assert proc.returncode == 0
+    lines = out.splitlines()
+    i = lines.index("SUMMARY")
+    assert lines[i + 1:i + 3] == ["WEB_USER_TOKEN yes", "WEB_TOKEN_ISSUER xsuaa"]
+    assert len(lines[i + 1:]) == 8
+    _assert_clean(out)
