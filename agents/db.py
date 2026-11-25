@@ -3414,6 +3414,7 @@ async def upsert_agent(
         servers=prepared,
         expose_chat=bool(expose_chat),
         expose_invoke=invoke_on,
+        expose_joule=joule_on,
         share_tools=share_on,
         peers=peers_after,
         ignore_names=ignore_peer_lists_of,
@@ -3431,6 +3432,7 @@ async def upsert_agent(
             if isinstance(tier, _Keep) else tier
         ),
         expose_invoke=invoke_on,
+        expose_joule=joule_on,
         share_tools=share_on,
         peers=peers_after,
         ignore_names=ignore_peer_lists_of,
@@ -5649,6 +5651,12 @@ BITBUCKET_APPROVER_INVOKE_MESSAGE = (
     "has allow_approve; an approving agent runs only from the scheduler run "
     "endpoint or an admin's Run now, never from the invoke API"
 )
+# SAP Joule's user chooses the prompt as a chat user does.
+BITBUCKET_APPROVER_JOULE_MESSAGE = (
+    "expose_joule: must be false for an agent whose builtin:bitbucket entry "
+    "has allow_approve; an approving agent runs only from the scheduler run "
+    "endpoint or an admin's Run now, never from SAP Joule"
+)
 # A personal agent that got the approving agent's tools would approve with a
 # chat user's prompt (web chat addendum (g)).
 BITBUCKET_APPROVER_SHARE_MESSAGE = (
@@ -5679,6 +5687,7 @@ async def check_bitbucket_approver_reach(
     ignore_names: set[str] | None = None,
     expose_invoke: Any = False,
     share_tools: Any = False,
+    expose_joule: Any = False,
 ) -> None:
     """Refuse an agent write that would make an approving agent reachable.
 
@@ -5708,6 +5717,8 @@ async def check_bitbucket_approver_reach(
             raise ValueError(BITBUCKET_APPROVER_CHAT_MESSAGE)
         if expose_invoke:
             raise ValueError(BITBUCKET_APPROVER_INVOKE_MESSAGE)
+        if expose_joule:
+            raise ValueError(BITBUCKET_APPROVER_JOULE_MESSAGE)
         if share_tools:
             raise ValueError(BITBUCKET_APPROVER_SHARE_MESSAGE)
         listers = [
@@ -5768,6 +5779,12 @@ HANA_INVOKE_MESSAGE = (
     "such an agent runs only from advanced chat, the scheduler run endpoint "
     "or an admin's Run now, never from the invoke API"
 )
+# Joule keeps the conversation on its side: what the agent read from the
+# database would leave the app.
+HANA_JOULE_MESSAGE = (
+    "expose_joule: must be false for an agent with a builtin:hana entry; "
+    "its answers would leave the app to SAP Joule"
+)
 HANA_CHAT_MESSAGE = (
     "tier: must be advanced for a chat-exposed agent with a builtin:hana "
     "entry; set tier to advanced, or expose_chat to false"
@@ -5790,6 +5807,7 @@ async def check_hana_reach(
     ignore_names: set[str] | None = None,
     expose_invoke: Any = False,
     share_tools: Any = False,
+    expose_joule: Any = False,
 ) -> None:
     """Refuse an agent write that would make a ``builtin:hana`` agent
     reachable beyond what the customer allowed (rules R1, R2a-c).
@@ -5813,6 +5831,8 @@ async def check_hana_reach(
             raise ValueError(HANA_SHARE_MESSAGE)
         if expose_invoke:
             raise ValueError(HANA_INVOKE_MESSAGE)
+        if expose_joule:
+            raise ValueError(HANA_JOULE_MESSAGE)
         if expose_chat and tier != "advanced":
             raise ValueError(HANA_CHAT_MESSAGE)
         listers = [
