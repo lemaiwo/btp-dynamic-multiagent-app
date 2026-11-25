@@ -689,6 +689,12 @@ class AgentConfig(Base):
     share_tools: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # --- SAP Joule (design 2026-11-24) --- A2A per agent and the MCP server
+    # for Joule Work; needs an api_slug (the Joule routes address the agent
+    # by it). Stored 1 only for the JSON boolean true, like expose_invoke.
+    expose_joule: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     @property
     def mcp_servers(self) -> list[dict[str, Any]]:
@@ -785,6 +791,7 @@ class AgentConfig(Base):
             "deep": self.deep.model_dump(),
             "tier": self.tier or "basic",
             "share_tools": bool(self.share_tools),
+            "expose_joule": bool(self.expose_joule),
             **self._invoke_dict(),
         }
 
@@ -815,6 +822,7 @@ class AgentConfig(Base):
             "deep": self.deep.model_dump(),
             "tier": self.tier or "basic",
             "share_tools": bool(self.share_tools),
+            "expose_joule": bool(self.expose_joule),
             **self._invoke_dict(),
         }
 
@@ -2128,6 +2136,10 @@ async def _create_and_migrate() -> None:
         await _ensure_column(
             conn, "agent_configs", "expose_invoke", "INTEGER NOT NULL DEFAULT 0"
         )
+        # --- SAP Joule (design 2026-11-24) ---
+        await _ensure_column(
+            conn, "agent_configs", "expose_joule", "INTEGER NOT NULL DEFAULT 0"
+        )
         await _ensure_column(conn, "agent_configs", "result_schema_json", "TEXT")
         await _ensure_column(conn, "agent_configs", "invoke_limits_json", "TEXT")
         await _ensure_column(conn, "job_runs", "activity_json", "TEXT")
@@ -3324,6 +3336,9 @@ async def upsert_agent(
     # --- tools usable by personal agents --- KEEP (not sent) preserves what
     # is stored; for a new row it means off. Stored 1 only for ``True``.
     share_tools: bool | _Keep = KEEP,
+    # --- SAP Joule --- KEEP (not sent) preserves what is stored; for a new
+    # row it means off. Stored 1 only for ``True``; needs an api_slug.
+    expose_joule: bool | _Keep = KEEP,
 ) -> AgentConfig:
     """Create or update the agent named ``name``.
 
@@ -3378,6 +3393,10 @@ async def upsert_agent(
         bool(existing is not None and existing.expose_invoke)
         if isinstance(expose_invoke, _Keep) else expose_invoke is True
     )
+    joule_on = (
+        bool(existing is not None and existing.expose_joule)
+        if isinstance(expose_joule, _Keep) else expose_joule is True
+    )
     # Same rule: only the boolean True shares.
     share_on = (
         bool(existing is not None and existing.share_tools)
@@ -3426,6 +3445,8 @@ async def upsert_agent(
         raise ValueError("expose_api requires an api_slug")
     if invoke_on and not slug:
         raise ValueError("expose_invoke requires an api_slug")
+    if joule_on and not slug:
+        raise ValueError("expose_joule requires an api_slug")
     if enabled:
         await check_delegation_name_collision(
             session, name,
@@ -3469,6 +3490,7 @@ async def upsert_agent(
         row.invoke_limits_json = None if isinstance(limits_json, _Keep) else limits_json
         row.tier = "basic" if isinstance(tier, _Keep) else tier
         row.share_tools = 1 if share_on else 0
+        row.expose_joule = 1 if joule_on else 0
     else:
         existing.description = description
         existing.instructions = instructions
@@ -3506,6 +3528,7 @@ async def upsert_agent(
         if not isinstance(tier, _Keep):
             existing.tier = tier
         existing.share_tools = 1 if share_on else 0
+        existing.expose_joule = 1 if joule_on else 0
         row = existing
     if commit:
         await session.commit()
