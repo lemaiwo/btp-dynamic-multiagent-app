@@ -5692,9 +5692,10 @@ async def check_bitbucket_approver_reach(
     """Refuse an agent write that would make an approving agent reachable.
 
     ``ValueError`` with a fixed text when, as the row is about to be stored:
-    the agent approves (`bitbucket_approves`) and is exposed to chat or to
+    the agent approves (`bitbucket_approves`) and is exposed to chat, to
     the invoke API (``expose_invoke``: the caller chooses the prompt there
-    as in chat) or shares its tools with personal agents (``share_tools``);
+    as in chat) or to SAP Joule (``expose_joule``: so does the Joule user),
+    or shares its tools with personal agents (``share_tools``);
     it approves and another agent lists it as a peer (any other row, enabled or
     not: enabling that one later would touch neither); or one of its own
     ``peers`` is an agent that approves. Called by every write of an agent
@@ -5814,8 +5815,9 @@ async def check_hana_reach(
 
     ``ValueError`` with a fixed text when, as the row is about to be stored,
     it has a hana entry (`has_hana_entry`, with or without ``allow_select``)
-    and: shares its tools (R1); is exposed to the invoke API (R2a), or to
-    chat at a tier other than ``advanced`` (R2b); or another agent lists it
+    and: shares its tools (R1); is exposed to the invoke API (R2a), to SAP
+    Joule (``expose_joule``: its answers would leave the app), or to chat at
+    a tier other than ``advanced`` (R2b); or another agent lists it
     as a peer (R2c, any other row, enabled or not); or when one of its own
     ``peers`` has a hana entry (R2c). Called next to
     `check_bitbucket_approver_reach` by every write of an agent, with the
