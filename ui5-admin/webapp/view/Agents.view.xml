@@ -65,6 +65,11 @@
                                     state="Information"
                                     visible="{= ${agents>expose_invoke} === true }" />
                                 <ObjectStatus
+                                    text="{i18n>jouleTag}"
+                                    tooltip="{i18n>exposeJoule}"
+                                    state="Information"
+                                    visible="{= ${agents>expose_joule} === true }" />
+                                <ObjectStatus
                                     text="{i18n>tierAdvancedTag}"
                                     tooltip="{i18n>tierAdvancedTagTooltip}"
                                     state="Information"
