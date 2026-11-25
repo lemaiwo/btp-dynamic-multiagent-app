@@ -3788,6 +3788,10 @@ assert.ok(errText({ detail: [{ loc: ['body', 'mcp_servers', 0], type: 'value_err
             check(f"invoke form field #{fid}", any(
                 e[1].get("id") == fid for e in coll.elements
                 if e[0] in ("input", "textarea")))
+        check("saveAgent() sends expose_joule",
+              re.search(r"\bexpose_joule\s*:", save_agent_body) is not None)
+        check("joule form field #agent-expose-joule", any(
+            e[1].get("id") == "agent-expose-joule" for e in coll.elements if e[0] == "input"))
         check("editAgent() fills the invoke fields", "setInvokeForm(a)" in js)
 
         print("\n== agent tier (Basic / Advanced) ==")
@@ -4415,7 +4419,7 @@ const { JSDOM } = require('jsdom');
 
 const dom = new JSDOM(`<!doctype html><html><body>
   <div id="toast"></div>
-  <input type="checkbox" id="agent-expose-invoke">
+  <input type="checkbox" id="agent-expose-invoke"><input type="checkbox" id="agent-expose-joule">
   <textarea id="agent-result-schema"></textarea>
   <input id="agent-invoke-media-types"><input id="agent-invoke-max-mb">
   <input id="agent-invoke-max-files"><input id="agent-invoke-max-pages">
@@ -4535,6 +4539,34 @@ const SCHEMA = { type: 'object', properties: { amount: { type: 'number' } },
     assert.strictEqual(rows[0].querySelectorAll('.invoke-tag').length, 1);
     assert.strictEqual(rows[0].querySelector('.invoke-tag').textContent, 'Invoke');
     assert.strictEqual(rows[1].querySelectorAll('.invoke-tag').length, 0);
+    // 7. Joule: load, always-boolean send, list tag.
+    setInvokeForm({ expose_joule: true });
+    assert.strictEqual(byId('agent-expose-joule').checked, true);
+    setInvokeForm({});
+    assert.strictEqual(byId('agent-expose-joule').checked, false, 'absent key is false');
+    setInvokeForm({ expose_joule: 'true' });
+    assert.strictEqual(byId('agent-expose-joule').checked, false);
+    calls = [];
+    global.fetch = async (url, opts) => { calls.push([url, opts && opts.method, opts && opts.body]);
+        return { ok: true, status: 200, json: async () => ({}) }; };
+    await saveAgent();
+    sent = JSON.parse(calls[0][2]);
+    assert.strictEqual(sent.expose_joule, false);
+    byId('agent-expose-joule').checked = true;
+    calls = [];
+    await saveAgent();
+    assert.strictEqual(JSON.parse(calls[0][2]).expose_joule, true);
+    global.fetch = async () => ({ ok: true, json: async () => ([
+        { id: 1, name: 'a', description: 'x', mcp_servers: [{ url: 'https://x.example.com',
+          auth_mode: 'none' }], skills: [], enabled: true, expose_joule: true },
+        { id: 2, name: 'b', description: 'x', mcp_servers: [{ url: 'https://x.example.com',
+          auth_mode: 'none' }], skills: [], enabled: true },
+    ]) });
+    await realLoadAgents();
+    const jrows = byId('agents-tbody').querySelectorAll('tr');
+    assert.strictEqual(jrows[0].querySelectorAll('.joule-tag').length, 1);
+    assert.strictEqual(jrows[0].querySelector('.joule-tag').textContent, 'Joule');
+    assert.strictEqual(jrows[1].querySelectorAll('.joule-tag').length, 0);
     console.log('invoke field scenarios passed');
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });
 """

@@ -531,6 +531,8 @@
                 <label><input type="checkbox" id="agent-expose-invoke" onchange="updateEndpointHint()"> Expose to the invoke API</label>
                 <p class="hint" id="agent-invoke-hint">Endpoint: <code>POST /api/invoke/&lt;slug&gt;</code>
                     (uses the API slug; the caller's own identity, <code>invoke</code> scope)</p>
+                <label><input type="checkbox" id="agent-expose-joule"> Available to Joule</label>
+                <p class="hint" id="agent-joule-hint">Needs an API slug; answers leave the app to SAP Joule</p>
                 <label>Result schema (JSON) <span style="color:var(--muted);font-weight:normal">(optional — the object <code>submit_result</code> must match)</span>
                     <textarea id="agent-result-schema" rows="5"
                               placeholder='{"type": "object", "properties": {}}'></textarea>
@@ -759,7 +761,7 @@ async function loadAgents() {
                 <td style="max-width:280px">${escapeHtml(a.description)}${skillChips ? `<div style="margin-top:4px">${skillChips}</div>` : ''}</td>
                 <td style="max-width:260px;word-break:break-all">${urlCell}</td>
                 <td>${authCell}</td>
-                <td><span class="status-badge ${a.enabled ? 'on' : 'off'}">${a.enabled ? 'enabled' : 'disabled'}</span>${a.expose_invoke === true ? ' <span class="status-badge on invoke-tag" title="Exposed to the invoke API">Invoke</span>' : ''}${a.tier === 'advanced' ? ' <span class="status-badge on tier-tag" title="Reachable only by users with the developer role">Advanced</span>' : ''}${a.share_tools === true ? ' <span class="status-badge on share-tools-tag" title="Tools usable by personal agents in the web chat">Shared tools</span>' : ''}</td>
+                <td><span class="status-badge ${a.enabled ? 'on' : 'off'}">${a.enabled ? 'enabled' : 'disabled'}</span>${a.expose_invoke === true ? ' <span class="status-badge on invoke-tag" title="Exposed to the invoke API">Invoke</span>' : ''}${a.expose_joule === true ? ' <span class="status-badge on joule-tag" title="Available to SAP Joule">Joule</span>' : ''}${a.tier === 'advanced' ? ' <span class="status-badge on tier-tag" title="Reachable only by users with the developer role">Advanced</span>' : ''}${a.share_tools === true ? ' <span class="status-badge on share-tools-tag" title="Tools usable by personal agents in the web chat">Shared tools</span>' : ''}</td>
                 <td class="row-actions">
                     <button class="small secondary" onclick="editAgent(${a.id})">Edit</button>
                     ${a.expose_api ? `<button class="small secondary" onclick="runAgentNow(${a.id})">Run now</button>` : ''}
@@ -1178,8 +1180,17 @@ const INVOKE_COUNTS = [
     ['agent-invoke-max-pages', 'max_pdf_pages', 'Max PDF pages must be a whole number'],
 ];
 
+/** The "Available to Joule" switch; always a boolean (an absent key keeps the
+ *  stored value on the server, so the form must always send it). */
+function readJouleField() {
+    const el = document.getElementById('agent-expose-joule');
+    return !!(el && el.checked);
+}
+
 function setInvokeForm(a) {
     const agent = a || {};
+    const joule = document.getElementById('agent-expose-joule');
+    if (joule) joule.checked = agent.expose_joule === true;
     document.getElementById('agent-expose-invoke').checked = agent.expose_invoke === true;
     const schema = agent.result_schema;
     document.getElementById('agent-result-schema').value =
@@ -2286,6 +2297,8 @@ async function saveAgent() {
         // Always sent: the server keeps a stored value for an absent key, so
         // only an explicit false / null can switch it off or clear it.
         expose_invoke: invoke.expose_invoke,
+        // Always sent as a boolean: an absent key keeps what is stored.
+        expose_joule: readJouleField(),
         result_schema: invoke.result_schema,
         invoke_limits: invoke.invoke_limits,
         run_as_principal: document.getElementById('agent-run-as').value.trim(),
@@ -3877,7 +3890,8 @@ function detailFormSnapshot(kind) {
                 enabled: c('agent-enabled'), expose_chat: c('agent-expose-chat'),
                 tier: v('agent-tier'), share_tools: readShareToolsField(),
                 expose_api: c('agent-expose-api'), api_slug: v('agent-api-slug'),
-                expose_invoke: c('agent-expose-invoke'), result_schema: v('agent-result-schema'),
+                expose_invoke: c('agent-expose-invoke'), expose_joule: readJouleField(),
+                result_schema: v('agent-result-schema'),
                 invoke_limits: [v('agent-invoke-media-types'), v('agent-invoke-max-mb'),
                                 v('agent-invoke-max-files'), v('agent-invoke-max-pages')],
                 run_as_principal: v('agent-run-as'), run_prompt: v('agent-run-prompt'),
