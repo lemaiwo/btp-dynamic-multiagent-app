@@ -71,12 +71,14 @@ from agents.db import (
     AUTH_MODE_SESSION,
     BITBUCKET_APPROVER_CHAT_MESSAGE,
     BITBUCKET_APPROVER_INVOKE_MESSAGE,
+    BITBUCKET_APPROVER_JOULE_MESSAGE,
     BITBUCKET_APPROVER_SHARE_MESSAGE,
     BITBUCKET_SINGLE_ENTRY_MESSAGE,
     BUILTIN_PUBLIC_KEYS,
     GIT_SINGLE_ENTRY_MESSAGE,
     HANA_CHAT_MESSAGE,
     HANA_INVOKE_MESSAGE,
+    HANA_JOULE_MESSAGE,
     HANA_SHARE_MESSAGE,
     INA_ENTRY_KEYS,
     INA_SINGLE_ENTRY_MESSAGE,
@@ -1207,6 +1209,9 @@ class AgentPayload(BaseModel):
     expose_invoke: bool = False
     result_schema: dict[str, Any] | None = None
     invoke_limits: dict[str, Any] | None = None
+    # --- SAP Joule --- An absent key keeps what is stored (`joule_kwargs`);
+    # an explicit false switches off.
+    expose_joule: bool = False
     # --- access tier (agents/access.py) --- None (absent) keeps the stored
     # value; a new row is "basic". Any other string is a 422 at the field.
     tier: Literal["basic", "advanced"] | None = None
@@ -1380,6 +1385,9 @@ class AgentPayload(BaseModel):
         # The invoke API's caller chooses the prompt as a chat user does.
         if self.expose_invoke is True and bitbucket_approves(self.to_servers_list()):
             raise ValueError(BITBUCKET_APPROVER_INVOKE_MESSAGE)
+        # So does the user of SAP Joule.
+        if self.expose_joule is True and bitbucket_approves(self.to_servers_list()):
+            raise ValueError(BITBUCKET_APPROVER_JOULE_MESSAGE)
         return self
 
     @model_validator(mode="after")
@@ -1397,6 +1405,8 @@ class AgentPayload(BaseModel):
             return self
         if self.expose_invoke is True:
             raise ValueError(HANA_INVOKE_MESSAGE)
+        if self.expose_joule is True:
+            raise ValueError(HANA_JOULE_MESSAGE)
         if self.expose_chat is not False and self.tier != "advanced":
             raise ValueError(HANA_CHAT_MESSAGE)
         return self
