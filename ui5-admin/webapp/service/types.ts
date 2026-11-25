@@ -313,6 +313,7 @@ export interface AgentInput {
     /** Whether `POST /api/invoke/{api_slug}` may run this agent. Needs an
      * `api_slug`; refused for an agent whose Bitbucket entry approves. */
     expose_invoke?: boolean;
+    expose_joule?: boolean;
     /** The JSON schema `submit_result` checks the agent's result against
      * (`agents/invoke_config.py`, a subset); null = free text. */
     result_schema?: JsonSchema | null;
