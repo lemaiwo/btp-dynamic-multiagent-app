@@ -53,6 +53,7 @@ modules:
         # Nothing here is read by app.py, agents/ or the before-start hook.
         - ".sdd/"
         - "docs/"
+        - "abap/"
         - "memory/"
         - "tests/"
         - "e2e/"
