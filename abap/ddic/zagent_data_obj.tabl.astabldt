@@ -1,0 +1,19 @@
+@EndUserText.label : 'Agent data: allow-listed objects'
+@AbapCatalog.enhancement.category : #NOT_EXTENSIBLE
+@AbapCatalog.tableCategory : #TRANSPARENT
+@AbapCatalog.deliveryClass : #C
+@AbapCatalog.dataMaintenance : #ALLOWED
+define table zagent_data_obj {
+
+  key client      : mandt not null;
+  key object_name : abap.char(30) not null;
+  object_type     : zagent_object_type;
+  enabled         : abap_boolean;
+  purpose         : zagent_text255;
+  not_for         : zagent_text255;
+  owner           : syuname;
+  max_rows        : abap.int4;
+  changed_at      : timestampl;
+  changed_by      : syuname;
+
+}
