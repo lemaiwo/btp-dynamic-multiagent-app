@@ -67,7 +67,9 @@ that (no ``path`` / ``views``): then it has no reading tool.
 
 **Setup, in brief.** An Entra ID app registration with the *application*
 permission ``Sites.Selected`` (admin consent), granted ``read`` on the one
-site by an administrator (``POST /sites/{site-id}/permissions``). For
+site by an administrator (``POST /sites/{site-id}/permissions``); ``read``
+is enough for the workbook views, an entry with ``allow_upload`` needs
+``write`` (``upload_workbook`` puts a new file into the upload folder). For
 ``destination``: a destination of type HTTP to ``https://graph.microsoft.com``,
 ``OAuth2ClientCredentials``, token service URL
 ``https://login.microsoftonline.com/<tenant>/oauth2/v2.0/token``, scope
