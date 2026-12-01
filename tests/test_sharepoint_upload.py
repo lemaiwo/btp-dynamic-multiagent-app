@@ -10,12 +10,14 @@ from __future__ import annotations
 
 import inspect
 import io
+import itertools
 import json
 import logging
 import os
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -103,9 +105,15 @@ def _toolset(graph: FakeGraph, config: dict | None = None, *, auth=None):
     return sharepoint_toolset(config or UPLOAD, http=graph.client(auth), clock=lambda: NOW)
 
 
-async def _upload(toolset, name: str = "Report", sheets=None):
+_RUNS = itertools.count()
+
+
+async def _upload(toolset, name: str = "Report", sheets=None, *, run_id: str | None = ""):
+    """One call of the tool, as pydantic-ai makes it (only ``ctx.run_id`` is
+    read). Each call is a run of its own unless ``run_id`` names one."""
+    run = f"run-{next(_RUNS)}" if run_id == "" else run_id
     return await toolset.tools["upload_workbook"].function(
-        name=name, sheets=SHEETS if sheets is None else sheets)
+        SimpleNamespace(run_id=run), name=name, sheets=SHEETS if sheets is None else sheets)
 
 
 def _loud(caplog) -> None:
@@ -120,7 +128,8 @@ def test_an_upload_only_entry_has_the_upload_tool_and_no_reading_tool():
     toolset = _toolset(FakeGraph())
     assert set(toolset.tools) == {"upload_workbook"}
     assert list(inspect.signature(toolset.tools["upload_workbook"].function).parameters) == [
-        "name", "sheets"]
+        "ctx", "name", "sheets"]
+    assert toolset.tools["upload_workbook"].takes_ctx
 
 
 @pytest.mark.parametrize("switch", [{"allow_upload": False}, {}])
@@ -602,7 +611,7 @@ async def test_other_folder_read_failures_are_the_read_refusals(status, code):
 
 
 @pytest.mark.parametrize("item_id", ["F/1", "F?1", "F#1", "F%2F", "F 1", "F\n1", "", 7, None,
-                                     "x" * 300])
+                                     "x" * 300, ".", "..", "...", "....."])
 async def test_a_folder_id_of_another_form_never_goes_into_a_url(item_id):
     graph = FakeGraph(folder=lambda r: httpx.Response(200, json={"id": item_id, "folder": {}}))
     out = await _upload(_toolset(graph))
@@ -648,3 +657,192 @@ def test_the_setup_notes_name_the_write_grant():
 
     assert "write" in tools.__doc__ and "Sites.Selected" in tools.__doc__
     assert "upload" in tools.__doc__.split("**Setup, in brief.**")[1]
+
+
+# --- the request lines stay out of the log, whatever happened to the filter -------
+
+def _no_folder_in(caplog) -> None:
+    assert "RFP" not in caplog.text and "Report_" not in caplog.text
+
+
+async def test_a_logging_setup_that_drops_the_filter_does_not_uncover_the_folder(caplog):
+    _loud(caplog)
+    httpx_log = logging.getLogger("httpx")
+    # What a non-incremental dictConfig / fileConfig naming ``httpx`` does.
+    for installed in list(httpx_log.filters):
+        httpx_log.removeFilter(installed)
+    graph = FakeGraph()
+    out = await _upload(_toolset(graph))
+    assert out["file_name"] == FILE and len(graph.puts) == 1
+    _no_folder_in(caplog)
+    assert "/drives" in caplog.text  # httpx did log, at INFO
+    assert [type(f).__name__ for f in httpx_log.filters].count("_NoDownloadUrl") == 1
+
+
+async def test_the_filter_is_put_back_before_the_put_as_well(caplog, monkeypatch):
+    # The folder is read (and cached) by a first upload; then the filter is
+    # removed: the second upload sends only the PUT and must install it again.
+    _loud(caplog)
+    graph = FakeGraph()
+    toolset = _toolset(graph)
+    await _upload(toolset)
+    httpx_log = logging.getLogger("httpx")
+    for installed in list(httpx_log.filters):
+        httpx_log.removeFilter(installed)
+    caplog.clear()
+    await _upload(toolset)
+    assert len(graph.puts) == 2 and "PUT" in "".join(r.method for r in graph.requests)
+    _no_folder_in(caplog)
+
+
+async def test_a_reload_of_the_reading_module_does_not_uncover_the_folder(caplog):
+    # The failure the whole suite showed: ``tests/test_sharepoint_graph.py``
+    # reloads ``agents.sharepoint_tools``, which makes a new context variable;
+    # an upload that set the variable it had imported was logged in full.
+    import importlib
+
+    import agents.sharepoint_tools as tools
+
+    importlib.reload(tools)
+    _loud(caplog)
+    graph = FakeGraph()
+    out = await _upload(sharepoint_toolset(UPLOAD, http=graph.client(), clock=lambda: NOW))
+    assert out["file_name"] == FILE
+    _no_folder_in(caplog)
+    assert "/drives" in caplog.text
+
+
+# --- at most MAX_RUN_UPLOADS uploads per run ---------------------------------------
+
+def test_the_budget_is_three_uploads_per_run():
+    assert upload.MAX_RUN_UPLOADS == 3
+    assert "upload_budget" in upload.ERROR_CODES
+
+
+async def test_a_fourth_upload_of_one_run_is_refused_before_anything_is_sent():
+    graph = FakeGraph()
+    toolset = _toolset(graph)
+    for _ in range(3):
+        assert "file_name" in await _upload(toolset, run_id="r1")
+    sent = len(graph.requests)
+    out = await _upload(toolset, run_id="r1")
+    assert out == {"error": {
+        "code": "upload_budget",
+        "message": "this run already stored its workbooks; start a new run for more"}}
+    assert len(graph.requests) == sent and len(graph.puts) == 3
+    # Another run has its own budget.
+    assert "file_name" in await _upload(toolset, run_id="r2")
+
+
+async def test_the_budget_is_checked_before_the_workbook_is_built(monkeypatch):
+    import agents.webchat.docgen as docgen
+
+    toolset = _toolset(FakeGraph())
+    for _ in range(3):
+        await _upload(toolset, run_id="r1")
+    built: list[int] = []
+    real = docgen.build_xlsx
+    monkeypatch.setattr(docgen, "build_xlsx", lambda sheets: built.append(1) or real(sheets))
+    out = await _upload(toolset, run_id="r1", name="bad/name")
+    assert out["error"]["code"] == "upload_budget" and built == []
+
+
+async def test_an_unknown_outcome_consumes_the_budget():
+    graph = FakeGraph(lambda r: httpx.Response(503))
+    toolset = _toolset(graph)
+    for _ in range(3):
+        assert (await _upload(toolset, run_id="r1"))["error"]["code"] == \
+            "upload_outcome_unknown"
+    assert (await _upload(toolset, run_id="r1"))["error"]["code"] == "upload_budget"
+    assert len(graph.puts) == 3
+
+
+@pytest.mark.parametrize("make, kwargs", [
+    (lambda: FakeGraph(), {"name": "bad/name"}),
+    (lambda: FakeGraph(), {"sheets": [{"name": "S"}]}),
+    (lambda: FakeGraph(folder=lambda r: httpx.Response(404)), {}),
+    (lambda: FakeGraph(lambda r: httpx.Response(409)), {}),
+    (lambda: FakeGraph(lambda r: httpx.Response(403)), {}),
+])
+async def test_a_refusal_consumes_nothing(make, kwargs):
+    graph = make()
+    toolset = _toolset(graph)
+    for _ in range(5):
+        out = await _upload(toolset, run_id="r1", **kwargs)
+        assert out["error"]["code"] != "upload_budget"
+    # The run can still store its three workbooks.
+    graph.put, graph.folder = None, None
+    for _ in range(3):
+        assert "file_name" in await _upload(toolset, run_id="r1")
+    assert (await _upload(toolset, run_id="r1"))["error"]["code"] == "upload_budget"
+
+
+async def test_a_refusal_before_the_put_consumes_nothing_too_large(monkeypatch):
+    toolset = _toolset(FakeGraph())
+    monkeypatch.setattr(upload, "MAX_UPLOAD_BYTES", 10)
+    for _ in range(4):
+        assert (await _upload(toolset, run_id="r1"))["error"]["code"] == "too_large"
+    monkeypatch.undo()
+    for _ in range(3):
+        assert "file_name" in await _upload(toolset, run_id="r1")
+
+
+async def test_a_destination_failure_consumes_nothing():
+    from agents.destination import DestinationError
+
+    class Broken(httpx.Auth):
+        async def async_auth_flow(self, request):
+            raise DestinationError("no destination")
+            yield request  # pragma: no cover
+
+    toolset = _toolset(FakeGraph(), auth=Broken())
+    for _ in range(4):
+        assert (await _upload(toolset, run_id="r1"))["error"]["code"] == "destination_error"
+
+
+async def test_a_call_without_a_run_id_shares_one_bucket_and_the_table_is_bounded(
+        monkeypatch):
+    graph = FakeGraph()
+    toolset = _toolset(graph)
+    for _ in range(3):
+        assert "file_name" in await _upload(toolset, run_id=None)
+    assert (await _upload(toolset, run_id=None))["error"]["code"] == "upload_budget"
+    monkeypatch.setattr(upload, "MAX_RUN_BUDGETS", 4)
+    for run in ("a", "b", "c", "d", "e"):
+        await _upload(toolset, run_id=run)
+    # The oldest entries (the shared bucket among them) were dropped.
+    assert "file_name" in await _upload(toolset, run_id=None)
+
+
+async def test_a_budget_is_dropped_an_hour_after_its_last_use(monkeypatch):
+    clock = [1000.0]
+    monkeypatch.setattr(upload, "_monotonic", lambda: clock[0])
+    toolset = _toolset(FakeGraph())
+    for _ in range(3):
+        await _upload(toolset, run_id="r1")
+    clock[0] += upload.RUN_BUDGET_SECONDS - 1
+    assert (await _upload(toolset, run_id="r1"))["error"]["code"] == "upload_budget"
+    clock[0] += upload.RUN_BUDGET_SECONDS + 1
+    assert "file_name" in await _upload(toolset, run_id="r1")
+
+
+async def test_two_uploads_of_one_run_at_once_cannot_pass_the_budget_together():
+    import asyncio
+
+    graph = FakeGraph()
+    toolset = _toolset(graph)
+    outs = await asyncio.gather(*(_upload(toolset, run_id="r1") for _ in range(6)))
+    assert sum("file_name" in o for o in outs) == 3
+    assert sum(o.get("error", {}).get("code") == "upload_budget" for o in outs) == 3
+    assert len(graph.puts) == 3
+
+
+def test_the_budget_refusal_has_its_activity_line():
+    err = {"error": {"code": "upload_budget", "message": "m"}}
+    assert activity_summary("upload_workbook", err) == "error: upload_budget"
+    assert activity_summary("sharepoint_upload_workbook", err) == "error: upload_budget"
+
+
+def test_the_upload_reads_the_folder_through_the_public_library_method():
+    source = inspect.getsource(upload)
+    assert "._get(" not in source and "_downloading" not in source

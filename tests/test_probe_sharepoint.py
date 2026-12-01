@@ -294,6 +294,26 @@ def test_an_upload_that_may_have_landed_is_said_so_and_not_repeated(monkeypatch,
     assert len([r for r in seen if r.method == "PUT"]) == 1
 
 
+@pytest.mark.parametrize("status", [500, 502, 503, 504, 301, 302, 307, 308])
+def test_a_5xx_or_redirect_to_the_put_is_an_unknown_outcome_naming_the_file(
+        monkeypatch, capsys, status):
+    code, out, seen = _run_folder(monkeypatch, capsys, ["--folder", FOLDER, "--upload"],
+                                  put_status=status)
+    assert code == 1
+    [line] = [x for x in out.splitlines() if "upload:" in x]
+    assert line.startswith("FAIL  upload: outcome unknown")
+    assert f"HTTP {status}" in line
+    assert "check the folder for agent-probe_" in line and line.rstrip().endswith(".xlsx")
+    assert len([r for r in seen if r.method == "PUT"]) == 1
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 409, 429])
+def test_a_4xx_to_the_put_stays_a_plain_fail(monkeypatch, capsys, status):
+    code, out, _ = _run_folder(monkeypatch, capsys, ["--folder", FOLDER, "--upload"],
+                               put_status=status)
+    assert code == 1 and f"FAIL  upload: HTTP {status}" in out and "outcome unknown" not in out
+
+
 @pytest.mark.parametrize("args", [
     [],                                   # neither a path nor a folder
     ["--path", "a.xlsx", "--upload"],     # upload without a folder
