@@ -36,7 +36,8 @@ UPLOAD = {"site": SITE, "library": "Documents", "upload_folder": FOLDER,
           "allow_upload": True, "destination": "GRAPH"}
 NOW = datetime(2026, 12, 1, 10, 15, 7, tzinfo=timezone.utc)
 FILE = "Report_2026-12-01_101507.xlsx"
-PUT_PATH = f"/v1.0/drives/b!drive1/root:/{FOLDER}/{FILE}:/content"
+FOLDER_PATH = f"/v1.0/drives/b!drive1/root:/{FOLDER}"
+PUT_PATH = f"/v1.0/drives/b!drive1/items/F1:/{FILE}:/content"
 SHEETS = [{"name": "Summary", "columns": ["Supplier", "Score"],
            "rows": [["Example Ltd", 7], ["Sample plc", 9]]},
           {"name": "Notes", "columns": ["Note"], "rows": [["checked"]]}]
@@ -63,8 +64,10 @@ class FakeGraph:
     """Site and library reads, and the upload as ``put``: a callable that
     answers the PUT request (``None`` = a 201 with a proper drive item)."""
 
-    def __init__(self, put=None) -> None:
+    def __init__(self, put=None, folder=None) -> None:
         self.put = put
+        # Answers the folder GET (``None`` = a folder item of id ``F1``).
+        self.folder = folder
         self.requests: list[httpx.Request] = []
 
     @property
@@ -78,6 +81,10 @@ class FakeGraph:
             return httpx.Response(200, json={"id": "example.sharepoint.com,g1,g2"})
         if request.method == "GET" and path == "/v1.0/sites/example.sharepoint.com,g1,g2/drives":
             return httpx.Response(200, json={"value": [{"id": "b!drive1", "name": "Documents"}]})
+        if request.method == "GET" and path == FOLDER_PATH:
+            if self.folder is not None:
+                return self.folder(request)
+            return httpx.Response(200, json={"id": "F1", "folder": {"childCount": 0}})
         if request.method == "PUT":
             if self.put is not None:
                 return self.put(request)
@@ -149,7 +156,7 @@ async def test_one_put_into_the_pinned_folder_with_a_timestamped_name():
     [put] = graph.puts
     assert put.url.path == PUT_PATH
     assert put.url.raw_path.startswith(
-        b"/v1.0/drives/b!drive1/root:/Reports/RFP%202026/Report_2026-12-01_101507.xlsx:/content")
+        b"/v1.0/drives/b!drive1/items/F1:/Report_2026-12-01_101507.xlsx:/content")
     assert dict(put.url.params) == {"@microsoft.graph.conflictBehavior": "fail"}
     assert put.headers["content-type"] == XLSX
     assert put.headers["authorization"] == "Bearer graph-token"
@@ -188,7 +195,10 @@ async def test_the_library_is_resolved_once_for_two_uploads():
     await _upload(toolset)
     await _upload(toolset, name="Second")
     gets = [r.url.path for r in graph.requests if r.method == "GET"]
-    assert len(gets) == 2 and len(graph.puts) == 2
+    # site, drives and the folder, once each; then two PUTs.
+    assert gets == ["/v1.0/sites/example.sharepoint.com:/sites/planning",
+                    "/v1.0/sites/example.sharepoint.com,g1,g2/drives", FOLDER_PATH]
+    assert len(graph.puts) == 2
 
 
 # --- the name -------------------------------------------------------------------
@@ -407,7 +417,7 @@ async def test_a_redirect_is_not_followed():
         307, headers={"Location": "https://graph.microsoft.com/v1.0/elsewhere"}))
     out = await _upload(_toolset(graph))
     assert out["error"]["code"] == "upload_outcome_unknown"
-    assert len(graph.requests) == 3  # site, drives, the one PUT
+    assert len(graph.requests) == 4  # site, drives, folder, the one PUT
 
 
 async def test_an_unexpected_error_before_sending_is_upload_failed_by_class(monkeypatch,
@@ -494,7 +504,7 @@ async def test_a_workbook_entry_and_an_upload_share_the_library_resolution():
     graph = FakeGraph()
 
     def handler(request):
-        if request.method == "PUT":
+        if request.method == "PUT" or request.url.path == FOLDER_PATH:
             return graph.handler(request)
         return reads._graph(request)
 
@@ -561,3 +571,80 @@ def test_the_abap_assistant_denies_the_upload():
     from agents.ide.readonly import READONLY_POLICY
 
     assert "upload_workbook" not in READONLY_POLICY
+
+
+# --- the folder is resolved first and never created -----------------------------
+
+@pytest.mark.parametrize("answer", [
+    lambda r: httpx.Response(404, json={"error": MARKER}),
+    lambda r: httpx.Response(200, json={"id": "F1", "file": {"mimeType": "x"}}),
+    lambda r: httpx.Response(200, json={"id": "F1", "folder": "not an object"}),
+])
+async def test_a_folder_that_is_missing_or_no_folder_sends_no_put(answer, caplog):
+    _loud(caplog)
+    graph = FakeGraph(folder=answer)
+    out = await _upload(_toolset(graph))
+    assert out["error"]["code"] == "folder_not_found"
+    assert out["error"]["hint"]
+    assert graph.puts == []
+    assert MARKER not in json.dumps(out) and MARKER not in caplog.text
+    assert "RFP" not in caplog.text
+
+
+@pytest.mark.parametrize("status, code", [(401, "graph_unauthorized"),
+                                          (403, "graph_forbidden"),
+                                          (429, "graph_throttled"), (500, "graph_error")])
+async def test_other_folder_read_failures_are_the_read_refusals(status, code):
+    graph = FakeGraph(folder=lambda r: httpx.Response(status))
+    out = await _upload(_toolset(graph))
+    assert out["error"]["code"] == code
+    assert graph.puts == []
+
+
+@pytest.mark.parametrize("item_id", ["F/1", "F?1", "F#1", "F%2F", "F 1", "F\n1", "", 7, None,
+                                     "x" * 300])
+async def test_a_folder_id_of_another_form_never_goes_into_a_url(item_id):
+    graph = FakeGraph(folder=lambda r: httpx.Response(200, json={"id": item_id, "folder": {}}))
+    out = await _upload(_toolset(graph))
+    assert out["error"]["code"] == "graph_error"
+    assert graph.puts == []
+
+
+async def test_the_folder_get_asks_for_id_and_folder_only():
+    graph = FakeGraph()
+    await _upload(_toolset(graph))
+    [get] = [r for r in graph.requests if r.url.path == FOLDER_PATH]
+    assert dict(get.url.params) == {"$select": "id,folder"}
+
+
+async def test_a_404_on_the_put_drops_the_cached_folder():
+    graph = FakeGraph(lambda r: httpx.Response(404))
+    toolset = _toolset(graph)
+    out = await _upload(toolset)
+    assert out["error"]["code"] == "folder_not_found"
+    await _upload(toolset)
+    assert [r.url.path for r in graph.requests].count(FOLDER_PATH) == 2
+    assert len(graph.puts) == 2
+
+
+async def test_the_folder_id_is_kept_for_the_library_cache_time(monkeypatch):
+    import agents.sharepoint_upload as mod
+
+    clock = [1000.0]
+    monkeypatch.setattr(mod, "_monotonic", lambda: clock[0])
+    graph = FakeGraph()
+    toolset = _toolset(graph)
+    await _upload(toolset)
+    clock[0] += mod.FOLDER_CACHE_TTL_SECONDS - 1
+    await _upload(toolset)
+    assert [r.url.path for r in graph.requests].count(FOLDER_PATH) == 1
+    clock[0] += 2
+    await _upload(toolset)
+    assert [r.url.path for r in graph.requests].count(FOLDER_PATH) == 2
+
+
+def test_the_setup_notes_name_the_write_grant():
+    import agents.sharepoint_tools as tools
+
+    assert "write" in tools.__doc__ and "Sites.Selected" in tools.__doc__
+    assert "upload" in tools.__doc__.split("**Setup, in brief.**")[1]

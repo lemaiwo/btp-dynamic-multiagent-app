@@ -34,6 +34,7 @@ import asyncio
 import json
 import logging
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import quote
@@ -45,6 +46,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from agents.outlook_tools import GRAPH_V1
 from agents.sharepoint_tools import (
     _ADMIN,
+    DRIVE_CACHE_TTL_SECONDS,
     SharePointLibrary,
     _downloading,
     _install_once,
@@ -66,6 +68,10 @@ MAX_UPLOAD_BYTES = 4 * 1024 * 1024
 MAX_ANSWER_BYTES = 1024 * 1024
 # The whole PUT, auth to the last byte of the answer.
 UPLOAD_DEADLINE_SECONDS = 120.0
+# How long the pinned folder's item id is trusted: as long as the library's.
+FOLDER_CACHE_TTL_SECONDS = DRIVE_CACHE_TTL_SECONDS
+# The only form of a folder item id that goes into a URL path.
+ITEM_ID_RE = re.compile(r"[A-Za-z0-9!._,-]{1,256}")
 XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 UNKNOWN_HINT = "check the folder before trying again"
@@ -75,6 +81,15 @@ def _unknown() -> Refused:
     """The outcome of an upload that may have reached SharePoint."""
     return Refused("upload_outcome_unknown",
                    "it is not known whether the workbook reached SharePoint", UNKNOWN_HINT)
+
+
+def _monotonic() -> float:
+    """The clock of the folder cache (a seam: the event loop keeps its own)."""
+    return time.monotonic()
+
+
+def _no_folder() -> Refused:
+    return Refused("folder_not_found", "the configured upload folder was not found", _ADMIN)
 
 
 def name_ok(value: Any) -> bool:
@@ -150,6 +165,36 @@ class WorkbookUpload:
         self._folder = folder
         self._host = site_host(library.site)
         self._clock = clock or utc_now
+        # (deadline, item id) of the pinned folder.
+        self._folder_item: tuple[float, str] | None = None
+
+    async def _folder_id(self, drive: str) -> str:
+        """The pinned folder's item id, read before any upload: a Graph upload
+        by path creates missing folders, and this tool creates none. A read,
+        under the library's read rules; its request line names the folder and
+        is kept out of the log."""
+        cached = self._folder_item
+        if cached is not None and cached[0] > _monotonic():
+            return cached[1]
+        path = "/".join(quote(part, safe="") for part in self._folder.split("/"))
+        _install_once()
+        quiet = _downloading.set(True)
+        try:
+            item = await self._library._get(
+                "folder", f"/drives/{quote(drive, safe='!')}/root:/{path}",
+                **{"$select": "id,folder"})
+        finally:
+            _downloading.reset(quiet)
+        if not isinstance(item.get("folder"), dict):
+            raise _no_folder()
+        item_id = item.get("id")
+        if not isinstance(item_id, str) or ITEM_ID_RE.fullmatch(item_id) is None:
+            # Never the id: it is Graph's text.
+            logger.warning("builtin:sharepoint: the upload folder's id is of another form")
+            raise Refused("graph_error", "Microsoft Graph answered with a folder id this "
+                          "tool does not use")
+        self._folder_item = (_monotonic() + FOLDER_CACHE_TTL_SECONDS, item_id)
+        return item_id
 
     async def upload(self, name: Any, sheets: Any) -> dict[str, Any]:
         from agents.client_credentials import ClientCredentialsError
@@ -176,8 +221,9 @@ class WorkbookUpload:
                 raise Refused("too_large", "the workbook is larger than 4 MB",
                               "write fewer rows or split it into several workbooks")
             drive = await self._library.drive_id()
+            folder_id = await self._folder_id(drive)
             file_name = upload_file_name(name, self._clock())
-            answer = await self._put(send, drive, file_name, data)
+            answer = await self._put(send, drive, folder_id, file_name, data)
             return {
                 "file_name": file_name,
                 "size": answer.get("size") if type(answer.get("size")) is int
@@ -207,15 +253,15 @@ class WorkbookUpload:
                 return _unknown().as_error()
             return Refused("upload_failed", "the workbook could not be uploaded").as_error()
 
-    async def _put(self, send: _SendOnce, drive: str, file_name: str,
+    async def _put(self, send: _SendOnce, drive: str, folder_id: str, file_name: str,
                    data: bytes) -> dict[str, Any]:
         """The one PUT. Answers the drive item, or raises a :class:`Refused`."""
-        path = "/".join(quote(part, safe="") for part in f"{self._folder}/{file_name}".split("/"))
         # The query is written as Graph documents it ('@' not encoded);
         # `DestinationAuth` keeps a request's query as it is.
         request = self._http.build_request(
             "PUT",
-            f"{GRAPH_V1}/drives/{quote(drive, safe='!')}/root:/{path}:/content"
+            f"{GRAPH_V1}/drives/{quote(drive, safe='!')}/items/{folder_id}:"
+            f"/{quote(file_name, safe='')}:/content"
             "?@microsoft.graph.conflictBehavior=fail",
             content=data,
             headers={"Content-Type": XLSX_TYPE},
@@ -263,12 +309,16 @@ class WorkbookUpload:
             raise _unknown()
         return item
 
-    @staticmethod
-    def _refusal(status: int) -> Refused:
+    def _refusal(self, status: int) -> Refused:
         """What an answer other than 200 / 201 means. Status only."""
         if status == 409:
             return Refused("name_taken", "a file of that name is already in the folder",
                            "choose another name")
+        if status == 404:
+            # The folder went away since it was resolved: read it again next time.
+            self._folder_item = None
+            logger.warning("builtin:sharepoint: upload refused (HTTP 404)")
+            return _no_folder()
         if 400 <= status < 500:
             logger.warning("builtin:sharepoint: upload refused (HTTP %d)", status)
             return _status_refusal("folder", status)
