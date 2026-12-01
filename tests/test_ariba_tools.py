@@ -101,7 +101,7 @@ def test_error_codes_are_the_closed_list_of_the_brief():
         "destination_error", "unauthorized", "forbidden", "bids_sealed", "not_found",
         "throttled", "ariba_error", "unreachable", "not_json", "invalid_id", "invalid_days",
         "unknown_supplier", "unknown_document", "too_large", "unsupported_type", "not_a_pdf",
-        "document_budget",
+        "document_budget", "event_not_allowed",
     })
     with pytest.raises(AssertionError):
         AribaError("something_else", "x")

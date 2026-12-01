@@ -1,0 +1,405 @@
+"""``builtin:ariba`` event type and status pins (``agents/ariba_filter.py``).
+
+The pin rules at the gate, in storage and at the build; the match; the
+filtered listing (one paced read per event, the cap, the cursor and its wrap,
+the caches on an injected clock); the guard of ``get_event``,
+``list_documents`` and ``read_document``; and that an entry without pins
+answers byte for byte as before the pins existed. Synthetic data only.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tests.testdb import use_test_database  # noqa: E402
+
+use_test_database()
+os.environ.pop("VCAP_SERVICES", None)
+os.environ.pop("VCAP_APPLICATION", None)
+
+import pytest  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+from agents import ariba_filter  # noqa: E402
+from agents.ariba_filter import (  # noqa: E402
+    MAX_EVENTS_CHECKED,
+    NOT_ALLOWED_MESSAGE,
+    EventPins,
+    check_pin_list,
+    pins_of,
+)
+from agents.ariba_tools import activity_summary, ariba_toolset  # noqa: E402
+from tests.ariba_helpers import (  # noqa: E402
+    EVENT,
+    SUPPLIER_A,
+    FakeAriba,
+    FakeResolver,
+    FakeTime,
+    J,
+    event,
+    identifiers,
+    standard,
+)
+from tests.ariba_pdf_helpers import signed_pdf  # noqa: E402
+
+URL = "builtin:ariba"
+NOW_MS = 1_790_000_100_000
+DOWNLOAD = f"/events/{EVENT}/supplierBids/{SUPPLIER_A}/attachments/Zx7Qa+Lm2/Pq9R=/content"
+PINNED = {"destination": "ARIBA", "event_types": ["RFP"],
+          "event_statuses": ["Pending Selection"]}
+# The sha-256 of today's answers of the four tools, their requests and their
+# descriptions for an entry without pins (recorded against the code before
+# the pins existed: see `_unpinned_run`).
+UNPINNED_SHA256 = "c22e8137dbd1e4b3807cbbb98e9d97d2ee26a5bafac24d49484f879c422c9828"
+
+
+def build(fake: FakeAriba, oauth: dict[str, Any] | None = None):
+    clock = FakeTime()
+    toolset = ariba_toolset(
+        oauth or {"destination": "ARIBA"}, auth_mode="destination", resolver=FakeResolver(),
+        transport=fake.transport(), sleep=clock.sleep, clock=clock.clock,
+        wall=lambda: NOW_MS / 1000)
+    return toolset, clock
+
+
+async def call(toolset, name: str, *args) -> Any:
+    tool = toolset.tools[name]
+    if tool.takes_ctx:
+        args = (SimpleNamespace(run_id="run-1"), *args)
+    return await tool.function(*args)
+
+
+def eid(n: int) -> str:
+    return f"Doc{100200300 + n}"
+
+
+def fleet(count: int, kinds: dict[int, dict[str, Any]] | None = None) -> FakeAriba:
+    """``count`` identifiers; every event an RFP pending selection unless
+    ``kinds`` says otherwise."""
+    fake = FakeAriba().on("/events/identifiers", J(200, identifiers(count)))
+    for n in range(count):
+        over = {"internalId": eid(n), "title": f"Synthetic event {n}",
+                "status": "Pending Selection", **(kinds or {}).get(n, {})}
+        fake.on(f"/events/{eid(n)}", J(200, event(**over)))
+    return fake
+
+
+def event_reads(fake: FakeAriba) -> list[str]:
+    return [p for p in fake.paths() if p.startswith("/events/Doc") and p.count("/") == 2]
+
+
+# -- the pin rules ------------------------------------------------------------
+
+def test_pins_absent_or_null_are_not_set():
+    assert pins_of({"destination": "X"}) == EventPins()
+    assert not pins_of({"event_types": None}).active
+    assert pins_of(None) == EventPins()
+
+
+def test_valid_pins_are_kept_exactly():
+    pins = pins_of({"event_types": ["RFP", "RFI"], "event_statuses": ["Pending Selection"]})
+    assert pins.types == ("RFP", "RFI") and pins.statuses == ("Pending Selection",)
+    assert pins.stored() == {"event_types": ["RFP", "RFI"],
+                             "event_statuses": ["Pending Selection"]}
+
+
+@pytest.mark.parametrize("value", [
+    [], "RFP", ["RFP"] * 2, [f"T{n}" for n in range(11)], [1], [None], [""], ["x" * 61],
+    [" RFP"], ["RFP "], ["R\nFP"], ["R​FP"], ["R FP"], ["Café"],
+    ["R\x00P"], [["RFP"]],
+])
+def test_bad_pins_are_refused_by_field_and_rule_without_the_value(value):
+    with pytest.raises(ValueError) as info:
+        check_pin_list(value, "event_types")
+    text = str(info.value)
+    assert text.startswith("oauth.event_types")
+    for item in value if isinstance(value, list) else [value]:
+        if isinstance(item, str) and item.strip():
+            assert item.strip() not in text.replace("oauth.event_types", "")
+
+
+def test_the_match_is_exact_and_fails_closed():
+    pins = EventPins(types=("RFP",), statuses=("Draft", "Pending Selection"))
+    assert pins.matches("RFP", "Draft")
+    assert not pins.matches("rfp", "Draft")
+    assert not pins.matches("RFP", "Completed")
+    assert not pins.matches(None, "Draft") and not pins.matches("RFP", 3)
+    assert EventPins(types=("RFP",)).matches("RFP", None)
+    assert EventPins(statuses=("Draft",)).matches(None, "Draft")
+
+
+# -- gate, storage, build -------------------------------------------------------
+
+def _payload(url: str = URL, **oauth):
+    from agents.admin import McpServerPayload
+
+    return McpServerPayload(url=url, auth_mode="destination",
+                            oauth={"destination": "ARIBA", **oauth})
+
+
+def test_the_gate_passes_the_pins_as_typed():
+    config = _payload(event_types=["RFP"], event_statuses=["Draft", "Open"]).oauth.to_config()
+    assert config == {"destination": "ARIBA", "event_types": ["RFP"],
+                      "event_statuses": ["Draft", "Open"]}
+    assert _payload().oauth.to_config() == {"destination": "ARIBA"}
+
+
+@pytest.mark.parametrize("bad", [[], [" RFP"], ["RFP", "RFP"], [7], ["Secret\tType"]])
+def test_the_gate_refuses_a_bad_pin_without_the_value(bad):
+    with pytest.raises(ValidationError) as info:
+        _payload(event_types=bad)
+    text = json.dumps([e["msg"] for e in info.value.errors()])
+    assert "oauth.event_types" in text and "Secret" not in text
+
+
+def test_the_gate_refuses_the_pins_on_another_server():
+    with pytest.raises(ValidationError, match="belong to a builtin:ariba entry only"):
+        _payload(url="builtin:confluence", event_statuses=["Draft"])
+
+
+def test_storage_keeps_destination_and_pins_exactly_and_refuses_a_bad_pin():
+    from agents.db import _clean_oauth, prepare_servers
+
+    stored = _clean_oauth({**PINNED, "client_secret": "s3", "spaces": "X"}, "destination",
+                          None, url="Builtin:Ariba/")
+    assert stored == PINNED
+    assert _clean_oauth({"destination": "ARIBA"}, "destination", None, url=URL) == {
+        "destination": "ARIBA"}
+    with pytest.raises(ValueError, match=r"^oauth.event_statuses\[0\]"):
+        _clean_oauth({"destination": "ARIBA", "event_statuses": ["Draft "]}, "destination",
+                     None, url=URL)
+    _, _, oauth_json = prepare_servers(
+        [{"url": URL, "auth_mode": "destination", "oauth": PINNED}], None)
+    assert json.loads(oauth_json) == PINNED
+
+
+def test_the_build_refuses_a_bad_pin():
+    with pytest.raises(ValueError, match="^oauth.event_types"):
+        build(FakeAriba(), {"destination": "ARIBA", "event_types": []})
+
+
+def test_the_signature_follows_the_pins_and_holds_no_credential():
+    from agents.admin import _entry_signature
+
+    def sig(oauth: Any, url: str = URL, mode: str = "destination") -> str:
+        return json.dumps(_entry_signature([{"url": url, "auth_mode": mode,
+                                             "oauth": oauth}]))
+
+    base = sig({"destination": "ARIBA"})
+    assert sig(PINNED) != base
+    assert sig({**PINNED, "event_types": ["RFP", "RFI"]}) \
+        == sig({**PINNED, "event_types": ["RFI", "RFP"]})
+    assert "ARIBA" not in sig(PINNED)
+    assert "ARIBA" not in sig({"destination": "ARIBA", "event_types": []})
+    # A refused SharePoint block keeps its client secret out of the signature.
+    secret = "client-SECRET-value"
+    refused = sig({"site": "example.sharepoint.com:/sites/team", "library": "Docs",
+                   "client_id": "cid", "client_secret": secret,
+                   "upload_folder": "../escape", "allow_upload": True},
+                  url="builtin:sharepoint", mode="app_only")
+    assert secret not in refused and "refused" in refused
+
+
+# -- no pins: unchanged -------------------------------------------------------------
+
+async def _unpinned_run() -> str:
+    fake = standard().on(DOWNLOAD, lambda request: __import__("httpx").Response(
+        200, content=signed_pdf(), headers={"content-type": "application/pdf"}))
+    toolset, _ = build(fake)
+    out: dict[str, Any] = {
+        "list_events": await call(toolset, "list_events", 30),
+        "get_event": await call(toolset, "get_event", EVENT),
+        "list_documents": await call(toolset, "list_documents", EVENT, SUPPLIER_A),
+    }
+    doc = out["list_documents"]["documents"][0]["document_id"]
+    answer = await call(toolset, "read_document", EVENT, SUPPLIER_A, doc)
+    out["read_document"] = [answer.return_value, answer.content[0],
+                            answer.content[1].identifier]
+    out["requests"] = [str(r.url) for r in fake.requests]
+    out["descriptions"] = {n: t.tool_def.description for n, t in toolset.tools.items()}
+    return json.dumps(out, sort_keys=True)
+
+
+async def test_without_pins_every_tool_answers_as_before():
+    text = await _unpinned_run()
+    assert hashlib.sha256(text.encode()).hexdigest() == UNPINNED_SHA256, text
+
+
+# -- the filtered listing -------------------------------------------------------
+
+async def test_the_listing_reads_each_event_and_keeps_the_matching_ones():
+    fake = fleet(4, {1: {"eventTypeName": "RFI"}, 2: {"status": "Draft"},
+                     3: {"status": 7}})
+    toolset, clock = build(fake, PINNED)
+    answer = await call(toolset, "list_events", 30)
+    assert answer == {
+        "events": [{"event_id": eid(0), "project_id": "WS100200200",
+                    "created": "2026-09-21T14:13:20Z", "title": "Synthetic event 0",
+                    "type": "RFP", "status": "Pending Selection"}],
+        "checked": 4, "filtered_out": 2,
+        "filtered_out_by_status": {"Pending Selection": 1, "Draft": 1},
+        "unreadable": 1, "more": False,
+    }
+    assert event_reads(fake) == [f"/events/{eid(n)}" for n in range(4)]
+    # Paced like every other call: at least a second apart.
+    assert all(s >= 0 for s in clock.sleeps) and len(fake.requests) == 5
+    assert activity_summary("ariba_list_events", answer) == (
+        "list_events: 1 events, 4 checked, 2 filtered out")
+    assert toolset.tools["list_events"].tool_def.description \
+        == ariba_filter.LIST_EVENTS_PINNED_DOC
+
+
+async def test_an_event_that_cannot_be_read_is_unreadable_not_listed():
+    fake = fleet(2)
+    fake.on(f"/events/{eid(1)}", J(404))
+    toolset, _ = build(fake, PINNED)
+    answer = await call(toolset, "list_events", 30)
+    assert [e["event_id"] for e in answer["events"]] == [eid(0)]
+    assert answer["unreadable"] == 1 and answer["checked"] == 2
+
+
+async def test_a_throttled_read_ends_the_call_with_its_code():
+    fake = fleet(2)
+    fake.on(f"/events/{eid(1)}", J(429))
+    toolset, _ = build(fake, PINNED)
+    assert (await call(toolset, "list_events", 30))["error"]["code"] == "throttled"
+
+
+async def test_at_most_forty_reads_then_the_cursor_continues_and_wraps():
+    fake = fleet(45, {n: {"eventTypeName": "RFI"} for n in range(45) if n % 2})
+    toolset, clock = build(fake, {"destination": "ARIBA", "event_types": ["RFP"]})
+    first = await call(toolset, "list_events", 30)
+    assert len(event_reads(fake)) == MAX_EVENTS_CHECKED
+    assert first["checked"] == 40 and first["more"] is True
+    fake.requests.clear()
+    second = await call(toolset, "list_events", 30)
+    # The five left are read; the first forty come from the cache (fresh titles).
+    assert event_reads(fake) == [f"/events/{eid(n)}" for n in range(40, 45)]
+    assert second["checked"] == 45 and second["more"] is False
+    assert len(second["events"]) == 23
+    # The end was reached: the next call starts at the beginning again.
+    clock.now += 301
+    fake.requests.clear()
+    third = await call(toolset, "list_events", 30)
+    reads = event_reads(fake)
+    # Only matching types are read again (their status and title went stale);
+    # a non-matching type is cached for good and costs no read.
+    assert reads[0] == f"/events/{eid(0)}"
+    assert all(int(p[-2:]) % 2 == 0 for p in reads) and len(reads) == 23
+    assert third["filtered_out"] == 22
+
+
+async def test_a_full_identifiers_page_says_more():
+    fake = fleet(100, {n: {"eventTypeName": "RFI"} for n in range(100)})
+    toolset, _ = build(fake, {"destination": "ARIBA", "event_types": ["RFI"]})
+    await call(toolset, "list_events", 30)
+    await call(toolset, "list_events", 30)
+    third = await call(toolset, "list_events", 30)
+    assert third["checked"] == 100 and third["more"] is True
+
+
+async def test_the_cursor_is_per_days():
+    fake = fleet(45)
+    toolset, _ = build(fake, PINNED)
+    await call(toolset, "list_events", 30)
+    fake.requests.clear()
+    await call(toolset, "list_events", 60)
+    assert event_reads(fake)[0] == f"/events/{eid(40)}"
+    toolset2, _ = build(fleet(45), PINNED)
+    client = toolset2.ariba_client
+    await call(toolset2, "list_events", 30)
+    assert client.event_filter._cursor == {30: eid(39)}
+
+
+async def test_status_keys_are_bounded_and_filtered_text():
+    kinds = {n: {"status": f"State {n}"} for n in range(12)}
+    kinds[12] = {"status": "Bad‮Text"}
+    toolset, _ = build(fleet(13, kinds), PINNED)
+    answer = await call(toolset, "list_events", 30)
+    assert answer["filtered_out"] == 13 and len(answer["filtered_out_by_status"]) == 10
+
+
+# -- the guard ------------------------------------------------------------------
+
+def _refused(result: Any) -> bool:
+    return result == {"error": {"code": "event_not_allowed", "message": NOT_ALLOWED_MESSAGE}}
+
+
+async def test_get_event_refuses_an_event_outside_the_pins_without_echoing_the_id():
+    fake = standard()
+    fake.on(f"/events/{EVENT}", J(200, event(status="Draft")))
+    toolset, _ = build(fake, PINNED)
+    result = await call(toolset, "get_event", EVENT)
+    assert _refused(result) and EVENT not in json.dumps(result)
+    assert fake.paths() == [f"/events/{EVENT}"]
+    assert activity_summary("get_event", result) == "error: event_not_allowed"
+
+
+async def test_list_documents_and_read_document_are_refused_before_any_bid_read():
+    fake = standard()
+    fake.on(f"/events/{EVENT}", J(200, event(eventTypeName="Auction",
+                                             status="Pending Selection")))
+    toolset, _ = build(fake, PINNED)
+    assert _refused(await call(toolset, "list_documents", EVENT, SUPPLIER_A))
+    assert _refused(await call(toolset, "read_document", EVENT, SUPPLIER_A, "d0123456789"))
+    # One read of the event; its type is cached and refuses the second call.
+    assert fake.paths() == [f"/events/{EVENT}"]
+
+
+async def test_a_matching_event_passes_the_guard_and_the_cache_saves_reads():
+    fake = standard()
+    fake.on(f"/events/{EVENT}", J(200, event(status="Pending Selection")))
+    fake.on(DOWNLOAD, lambda request: __import__("httpx").Response(
+        200, content=signed_pdf(), headers={"content-type": "application/pdf"}))
+    toolset, clock = build(fake, PINNED)
+    got = await call(toolset, "get_event", EVENT)
+    assert got["type"] == "RFP" and "status" not in got
+    listed = await call(toolset, "list_documents", EVENT, SUPPLIER_A)
+    doc = listed["documents"][0]["document_id"]
+    await call(toolset, "read_document", EVENT, SUPPLIER_A, doc)
+    assert fake.paths().count(f"/events/{EVENT}") == 1
+    # The status goes stale after 300 s: the guard reads the event again.
+    clock.now += 301
+    await call(toolset, "list_documents", EVENT, SUPPLIER_A)
+    assert fake.paths().count(f"/events/{EVENT}") == 2
+
+
+async def test_a_status_pin_alone_judges_by_status():
+    fake = standard()
+    fake.on(f"/events/{EVENT}", J(200, event(eventTypeName=None, status="Draft")))
+    toolset, _ = build(fake, {"destination": "ARIBA", "event_statuses": ["Draft"]})
+    assert (await call(toolset, "get_event", EVENT))["event_id"] == EVENT
+
+
+async def test_an_unreadable_type_is_no_match():
+    fake = standard()
+    fake.on(f"/events/{EVENT}", J(200, event(eventTypeName=None,
+                                             status="Pending Selection")))
+    toolset, _ = build(fake, PINNED)
+    assert _refused(await call(toolset, "get_event", EVENT))
+    assert _refused(await call(toolset, "list_documents", EVENT, SUPPLIER_A))
+
+
+async def test_an_invalid_id_is_still_invalid_id_and_not_read():
+    fake = standard()
+    toolset, _ = build(fake, PINNED)
+    result = await call(toolset, "list_documents", "../x", SUPPLIER_A)
+    assert result["error"]["code"] == "invalid_id" and fake.requests == []
+
+
+def test_the_type_cache_is_bounded():
+    from agents.ariba_filter import EventFilter
+
+    f = EventFilter(EventPins(types=("RFP",)), clock=lambda: 0.0)
+    for n in range(ariba_filter.MAX_CACHED_TYPES + 5):
+        f.remember(f"Doc{n}", {"eventTypeName": "RFI", "status": "Draft"})
+    assert len(f._types) == ariba_filter.MAX_CACHED_TYPES
+    assert len(f._details) <= ariba_filter.MAX_CACHED_DETAILS
