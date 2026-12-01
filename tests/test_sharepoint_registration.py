@@ -940,3 +940,147 @@ async def test_the_guard_of_a_built_agent_denies_the_tools_in_an_assistant_sessi
                     await guard.call_tool(tool, {"view": "team"}, None, None)
     finally:
         current_workspace.reset(token)
+
+
+# --- an upload folder in the entry (no upload tool yet) ----------------------
+
+FOLDER = "Reports/RFP"
+UPLOAD = {"destination": "GRAPH", "site": PINS["site"], "library": PINS["library"],
+          "upload_folder": FOLDER, "allow_upload": True}
+UPLOAD_APP = {k: v for k, v in APP_ONLY.items() if k not in ("path", "views")}
+UPLOAD_APP.update(upload_folder=FOLDER)
+
+
+def test_storage_pins_the_stored_block_of_an_entry_without_upload_keys():
+    """An entry of today is stored exactly as before: same keys, same order,
+    same text."""
+    from agents.db import prepare_servers
+    from agents.sharepoint_views import clean_views
+
+    _, _, oauth_json = prepare_servers(
+        [{"url": URL, "auth_mode": "destination", "oauth": copy.deepcopy(DEST)}], None)
+    # The views in their checked form, key order included (`views_config`).
+    expected = {"destination": "GRAPH", "site": PINS["site"], "library": PINS["library"],
+                "path": PINS["path"], "views": clean_views(VIEWS)}
+    assert oauth_json == json.dumps(expected)
+    _, _, app_json = prepare_servers(
+        [{"url": URL, "auth_mode": "app_only", "oauth": copy.deepcopy(APP_ONLY)}], None)
+    assert list(json.loads(app_json)) == ["client_id", "client_secret", "token_url", "scope",
+                                          "site", "library", "path", "views"]
+
+
+def test_storage_keeps_an_upload_folder_and_its_switch_only_as_true():
+    from agents.db import _clean_oauth
+
+    stored = _clean_oauth({**UPLOAD, "user_context": False, "something": "else",
+                           "allow_send": True}, "destination", None, url=URL)
+    assert stored == UPLOAD and list(stored) == list(UPLOAD)
+    off = _clean_oauth({**UPLOAD, "allow_upload": False}, "destination", None, url=URL)
+    assert off == {k: v for k, v in UPLOAD.items() if k != "allow_upload"}
+    both = _clean_oauth({**DEST, "upload_folder": FOLDER, "allow_upload": True},
+                        "destination", None, url=URL)
+    assert list(both) == ["destination", "site", "library", "path", "views",
+                          "upload_folder", "allow_upload"]
+    assert _clean_oauth(both, "destination", None, url=URL) == both
+    app = _clean_oauth(UPLOAD_APP, "app_only", None, url=URL)
+    assert app == UPLOAD_APP
+
+
+@pytest.mark.parametrize("block, field", [
+    ({**UPLOAD, "allow_upload": "true"}, "oauth.allow_upload:"),
+    ({**UPLOAD, "allow_upload": 1}, "oauth.allow_upload:"),
+    ({k: v for k, v in UPLOAD.items() if k != "upload_folder"}, "oauth.allow_upload:"),
+    ({**UPLOAD, "upload_folder": "Reports/" + SECRET + ".xlsx"}, "oauth.upload_folder:"),
+    ({**UPLOAD, "upload_folder": " " + FOLDER}, "oauth.upload_folder:"),
+    ({**UPLOAD, "upload_folder": ""}, "oauth.upload_folder:"),
+    ({**UPLOAD, "path": PINS["path"]}, "oauth.views:"),
+    ({**UPLOAD, "views": VIEWS}, "oauth.path:"),
+    ({**DEST, "views": None}, "oauth.views:"),
+    ({k: v for k, v in UPLOAD.items() if k not in ("upload_folder", "allow_upload")},
+     "oauth: needs a workbook"),
+    ({**UPLOAD, "user_context": True}, "oauth.user_context:"),
+])
+def test_storage_refuses_an_entry_that_is_neither_by_field(block, field):
+    from agents.db import _clean_oauth
+
+    with pytest.raises(ValueError) as refused:
+        _clean_oauth(block, "destination", None, url=URL)
+    assert str(refused.value).startswith(field), str(refused.value)
+    assert SECRET not in str(refused.value)
+
+
+def test_admin_accepts_an_upload_folder_and_hands_it_on_as_typed():
+    from agents.db import prepare_servers
+
+    payload = _payload(**UPLOAD)
+    seen = payload.oauth.to_config()
+    assert seen == UPLOAD
+    _, _, oauth_json = prepare_servers(
+        [{"url": URL, "auth_mode": "destination", "oauth": seen}], None)
+    assert json.loads(oauth_json) == UPLOAD
+    both = _payload(**{**DEST, "upload_folder": FOLDER}).oauth.to_config()
+    assert both == {**DEST, "upload_folder": FOLDER}
+    # Switched off, or left out, the switch is not handed on.
+    assert "allow_upload" not in _payload(**{**UPLOAD, "allow_upload": False}).oauth.to_config()
+    assert "allow_upload" not in _payload(**{**UPLOAD, "allow_upload": None}).oauth.to_config()
+    assert _payload("app_only", **UPLOAD_APP).oauth.to_config() == UPLOAD_APP
+
+
+@pytest.mark.parametrize("block, message", [
+    ({**UPLOAD, "allow_upload": "true"}, "allow_upload"),
+    ({**UPLOAD, "allow_upload": 1}, "allow_upload"),
+    ({k: v for k, v in UPLOAD.items() if k != "upload_folder"},
+     "oauth.allow_upload: requires oauth.upload_folder"),
+    ({**UPLOAD, "upload_folder": "Reports/" + SECRET + ".xlsx"}, "oauth.upload_folder"),
+    ({**UPLOAD, "upload_folder": FOLDER + " "}, "oauth.upload_folder"),
+    ({**UPLOAD, "upload_folder": 7}, "upload_folder"),
+    ({**UPLOAD, "path": PINS["path"]}, "oauth.views"),
+    ({**UPLOAD, "views": VIEWS}, "oauth.path"),
+    ({k: v for k, v in UPLOAD.items() if k not in ("upload_folder", "allow_upload")},
+     "oauth: needs a workbook (path and views) or an upload_folder"),
+])
+def test_admin_refuses_an_upload_entry_by_field(block, message):
+    assert message in _refusal("destination", block)
+
+
+def test_the_upload_keys_belong_to_this_entry_only():
+    for key, value in (("upload_folder", FOLDER), ("allow_upload", True)):
+        text = _refusal("destination", {"destination": "D", "team": "t", key: value},
+                        url="builtin:teams")
+        assert "belong to a builtin:sharepoint entry only" in text
+    # Unset on another server, as a client that sends every field does.
+    _payload(url="builtin:teams", destination="D", team="t", upload_folder=None,
+             allow_upload=None)
+
+
+def test_the_factory_builds_an_entry_without_a_workbook():
+    from agents.builtins import build_builtin_toolset
+
+    toolset = build_builtin_toolset(URL, {**UPLOAD_APP, "allow_upload": True}, "app_only")
+    assert set(toolset.tools) == set()
+    both = build_builtin_toolset(URL, {**APP_ONLY, "upload_folder": FOLDER}, "app_only")
+    assert set(both.tools) == {"read_table", "read_calendar"}
+    for bad, field in (({**UPLOAD_APP, "path": PINS["path"]}, "oauth.views"),
+                       ({**UPLOAD_APP, "allow_upload": "true"}, "oauth.allow_upload")):
+        with pytest.raises(ValueError, match=f"^{field}"):
+            build_builtin_toolset(URL, bad, "app_only")
+
+
+def test_an_agent_save_that_changes_the_upload_keys_is_a_change():
+    from agents.admin import _entry_signature
+
+    def sig(oauth: dict[str, Any]) -> Any:
+        return _entry_signature([{"url": URL, "auth_mode": "destination", "oauth": oauth}])
+
+    base = sig(DEST)
+    assert sig(copy.deepcopy(DEST)) == base
+    assert sig({**DEST, "upload_folder": FOLDER}) != base
+    assert sig({**DEST, "upload_folder": FOLDER, "allow_upload": True}) \
+        != sig({**DEST, "upload_folder": FOLDER})
+    assert sig({**DEST, "upload_folder": "Other"}) != sig({**DEST, "upload_folder": FOLDER})
+    # Switched off is the same as left out.
+    assert sig({**DEST, "upload_folder": FOLDER, "allow_upload": False}) \
+        == sig({**DEST, "upload_folder": FOLDER})
+    # Not a data catalogue source: the graph is not rebuilt for it.
+    from agents.admin import _catalogue_part
+    assert _catalogue_part(sig({**DEST, "upload_folder": FOLDER, "allow_upload": True})) == []
