@@ -942,7 +942,7 @@ async def test_the_guard_of_a_built_agent_denies_the_tools_in_an_assistant_sessi
         current_workspace.reset(token)
 
 
-# --- an upload folder in the entry (no upload tool yet) ----------------------
+# --- an upload folder in the entry -------------------------------------------
 
 FOLDER = "Reports/RFP"
 UPLOAD = {"destination": "GRAPH", "site": PINS["site"], "library": PINS["library"],
@@ -1057,7 +1057,9 @@ def test_the_factory_builds_an_entry_without_a_workbook():
     from agents.builtins import build_builtin_toolset
 
     toolset = build_builtin_toolset(URL, {**UPLOAD_APP, "allow_upload": True}, "app_only")
-    assert set(toolset.tools) == set()
+    assert set(toolset.tools) == {"upload_workbook"}
+    closed = build_builtin_toolset(URL, UPLOAD_APP, "app_only")
+    assert set(closed.tools) == set()
     both = build_builtin_toolset(URL, {**APP_ONLY, "upload_folder": FOLDER}, "app_only")
     assert set(both.tools) == {"read_table", "read_calendar"}
     for bad, field in (({**UPLOAD_APP, "path": PINS["path"]}, "oauth.views"),

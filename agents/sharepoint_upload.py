@@ -1,0 +1,313 @@
+"""``upload_workbook``: one new Excel workbook into the pinned upload folder.
+
+The write side of ``builtin:sharepoint`` (:mod:`agents.sharepoint_tools`),
+kept apart so that module stays a reader. The tool exists only when the
+entry pins an ``upload_folder`` and says ``allow_upload: true``
+(:func:`agents.sharepoint_views.upload_config`); otherwise it is not
+registered at all.
+
+**Scope is config, not a tool argument.** Site, library and folder are the
+entry's pins; the model names only the file (a short name, checked against
+:data:`NAME_RE`, to which the UTC time of the upload is appended) and its
+sheets (``SheetSpec`` of ``agents/webchat/docgen.py``, written by the same
+``build_xlsx`` the web chat uses). A new file only: Graph is asked to fail
+rather than replace one of the same name (``conflictBehavior=fail``).
+
+**Sent exactly once.** The upload is ONE ``PUT`` to Microsoft Graph through
+the toolset's own authenticated client (destination or ``app_only``); it is
+never repeated, not after a 429 and not after a 401 (both Graph auths send a
+request again after a 401: here their retry is prepared, so a refused
+credential is dropped for the next call, and never sent). No redirect is
+followed, the body of an error status is never read. An outcome that may
+have reached SharePoint (a 5xx, a redirect, a timeout or transport error
+once the request was handed over, a 2xx that is not a drive item) is
+``upload_outcome_unknown``: never reported as a success nor as a failure,
+with the hint to check the folder first.
+
+The ``httpx`` request line names the folder: it is kept out of the log by
+the filter of :mod:`agents.sharepoint_tools` (its context variable, set and
+reset in the uploading coroutine). Every refusal is ``{"error": {code,
+message, hint?}}`` with a fixed text; nothing Graph says reaches the model.
+"""
+
+import asyncio
+import json
+import logging
+import re
+from datetime import datetime, timezone
+from typing import Any, Callable
+from urllib.parse import quote
+
+import httpx
+from pydantic import TypeAdapter, ValidationError
+from pydantic_ai.toolsets import FunctionToolset
+
+from agents.outlook_tools import GRAPH_V1
+from agents.sharepoint_tools import (
+    _ADMIN,
+    SharePointLibrary,
+    _downloading,
+    _install_once,
+    _status_refusal,
+)
+from agents.sharepoint_views import site_host
+from agents.sharepoint_workbook import Refused
+
+__all__ = ["register_upload", "NAME_RE", "name_ok", "MAX_UPLOAD_BYTES",
+           "upload_file_name", "utc_now"]
+
+logger = logging.getLogger(__name__)
+
+# The name the model gives the file; the time of the upload is appended.
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}")
+# Graph's simple upload takes up to 4 MB; a larger workbook is refused.
+MAX_UPLOAD_BYTES = 4 * 1024 * 1024
+# The drive item Graph answers with is small; more is not read.
+MAX_ANSWER_BYTES = 1024 * 1024
+# The whole PUT, auth to the last byte of the answer.
+UPLOAD_DEADLINE_SECONDS = 120.0
+XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+
+UNKNOWN_HINT = "check the folder before trying again"
+
+
+def _unknown() -> Refused:
+    """The outcome of an upload that may have reached SharePoint."""
+    return Refused("upload_outcome_unknown",
+                   "it is not known whether the workbook reached SharePoint", UNKNOWN_HINT)
+
+
+def name_ok(value: Any) -> bool:
+    """Whether ``value`` is a file name the tool takes (no trailing space or dot)."""
+    return isinstance(value, str) and NAME_RE.fullmatch(value) is not None \
+        and not value.endswith((" ", "."))
+
+
+def utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def upload_file_name(name: str, now: datetime) -> str:
+    return f"{name}_{now.astimezone(timezone.utc):%Y-%m-%d_%H%M%S}.xlsx"
+
+
+class _SendOnce(httpx.Auth):
+    """The client's own auth for exactly one request.
+
+    The inner flow prepares the request (token, destination); once it has
+    been handed to the transport, ``sent`` is true. The answer is given back
+    to the inner flow so that it may drop a refused credential, but a second
+    request it prepares is never sent.
+    """
+
+    requires_request_body = False
+    requires_response_body = False
+
+    def __init__(self, inner: httpx.Auth | None) -> None:
+        self._inner = inner
+        self.sent = False
+
+    async def async_auth_flow(self, request):  # type: ignore[override]
+        if self._inner is None:
+            self.sent = True
+            yield request
+            return
+        flow = self._inner.async_auth_flow(request)
+        # A failure here (destination, token) is before anything was sent.
+        prepared = await flow.__anext__()
+        self.sent = True
+        response = yield prepared
+        try:
+            await flow.asend(response)
+        except StopAsyncIteration:
+            pass
+        except Exception as e:  # noqa: BLE001 - the answer stands; the class only
+            logger.info("builtin:sharepoint: upload auth after the answer failed (%s)",
+                        type(e).__name__)
+        finally:
+            await flow.aclose()
+
+
+def _web_url(value: Any, host: str) -> str | None:
+    """Graph's ``webUrl`` when it is https on the site's own host, else ``None``."""
+    try:
+        url = httpx.URL(value) if isinstance(value, str) else None
+    except httpx.InvalidURL:
+        url = None
+    if url is None or url.scheme != "https" or (url.host or "").lower() != host \
+            or url.userinfo or url.port not in (None, 443):
+        return None
+    return value
+
+
+class WorkbookUpload:
+    """One entry's upload: folder, library and the client to send with."""
+
+    def __init__(self, http: httpx.AsyncClient, library: SharePointLibrary, folder: str,
+                 clock: Callable[[], datetime] | None = None) -> None:
+        self._http = http
+        self._library = library
+        self._folder = folder
+        self._host = site_host(library.site)
+        self._clock = clock or utc_now
+
+    async def upload(self, name: Any, sheets: Any) -> dict[str, Any]:
+        from agents.client_credentials import ClientCredentialsError
+        from agents.destination import DestinationError
+        from agents.webchat import docgen
+
+        send = _SendOnce(self._http.auth)
+        try:
+            if not name_ok(name):
+                raise Refused("invalid_name", "the name is not one this tool takes",
+                              "1 to 80 letters, digits, spaces, _ . -; starting with a "
+                              "letter or digit, not ending in a space or a dot")
+            try:
+                specs = TypeAdapter(list[docgen.SheetSpec]).validate_python(sheets)
+            except ValidationError:
+                raise Refused("invalid_sheets", "each sheet needs a name, columns and rows "
+                              "of text, numbers, booleans or null") from None
+            try:
+                data = await asyncio.to_thread(docgen.build_xlsx, specs)
+            except docgen.SheetError as e:
+                # docgen's messages are fixed texts.
+                raise Refused("invalid_sheets", str(e)) from None
+            if len(data) > MAX_UPLOAD_BYTES:
+                raise Refused("too_large", "the workbook is larger than 4 MB",
+                              "write fewer rows or split it into several workbooks")
+            drive = await self._library.drive_id()
+            file_name = upload_file_name(name, self._clock())
+            answer = await self._put(send, drive, file_name, data)
+            return {
+                "file_name": file_name,
+                "size": answer.get("size") if type(answer.get("size")) is int
+                and answer["size"] >= 0 else None,
+                "web_url": _web_url(answer.get("webUrl"), self._host),
+                "sheets": len(specs),
+                "rows": sum(len(s.rows) for s in specs),
+            }
+        except Refused as refused:
+            return refused.as_error()
+        except DestinationError as e:
+            if send.sent:
+                return _unknown().as_error()
+            logger.warning("builtin:sharepoint: destination failed (%s)", type(e).__name__)
+            return Refused("destination_error", "the BTP destination could not be used",
+                           _ADMIN).as_error()
+        except ClientCredentialsError:
+            if send.sent:
+                return _unknown().as_error()
+            logger.warning("builtin:sharepoint: no application token")
+            return Refused("token_failed", "no application token could be obtained",
+                           _ADMIN).as_error()
+        except Exception as e:  # noqa: BLE001 - a tool answers, it does not raise
+            # The class only: a frame or text may name the folder.
+            logger.warning("builtin:sharepoint: upload failed (%s)", type(e).__name__)
+            if send.sent:
+                return _unknown().as_error()
+            return Refused("upload_failed", "the workbook could not be uploaded").as_error()
+
+    async def _put(self, send: _SendOnce, drive: str, file_name: str,
+                   data: bytes) -> dict[str, Any]:
+        """The one PUT. Answers the drive item, or raises a :class:`Refused`."""
+        path = "/".join(quote(part, safe="") for part in f"{self._folder}/{file_name}".split("/"))
+        # The query is written as Graph documents it ('@' not encoded);
+        # `DestinationAuth` keeps a request's query as it is.
+        request = self._http.build_request(
+            "PUT",
+            f"{GRAPH_V1}/drives/{quote(drive, safe='!')}/root:/{path}:/content"
+            "?@microsoft.graph.conflictBehavior=fail",
+            content=data,
+            headers={"Content-Type": XLSX_TYPE},
+        )
+        _install_once()
+        deadline = asyncio.timeout(UPLOAD_DEADLINE_SECONDS)
+        # The request line names the folder: httpx must not log it. Set and
+        # reset in this coroutine.
+        quiet = _downloading.set(True)
+        try:
+            async with deadline:
+                response = await self._http.send(
+                    request, auth=send, follow_redirects=False, stream=True)
+                try:
+                    status = response.status_code
+                    if status not in (200, 201):
+                        # Never the body of such an answer.
+                        raise self._refusal(status)
+                    body = bytearray()
+                    async for chunk in response.aiter_bytes():
+                        body += chunk
+                        if len(body) > MAX_ANSWER_BYTES:
+                            logger.warning("builtin:sharepoint: upload answer over its cap")
+                            raise _unknown()
+                finally:
+                    await response.aclose()
+        except Refused:
+            raise
+        except (httpx.HTTPError, TimeoutError) as e:
+            what = "deadline" if deadline.expired() else type(e).__name__
+            if not send.sent:
+                logger.warning("builtin:sharepoint: upload not sent (%s)", what)
+                raise Refused("graph_unreachable", "Microsoft Graph could not be reached",
+                              "try again later") from None
+            logger.warning("builtin:sharepoint: upload outcome unknown (%s)", what)
+            raise _unknown() from None
+        finally:
+            _downloading.reset(quiet)
+        try:
+            item = json.loads(bytes(body))
+        except ValueError:
+            item = None
+        if not isinstance(item, dict) or not isinstance(item.get("name"), str):
+            logger.warning("builtin:sharepoint: upload answered without a drive item")
+            raise _unknown()
+        return item
+
+    @staticmethod
+    def _refusal(status: int) -> Refused:
+        """What an answer other than 200 / 201 means. Status only."""
+        if status == 409:
+            return Refused("name_taken", "a file of that name is already in the folder",
+                           "choose another name")
+        if 400 <= status < 500:
+            logger.warning("builtin:sharepoint: upload refused (HTTP %d)", status)
+            return _status_refusal("folder", status)
+        # A redirect, another 2xx, a 5xx: it may have been written.
+        logger.warning("builtin:sharepoint: upload outcome unknown (HTTP %d)", status)
+        return _unknown()
+
+
+def register_upload(
+    toolset: FunctionToolset,
+    http: httpx.AsyncClient,
+    library: SharePointLibrary,
+    folder: str,
+    clock: Callable[[], datetime] | None = None,
+) -> None:
+    """Adds ``upload_workbook`` to ``toolset``. Call only for an entry whose
+    ``allow_upload`` is exactly ``true``."""
+    from agents.webchat.docgen import SheetSpec
+
+    target = WorkbookUpload(http, library, folder, clock)
+
+    async def upload_workbook(name: str, sheets: list[SheetSpec]) -> dict[str, Any]:
+        """Save a new Excel workbook in the SharePoint folder an administrator
+        configured.
+
+        Creates a NEW file named `<name>_<UTC date and time>.xlsx`; it never
+        replaces a file. Answers `file_name`, `size` (null when unknown) and
+        `web_url` (null when unknown). An `error` object means the upload did
+        not happen, EXCEPT the code `upload_outcome_unknown`: then it may have
+        happened; do not upload again, tell the user to check the folder.
+        Never repeat an upload by yourself.
+
+        Args:
+            name: The file's name without extension: 1 to 80 letters, digits,
+                spaces, `_`, `.` or `-`, starting with a letter or digit and
+                not ending in a space or a dot.
+            sheets: The worksheets: each a name, its header row (`columns`)
+                and its data rows.
+        """
+        return await target.upload(name, sheets)
+
+    toolset.tool_plain(upload_workbook)

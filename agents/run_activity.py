@@ -64,6 +64,11 @@ def _detail(args: Any) -> str:
 # the database it reads, so the preview keeps its length only.
 _SQL_LENGTH_ONLY = re.compile(r"(?:hana_(?:\d+_)?)?(run_select|export_result)")
 
+# ``builtin:sharepoint``'s upload_workbook, plain or prefixed (`sharepoint_`,
+# `sharepoint_0_`): its sheets are model-written rows, so the preview keeps the
+# file name (when it passes the tool's name rule) and the number of sheets.
+_UPLOAD_WORKBOOK = re.compile(r"(?:sharepoint_(?:[0-9]+_)?)?upload_workbook")
+
 # What a preview keeps of each, in this order; every other key (a file name the
 # model chose, a check filter, a note) is dropped.
 _KEPT_KEYS = {
@@ -104,10 +109,13 @@ def redact_args(tool_name: Any, args: Any) -> Any:
     of a check name, else dropped), ``sql`` as ``"<n chars>"`` (absent for
     an export of a check) and ``top``: those present, in that order. Every
     other key is dropped, ``filename`` among them (the caller's object is
-    not changed). It fails closed: arguments handed over as JSON text are
-    read as such, and any shape other than an object whose ``sql`` is a
-    string (or, for ``export_result``, absent) is shown as the length of the
-    whole, ``"<n chars>"``. Every other tool's arguments are returned as
+    not changed). For ``builtin:sharepoint``'s ``upload_workbook`` (plain or
+    prefixed) a new object holds only ``name`` (when it passes the tool's name
+    rule) and ``sheets`` as a count (:func:`_upload_preview`). It fails
+    closed: arguments handed over as JSON text are read as such, and any
+    shape other than an object whose ``sql`` is a string (or, for
+    ``export_result``, absent) is shown as the length of the whole,
+    ``"<n chars>"``. Every other tool's arguments are returned as
     they are (the same object).
 
     Known limit: the web chat also stores pydantic-ai's ``new_messages()`` of
@@ -118,6 +126,8 @@ def redact_args(tool_name: Any, args: Any) -> Any:
     RETURN of that agent: for ``builtin:hana`` session user names, client
     hosts, statement texts and the rows of ``run_select``. That history is not
     redacted here; it is the model's own context, not a preview."""
+    if isinstance(tool_name, str) and _UPLOAD_WORKBOOK.fullmatch(tool_name):
+        return _upload_preview(args)
     match = _SQL_LENGTH_ONLY.fullmatch(tool_name) if isinstance(tool_name, str) else None
     if match is None:
         return args
@@ -150,6 +160,31 @@ def redact_args(tool_name: Any, args: Any) -> Any:
                 kept[key] = shown[key]
         elif isinstance(shown[key], int) and not isinstance(shown[key], bool):
             kept[key] = shown[key]  # top, offset: only a real integer
+    return kept
+
+
+def _upload_preview(args: Any) -> Any:
+    """What a preview keeps of an ``upload_workbook`` call: ``name`` only when
+    it passes the tool's name rule, ``sheets`` as a count (only for a list).
+    Fails closed like the HANA rule: text that is not a JSON object, or any
+    other shape, is shown as the length of the whole."""
+    from agents.sharepoint_upload import name_ok
+
+    if args is None:
+        return None
+    shown = args
+    if isinstance(shown, str):
+        try:
+            shown = json.loads(shown)
+        except ValueError:
+            return f"<{len(args)} chars>"
+    if not isinstance(shown, dict):
+        return f"<{_size(args)} chars>"
+    kept: dict[str, Any] = {}
+    if name_ok(shown.get("name")):
+        kept["name"] = shown["name"]
+    if isinstance(shown.get("sheets"), list):
+        kept["sheets"] = len(shown["sheets"])
     return kept
 
 

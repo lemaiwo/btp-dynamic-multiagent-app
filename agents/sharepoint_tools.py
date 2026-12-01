@@ -60,6 +60,11 @@ the head of a mail body, todo items, a scratchpad write, OData call arguments).
 Every refusal is ``{"error": {code, message, hint?}}``, never an exception,
 and nothing Graph says reaches the model: a status and a fixed text only.
 
+**The one write.** An entry with an ``upload_folder`` and ``allow_upload:
+true`` also gets ``upload_workbook`` (:mod:`agents.sharepoint_upload`): a NEW
+workbook into that folder, sent once, never retried. An entry may have only
+that (no ``path`` / ``views``): then it has no reading tool.
+
 **Setup, in brief.** An Entra ID app registration with the *application*
 permission ``Sites.Selected`` (admin consent), granted ``read`` on the one
 site by an administrator (``POST /sites/{site-id}/permissions``). For
@@ -80,6 +85,7 @@ import logging
 import re
 import time
 import weakref
+from datetime import datetime
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
@@ -88,7 +94,13 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from agents.outlook_tools import GRAPH_API, GRAPH_V1
 from agents.outlook_tools import build_http_client as graph_http_client
-from agents.sharepoint_views import CalendarView, TableView, check_entry, site_host
+from agents.sharepoint_views import (
+    CalendarView,
+    TableView,
+    check_entry,
+    site_host,
+    upload_config,
+)
 from agents.sharepoint_workbook import (
     MAX_FILE_BYTES,
     MAX_WINDOW_DAYS,
@@ -100,8 +112,8 @@ from agents.sharepoint_workbook import read_calendar as read_calendar_view
 from agents.sharepoint_workbook import read_table as read_table_view
 from agents.tool_results import result_chars as _result_chars
 
-__all__ = ["SharePointFile", "sharepoint_toolset", "activity_summary",
-           "BUILTIN_SHAREPOINT_URL"]
+__all__ = ["SharePointFile", "SharePointLibrary", "sharepoint_toolset",
+           "activity_summary", "BUILTIN_SHAREPOINT_URL"]
 
 logger = logging.getLogger(__name__)
 
@@ -135,7 +147,9 @@ _ADMIN = "an administrator must check the SharePoint server entry"
 _TIMESTAMP_RE = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,7})?Z")
 
-# True in the task that is downloading, for the time of the download only.
+# True in the task that is downloading, for the time of the download only,
+# and in the task that is uploading (`agents.sharepoint_upload`: the request
+# line names the upload folder).
 _downloading: contextvars.ContextVar[bool] = contextvars.ContextVar(
     "sharepoint_downloading", default=False)
 # The download URLs in flight and their query strings (the token part), for
@@ -148,10 +162,11 @@ _in_flight: list[str] = []
 _parse_turns: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semaphore] = \
     weakref.WeakKeyDictionary()
 
-# The two tools as an agent lists them: plain, or behind the prefix the
+# The tools as an agent lists them: plain, or behind the prefix the
 # registry gives each server of an agent that has several (``sharepoint_``,
 # or ``sharepoint_0_`` when two entries share the slug).
-_TOOL_NAME_RE = re.compile(r"(?:sharepoint(?:_[0-9]+)?_)?(read_table|read_calendar)")
+_TOOL_NAME_RE = re.compile(
+    r"(?:sharepoint(?:_[0-9]+)?_)?(read_table|read_calendar|upload_workbook)")
 _CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 
@@ -246,60 +261,21 @@ def _status_refusal(step: str, status: int) -> Refused:
     return Refused("graph_error", f"Microsoft Graph answered HTTP {status}")
 
 
-class SharePointFile:
-    """The one pinned file: resolves it, downloads it, caches it per version.
+class SharePointLibrary:
+    """The pinned document library: its Graph reads and its drive id, cached.
 
     Takes an ``httpx.AsyncClient`` so the caller owns authentication and tests
-    can inject a mock transport. ``download_transport`` is the test seam of
-    the download client, which this class builds itself so that it can never
-    be one that carries a credential.
+    can inject a mock transport. The workbook (:class:`SharePointFile`) and
+    the upload (:mod:`agents.sharepoint_upload`) of one entry share one
+    instance, so the library is resolved once for both.
     """
 
-    def __init__(
-        self,
-        http: httpx.AsyncClient,
-        site: str,
-        library: str,
-        path: str,
-        *,
-        download_transport: httpx.AsyncBaseTransport | None = None,
-    ) -> None:
+    def __init__(self, http: httpx.AsyncClient, site: str, library: str) -> None:
         self._http = http
         self.site = site
         self.library = library
-        self.path = path
         self._host = site_host(site)
-        self._download_transport = download_transport
         self._drive: tuple[float, str] | None = None
-        # (deadline, eTag, bytes): one file, one version.
-        self._file: tuple[float, str, bytes] | None = None
-        # Drops ``_file`` at its deadline, whether or not anybody calls again.
-        self._expiry: asyncio.TimerHandle | None = None
-        self._lock = asyncio.Lock()
-
-    def forget(self) -> None:
-        """Drops the cached bytes and their timer."""
-        if self._expiry is not None:
-            self._expiry.cancel()
-            self._expiry = None
-        self._file = None
-
-    def _keep(self, etag: str | None, data: bytes) -> None:
-        """Caches one version until its deadline; the one before it goes now."""
-        self.forget()
-        # Without a version there is nothing to compare: not cached.
-        if not etag:
-            return
-        entry = (time.monotonic() + FILE_CACHE_TTL_SECONDS, etag, data)
-        self._file = entry
-        self._expiry = asyncio.get_running_loop().call_later(
-            FILE_CACHE_TTL_SECONDS, self._expire, entry)
-
-    def _expire(self, entry: tuple[float, str, bytes]) -> None:
-        # Only the entry this timer was set for, never a newer one.
-        if self._file is entry:
-            self._file = None
-            self._expiry = None
 
     async def _get(self, step: str, path: str, **params: str) -> dict[str, Any]:
         return await self._read(step, f"{GRAPH_V1}{path}", params or None)
@@ -341,7 +317,7 @@ class SharePointFile:
             raise Refused("graph_error", "Microsoft Graph answered without a JSON object")
         return body
 
-    async def _drive_id(self) -> str:
+    async def drive_id(self) -> str:
         if self._drive is not None and self._drive[0] > time.monotonic():
             return self._drive[1]
         host, _, site_path = self.site.partition(":")
@@ -383,6 +359,56 @@ class SharePointFile:
                           "the site has no document library of the configured name", _ADMIN)
         self._drive = (time.monotonic() + DRIVE_CACHE_TTL_SECONDS, found[0])
         return found[0]
+
+class SharePointFile(SharePointLibrary):
+    """The one pinned file: resolves it, downloads it, caches it per version.
+
+    ``download_transport`` is the test seam of the download client, which
+    this class builds itself so that it can never be one that carries a
+    credential.
+    """
+
+    def __init__(
+        self,
+        http: httpx.AsyncClient,
+        site: str,
+        library: str,
+        path: str,
+        *,
+        download_transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        super().__init__(http, site, library)
+        self.path = path
+        self._download_transport = download_transport
+        # (deadline, eTag, bytes): one file, one version.
+        self._file: tuple[float, str, bytes] | None = None
+        # Drops ``_file`` at its deadline, whether or not anybody calls again.
+        self._expiry: asyncio.TimerHandle | None = None
+        self._lock = asyncio.Lock()
+
+    def forget(self) -> None:
+        """Drops the cached bytes and their timer."""
+        if self._expiry is not None:
+            self._expiry.cancel()
+            self._expiry = None
+        self._file = None
+
+    def _keep(self, etag: str | None, data: bytes) -> None:
+        """Caches one version until its deadline; the one before it goes now."""
+        self.forget()
+        # Without a version there is nothing to compare: not cached.
+        if not etag:
+            return
+        entry = (time.monotonic() + FILE_CACHE_TTL_SECONDS, etag, data)
+        self._file = entry
+        self._expiry = asyncio.get_running_loop().call_later(
+            FILE_CACHE_TTL_SECONDS, self._expire, entry)
+
+    def _expire(self, entry: tuple[float, str, bytes]) -> None:
+        # Only the entry this timer was set for, never a newer one.
+        if self._file is entry:
+            self._file = None
+            self._expiry = None
 
     def _checked_download_url(self, value: Any) -> httpx.URL:
         """The download URL, if it is https on the site's own host."""
@@ -458,7 +484,7 @@ class SharePointFile:
     async def fetch(self) -> tuple[bytes, str]:
         """The workbook's bytes and its last-modified time (ISO, from Graph)."""
         async with self._lock:
-            drive = await self._drive_id()
+            drive = await self.drive_id()
             path = "/".join(quote(part, safe="") for part in self.path.split("/"))
             item = await self._get("file", f"/drives/{quote(drive, safe='!')}/root:/{path}")
             if not isinstance(item.get("file"), dict):
@@ -524,7 +550,7 @@ def _count(value: Any) -> str:
 
 
 def activity_summary(tool_name: Any, result: Any) -> str | None:
-    """What a run's activity keeps of a result of the two tools, else ``None``.
+    """What a run's activity keeps of a result of the tools, else ``None``.
 
     Counts and a refusal's code only, in a fixed form: the activity is shown
     in the chat and stored with an API-triggered run, and a result holds what
@@ -543,6 +569,9 @@ def activity_summary(tool_name: Any, result: Any) -> str | None:
         code = error.get("code") if isinstance(error, dict) else None
         return f"error: {code}" if isinstance(code, str) and _CODE_RE.fullmatch(code) \
             else "error"
+    if tool == "upload_workbook":
+        return f"{tool}: {_count(result.get('sheets'))} sheets, " \
+               f"{_count(result.get('rows'))} rows"
     skipped = _count(result.get("skipped_rows"))
     if tool == "read_table":
         rows = result.get("rows")
@@ -561,12 +590,18 @@ def sharepoint_toolset(
     server_key: str = BUILTIN_SHAREPOINT_URL,
     auth_mode: str | None = None,
     download_transport: httpx.AsyncBaseTransport | None = None,
+    clock: Callable[[], datetime] | None = None,
 ) -> FunctionToolset:
     """The SharePoint toolset for one agent, ready for ``Agent(toolsets=...)``.
 
     Misconfiguration is refused here, at registry build time, so it reads as
     a clear error on reload rather than a refusal in the middle of a run.
-    ``http`` and ``download_transport`` are test seams.
+    ``http``, ``download_transport`` and ``clock`` (the time an uploaded
+    file is named after) are test seams.
+
+    The reading tools exist when the entry has a workbook (``path`` and
+    ``views``), ``upload_workbook`` (:mod:`agents.sharepoint_upload`) when its
+    ``allow_upload`` is exactly ``true``; both share one library resolution.
     """
     mode = auth_mode or AUTH_MODE_DESTINATION
     if mode not in SUPPORTED_AUTH_MODES:
@@ -586,12 +621,19 @@ def sharepoint_toolset(
     # The pins, the workbook and the upload folder (`check_entry`); an entry
     # with an upload folder only has no workbook and so no reading tools.
     parsed = check_entry(oauth)
+    folder, allow_upload = upload_config(oauth)
 
     session = http or graph_http_client(oauth, server_key, mode)
     toolset = FunctionToolset()
     # The registry closes `http_client` on old toolsets when it swaps a build.
     toolset.http_client = session  # type: ignore[attr-defined]
     if parsed is None:
+        if allow_upload and folder is not None:
+            from agents.sharepoint_upload import register_upload
+
+            register_upload(toolset, session,
+                            SharePointLibrary(session, oauth["site"], oauth["library"]),
+                            folder, clock)
         return toolset
     views = parsed
     source = SharePointFile(
@@ -708,5 +750,11 @@ def sharepoint_toolset(
     read_calendar.__doc__ = (read_calendar.__doc__ or "").replace(
         "{max_days}", str(MAX_WINDOW_DAYS))
     toolset.tool(read_calendar)
+
+    if allow_upload and folder is not None:
+        from agents.sharepoint_upload import register_upload
+
+        # The workbook's library is the upload's: resolved once for both.
+        register_upload(toolset, session, source, folder, clock)
 
     return toolset
