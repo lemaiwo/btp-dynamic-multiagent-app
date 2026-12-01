@@ -1695,13 +1695,17 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
         # builtin:sharepoint: destination mode only on this page. Three pins
         # and the views as JSON; the server gate is the authority.
         check("sharepoint is a known destination built-in",
-              "'builtin:sharepoint':" in html and "['site', 'library', 'path', 'views']" in html)
+              "'builtin:sharepoint':" in html
+              and "['site', 'library', 'path', 'views', 'upload_folder', 'allow_upload']" in html)
+        check("sharepoint upload fields exist",
+              'class="dest-upload_folder"' in html and 'class="dest-allow_upload"' in html)
         check("sharepoint views field exists", 'class="dest-views"' in html)
         check("the hint list names builtin:sharepoint", "builtin:smtp, builtin:sharepoint," in html)
         # The server refuses a pin with edge whitespace instead of repairing
         # it, so the page must send the three pins as typed.
         check("the sharepoint pins are collected apart from the trimmed text keys",
-              "const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'workspace', 'branch'];" in html)
+              "const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'upload_folder', 'workspace', 'branch'];"
+              in html)
         # builtin:bitbucket: destination mode only, as a technical user. The
         # server refuses every other key and edge whitespace in a pin.
         check("bitbucket is a known destination built-in",
@@ -1718,7 +1722,10 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
               "'builtin:confluence':" in html and "['spaces', 'api_base']" in html)
         check("confluence has its spaces field", 'class="dest-spaces"' in html)
         check("the hint list names builtin:confluence", "builtin:jira, builtin:confluence," in html)
-        check("ariba is a destination built-in with no pinned field", "'builtin:ariba':         []" in html)
+        check("ariba is a destination built-in with its two event pins",
+              "'builtin:ariba':         ['event_types', 'event_statuses']" in html)
+        check("ariba has its pin fields",
+              'class="dest-event_types"' in html and 'class="dest-event_statuses"' in html)
         check("the hint list names builtin:ariba", "builtin:confluence, builtin:ariba," in html)
         # builtin:git (addendum h of the web chat design): destination mode
         # only, as a technical user; provider, repositories, base branch,
@@ -2175,6 +2182,115 @@ for (const k of ['site', 'library', 'path', 'views']) {
         k + ' is hidden');
     assert.ok(!(k in out.oauth), k + ' is not sent');
 }
+
+// 7c2. builtin:sharepoint with an upload folder: the folder is sent as typed,
+//      "Allow upload" only as true and only with a folder; file path and views
+//      may both be blank when a folder is given. A stored entry round-trips.
+const SP_UP = { destination: 'GRAPH', site: 'example.sharepoint.com:/sites/team',
+    library: 'Documents', upload_folder: 'Reports/Out', allow_upload: true };
+({ row, out } = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(SP_UP)) }));
+for (const k of ['upload_folder', 'allow_upload']) {
+    assert.strictEqual(row.querySelector('.dest-field-' + k).style.display, '', k + ' is shown');
+}
+assert.strictEqual(row.querySelector('.dest-upload_folder').value, 'Reports/Out');
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, true);
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, false);
+assert.deepStrictEqual(out, { url: 'builtin:sharepoint', auth_mode: 'destination', oauth: SP_UP },
+    'an upload-only entry round-trips unchanged');
+console.log('SPUPLOAD:' + JSON.stringify(out));
+// Workbook and upload folder together round-trip too.
+const SP_BOTH = { ...SP_OAUTH, upload_folder: 'Reports', allow_upload: true };
+({ row, out } = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(SP_BOTH)) }));
+assert.deepStrictEqual(out.oauth, SP_BOTH);
+// The folder is sent as typed, never trimmed.
+row.querySelector('.dest-upload_folder').value = ' Reports ';
+assert.strictEqual(collectMcpServers()[0].oauth.upload_folder, ' Reports ');
+// Unticked: the switch is not sent at all.
+row.querySelector('.dest-upload_folder').value = 'Reports';
+row.querySelector('.dest-allow_upload').checked = false;
+assert.ok(!('allow_upload' in collectMcpServers()[0].oauth));
+// A folder emptied: the switch is unticked and disabled, neither key is sent.
+row.querySelector('.dest-allow_upload').checked = true;
+row.querySelector('.dest-upload_folder').value = '';
+row.querySelector('.dest-upload_folder').dispatchEvent(new window.Event('input'));
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, true);
+let spNoFolder = collectMcpServers()[0].oauth;
+assert.ok(!('upload_folder' in spNoFolder) && !('allow_upload' in spNoFolder));
+// Typed again: enabled, not ticked by itself.
+row.querySelector('.dest-upload_folder').value = 'Reports';
+row.querySelector('.dest-upload_folder').dispatchEvent(new window.Event('input'));
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, false);
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+// No views: refused when a path is given, or when there is no upload folder.
+row.querySelector('.dest-views').value = '';
+assert.throws(() => collectMcpServers(), e => e.message === 'SharePoint requires at least one view.');
+row.querySelector('.dest-path').value = '';
+assert.deepStrictEqual(collectMcpServers()[0].oauth,
+    { destination: 'GRAPH', site: 'example.sharepoint.com:/sites/planning', library: 'Documents',
+      upload_folder: 'Reports' }, 'a folder without a workbook needs neither path nor views');
+row.querySelector('.dest-upload_folder').value = '';
+assert.throws(() => collectMcpServers(), e => e.message === 'SharePoint requires at least one view.');
+// Views without a path (with a folder): a fixed text that quotes nothing.
+row.querySelector('.dest-upload_folder').value = 'SECRETFOLDER';
+row.querySelector('.dest-views').value = JSON.stringify(SP_VIEWS);
+assert.throws(() => collectMcpServers(), e => {
+    assert.strictEqual(e.message, 'SharePoint: a file path and views go together: fill in both or neither.');
+    return true;
+});
+// A new sharepoint row starts with the switch off and disabled.
+document.getElementById('agent-mcp-servers').innerHTML = '';
+addMcpServerRow({ url: 'builtin:sharepoint', auth_mode: 'destination', oauth: { destination: 'G' } });
+row = document.querySelector('.mcp-server-row');
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, true);
+// Another built-in's block never loads the switch or the folder.
+({ row, out } = addAndCollect({ url: 'builtin:teams', auth_mode: 'destination',
+    oauth: { destination: 'G', team: 't', upload_folder: 'X', allow_upload: true } }));
+assert.strictEqual(row.querySelector('.dest-field-upload_folder').style.display, 'none');
+assert.ok(!('upload_folder' in out.oauth) && !('allow_upload' in out.oauth));
+// A sharepoint row whose URL is edited into another known type loses the tick.
+({ row } = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(SP_UP)) }));
+row.querySelector('.mcp-url').value = 'builtin:jira';
+syncDestinationFields(row);
+row.querySelector('.mcp-url').value = 'builtin:sharepoint';
+syncDestinationFields(row);
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+
+// 7c3. builtin:ariba: event types and statuses as comma-separated pins.
+const AR_OAUTH = { destination: 'ARIBA', event_types: ['RFP', 'Request for Information'],
+    event_statuses: ['Open', 'Pending Selection'] };
+({ row, out } = addAndCollect({ url: 'builtin:ariba', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(AR_OAUTH)) }));
+for (const k of ['event_types', 'event_statuses', 'destination']) {
+    assert.strictEqual(row.querySelector('.dest-field-' + k).style.display, '', k + ' is shown');
+}
+assert.strictEqual(row.querySelector('.dest-event_types').value, 'RFP, Request for Information');
+assert.deepStrictEqual(out, { url: 'builtin:ariba', auth_mode: 'destination', oauth: AR_OAUTH },
+    'a stored ariba entry round-trips unchanged');
+assert.ok(row.querySelector('.dest-hint').textContent.includes('Event types and event statuses'),
+    'the ariba hint names the two pins');
+console.log('ARIBA:' + JSON.stringify(out));
+// Split on commas, the blank around each item dropped, empty items dropped.
+row.querySelector('.dest-event_types').value = ' RFP ,, Auction  ,';
+row.querySelector('.dest-event_statuses').value = '';
+let arOut = collectMcpServers()[0].oauth;
+assert.deepStrictEqual(arOut.event_types, ['RFP', 'Auction']);
+assert.ok(!('event_statuses' in arOut), 'blank: the key is absent');
+row.querySelector('.dest-event_types').value = ' , ';
+assert.ok(!('event_types' in collectMcpServers()[0].oauth), 'no item left: the key is absent');
+// No pins at all: only the destination, as before.
+({ out } = addAndCollect({ url: 'builtin:ariba', auth_mode: 'destination', oauth: { destination: 'ARIBA' } }));
+assert.deepStrictEqual(out.oauth, { destination: 'ARIBA' });
+// Another built-in's block never loads them.
+({ row, out } = addAndCollect({ url: 'builtin:jira', auth_mode: 'destination',
+    oauth: { destination: 'J', project: 'ABC', event_types: ['RFP'] } }));
+assert.strictEqual(row.querySelector('.dest-field-event_types').style.display, 'none');
+assert.strictEqual(row.querySelector('.dest-event_types').value, '');
+assert.ok(!('event_types' in out.oauth));
 
 // 7d. builtin:bitbucket: workspace, repository list, branch and three switches.
 const BB_OAUTH = { destination: 'BITBUCKET', workspace: 'acme-ws', repositories: ['svc-a', 'svc-b'],
@@ -3678,6 +3794,37 @@ assert.ok(errText({ detail: [{ loc: ['body', 'mcp_servers', 0], type: 'value_err
                                       r.status_code == 422, f"{r.status_code} {r.text[:200]}")
                             finally:
                                 await client.delete(f"/admin/api/agents/{sp_id}")
+                    # The upload-only SharePoint entry and the Ariba entry
+                    # with event pins: the server accepts each collected entry
+                    # and stores it unchanged.
+                    for prefix, agent_name in (("SPUPLOAD:", "uisharepointupload"),
+                                               ("ARIBA:", "uiariba")):
+                        entry = next((json.loads(line[len(prefix):])
+                                      for line in result.stdout.splitlines()
+                                      if line.startswith(prefix)), None)
+                        check(f"the form collected the {prefix[:-1]} entry", entry is not None)
+                        if entry is None:
+                            continue
+                        agent_body = {
+                            "name": agent_name, "description": "UI test agent.",
+                            "instructions": "You are a UI test agent.", "enabled": True,
+                            "mcp_servers": [entry],
+                        }
+                        r = await client.post("/admin/api/agents", json=agent_body)
+                        check(f"the API accepts the collected {prefix[:-1]} entry",
+                              r.status_code == 201, r.text[:300])
+                        if r.status_code != 201:
+                            continue
+                        new_id = r.json()["id"]
+                        try:
+                            r = await client.get(f"/admin/api/agents/{new_id}")
+                            got = r.json()["mcp_servers"]
+                            for e in got:
+                                e.get("oauth", {}).pop("has_client_secret", None)
+                            check(f"the stored {prefix[:-1]} entry is the collected one",
+                                  got == [entry], str(got)[-700:])
+                        finally:
+                            await client.delete(f"/admin/api/agents/{new_id}")
                     # What the form collects for builtin:bitbucket is an
                     # entry the server gate accepts and stores unchanged.
                     bb_entry = next((json.loads(line[len("BITBUCKET:"):])
