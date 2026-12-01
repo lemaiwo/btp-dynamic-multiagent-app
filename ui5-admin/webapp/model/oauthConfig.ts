@@ -87,6 +87,11 @@ const MAIL_THEME_URLS = ["builtin:smtp", "builtin:outlook"];
 const SHAREPOINT_URL = "builtin:sharepoint";
 const SHAREPOINT_PIN_KEYS = ["site", "library", "path"];
 
+// --- ariba ---
+/** `builtin:ariba`: the optional pin lists of `agents/ariba_filter.py`. */
+const ARIBA_URL = "builtin:ariba";
+const ARIBA_PIN_KEYS = ["event_types", "event_statuses"];
+
 function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -257,7 +262,31 @@ export default {
         if (isPlainObject(raw.views) && Object.keys(raw.views).length) {
             out.views = raw.views;
         }
+        // The upload folder as typed, like the pins; the switch only as true.
+        if (typeof raw.upload_folder === "string" && raw.upload_folder) {
+            out.upload_folder = raw.upload_folder;
+        }
+        if (raw.allow_upload === true) {
+            out.allow_upload = true;
+        }
         return out;
+    },
+
+    // --- ariba ---
+    /**
+     * A comma-separated event type or status field as the list the server
+     * stores; `undefined` for a blank field (the key is then not sent: the
+     * server refuses an empty list). Only the separators' spacing is dropped;
+     * the rules of a pin are `validators.validateAribaPins` and the server's.
+     */
+    parseEventPins(text: string): string[] | undefined {
+        const items = (text || "").split(",").map((item) => item.trim()).filter((item) => item);
+        return items.length ? items : undefined;
+    },
+
+    /** A stored pin list as the field shows it; blank when there is none. */
+    formatEventPins(value: unknown): string {
+        return Array.isArray(value) ? value.filter((item) => typeof item === "string").join(", ") : "";
     },
 
     /** Drops blank fields so the server sees the same shape `to_config()` builds. */
@@ -351,6 +380,15 @@ export default {
                 destination: String(raw.destination ?? "").trim()
             };
             copyNonBlank(raw, destinationKeys, out);
+            if (key === ARIBA_URL) {
+                // --- ariba --- The pin lists, each only when it holds an item.
+                ARIBA_PIN_KEYS.forEach((pin) => {
+                    const value = raw[pin];
+                    if (Array.isArray(value) && value.length) {
+                        out[pin] = value.slice();
+                    }
+                });
+            }
             const userContext = this.supportsUserContext(url) && raw.user_context === true;
             if (userContext) {
                 out.user_context = true;

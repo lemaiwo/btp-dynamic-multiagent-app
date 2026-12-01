@@ -214,6 +214,30 @@ export type OAuthClient =
            * `kinds`. Validated server-side. See agents/sharepoint_views.py.
            */
           views?: Record<string, unknown>;
+          /**
+           * `builtin:sharepoint` only. A folder below the library root that
+           * new workbooks may be uploaded into; sent exactly as typed. `path`
+           * and `views` are then optional (together). See
+           * agents/sharepoint_views.py (`upload_config`).
+           */
+          upload_folder?: string;
+          /**
+           * `builtin:sharepoint` only. Registers the upload tool; needs
+           * `upload_folder`. Only sent as `true`.
+           */
+          allow_upload?: boolean;
+          // --- ariba ---
+          /**
+           * `builtin:ariba` only. The event types (`eventTypeName`) the
+           * agent may read: 1 to 10 distinct texts, absent = every type.
+           * See agents/ariba_filter.py.
+           */
+          event_types?: string[];
+          /**
+           * `builtin:ariba` only. The event statuses the agent may read, as
+           * `event_types`.
+           */
+          event_statuses?: string[];
           // --- destinations ---
           /**
            * `destination` only. On, the destination is resolved with the
