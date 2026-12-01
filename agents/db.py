@@ -2952,11 +2952,14 @@ def _clean_destination(oauth: Any, url: str | None = None) -> dict[str, Any]:
 _MAIL_THEME_URLS = frozenset({"builtin:smtp", "builtin:outlook"})
 
 
-# builtin:sharepoint: the one workbook (`site`, `library`, `path`) and the
-# `views` of it an agent may name, next to the destination name or the client
-# credentials. Nothing else is stored for it, whatever the block carried.
+# builtin:sharepoint: the site and library, the one workbook (`path`) and the
+# `views` of it an agent may name, and an `upload_folder` with `allow_upload`,
+# next to the destination name or the client credentials. Nothing else is
+# stored for it, whatever the block carried.
 _SHAREPOINT_URL = "builtin:sharepoint"
-_SHAREPOINT_PIN_KEYS = ("site", "library", "path")
+# Of these, those present: the workbook (`path` and `views`, together or not
+# at all) and the upload folder with its switch (`allow_upload` only as true).
+_SHAREPOINT_OPTIONAL_KEYS = ("path", "views", "upload_folder", "allow_upload")
 _SHAREPOINT_CREDENTIAL_KEYS = ("client_id", "client_secret", "uaa_url", "token_url", "scope")
 
 
@@ -2978,10 +2981,12 @@ def _clean_sharepoint_entry(
     and ``str()`` every value): ``check_pins`` refuses a pin that is not in
     its exact form and returns nothing, so a pin repaired here would be
     stored in a form no gate has seen, and a number or a list would become
-    its ``str()``. The check runs on the very dict that is returned. The
-    views are stored as ``clean_views`` returns them, never the posted ones.
+    its ``str()``. The check (``check_entry``: pins, workbook, upload
+    folder) runs on the very dict that is returned. The views are stored in
+    their checked form (``views_config``), never the posted ones; a false
+    ``allow_upload`` is not stored.
     """
-    from agents.sharepoint_views import check_pins, clean_views
+    from agents.sharepoint_views import check_entry, views_config
 
     src = oauth if isinstance(oauth, dict) else {}
     if mode not in (AUTH_MODE_DESTINATION, AUTH_MODE_APP_ONLY):
@@ -3013,9 +3018,18 @@ def _clean_sharepoint_entry(
         cleaned.update(
             (k, credential[k]) for k in _SHAREPOINT_CREDENTIAL_KEYS if k in credential
         )
-    cleaned.update((k, src.get(k)) for k in _SHAREPOINT_PIN_KEYS)
-    check_pins(cleaned)
-    cleaned["views"] = clean_views(src.get("views"))
+    cleaned.update((k, src.get(k)) for k in ("site", "library"))
+    # The optional keys are kept only when they are there: an entry of
+    # today (a workbook, no upload folder) is stored exactly as before.
+    cleaned.update(
+        (k, src.get(k)) for k in _SHAREPOINT_OPTIONAL_KEYS if src.get(k) is not None
+    )
+    views = check_entry(cleaned)
+    if views is not None:
+        cleaned["views"] = views_config(views)
+    # A JSON boolean (`check_entry` refused anything else), stored only as true.
+    if cleaned.get("allow_upload") is not True:
+        cleaned.pop("allow_upload", None)
     return cleaned
 
 
@@ -3123,6 +3137,13 @@ def _clean_oauth(
         # stored only as checked, and there is no top-level destination.
         return _clean_hana_entry(oauth, mode)
     cleaned = _clean_oauth_block(oauth, mode, fallback, url=url)
+    if cleaned is not None and builtin == _ARIBA_URL:
+        # The destination as for every destination built-in, plus the event
+        # type / status pins, stored exactly as checked (`agents.ariba_filter`,
+        # the reading of the gate and the build; a bad pin is a ValueError).
+        from agents.ariba_filter import pins_of as ariba_pins_of
+
+        cleaned.update(ariba_pins_of(oauth).stored())
     if cleaned is not None and builtin in _MAIL_THEME_URLS and isinstance(oauth, dict):
         from agents.mail_render import MailTheme
 
@@ -5841,7 +5862,9 @@ _SMTP_DEST_KEYS = ("destination", "recipients", "from")
 # destination's technical user. `spaces` may arrive as a list (a bundle);
 # the generic cleaner stores it comma-separated.
 _CONFLUENCE_DEST_KEYS = ("destination", "spaces", "api_base")
-# builtin:ariba: the destination name alone. URL, API key, realm and the
+# builtin:ariba: the destination name here; `_clean_oauth` adds the optional
+# `event_types` / `event_statuses` pins (agents/ariba_filter.py), which this
+# generic cleaner would trim and stringify. URL, API key, realm and the
 # technical user are the destination's (`URL.headers.*`, `URL.queries.*`);
 # no user_context, as for builtin:confluence.
 _ARIBA_DEST_KEYS = ("destination",)

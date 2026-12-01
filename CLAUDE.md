@@ -533,7 +533,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   always built with the storing audit recorder (`stored_recorder()`), so no
   caller can build it with writes that are not recorded. `builtin:sharepoint`
   is the one that is application-level
-  in both of its modes (`app_only`, `destination`): `user_context` is refused.
+  in both of its modes (`app_only`, `destination`): `user_context` is refused;
+  its one write, `upload_workbook`, exists only with `upload_folder` and
+  `allow_upload: true` (`agents/sharepoint_upload.py`).
   `builtin:bitbucket` has one mode, `destination`, as the destination's
   technical user (the table line `app` under `destination` only):
   `user_context` is refused. `builtin:hana` (`agents/hana/`) has one mode
@@ -577,11 +579,20 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   application posts; `destination` follows `user_context` (posting only as
   the user). Unit-tested only; setup notes are in the module docstring
 - `agents/sharepoint_tools.py` — ONE Excel workbook in a SharePoint document
-  library, read through Microsoft Graph (`builtin:sharepoint`), read-only.
+  library, read through Microsoft Graph (`builtin:sharepoint`), and, since
+  2.51.0, optionally ONE upload folder of the same library that new workbooks
+  are written into (`agents/sharepoint_upload.py`, below): no longer
+  read-only when the entry allows the upload. An entry has a workbook
+  (`path` and `views`, together or not at all), an `upload_folder` or both;
+  an upload-only entry builds without the two reader tools.
   Scope is config, never a tool argument: `site`
   (`<tenant>.sharepoint.com:/sites/<site>`), `library` and `path` pin the
   file, `views` names what may be read from it; no site, path, sheet, range,
-  URL or destination ever comes from the model. Two tools:
+  URL or destination ever comes from the model. `SharePointLibrary` (site
+  and drive resolution, the read rules, the library id cache) is the base
+  class of `SharePointFile` (download, cache) and what an upload-only entry
+  gets; a workbook entry hands its `SharePointFile` to the upload, so the
+  drive is resolved once for both. The two reader tools:
   `read_table(view)` answers `{view, columns, rows, skipped_rows, row_count,
   last_modified}`, `read_calendar(view, date_from, date_to)` answers `{view,
   from, to, runs, conflicts, skipped_rows, unmapped, lookup_misses, sheets,
@@ -651,12 +662,77 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   are not in `READONLY_POLICY`). Unit-tested only
   (`tests/test_sharepoint_graph.py`, `tests/test_sharepoint_tools.py`):
   never run against a real tenant. Setup
-  notes (app registration with `Sites.Selected`, the destination) are in the
-  module docstring and in `docs/SHAREPOINT_SETUP.md` (local, not in repo)
+  notes (app registration with `Sites.Selected`, the destination; the site
+  grant `read` is enough for the views, an entry with `allow_upload` needs
+  `write`) are in the module docstring and in `docs/SHAREPOINT_SETUP.md`
+  (local, not in repo)
+- `agents/sharepoint_upload.py` — `upload_workbook(name, sheets)`, the write
+  side of `builtin:sharepoint`, registered only when the entry pins an
+  `upload_folder` and says `allow_upload: true` (else the tool does not
+  exist). Folder, site and library are pins; the model names only the file
+  (`NAME_RE` `[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}`, no trailing space or dot;
+  stored as `<name>_<YYYY-MM-DD_HHMMSS>.xlsx`, UTC) and its sheets (the
+  `SheetSpec` of `agents/webchat/docgen.py`, written by the same
+  `build_xlsx`; `invalid_sheets` for a list that does not validate; over 4 MB,
+  Graph's simple upload, `too_large`). **The folder is read first and never
+  created**: `GET /drives/{drive}/root:/{folder}?$select=id,folder` through
+  the library's read rules (404, or an item without a `folder` object, is
+  `folder_not_found`; an id outside `[A-Za-z0-9!._,-]{1,256}`, or of dots
+  only, is `graph_error` and never put into a URL; the read goes through the
+  public `SharePointLibrary.get`), cached per toolset for 900 s; then
+  ONE `PUT /drives/{drive}/items/{folder_id}:/{file}:/content` with the literal
+  `?@microsoft.graph.conflictBehavior=fail` (a new file only; 409 is
+  `name_taken`; a 404 drops the cached folder id, `folder_not_found`). **Sent
+  exactly once**: not after a 429 and not after a 401 (both Graph auths
+  prepare a retry after a 401; `_SendOnce` gives the answer back to them so a
+  refused credential is dropped, and never sends the retry); no redirect
+  followed, the body of an error status never read, one 120 s deadline. An
+  outcome that may have reached SharePoint (a 5xx, a redirect, a 202 / 204, a
+  timeout or transport error once the request was handed over, a 2xx that is
+  not a drive item, an answer over 1 MB) is `upload_outcome_unknown`, with the
+  hint to check the folder before trying again: never a success, never a
+  failure, never repeated. A success answers `{file_name` (our own name, never
+  Graph's text)`, size, web_url` (only `https` on the site's host, else
+  absent)`, sheets, rows}`. Other codes: `invalid_name`, `destination_error`,
+  `token_failed`, `graph_unreachable`, `upload_failed` (an unexpected error
+  before sending, logged by class), `upload_budget` (the closed list is
+  `ERROR_CODES`). **At most `MAX_RUN_UPLOADS` (3) uploads per agent run**
+  (pydantic-ai's `ctx.run_id`, calls without one share one bucket; a table
+  per toolset of at most 256 runs, an entry dropped an hour after its last
+  use, as the Ariba read budget): the fourth is `upload_budget` ("this run
+  already stored its workbooks; start a new run for more"), refused before
+  anything is built or sent; a success or an `upload_outcome_unknown` (a
+  cancellation too) consumes it, every other refusal does not (an upload is
+  counted when it starts, so calls at once cannot pass together). The request
+  lines of the folder read and of the PUT are kept out of the log by the
+  `httpx` filter of `sharepoint_tools.py`, installed again before each of the
+  two requests with its context variable set around each
+  (`sharepoint_tools.quiet_request_lines`, which reads the variable at call
+  time: before 2.51.0's fix an imported copy went stale when the module was
+  reloaded, and the folder path was logged). **What is stored**: the
+  activity line `upload_workbook: n sheets, r rows` or `error: <code>`
+  (`activity_summary`, plain or prefixed), and `run_activity.redact_args`
+  keeps of the call only `name` (when `name_ok`) and the number of sheets,
+  never a cell. Denied in ABAP Assistant sessions (not in `READONLY_POLICY`).
+  Unit-tested only (`tests/test_sharepoint_upload.py`): **never run against
+  a real tenant** (the app registration had no Graph permission yet); not
+  known: Graph's answer to `conflictBehavior=fail` on a name that exists
+  (409 assumed), and whether the folder `GET` and the `PUT` behave as
+  recorded in the tests. `scripts/probe_sharepoint.py --folder ... --upload`
+  is the check on a landscape
 - `agents/sharepoint_views.py` — the one reading of a `builtin:sharepoint`
   config, standard library only: the save-time gate, storage and the toolset
-  all call `check_pins` and `parse_views` / `clean_views`, so none accepts
-  what another refuses. 1 to 10 views, named `[a-z][a-z0-9_]{0,31}`, of two
+  all call `check_entry` (the whole block: `check_pins`, the workbook pair,
+  `parse_views`, `upload_config`) and `clean_views`, so none accepts what
+  another refuses. `path` and `views` come together or not at all (`oauth.views:
+  required with oauth.path`, `oauth.path: required with oauth.views`); an
+  entry needs a workbook, an `upload_folder` or both (`oauth: needs a workbook
+  (path and views) or an upload_folder`). `upload_config` answers
+  `(upload_folder, allow_upload)`: the folder is checked like `path` (below
+  the library root, the same refused characters and parts, stored exactly as
+  given) and may not end in `.xlsx`; `allow_upload` is a JSON boolean, stored
+  only as `true`, and `true` needs the folder (`oauth.allow_upload: requires
+  oauth.upload_folder`). Both keys on any other server are a 422. 1 to 10 views, named `[a-z][a-z0-9_]{0,31}`, of two
   kinds: `table` (an Excel table by name and the `columns`, at most 50, that
   may be returned) and `calendar` (one column per day: `sheet`, which may
   hold `{year}`, `date_row`, `first_date_column`, `first_row`, `labels` with
@@ -678,7 +754,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (reached without the admin payload by `scripts/import_bundle.py` and direct
   `upsert_agent` callers), checks pins and views again, refuses
   `user_context: true`, keeps only the destination name or the client
-  credential, the three pins and the cleaned views, and the entry's URL is
+  credential, `site`, `library`, the `path` and cleaned views when present,
+  and `upload_folder` / `allow_upload` when present, and the entry's URL is
   stored in the canonical spelling `builtin:sharepoint`.
   `tests/test_sharepoint_views.py`, `tests/test_sharepoint_registration.py`
 - `agents/sharepoint_workbook.py` — workbook bytes to view data
@@ -3000,8 +3077,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `passwordAdapter` queries (`URL.queries.*`), sent by `DestinationAuth`; an
   OnPremise or non-`https` destination is `destination_error`. The entry stores
   exactly `{"url": "builtin:ariba", "auth_mode": "destination", "oauth":
-  {"destination": <name>}}` (`_ARIBA_DEST_KEYS` in `agents/db.py`, every other
-  key dropped), at most one per agent (`ARIBA_SINGLE_ENTRY_MESSAGE` at the gate
+  {"destination": <name>, "event_types": [...], "event_statuses": [...]}}`
+  (the two pins optional, see `agents/ariba_filter.py` below;
+  `_ARIBA_DEST_KEYS` in `agents/db.py`, every other key dropped), at most one
+  per agent (`ARIBA_SINGLE_ENTRY_MESSAGE` at the gate
   and in storage; a hand-written row with two gets no Ariba tools, one
   WARNING). Four tools: `list_events(days=30)` (1..365; `/events/identifiers`
   with a `createDateFrom` / `createDateTo` filter, at most 100, `more`),
@@ -3057,7 +3136,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `bids_sealed`, `not_found`, `throttled`, `ariba_error`, `unreachable`,
   `not_json`, `invalid_id`, `invalid_days`, `unknown_supplier`,
   `unknown_document`, `too_large`, `unsupported_type`, `not_a_pdf`,
-  `document_budget`), never
+  `document_budget`, `event_not_allowed`), never
   Ariba's text; httpx's request line (it carries realm and user) is kept out of
   the log by the contextvar filter of `agents/bitbucket_tools.py`. **What is
   stored**: the run activity keeps only the fixed lines of `activity_summary`
@@ -3082,6 +3161,42 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   handled).
   `tests/test_ariba_tools.py`, `tests/test_ariba_registration.py` (helpers
   `tests/ariba_helpers.py`)
+- `agents/ariba_filter.py` — the event type and status pins of a
+  `builtin:ariba` entry (2.51.0), standard library at import (`agents.db`
+  and `agents.admin` read the pins without loading the toolset). `pins_of` is
+  the one reading of the gate, storage and the build: `event_types` (Ariba's
+  `eventTypeName`) and `event_statuses` (Ariba's `status`), each optional, a
+  list of 1 to 10 distinct strings of 1 to 60 characters, one line, NFC,
+  without a comma (both admin UIs edit a pin list as one comma-separated
+  field; the UI5 admin's `validateAribaPins` refuses it too), edge whitespace
+  or a control or format character, stored exactly as checked; a refusal names the field and the position, never a value; both
+  keys on any other server are a 422; a bad pin in a stored row is a
+  `ValueError` at build. A match is exact (no case folding); a type or status
+  that is not a string is no match while that pin is set. **Without a pin
+  nothing changes**: every tool answers byte for byte as before (pinned by a
+  test). **Ariba filters nothing by type or state on its side** (probed on a
+  real realm, 2026-12-01): `/events/identifiers` filters on create and
+  modification dates only, `eventState eq n` is accepted and ignored,
+  `eventTypeName`, `eventType`, `status` and `eventStateName` are refused
+  (error 10132), and `/events` finds nothing for a date or state filter; so
+  type and status are read per event (`GET /events/{id}`). **With a pin**
+  (`EventFilter`): `list_events` reads the identifiers as before, then judges
+  each event, at most 40 single-event reads per call (each paced like every
+  other call), round the list from a cursor per `days` (in memory, per
+  toolset, gone at a reload); it answers the matching events with `title`,
+  `type` and `status` plus `checked`, `filtered_out`,
+  `filtered_out_by_status` (at most 10 keys), `unreadable` (a read that
+  failed, or a field a pin needs that is not a string) and `more`; a
+  throttled, unauthorized or unreachable read ends the call with its code.
+  Caches per toolset: an event's type for good (at most 2,000; an unreadable
+  type is never cached), its status and title 300 s. **The guard**:
+  `get_event`, `list_documents` and `read_document` first make sure the event
+  matches the pins, else `event_not_allowed` with a fixed text (the id the
+  model sent is not repeated; `invalid_id` is checked first). The activity
+  line of a filtered listing adds `c checked, f filtered out`. The tool
+  descriptions of a pinned `list_events` say what the counts mean. Not known:
+  the status text Ariba gives a completed event (the pins are compared with
+  what an admin types). Unit-tested only (`tests/test_ariba_filter.py`)
 - `agents/ariba_pdf.py` — what `read_document` says about a PDF besides
   handing it over, standard library plus `cryptography` (already installed
   through `pyjwt[crypto]`): `is_pdf(data)` and `inspect(data)` -> `{pages,
@@ -4169,7 +4284,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   keys. It
   offers `builtin:sharepoint` in destination mode only, with the views
   edited as JSON and the three pins sent through `DESTINATION_EXACT_KEYS`
-  (as typed, never trimmed). A server stored on an auth mode this page does
+  (as typed, never trimmed). Since 2.51.0 a SharePoint row also has "Upload
+  folder" (sent as typed, never trimmed, absent when blank) and an "Allow
+  upload" checkbox (enabled only with a folder, sent only as `true`); path and
+  views may both be blank when an upload folder is given ("SharePoint requires
+  at least one view" only when a path is given or no upload folder is), and a
+  stored entry round-trips unchanged. An Ariba row has "Event types" and
+  "Event statuses", comma-separated (each item sent as typed apart from the
+  split on `,` and the blanks around it; blank = the key absent); the server
+  judges the pins. Fixed hint texts, no value in an error text. A server stored on an auth mode this page does
   not offer for its toolset (`app_only`, for every built-in; such an entry
   is made in `ui5-admin/`) keeps that mode: it gets an option of its own,
   the loaded block is posted back as it was loaded (no secret: the server
@@ -4246,7 +4369,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   auth modes the server accepts per built-in. For `builtin:sharepoint`
   (`app_only` or `destination`) the dialog edits the views as JSON and sends
   the three pins as typed, never trimmed (the server refuses edge whitespace
-  instead of repairing it). `model/bitbucketEntry.ts` mirrors
+  instead of repairing it); since 2.51.0 it has an "Upload folder" input and
+  an "Allow upload" `Switch` (the folder sent as typed, the switch only as
+  `true` and only with a folder; path and views optional together, as the
+  server's `check_entry` reads them). For `builtin:ariba` it edits the event
+  type and status pins (1 to 10 each, 60 characters, the server's rules
+  mirrored, none added); every text is in the i18n bundle.
+  `model/bitbucketEntry.ts` mirrors
   `agents/bitbucket_config.py` for `builtin:bitbucket` and adds no rule:
   `clean` builds the block from nothing (its own keys, pins AND the
   destination as typed, never trimmed; a switch only as the boolean that is
@@ -4789,7 +4918,23 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   are made per landscape, not by the deploy. Without them the estimate works and the billed
   cost reads "off". Unverified: the app's own reader against the real usage API (only the
   recorded answer, as a fixture, and unit tests) and the opt-in Postgres and HANA suites
-  (only the statement compile check ran)
+  (only the statement compile check ran);
+  2.51.0 lets a `builtin:sharepoint` entry write: an optional `upload_folder` with the
+  switch `allow_upload` adds the tool `upload_workbook` (one new workbook per call into
+  that folder, the folder read first and never created, one `PUT` with
+  `conflictBehavior=fail`, sent once, `upload_outcome_unknown` when it may have landed;
+  `agents/sharepoint_upload.py`), and `path` / `views` become optional together; and a
+  `builtin:ariba` entry may pin `event_types` / `event_statuses`
+  (`agents/ariba_filter.py`): `list_events` then lists only matching events (Ariba has no
+  server-side type or state filter: each event is read, at most 40 per call, with a
+  cursor), and the event tools refuse another event with `event_not_allowed`. Both admin
+  UIs edit the new keys; `scripts/probe_sharepoint.py` gains `--folder` and `--upload`.
+  No new resource, environment variable, role, table or column (HANA schema generation
+  unchanged, still 14); the stored blocks of existing entries are unchanged. An entry with
+  `allow_upload` needs the site grant `write` for the app registration (`read` is enough
+  for the views). Unverified: the upload against a real tenant (the probe's `--upload` is
+  the check), Graph's answer to `conflictBehavior=fail` on an existing name, and the
+  status text Ariba gives a completed event
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -4860,13 +5005,21 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   accepts; prints names, statuses and the SAP user header, never a credential
   or a body; a user run takes a one-time passcode from the terminal
 - `scripts/probe_sharepoint.py` — standalone go/no-go probe for
-  `builtin:sharepoint` (nothing imported from the app, reads only), run
-  inside an app container that has the destination binding: does the
-  destination hand out a Graph token, does it resolve the site, is the
-  library there under that name, is the file there with its download
-  location on the site's host, does the download answer with a workbook.
-  Prints names, sizes, statuses and host names, never a token, the download
-  URL or a byte of the file (`tests/test_probe_sharepoint.py`)
+  `builtin:sharepoint` (nothing imported from the app, reads only unless
+  `--upload` is given), run inside an app container that has the destination
+  binding: does the destination hand out a Graph token (and which names its
+  `roles` claim holds, `none` when it holds none or cannot be read), does it
+  resolve the site, is the library there under that name; with `--path`, is
+  the file there with its download location on the site's host, does the
+  download answer with a workbook; with `--folder`, is the upload folder there
+  and a folder, and how many children it holds (`--path`, `--folder` or both).
+  `--upload` (only with `--folder`) PUTs ONE one-cell workbook
+  `agent-probe_<UTC stamp>.xlsx` into the folder with `conflictBehavior=fail`,
+  built with the standard library's `zipfile`, sent once (a transport error is
+  "outcome unknown", not repeated), and prints status, file name and size; it
+  never deletes: the probe file is removed by hand. Prints names, sizes,
+  statuses, role names and host names, never a token, the download URL or a
+  byte of a file (`tests/test_probe_sharepoint.py`)
 - `scripts/probe_bitbucket.py` — standalone go/no-go probe for
   `builtin:bitbucket` (nothing imported from the app, GET requests only),
   run inside an app container that has the destination binding: does the
