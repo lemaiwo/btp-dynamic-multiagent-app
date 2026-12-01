@@ -903,4 +903,6 @@ QUnit.test("each pin list is refused by field and rule, never by value", functio
     refused({ event_statuses: ["SECRET\nX"] }, "Event statuses: each text");
     refused({ event_statuses: ["SECRE\u0301T"] }, "Event statuses: each text");
     refused({ event_statuses: [7] }, "Event statuses: each text");
+    refused({ event_statuses: ["SECRET, X"] }, "Event statuses: each text");
+    refused({ event_types: ["RFP", "SECRET,"] }, "without a comma");
 });

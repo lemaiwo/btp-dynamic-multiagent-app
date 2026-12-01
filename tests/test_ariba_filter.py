@@ -403,3 +403,31 @@ def test_the_type_cache_is_bounded():
         f.remember(f"Doc{n}", {"eventTypeName": "RFI", "status": "Draft"})
     assert len(f._types) == ariba_filter.MAX_CACHED_TYPES
     assert len(f._details) <= ariba_filter.MAX_CACHED_DETAILS
+
+
+@pytest.mark.parametrize("field", ["event_types", "event_statuses"])
+@pytest.mark.parametrize("value", [["Pending, Selection"], ["RFP", "Open,"], [","]])
+def test_a_pin_with_a_comma_is_refused_naming_the_field_and_position(field, value):
+    # Both admin UIs edit the pins as one comma-separated field: a comma in a
+    # pin could never come back from either of them.
+    with pytest.raises(ValueError) as info:
+        check_pin_list(value, field)
+    text = str(info.value)
+    position = next(i for i, v in enumerate(value) if "," in v)
+    assert text.startswith(f"oauth.{field}[{position}]:")
+    assert "comma" in text
+    assert "Selection" not in text and "Open" not in text
+
+
+def test_the_gate_storage_and_build_refuse_a_pin_with_a_comma():
+    from agents.db import _clean_oauth
+
+    with pytest.raises(ValidationError) as info:
+        _payload(event_statuses=["Pending, Selection"])
+    text = json.dumps([e["msg"] for e in info.value.errors()])
+    assert "oauth.event_statuses[0]" in text and "Selection" not in text
+    with pytest.raises(ValueError, match=r"^oauth.event_types\[0\]: .*comma"):
+        _clean_oauth({"destination": "ARIBA", "event_types": ["RFP,RFI"]}, "destination",
+                     None, url=URL)
+    with pytest.raises(ValueError, match=r"^oauth.event_statuses\[0\]"):
+        build(FakeAriba(), {"destination": "ARIBA", "event_statuses": ["A,B"]})

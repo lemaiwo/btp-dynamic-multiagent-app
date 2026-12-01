@@ -3328,7 +3328,7 @@ function syncDestinationFields(row) {
     } else if (builtin === 'builtin:smtp') {
         hint = 'A destination of Type MAIL: mail.smtp.host/port, mail.user, mail.password, mail.smtp.from. The server certificate is always verified.';
     } else if (builtin === 'builtin:ariba') {
-        hint = 'Reads RFP events, invited suppliers and submitted documents through a BTP destination. Responses can be read only after the event closes. Event types and event statuses, when given, limit the events the agent lists and opens; blank means every type or status.';
+        hint = 'Reads RFP events, invited suppliers and submitted documents through a BTP destination. Responses can be read only after the event closes. Event types and event statuses, when given, limit the events the agent lists and opens; blank means every type or status. A type or status cannot contain a comma.';
     } else if (builtin === 'builtin:sapnotedetail') {
         hint = 'The me.sap.com session cookie is read from the destination\'s URL.headers.Cookie property.';
     } else if (builtin === 'builtin:sapnotes') {

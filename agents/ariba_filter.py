@@ -9,7 +9,8 @@ the filter reads each event, paced like every other call of the toolset.
 **The pins** (:func:`pins_of`, the one reading of the gate in
 ``agents/admin.py``, storage in ``agents/db.py`` and the build): each key is
 optional; when present it is a list of 1 to ``MAX_PINS`` distinct strings,
-each 1 to ``MAX_PIN_CHARS`` characters, one line, NFC, without edge
+each 1 to ``MAX_PIN_CHARS`` characters, one line, NFC, without a comma (both
+admin UIs edit a pin list as one comma-separated field), without edge
 whitespace and without a control or format character. A pin is stored exactly
 as checked: nothing is trimmed or converted. A refusal names the field and
 the rule, never a value.
@@ -83,6 +84,7 @@ def _pin_text_ok(value: str) -> bool:
     return (1 <= len(value) <= MAX_PIN_CHARS
             and value == value.strip()
             and unicodedata.normalize("NFC", value) == value
+            and "," not in value
             and not any(unicodedata.category(ch) in _SEPARATORS for ch in value))
 
 
@@ -94,8 +96,8 @@ def check_pin_list(value: Any, field: str) -> tuple[str, ...]:
         if not isinstance(item, str) or not _pin_text_ok(item):
             raise ValueError(
                 f"oauth.{field}[{position}]: a text of 1 to {MAX_PIN_CHARS} characters "
-                "on one line, in NFC, without edge whitespace or a control or format "
-                "character")
+                "on one line, in NFC, without a comma, edge whitespace or a control or "
+                "format character")
     if len(set(value)) != len(value):
         raise ValueError(f"oauth.{field}: the texts must be distinct")
     return tuple(value)
