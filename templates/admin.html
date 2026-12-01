@@ -2785,8 +2785,10 @@ const DESTINATION_FIELDS = {
     // Reads pages as the destination's technical user: no user_context, no
     // comment switch. The space pin and the REST prefix are all it stores.
     'builtin:confluence':    ['spaces', 'api_base'],
-    // Sourcing events as the destination's technical user: only the destination name.
-    'builtin:ariba':         [],
+    // Sourcing events as the destination's technical user: the destination
+    // name and two optional pins, lists of event types and statuses
+    // (agents/ariba_tools.py refuses an empty list, so a blank field is no key).
+    'builtin:ariba':         ['event_types', 'event_statuses'],
     'builtin:slack':         ['channels', 'lookback', 'allow_send'],
     'builtin:gmail':         ['user_context', 'mailbox'],
     'builtin:outlook':       ['user_context', 'mailbox', 'lookback', 'recipients', 'allow_send', 'theme'],
@@ -2794,9 +2796,11 @@ const DESTINATION_FIELDS = {
     'builtin:sapnotes':      ['min_score', 'lookback'],
     'builtin:sapnotedetail': [],
     'builtin:smtp':          ['recipients', 'from', 'allow_send', 'theme'],
-    // One pinned workbook, read as the application: no user_context. The
-    // `views` object is edited as JSON (agents/sharepoint_views.py is the gate).
-    'builtin:sharepoint':    ['site', 'library', 'path', 'views'],
+    // One pinned workbook, read as the application, and/or one upload folder
+    // new workbooks are written to: no user_context. The `views` object is
+    // edited as JSON (agents/sharepoint_views.py is the gate); path and views
+    // go together, and an entry needs them or an upload folder, or both.
+    'builtin:sharepoint':    ['site', 'library', 'path', 'views', 'upload_folder', 'allow_upload'],
     // Reviews pull requests as the destination's technical user: no
     // user_context. The server refuses any other key (agents/bitbucket_config.py).
     'builtin:bitbucket':     ['workspace', 'repositories', 'branch', 'allow_comment', 'allow_approve', 'require_green_builds'],
@@ -2894,11 +2898,18 @@ function destinationFieldsFor(builtin) {
 const DESTINATION_TEXT_KEYS = ['destination', 'mailbox', 'team', 'channels', 'recipients', 'from',
     'lookback', 'project', 'status', 'labels', 'spaces', 'api_base', 'min_score',
     'arc1_server', 'target', 'batch_size', 'mismatch_cap'];
-// The pins of builtin:sharepoint, and the workspace and branch of
+// The pins of builtin:sharepoint (its upload folder too), and the workspace and branch of
 // builtin:bitbucket, are sent exactly as typed, never trimmed: the server
 // refuses a pin with edge whitespace instead of repairing it, so what is
 // stored is always what the admin saw.
-const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'workspace', 'branch'];
+const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'upload_folder', 'workspace', 'branch'];
+const SHAREPOINT_BUILTIN = 'builtin:sharepoint';
+const ARIBA_BUILTIN = 'builtin:ariba';
+// The two list pins of builtin:ariba, edited as comma-separated fields.
+const ARIBA_LIST_KEYS = ['event_types', 'event_statuses'];
+// Fixed texts of the SharePoint checks; neither quotes what was typed.
+const SHAREPOINT_NO_VIEWS = 'SharePoint requires at least one view.';
+const SHAREPOINT_PATH_AND_VIEWS = 'SharePoint: a file path and views go together: fill in both or neither.';
 
 function destinationFieldsHtml() {
     return `
@@ -2955,6 +2966,16 @@ function destinationFieldsHtml() {
                 <label class="dest-field-path">File path
                     <input type="text" class="dest-path" placeholder="Planning/Planning.xlsx">
                 </label>
+                <label class="full dest-field-upload_folder">Upload folder
+                    <input type="text" class="dest-upload_folder" placeholder="Reports/Generated; blank = no uploads">
+                    <span style="display:block;color:var(--muted);font-size:12px;font-weight:normal">
+                        A folder below the library root that must already exist; new workbooks are written
+                        there and never overwrite a file. Stored exactly as typed.
+                    </span>
+                </label>
+                <label class="full dest-field-allow_upload">
+                    <input type="checkbox" class="dest-allow_upload" disabled> Allow upload (new workbooks into the upload folder)
+                </label>
                 <label class="full dest-field-views">Views (JSON)
                     <textarea class="dest-views" rows="10" placeholder='{"team": {"kind": "table", "table": "TeamMembers", "columns": ["Name", "ID"]}, "planning": {"kind": "calendar", "sheet": "{year}", "date_row": 8, "first_row": 10, "first_date_column": "D", "labels": {"member": "A", "kind": "C"}, "kinds": ["Presence", "Guard"], "codes": {"H": "unavailable"}}}'></textarea>
                 </label>
@@ -2978,6 +2999,12 @@ function destinationFieldsHtml() {
                 </label>
                 <label class="dest-field-spaces">Spaces
                     <input type="text" class="dest-spaces" placeholder="comma-separated space keys; blank = every space the credential can see">
+                </label>
+                <label class="full dest-field-event_types">Event types
+                    <input type="text" class="dest-event_types" placeholder="comma-separated, e.g. RFP; blank = every type">
+                </label>
+                <label class="full dest-field-event_statuses">Event statuses
+                    <input type="text" class="dest-event_statuses" placeholder="comma-separated, e.g. Open; blank = every status">
                 </label>
                 <label class="dest-field-api_base">API base path
                     <input type="text" class="dest-api_base" placeholder="blank means /rest/api/2">
@@ -3081,6 +3108,20 @@ function fillDestinationFields(row, oauth) {
     row.querySelector('.dest-user_context').checked = oauth.user_context === true;
     row.querySelector('.dest-allow_send').checked = oauth.allow_send === true;
     row.querySelector('.dest-allow_comment').checked = oauth.allow_comment === true;
+    // builtin:sharepoint. The folder and the switch of a sharepoint row only;
+    // the switch only when stored as the JSON boolean true.
+    const isSharePoint = destinationBuiltinOf(row) === SHAREPOINT_BUILTIN;
+    if (!isSharePoint) row.querySelector('.dest-upload_folder').value = '';
+    row.querySelector('.dest-allow_upload').checked = isSharePoint && oauth.allow_upload === true;
+    wireSharePointUpload(row);
+    sharePointSyncUploadBox(row);
+    // builtin:ariba. The two lists of an ariba row only, the stored items
+    // joined by ', ' (an item that is not a string is left out).
+    const isAriba = destinationBuiltinOf(row) === ARIBA_BUILTIN;
+    ARIBA_LIST_KEYS.forEach(k => {
+        row.querySelector('.dest-' + k).value = isAriba && Array.isArray(oauth[k])
+            ? oauth[k].filter(v => typeof v === 'string').join(', ') : '';
+    });
     // builtin:bitbucket. The two switches of ANOTHER type's block are never
     // loaded: making such a row a bitbucket row later must not start with
     // approving on or the build check off.
@@ -3159,6 +3200,21 @@ function fillDestinationFields(row, oauth) {
         views && typeof views === 'object' && Object.keys(views).length ? JSON.stringify(views, null, 2) : '';
 }
 
+/** "Allow upload" can be ticked only while an upload folder is typed; emptied, it is unticked. */
+function sharePointSyncUploadBox(row) {
+    const box = row.querySelector('.dest-allow_upload');
+    const hasFolder = row.querySelector('.dest-upload_folder').value !== '';
+    if (!hasFolder) box.checked = false;
+    box.disabled = !hasFolder;
+}
+
+function wireSharePointUpload(row) {
+    const folder = row.querySelector('.dest-upload_folder');
+    if (folder.dataset.wired === '1') return;
+    folder.dataset.wired = '1';
+    folder.addEventListener('input', () => sharePointSyncUploadBox(row));
+}
+
 /** The user flipped the act-as-user switch: stop following the new-server default. */
 function userContextToggled(row) {
     row.dataset.userContextTouched = '1';
@@ -3211,6 +3267,11 @@ function syncDestinationFields(row) {
         HANA_COVERED.set(row, new Set());
         hanaSyncAllBox(row);
     }
+    // "Allow upload" belongs to builtin:sharepoint alone: a URL edited into
+    // another known type unticks it, as for "Allow SELECT" above.
+    if (builtin !== SHAREPOINT_BUILTIN && destinationFieldsFor(builtin) !== null) {
+        row.querySelector('.dest-allow_upload').checked = false;
+    }
     row.dataset.destBuiltin = builtin;
     // One repositories field for two toolsets with two shapes.
     row.querySelector('.dest-repositories').placeholder = builtin === GIT_BUILTIN
@@ -3256,8 +3317,8 @@ function syncDestinationFields(row) {
             + (userContext
                 ? 'Acting as the signed-in user is on by default for a new server. Its Authentication must be a user-propagating type (OAuth2UserTokenExchange, OAuth2JWTBearer, OAuth2SAMLBearerAssertion); scheduled runs cannot use it, so untick it for those.'
                 : 'It holds an app-level credential: every caller reaches the server as the destination\'s technical user.');
-    } else if (builtin === 'builtin:sharepoint') {
-        hint = 'The destination reaches Microsoft Graph with an application credential (OAuth2ClientCredentials) that is granted read on the one site. The agent can only name a view; site, file and views are pinned here. Site, library and file path are stored exactly as typed.';
+    } else if (builtin === SHAREPOINT_BUILTIN) {
+        hint = 'The destination reaches Microsoft Graph with an application credential (OAuth2ClientCredentials) that is granted access to the one site. The agent can only name a view, and with "Allow upload" write a new workbook into the upload folder; site, file, views and folder are pinned here. Give a file path with views, an upload folder, or both. Site, library, file path and upload folder are stored exactly as typed.';
     } else if (builtin === HANA_BUILTIN) {
         hint = HANA_TOOLSET_LABEL + '. ' + HANA_HINT;
     } else if (builtin === GIT_BUILTIN) {
@@ -3267,7 +3328,7 @@ function syncDestinationFields(row) {
     } else if (builtin === 'builtin:smtp') {
         hint = 'A destination of Type MAIL: mail.smtp.host/port, mail.user, mail.password, mail.smtp.from. The server certificate is always verified.';
     } else if (builtin === 'builtin:ariba') {
-        hint = 'Reads RFP events, invited suppliers and submitted documents through a BTP destination. Responses can be read only after the event closes.';
+        hint = 'Reads RFP events, invited suppliers and submitted documents through a BTP destination. Responses can be read only after the event closes. Event types and event statuses, when given, limit the events the agent lists and opens; blank means every type or status. A type or status cannot contain a comma.';
     } else if (builtin === 'builtin:sapnotedetail') {
         hint = 'The me.sap.com session cookie is read from the destination\'s URL.headers.Cookie property.';
     } else if (builtin === 'builtin:sapnotes') {
@@ -3764,6 +3825,19 @@ function collectDestinationConfig(row) {
         // Only ever sent as false: absent means the builds must be successful.
         if (!row.querySelector('.dest-require_green_builds').checked) oauth.require_green_builds = false;
     }
+    if (builtin === ARIBA_BUILTIN) {
+        // Split on commas, the blank around each item dropped; no item left
+        // means the key is absent (the server refuses an empty list).
+        ARIBA_LIST_KEYS.forEach(k => {
+            const items = row.querySelector('.dest-' + k).value.split(',').map(s => s.trim()).filter(Boolean);
+            if (items.length) oauth[k] = items;
+        });
+    }
+    // Only ever sent as true, and only with an upload folder.
+    if (wanted.includes('allow_upload') && oauth.upload_folder !== undefined
+        && row.querySelector('.dest-allow_upload').checked) {
+        oauth.allow_upload = true;
+    }
     // The look of originated mail (MailTheme in agents/mail_render.py). Only
     // the JSON shape is checked here; the server's 422 names a bad key.
     const themeText = wanted.includes('theme') ? row.querySelector('.dest-theme').value.trim() : '';
@@ -3784,7 +3858,12 @@ function collectDestinationConfig(row) {
     // text: a parser message would quote what was typed.
     if (wanted.includes('views')) {
         const viewsText = row.querySelector('.dest-views').value.trim();
-        if (!viewsText) throw new Error('SharePoint requires at least one view.');
+        const hasPath = oauth.path !== undefined;
+        const hasFolder = oauth.upload_folder !== undefined;
+        // An upload folder alone needs no workbook: path and views both blank.
+        if (!viewsText && !hasPath && hasFolder) return oauth;
+        if (!viewsText) throw new Error(SHAREPOINT_NO_VIEWS);
+        if (!hasPath && hasFolder) throw new Error(SHAREPOINT_PATH_AND_VIEWS);
         let views;
         try {
             views = JSON.parse(viewsText);
@@ -3794,7 +3873,7 @@ function collectDestinationConfig(row) {
         if (!views || typeof views !== 'object' || Array.isArray(views)) {
             throw new Error('Views must be a JSON object.');
         }
-        if (!Object.keys(views).length) throw new Error('SharePoint requires at least one view.');
+        if (!Object.keys(views).length) throw new Error(SHAREPOINT_NO_VIEWS);
         oauth.views = views;
     }
     return oauth;

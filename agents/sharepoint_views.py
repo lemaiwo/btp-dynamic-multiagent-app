@@ -1,10 +1,14 @@
 """The config of a ``builtin:sharepoint`` entry: the pinned file and its views.
 
 An admin pins ONE workbook (``site``, ``library``, ``path``) and declares named
-views of it; an agent can only name a view. This module is the one reading of
-that config: the save-time gate (``agents.admin``), storage (``agents.db``) and
-the toolset (``agents.sharepoint_tools``) all go through :func:`check_pins`
-and :func:`parse_views`, so none of them can accept what another refuses.
+views of it; an agent can only name a view. An entry may instead (or as well)
+name an ``upload_folder`` below the library root, with the switch
+``allow_upload``: ``path`` and ``views`` come together or not at all, and an
+entry has a workbook, an upload folder or both. This module is the one reading
+of that config: the save-time gate (``agents.admin``), storage (``agents.db``)
+and the toolset (``agents.sharepoint_tools``) all go through
+:func:`check_entry` (:func:`check_pins`, :func:`parse_views`,
+:func:`upload_config`), so none of them can accept what another refuses.
 
 Two kinds of view:
 
@@ -37,8 +41,8 @@ from typing import Any
 
 __all__ = [
     "CalendarView", "Conflict", "Lookup", "TableView", "ViewConfigError",
-    "check_pins", "clean_views", "column_index", "parse_views", "site_host",
-    "views_config",
+    "check_entry", "check_pins", "clean_views", "column_index", "parse_views",
+    "site_host", "upload_config", "views_config",
 ]
 
 MAX_VIEWS = 10
@@ -359,15 +363,37 @@ def site_host(site: str) -> str:
     return site.split(":", 1)[0]
 
 
+_PATH_RULE = (
+    "must be the path of an .xlsx file below the library root, "
+    "without \\ % ? # : * \" < > |"
+)
+_FOLDER_RULE = (
+    "must be the path of a folder below the library root, "
+    "without \\ % ? # : * \" < > |, not ending in .xlsx"
+)
+
+
+def _below_root(value: Any, where: str, rule: str) -> str:
+    """A path below the library root, in its exact checked form
+    (:func:`_exact`). The characters refused are those a rebuilt URL would
+    read as something else (``agents.destination_auth`` rebuilds the URL
+    from the decoded path); an empty, ``.`` or ``..`` part, or one with edge
+    whitespace, is refused too, with ``rule`` as the text."""
+    path = _exact(value, where, MAX_PATH_CHARS)
+    if _PATH_FORBIDDEN & set(path) \
+            or any(p.strip() != p or p in ("", ".", "..") for p in path.split("/")):
+        raise ViewConfigError(f"{where}: {rule}")
+    return path
+
+
 def check_pins(cfg: dict[str, Any]) -> None:
-    """``site``, ``library`` and ``path`` of an entry. Raises
-    :class:`ViewConfigError`.
+    """``site``, ``library`` and, when it is there, ``path`` of an entry.
+    Raises :class:`ViewConfigError`.
 
     ``site`` is ``<tenant>.sharepoint.com:/sites/<site>``: the host is also
-    the only one a download may come from. ``path`` is a file below the
-    library root; the characters refused in it are those a rebuilt URL would
-    read as something else (``agents.destination_auth`` rebuilds the URL from
-    the decoded path).
+    the only one a download may come from. ``path`` is an ``.xlsx`` file
+    below the library root (:func:`_below_root`). Whether an entry needs a
+    ``path`` at all is :func:`check_entry`'s question.
 
     Nothing is returned, so the caller stores the values as they were given:
     a pin is accepted only in exactly the form that was checked (no edge
@@ -385,11 +411,56 @@ def check_pins(cfg: dict[str, Any]) -> None:
     library = _exact(cfg.get("library"), "oauth.library", 128)
     if "/" in library or "\\" in library:
         raise ViewConfigError("oauth.library: must be the name of a document library")
-    path = _exact(cfg.get("path"), "oauth.path", MAX_PATH_CHARS)
-    parts = path.split("/")
-    if _PATH_FORBIDDEN & set(path) or any(p.strip() != p or p in ("", ".", "..") for p in parts) \
-            or not path.lower().endswith(".xlsx"):
-        raise ViewConfigError(
-            "oauth.path: must be the path of an .xlsx file below the library root, "
-            "without \\ % ? # : * \" < > |"
-        )
+    if cfg.get("path") is None:
+        return
+    path = _below_root(cfg.get("path"), "oauth.path", _PATH_RULE)
+    if not path.lower().endswith(".xlsx"):
+        raise ViewConfigError(f"oauth.path: {_PATH_RULE}")
+
+
+def upload_config(cfg: dict[str, Any]) -> tuple[str | None, bool]:
+    """``(upload_folder, allow_upload)`` of an entry. Raises
+    :class:`ViewConfigError`.
+
+    ``upload_folder`` is a folder below the library root, checked like
+    ``path`` (:func:`_below_root`) and returned exactly as given; a name that
+    ends in ``.xlsx`` is refused, as it reads as the workbook rather than a
+    folder. ``allow_upload`` is a JSON boolean, and ``true`` needs the
+    folder: a switch that opens nothing would read as if it did.
+    """
+    if not isinstance(cfg, dict):
+        raise ViewConfigError("oauth: must be an object")
+    folder = cfg.get("upload_folder")
+    if folder is not None:
+        folder = _below_root(folder, "oauth.upload_folder", _FOLDER_RULE)
+        if folder.lower().endswith(".xlsx"):
+            raise ViewConfigError(f"oauth.upload_folder: {_FOLDER_RULE}")
+    allow = cfg.get("allow_upload")
+    if allow is not None and type(allow) is not bool:
+        raise ViewConfigError("oauth.allow_upload: must be true or false")
+    if allow is True and folder is None:
+        raise ViewConfigError("oauth.allow_upload: requires oauth.upload_folder")
+    return folder, allow is True
+
+
+def check_entry(cfg: dict[str, Any]) -> dict[str, TableView | CalendarView] | None:
+    """The whole ``oauth`` block of an entry: the pins, the workbook and the
+    upload folder. Returns the parsed views, or ``None`` for an entry
+    without a workbook. Raises :class:`ViewConfigError`.
+
+    ``path`` and ``views`` come together (a workbook) or not at all; an entry
+    has a workbook, an ``upload_folder`` or both. The gate, storage and the
+    toolset build all call this, so none accepts what another refuses.
+    """
+    check_pins(cfg)
+    has_path = cfg.get("path") is not None
+    has_views = cfg.get("views") is not None
+    if has_path and not has_views:
+        raise ViewConfigError("oauth.views: required with oauth.path")
+    if has_views and not has_path:
+        raise ViewConfigError("oauth.path: required with oauth.views")
+    views = parse_views(cfg["views"]) if has_views else None
+    folder, _allow = upload_config(cfg)
+    if views is None and folder is None:
+        raise ViewConfigError("oauth: needs a workbook (path and views) or an upload_folder")
+    return views

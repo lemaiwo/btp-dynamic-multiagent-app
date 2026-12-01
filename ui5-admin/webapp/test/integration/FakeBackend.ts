@@ -1710,6 +1710,75 @@ export default class FakeBackend {
     }
 
     /**
+     * What the server's gate refuses in a `builtin:sharepoint` upload folder
+     * (`upload_config` and `check_entry` in agents/sharepoint_views.py) and in
+     * the `builtin:ariba` event pins (`check_pin_list` in
+     * agents/ariba_filter.py), with the server's field-and-rule texts.
+     */
+    private checkSharePointAribaEntries(body: Record<string, unknown> | undefined): HanaValidationDetail[] | null {
+        const servers = (body?.mcp_servers ?? []) as { url: string; oauth?: Record<string, unknown> }[];
+        const key = (url: string) => String(url).trim().replace(/\/+$/, "").toLowerCase();
+        const refuse = (i: number, msg: string): HanaValidationDetail[] => (
+            [{ loc: ["body", "mcp_servers", i], msg: `Value error, ${msg}`, type: "value_error" }]);
+        const oneLine = (text: string) => !/[\p{C}\p{Zl}\p{Zp}]/u.test(text);
+        for (let i = 0; i < servers.length; i++) {
+            const cfg = servers[i].oauth ?? {};
+            if (key(servers[i].url) === "builtin:sharepoint") {
+                const hasPath = cfg.path !== undefined && cfg.path !== null;
+                const hasViews = cfg.views !== undefined && cfg.views !== null;
+                if (hasPath && !hasViews) {
+                    return refuse(i, "oauth.views: required with oauth.path");
+                }
+                if (hasViews && !hasPath) {
+                    return refuse(i, "oauth.path: required with oauth.views");
+                }
+                const folder = cfg.upload_folder;
+                const rule = "oauth.upload_folder: must be the path of a folder below the library root, "
+                    + "without \\ % ? # : * \" < > |, not ending in .xlsx";
+                if (folder !== undefined && folder !== null) {
+                    if (typeof folder !== "string" || !folder || folder.length > 400 || !oneLine(folder)
+                        || folder.trim() !== folder || folder.normalize("NFC") !== folder
+                        || /[\\%?#:*"<>|]/.test(folder) || /\.xlsx$/i.test(folder)
+                        || folder.split("/").some((p) => p.trim() !== p || p === "" || p === "." || p === "..")) {
+                        return refuse(i, rule);
+                    }
+                }
+                if (cfg.allow_upload !== undefined && typeof cfg.allow_upload !== "boolean") {
+                    return refuse(i, "oauth.allow_upload: must be true or false");
+                }
+                if (cfg.allow_upload === true && (folder === undefined || folder === null)) {
+                    return refuse(i, "oauth.allow_upload: requires oauth.upload_folder");
+                }
+                if (!hasPath && (folder === undefined || folder === null)) {
+                    return refuse(i, "oauth: needs a workbook (path and views) or an upload_folder");
+                }
+            }
+            if (key(servers[i].url) === "builtin:ariba") {
+                for (const field of ["event_types", "event_statuses"]) {
+                    const value = cfg[field];
+                    if (value === undefined || value === null) {
+                        continue;
+                    }
+                    if (!Array.isArray(value) || value.length < 1 || value.length > 10) {
+                        return refuse(i, `oauth.${field}: a list of 1 to 10 texts`);
+                    }
+                    const bad = value.findIndex((item) => typeof item !== "string" || item.length < 1
+                        || item.length > 60 || item.trim() !== item || item.normalize("NFC") !== item
+                        || item.includes(",") || !oneLine(item));
+                    if (bad > -1) {
+                        return refuse(i, `oauth.${field}[${bad}]: a text of 1 to 60 characters on one line, `
+                            + "in NFC, without a comma, edge whitespace or a control or format character");
+                    }
+                    if (new Set(value).size !== value.length) {
+                        return refuse(i, `oauth.${field}: the texts must be distinct`);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * --- hana --- `builtin:hana` entries as the server's gate reads them
      * (`_validate_raw_hana_entry` in agents/admin.py, agents/hana/config.py):
      * at most one per agent, refused at `mcp_servers`; per entry the
@@ -1873,6 +1942,10 @@ export default class FakeBackend {
                 return this.json({ detail: [{ loc: ["body", "mcp_servers"],
                     msg: "Value error, mcp_servers: an agent may have at most one builtin:git entry",
                     type: "value_error" }] }, 422);
+            }
+            const pinRefusal = this.checkSharePointAribaEntries(body);
+            if (pinRefusal) {
+                return this.json({ detail: pinRefusal }, 422);
             }
             const hanaRefusal = this.checkHanaEntries(body);
             if (hanaRefusal) {

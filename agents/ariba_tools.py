@@ -100,6 +100,7 @@ from pydantic_ai import BinaryContent, RunContext, ToolReturn
 from pydantic_ai.toolsets import FunctionToolset
 
 from agents import ariba_pdf
+from agents.ariba_filter import LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
 from agents.bitbucket_tools import BitbucketAuth, _install_once, _sending, _shown_text
 from agents.confluence_tools import _TIMESTAMP_RE
 from agents.destination import DestinationError
@@ -152,7 +153,7 @@ ERROR_CODES = frozenset({
     "destination_error", "unauthorized", "forbidden", "bids_sealed", "not_found",
     "throttled", "ariba_error", "unreachable", "not_json", "invalid_id", "invalid_days",
     "unknown_supplier", "unknown_document", "too_large", "unsupported_type", "not_a_pdf",
-    "document_budget",
+    "document_budget", "event_not_allowed",
 })
 
 _ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -417,6 +418,9 @@ class AribaClient:
         self._documents: OrderedDict[tuple[str, str, str], DocumentRef] = OrderedDict()
         # run id ("" = no run id) -> [documents, pages, bytes, monotonic time used]
         self._budgets: OrderedDict[str, list[float]] = OrderedDict()
+        # The entry's event type / status pins (agents/ariba_filter.py); None
+        # without a pin, and then nothing below asks it anything.
+        self.event_filter: EventFilter | None = None
 
     # -- HTTP ------------------------------------------------------------------
 
@@ -507,6 +511,14 @@ class AribaClient:
 
     async def list_events(self, days: Any = DEFAULT_DAYS) -> dict[str, Any]:
         window = confine_days(days)
+        if self.event_filter is not None:
+            return await self.event_filter.list_events(self, window)
+        events, full = await self.identifiers(window)
+        return {"events": events, "more": full}
+
+    async def identifiers(self, window: int) -> tuple[list[dict[str, Any]], bool]:
+        """The events created in the last ``window`` days (checked by the
+        caller) and whether the page was full."""
         now = int(self._wall() * 1000)
         since = now - window * 86_400_000
         body = await self.get_json("/events/identifiers", params={
@@ -521,7 +533,18 @@ class AribaClient:
              "created": _timestamp(row.get("createDate"))}
             for row in rows[:MAX_EVENTS] if is_id(row.get("internalId"))
         ]
-        return {"events": events, "more": len(rows) >= MAX_EVENTS}
+        return events, len(rows) >= MAX_EVENTS
+
+    async def read_event(self, eid: str) -> dict[str, Any]:
+        """``GET /events/{eid}`` (``eid`` already checked) as an object."""
+        found = _payload(await self.get_json(f"/events/{eid}", step="event"))
+        if not isinstance(found, dict):
+            raise AribaError("ariba_error", "Ariba answered the event in an unknown form")
+        return found
+
+    async def _guard(self, eid: str) -> None:
+        if self.event_filter is not None:
+            await self.event_filter.ensure_allowed(self, eid)
 
     async def _invitations(self, event_id: str) -> list[dict[str, Any]]:
         body = await self.get_json(f"/events/{event_id}/supplierInvitations",
@@ -535,9 +558,9 @@ class AribaClient:
 
     async def get_event(self, event_id: Any) -> dict[str, Any]:
         eid = confine_id(event_id, "event id")
-        found = _payload(await self.get_json(f"/events/{eid}", step="event"))
-        if not isinstance(found, dict):
-            raise AribaError("ariba_error", "Ariba answered the event in an unknown form")
+        found = await self.read_event(eid)
+        if self.event_filter is not None and not self.event_filter.allows(eid, found):
+            raise self.event_filter.refusal()
         suppliers = [
             {"supplier": row["invitationId"],
              "name": _text(_obj(row.get("organization")).get("name"), MAX_NAME_CHARS),
@@ -566,6 +589,7 @@ class AribaClient:
     async def list_documents(self, event_id: Any, supplier: Any) -> dict[str, Any]:
         eid = confine_id(event_id, "event id")
         sid = confine_id(supplier, "supplier")
+        await self._guard(eid)
         await self._check_supplier(eid, sid)
         body = await self.get_json(f"/events/{eid}/supplierBids", step="supplierBids",
                                    sealed=True)
@@ -692,6 +716,7 @@ class AribaClient:
                             run_id: str | None = None) -> ToolReturn:
         """One listed document, a PDF only, with its page and signature facts,
         within the budget of the run ``run_id`` (see ``MAX_RUN_DOCUMENTS``)."""
+        await self._guard(confine_id(event_id, "event id"))
         try:
             ref = self.document_ref(event_id, supplier, document_id)
         except AribaError as exc:
@@ -807,6 +832,7 @@ def ariba_toolset(
         raise ValueError(
             f"oauth.user_context: {server_key} reads as the destination's technical user "
             "and has no signed-in user to act as")
+    pins = pins_of(oauth)  # a ValueError naming the field, never a value
     name = (destination if destination is not None
             else str(oauth.get("destination") or "")).strip()
     if not name:
@@ -826,11 +852,13 @@ def ariba_toolset(
     client = AribaClient(
         http, server_key=server_key, sleep=sleep or asyncio.sleep,
         clock=clock or time.monotonic, wall=wall or time.time)
+    if pins.active:
+        client.event_filter = EventFilter(pins, clock=client._clock)
     toolset = FunctionToolset()
     toolset.http_client = http  # type: ignore[attr-defined]
     toolset.ariba_client = client  # type: ignore[attr-defined]
 
-    @toolset.tool_plain
+    @toolset.tool_plain(description=LIST_EVENTS_PINNED_DOC if pins.active else None)
     async def list_events(days: int = DEFAULT_DAYS) -> dict[str, Any]:
         """List the Ariba sourcing events (RFPs, RFIs, auctions) created in the last
         `days` days (1 to 365, default 30): `event_id`, `project_id` and `created` for
@@ -911,7 +939,12 @@ def activity_summary(tool_name: Any, result: Any) -> str | None:
         code = _obj(result.get("error")).get("code")
         return f"error: {code}" if isinstance(code, str) and code in ERROR_CODES else "error"
     if tool == "list_events":
-        return f"list_events: {_count(result.get('events'))} events"
+        line = f"list_events: {_count(result.get('events'))} events"
+        if "checked" not in result:
+            return line
+        checked, filtered = result.get("checked"), result.get("filtered_out")
+        return (f"{line}, {checked if type(checked) is int else '?'} checked, "
+                f"{filtered if type(filtered) is int else '?'} filtered out")
     if tool == "get_event":
         suppliers = result.get("suppliers")
         responded = (str(sum(1 for s in suppliers if _obj(s).get("responded") is True))

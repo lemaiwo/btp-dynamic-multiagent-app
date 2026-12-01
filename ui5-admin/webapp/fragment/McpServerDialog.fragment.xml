@@ -222,7 +222,7 @@
                 placeholder="{i18n>sharePointLibraryHint}"
                 visible="{= ${server>/url} === 'builtin:sharepoint' }" />
 
-            <Label text="{i18n>sharePointPathLabel}" required="true" labelFor="oauthSharePointPath"
+            <Label text="{i18n>sharePointPathLabel}" labelFor="oauthSharePointPath"
                    visible="{= ${server>/url} === 'builtin:sharepoint' }" />
             <Input
                 id="oauthSharePointPath"
@@ -230,7 +230,7 @@
                 placeholder="{i18n>sharePointPathHint}"
                 visible="{= ${server>/url} === 'builtin:sharepoint' }" />
 
-            <Label text="{i18n>sharePointViewsLabel}" required="true" labelFor="oauthSharePointViews"
+            <Label text="{i18n>sharePointViewsLabel}" labelFor="oauthSharePointViews"
                    visible="{= ${server>/url} === 'builtin:sharepoint' }" />
             <TextArea
                 id="oauthSharePointViews"
@@ -241,6 +241,58 @@
                 valueState="{server>/errors/viewsState}"
                 valueStateText="{server>/errors/views}"
                 visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Label text="" visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Text id="oauthSharePointWorkbookHint" text="{i18n>sharePointWorkbookHint}"
+                  visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+
+            <!-- sharepoint: the folder new workbooks may be uploaded into, sent as
+                 typed like the pins; the switch only as true and never on
+                 without a folder (validators.validateSharePointUpload). It stays
+                 enabled while on, so it can always be switched off. -->
+            <Label text="{i18n>sharePointUploadFolderLabel}" labelFor="oauthSharePointUploadFolder"
+                   visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Input
+                id="oauthSharePointUploadFolder"
+                value="{server>/oauth/upload_folder}"
+                valueLiveUpdate="true"
+                maxLength="400"
+                placeholder="{i18n>sharePointUploadFolderHint}"
+                visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+
+            <Label id="oauthSharePointAllowUploadLabel" text="{i18n>sharePointAllowUploadLabel}"
+                   labelFor="oauthSharePointAllowUpload"
+                   visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Switch
+                id="oauthSharePointAllowUpload"
+                state="{server>/oauth/allow_upload}"
+                enabled="{= !!${server>/oauth/upload_folder} || ${server>/oauth/allow_upload} === true }"
+                ariaLabelledBy="oauthSharePointAllowUploadLabel"
+                ariaDescribedBy="oauthSharePointAllowUploadHint"
+                visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Label text="" visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Text id="oauthSharePointAllowUploadHint" text="{i18n>sharePointAllowUploadHint}"
+                  visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+
+            <!-- ariba: the event types and statuses the agent may read, as
+                 comma-separated text under server>/ariba (AribaEntryPart); a
+                 blank field sends no key. -->
+            <Label text="{i18n>aribaEventTypesLabel}" labelFor="oauthAribaEventTypes"
+                   visible="{= ${server>/url} === 'builtin:ariba' }" />
+            <Input
+                id="oauthAribaEventTypes"
+                value="{server>/ariba/typesText}"
+                placeholder="{i18n>aribaEventTypesHint}"
+                visible="{= ${server>/url} === 'builtin:ariba' }" />
+            <Label text="{i18n>aribaEventStatusesLabel}" labelFor="oauthAribaEventStatuses"
+                   visible="{= ${server>/url} === 'builtin:ariba' }" />
+            <Input
+                id="oauthAribaEventStatuses"
+                value="{server>/ariba/statusesText}"
+                placeholder="{i18n>aribaEventStatusesHint}"
+                visible="{= ${server>/url} === 'builtin:ariba' }" />
+            <Label text="" visible="{= ${server>/url} === 'builtin:ariba' }" />
+            <Text id="oauthAribaEventPinsHint" text="{i18n>aribaEventPinsHint}"
+                  visible="{= ${server>/url} === 'builtin:ariba' }" />
 
             <!-- bitbucket: the agent's one pull request review entry. Its state
                  lives under server>/bitbucket, apart from server>/oauth (only the

@@ -510,3 +510,72 @@ QUnit.test("sharepoint: formatViews then parseViews loses nothing of nested arra
     assert.deepEqual(back.views, views, "the same object comes back");
     assert.strictEqual(oauthConfig.formatViews(back.views), text, "and formats to the same text");
 });
+
+// --- sharepoint: upload folder ---
+QUnit.module("oauthConfig — sharepoint upload folder");
+
+const SP_SITE = { site: "example.sharepoint.com:/sites/team", library: "Documents" };
+
+QUnit.test("an upload-only entry keeps the name, site, library, folder and switch, nothing else", function (assert) {
+    const out = oauthConfig.cleanOAuth(
+        fullForm({ destination: " GRAPH ", ...SP_SITE, upload_folder: "Reports/Out", allow_upload: true }),
+        "destination", "builtin:sharepoint") as Record<string, unknown>;
+    assert.deepEqual(out, { destination: "GRAPH", ...SP_SITE, upload_folder: "Reports/Out", allow_upload: true });
+    assert.strictEqual(validators.validateOAuth(out, "destination", "builtin:sharepoint"), "");
+});
+
+QUnit.test("the folder is sent as typed and the switch only as true", function (assert) {
+    const typed = oauthConfig.cleanOAuth(
+        fullForm({ destination: "GRAPH", ...SP_SITE, upload_folder: " Reports ", allow_upload: "true" }),
+        "destination", "builtin:sharepoint") as Record<string, unknown>;
+    assert.strictEqual(typed.upload_folder, " Reports ", "never trimmed");
+    assert.notOk("allow_upload" in typed, "a string is no switch");
+    const off = oauthConfig.cleanOAuth(
+        fullForm({ destination: "GRAPH", ...SP_SITE, upload_folder: "Reports", allow_upload: false }),
+        "destination", "builtin:sharepoint") as Record<string, unknown>;
+    assert.notOk("allow_upload" in off, "off is left out");
+    const blank = oauthConfig.cleanOAuth(
+        fullForm({ destination: "GRAPH", ...SP_SITE, views: SP_VIEWS, path: "A/B.xlsx", upload_folder: "" }),
+        "destination", "builtin:sharepoint") as Record<string, unknown>;
+    assert.notOk("upload_folder" in blank, "an empty folder is left out");
+});
+
+QUnit.test("a stored workbook entry with a folder round-trips unchanged", function (assert) {
+    const stored = { destination: "GRAPH", ...SP_PINS, views: SP_VIEWS, upload_folder: "Out", allow_upload: true };
+    const out = oauthConfig.cleanOAuth({ ...stored }, "destination", "builtin:sharepoint");
+    assert.deepEqual(out, stored);
+});
+
+QUnit.test("no other toolset keeps the folder or the switch", function (assert) {
+    const teams = oauthConfig.cleanOAuth(fullForm({ upload_folder: "Out", allow_upload: true }),
+        "destination", "builtin:teams") as Record<string, unknown>;
+    assert.notOk("upload_folder" in teams || "allow_upload" in teams);
+    const ariba = oauthConfig.cleanOAuth(fullForm({ upload_folder: "Out", allow_upload: true }),
+        "destination", "builtin:ariba") as Record<string, unknown>;
+    assert.notOk("upload_folder" in ariba || "allow_upload" in ariba);
+});
+
+// --- ariba: event pins ---
+QUnit.module("oauthConfig — ariba event pins");
+
+QUnit.test("parseEventPins splits on commas and formatEventPins joins them back", function (assert) {
+    assert.deepEqual(oauthConfig.parseEventPins("RFP, Pending Selection"), ["RFP", "Pending Selection"]);
+    assert.deepEqual(oauthConfig.parseEventPins(" RFP ,, RFQ "), ["RFP", "RFQ"], "empty items dropped");
+    assert.strictEqual(oauthConfig.parseEventPins(""), undefined, "blank is no pin");
+    assert.strictEqual(oauthConfig.parseEventPins(" , "), undefined, "only commas is no pin");
+    assert.strictEqual(oauthConfig.formatEventPins(["RFP", "Pending Selection"]), "RFP, Pending Selection");
+    assert.strictEqual(oauthConfig.formatEventPins(undefined), "");
+    assert.strictEqual(oauthConfig.formatEventPins("RFP"), "", "only a list is shown");
+});
+
+QUnit.test("the pins ride along as lists, absent when empty", function (assert) {
+    const out = oauthConfig.cleanOAuth(fullForm({ destination: "ARIBA", event_types: ["RFP"],
+        event_statuses: ["Pending Selection", "Completed"] }), "destination", "builtin:ariba");
+    assert.deepEqual(out, { destination: "ARIBA", event_types: ["RFP"],
+        event_statuses: ["Pending Selection", "Completed"] });
+    const none = oauthConfig.cleanOAuth(fullForm({ destination: "ARIBA", event_types: [],
+        event_statuses: undefined }), "destination", "builtin:ariba");
+    assert.deepEqual(none, { destination: "ARIBA" }, "an empty list is never sent");
+    const jira = oauthConfig.cleanOAuth(fullForm({ event_types: ["RFP"] }), "destination", "builtin:jira") as Record<string, unknown>;
+    assert.notOk("event_types" in jira, "no other toolset keeps them");
+});

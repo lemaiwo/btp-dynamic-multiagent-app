@@ -16,6 +16,7 @@ import "./AgentJourney";
 import "./AgentODataJourney";
 import "./AgentInaJourney";
 import "./AgentHanaJourney";
+import "./AgentSharePointAribaJourney";
 import "./SkillJourney";
 import "./ODataListJourney";
 import "./ODataDetailJourney";
