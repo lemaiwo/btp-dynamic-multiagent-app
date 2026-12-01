@@ -3137,6 +3137,13 @@ def _clean_oauth(
         # stored only as checked, and there is no top-level destination.
         return _clean_hana_entry(oauth, mode)
     cleaned = _clean_oauth_block(oauth, mode, fallback, url=url)
+    if cleaned is not None and builtin == _ARIBA_URL:
+        # The destination as for every destination built-in, plus the event
+        # type / status pins, stored exactly as checked (`agents.ariba_filter`,
+        # the reading of the gate and the build; a bad pin is a ValueError).
+        from agents.ariba_filter import pins_of as ariba_pins_of
+
+        cleaned.update(ariba_pins_of(oauth).stored())
     if cleaned is not None and builtin in _MAIL_THEME_URLS and isinstance(oauth, dict):
         from agents.mail_render import MailTheme
 
@@ -5855,7 +5862,9 @@ _SMTP_DEST_KEYS = ("destination", "recipients", "from")
 # destination's technical user. `spaces` may arrive as a list (a bundle);
 # the generic cleaner stores it comma-separated.
 _CONFLUENCE_DEST_KEYS = ("destination", "spaces", "api_base")
-# builtin:ariba: the destination name alone. URL, API key, realm and the
+# builtin:ariba: the destination name here; `_clean_oauth` adds the optional
+# `event_types` / `event_statuses` pins (agents/ariba_filter.py), which this
+# generic cleaner would trim and stringify. URL, API key, realm and the
 # technical user are the destination's (`URL.headers.*`, `URL.queries.*`);
 # no user_context, as for builtin:confluence.
 _ARIBA_DEST_KEYS = ("destination",)

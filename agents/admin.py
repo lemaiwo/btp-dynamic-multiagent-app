@@ -52,6 +52,7 @@ from pydantic import (
 )
 
 from agents import git_config
+from agents.ariba_filter import pins_of as ariba_pins_of
 from agents.ariba_tools import BUILTIN_ARIBA_URL
 from agents.auth import current_base_url, current_principal, require_admin
 from agents.bitbucket_config import BUILTIN_BITBUCKET_URL
@@ -420,6 +421,11 @@ class OAuthClientPayload(BaseModel):
     target: StrictStr = Field(default="", max_length=64)
     batch_size: StrictStr = Field(default="", max_length=6)
     mismatch_cap: StrictStr = Field(default="", max_length=7)
+    # builtin:ariba only: the event types (`eventTypeName`) and statuses
+    # (`status`) the agent may read. Any list as received: agents/ariba_filter.py
+    # is the gate and refuses a non-string or a text it would have to repair.
+    event_types: list[Any] | None = None
+    event_statuses: list[Any] | None = None
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -624,6 +630,10 @@ class OAuthClientPayload(BaseModel):
             config["allow_select"] = True
         if self.allow_select_all:
             config["allow_select_all"] = True
+        if self.event_types is not None:
+            config["event_types"] = list(self.event_types)
+        if self.event_statuses is not None:
+            config["event_statuses"] = list(self.event_statuses)
         return config
 
 
@@ -954,10 +964,21 @@ class McpServerPayload(BaseModel):
                 "credential of its own and reaches Confluence only through the BTP "
                 "destination named in oauth.destination"
             )
-        if _server_key(self.url) == BUILTIN_ARIBA_URL and self.auth_mode != AUTH_MODE_DESTINATION:
+        is_ariba = _server_key(self.url) == BUILTIN_ARIBA_URL
+        if not is_ariba and self.oauth is not None and (
+            self.oauth.event_types is not None or self.oauth.event_statuses is not None
+        ):
+            raise ValueError(
+                f"oauth.event_types and oauth.event_statuses belong to a {BUILTIN_ARIBA_URL} "
+                "entry only; no other server reads them"
+            )
+        if is_ariba and self.auth_mode != AUTH_MODE_DESTINATION:
             # As for Confluence: the destination holds the API key and the
             # realm, so any other mode would build and then drop the agent.
             raise ValueError(ARIBA_MODE_MESSAGE)
+        if is_ariba and self.oauth is not None:
+            # The pins as storage and the build read them (field and rule).
+            ariba_pins_of(self.oauth.to_config())
         # Before the per-mode rules, because the oauth2 branch below returns
         # early for DCR.
         if (
@@ -1726,9 +1747,10 @@ async def _reevaluate_agent_register() -> None:
 
 def _entry_signature(servers: Any, enabled: Any = True) -> list[Any]:
     """What an agent's ``builtin:odata``, ``builtin:ina``, ``builtin:bitbucket``,
-    ``builtin:git``, ``builtin:hana``, ``builtin:reconcile`` and
-    ``builtin:sharepoint`` entries (OData, InA, Bitbucket, Git, HANA,
-    reconcile, the SharePoint upload folder) let it do. ``[]`` for an agent with
+    ``builtin:git``, ``builtin:hana``, ``builtin:reconcile``,
+    ``builtin:sharepoint`` and ``builtin:ariba`` entries (OData, InA, Bitbucket,
+    Git, HANA, reconcile, the SharePoint upload folder, the Ariba event pins)
+    let it do. Never a credential. ``[]`` for an agent with
     none of these entries. Every agent save rebuilds the running agents
     anyway (`_reload_after_agent_change`); the signature before and after a
     save decides whether the data catalogue graph is rebuilt too
@@ -1845,12 +1867,28 @@ def _entry_signature(servers: Any, enabled: Any = True) -> list[Any]:
         try:
             upload: Any = list(upload_config(block if isinstance(block, dict) else {}))
         except ValueError:
-            upload = {"refused": block}
+            # A fixed marker: the block of an app_only entry holds its
+            # client secret, which has no place in a signature.
+            upload = "refused"
         sharepoint.append(
             (BUILTIN_SHAREPOINT_URL, json.dumps(upload, sort_keys=True, default=str))
         )
+    # A ``builtin:ariba`` entry's event type / status pins, read as the
+    # toolset reads them (`agents.ariba_filter.pins_of`), sorted: a pin taken
+    # off must not stay in force until a manual reload. Pins only, never the
+    # destination or anything else of the block; a refused block is a marker.
+    ariba = []
+    for server in servers:
+        if not isinstance(server, dict) or _server_key(server.get("url")) != BUILTIN_ARIBA_URL:
+            continue
+        try:
+            stored = ariba_pins_of(server.get("oauth")).stored()
+            pins: Any = {k: sorted(v) for k, v in stored.items()}
+        except ValueError:
+            pins = "refused"
+        ariba.append((BUILTIN_ARIBA_URL, json.dumps(pins, sort_keys=True)))
     return (sorted(odata) + sorted(bitbucket) + sorted(git) + sorted(hana) + sorted(ina)
-            + sorted(reconcile) + sorted(sharepoint))
+            + sorted(reconcile) + sorted(sharepoint) + sorted(ariba))
 
 
 async def _reload_after_agent_change(before: Any, after: Any, what: str) -> dict[str, bool]:
