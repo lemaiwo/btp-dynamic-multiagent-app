@@ -88,7 +88,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from agents.outlook_tools import GRAPH_API, GRAPH_V1
 from agents.outlook_tools import build_http_client as graph_http_client
-from agents.sharepoint_views import CalendarView, TableView, check_pins, parse_views, site_host
+from agents.sharepoint_views import CalendarView, TableView, check_entry, site_host
 from agents.sharepoint_workbook import (
     MAX_FILE_BYTES,
     MAX_WINDOW_DAYS,
@@ -583,17 +583,21 @@ def sharepoint_toolset(
             "builtin:sharepoint has no per-user mode: it reads the pinned workbook "
             "as the application. Turn 'Act as signed-in user' off"
         )
-    check_pins(oauth)
-    views = parse_views(oauth.get("views"))
+    # The pins, the workbook and the upload folder (`check_entry`); an entry
+    # with an upload folder only has no workbook and so no reading tools.
+    parsed = check_entry(oauth)
 
     session = http or graph_http_client(oauth, server_key, mode)
+    toolset = FunctionToolset()
+    # The registry closes `http_client` on old toolsets when it swaps a build.
+    toolset.http_client = session  # type: ignore[attr-defined]
+    if parsed is None:
+        return toolset
+    views = parsed
     source = SharePointFile(
         session, oauth["site"], oauth["library"], oauth["path"],
         download_transport=download_transport,
     )
-    toolset = FunctionToolset()
-    # The registry closes `http_client` on old toolsets when it swaps a build.
-    toolset.http_client = session  # type: ignore[attr-defined]
     # With the client goes the cached workbook: `aclose` is the one thing a
     # retired build is told, so the drop hangs on it.
     close_client = session.aclose
