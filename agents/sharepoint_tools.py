@@ -82,13 +82,14 @@ Not yet run against a real tenant.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import contextvars
 import logging
 import re
 import time
 import weakref
 from datetime import datetime
-from typing import Any, Awaitable, Callable
+from typing import Any, Awaitable, Callable, Iterator
 from urllib.parse import quote
 
 import httpx
@@ -222,6 +223,26 @@ def _install_once() -> None:
 _install_once()
 
 
+@contextlib.contextmanager
+def quiet_request_lines() -> Iterator[None]:
+    """Keeps ``httpx``'s request lines of the current task out of the log.
+
+    For a caller in another module (the upload: its request lines name the
+    upload folder). Installs the filter again first (a logging setup may have
+    replaced it) and sets the context variable for the ``with`` block; use it
+    inside the coroutine that sends, so it is set and reset in one task. The
+    filter and the variable are looked up in this module when called, never
+    bound by the caller's import: after a reload of this module a caller that
+    held the old variable would set one the filter no longer reads.
+    """
+    _install_once()
+    token = _downloading.set(True)
+    try:
+        yield
+    finally:
+        _downloading.reset(token)
+
+
 _GRAPH_HOST = httpx.URL(GRAPH_API).host
 
 
@@ -279,7 +300,10 @@ class SharePointLibrary:
         self._host = site_host(site)
         self._drive: tuple[float, str] | None = None
 
-    async def _get(self, step: str, path: str, **params: str) -> dict[str, Any]:
+    async def get(self, step: str, path: str, **params: str) -> dict[str, Any]:
+        """One Graph GET of ``path`` below ``/v1.0`` under the library's read
+        rules (no other host, fixed refusals with a code; ``step`` names the
+        ``<step>_not_found`` of a 404). Also the upload's folder read."""
         return await self._read(step, f"{GRAPH_V1}{path}", params or None)
 
     async def _read(self, step: str, url: str | httpx.URL,
@@ -323,11 +347,11 @@ class SharePointLibrary:
         if self._drive is not None and self._drive[0] > time.monotonic():
             return self._drive[1]
         host, _, site_path = self.site.partition(":")
-        site = await self._get("site", f"/sites/{host}:{quote(site_path)}", **{"$select": "id"})
+        site = await self.get("site", f"/sites/{host}:{quote(site_path)}", **{"$select": "id"})
         site_id = site.get("id")
         if not isinstance(site_id, str) or not site_id:
             raise Refused("graph_error", "Microsoft Graph answered without a site id")
-        drives = await self._get(
+        drives = await self.get(
             "site", f"/sites/{quote(site_id, safe=',')}/drives",
             **{"$select": "id,name", "$top": "200"},
         )
@@ -488,7 +512,7 @@ class SharePointFile(SharePointLibrary):
         async with self._lock:
             drive = await self.drive_id()
             path = "/".join(quote(part, safe="") for part in self.path.split("/"))
-            item = await self._get("file", f"/drives/{quote(drive, safe='!')}/root:/{path}")
+            item = await self.get("file", f"/drives/{quote(drive, safe='!')}/root:/{path}")
             if not isinstance(item.get("file"), dict):
                 raise Refused("not_a_file", "the configured path is not a file", _ADMIN)
             size = item.get("size")

@@ -677,8 +677,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Graph's simple upload, `too_large`). **The folder is read first and never
   created**: `GET /drives/{drive}/root:/{folder}?$select=id,folder` through
   the library's read rules (404, or an item without a `folder` object, is
-  `folder_not_found`; an id outside `[A-Za-z0-9!._,-]{1,256}` is
-  `graph_error` and never put into a URL), cached per toolset for 900 s; then
+  `folder_not_found`; an id outside `[A-Za-z0-9!._,-]{1,256}`, or of dots
+  only, is `graph_error` and never put into a URL; the read goes through the
+  public `SharePointLibrary.get`), cached per toolset for 900 s; then
   ONE `PUT /drives/{drive}/items/{folder_id}:/{file}:/content` with the literal
   `?@microsoft.graph.conflictBehavior=fail` (a new file only; 409 is
   `name_taken`; a 404 drops the cached folder id, `folder_not_found`). **Sent
@@ -694,8 +695,21 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Graph's text)`, size, web_url` (only `https` on the site's host, else
   absent)`, sheets, rows}`. Other codes: `invalid_name`, `destination_error`,
   `token_failed`, `graph_unreachable`, `upload_failed` (an unexpected error
-  before sending, logged by class). The request lines are kept out of the log
-  by the `httpx` filter of `sharepoint_tools.py`. **What is stored**: the
+  before sending, logged by class), `upload_budget` (the closed list is
+  `ERROR_CODES`). **At most `MAX_RUN_UPLOADS` (3) uploads per agent run**
+  (pydantic-ai's `ctx.run_id`, calls without one share one bucket; a table
+  per toolset of at most 256 runs, an entry dropped an hour after its last
+  use, as the Ariba read budget): the fourth is `upload_budget` ("this run
+  already stored its workbooks; start a new run for more"), refused before
+  anything is built or sent; a success or an `upload_outcome_unknown` (a
+  cancellation too) consumes it, every other refusal does not (an upload is
+  counted when it starts, so calls at once cannot pass together). The request
+  lines of the folder read and of the PUT are kept out of the log by the
+  `httpx` filter of `sharepoint_tools.py`, installed again before each of the
+  two requests with its context variable set around each
+  (`sharepoint_tools.quiet_request_lines`, which reads the variable at call
+  time: before 2.51.0's fix an imported copy went stale when the module was
+  reloaded, and the folder path was logged). **What is stored**: the
   activity line `upload_workbook: n sheets, r rows` or `error: <code>`
   (`activity_summary`, plain or prefixed), and `run_activity.redact_args`
   keeps of the call only `name` (when `name_ok`) and the number of sheets,
@@ -3153,8 +3167,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   the one reading of the gate, storage and the build: `event_types` (Ariba's
   `eventTypeName`) and `event_statuses` (Ariba's `status`), each optional, a
   list of 1 to 10 distinct strings of 1 to 60 characters, one line, NFC,
-  without edge whitespace or a control or format character, stored exactly as
-  checked; a refusal names the field and the position, never a value; both
+  without a comma (both admin UIs edit a pin list as one comma-separated
+  field; the UI5 admin's `validateAribaPins` refuses it too), edge whitespace
+  or a control or format character, stored exactly as checked; a refusal names the field and the position, never a value; both
   keys on any other server are a 422; a bad pin in a stored row is a
   `ValueError` at build. A match is exact (no case folding); a type or status
   that is not a string is no match while that pin is set. **Without a pin

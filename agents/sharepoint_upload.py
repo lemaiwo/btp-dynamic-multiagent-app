@@ -24,10 +24,22 @@ once the request was handed over, a 2xx that is not a drive item) is
 ``upload_outcome_unknown``: never reported as a success nor as a failure,
 with the hint to check the folder first.
 
-The ``httpx`` request line names the folder: it is kept out of the log by
-the filter of :mod:`agents.sharepoint_tools` (its context variable, set and
-reset in the uploading coroutine). Every refusal is ``{"error": {code,
-message, hint?}}`` with a fixed text; nothing Graph says reaches the model.
+**At most ``MAX_RUN_UPLOADS`` (3) uploads per agent run** (pydantic-ai's
+``ctx.run_id``; calls without one share one bucket): a chat user or text in a
+document the agent read must not make it fill the team folder. The fourth is
+``upload_budget``, refused before anything is built or sent. A success and an
+``upload_outcome_unknown`` consume the budget; every other refusal does not
+(nothing was stored). The table is per toolset, bounded (``MAX_RUN_BUDGETS``)
+and an entry is dropped an hour after its last use, like the read budget of
+``builtin:ariba``.
+
+The ``httpx`` request lines name the folder (the folder read and the PUT):
+both are kept out of the log by the filter of :mod:`agents.sharepoint_tools`,
+installed again before each of the two requests (a logging setup may have
+replaced it) with its context variable set and reset around each in the
+uploading coroutine (:func:`agents.sharepoint_tools.quiet_request_lines`).
+Every refusal is ``{"error": {code, message, hint?}}`` with a fixed text;
+nothing Graph says reaches the model.
 """
 
 import asyncio
@@ -35,12 +47,14 @@ import json
 import logging
 import re
 import time
+from collections import OrderedDict
 from datetime import datetime, timezone
 from typing import Any, Callable
 from urllib.parse import quote
 
 import httpx
 from pydantic import TypeAdapter, ValidationError
+from pydantic_ai import RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
 from agents.outlook_tools import GRAPH_V1
@@ -48,15 +62,14 @@ from agents.sharepoint_tools import (
     _ADMIN,
     DRIVE_CACHE_TTL_SECONDS,
     SharePointLibrary,
-    _downloading,
-    _install_once,
     _status_refusal,
+    quiet_request_lines,
 )
 from agents.sharepoint_views import site_host
 from agents.sharepoint_workbook import Refused
 
 __all__ = ["register_upload", "NAME_RE", "name_ok", "MAX_UPLOAD_BYTES",
-           "upload_file_name", "utc_now"]
+           "MAX_RUN_UPLOADS", "ERROR_CODES", "upload_file_name", "utc_now"]
 
 logger = logging.getLogger(__name__)
 
@@ -70,11 +83,25 @@ MAX_ANSWER_BYTES = 1024 * 1024
 UPLOAD_DEADLINE_SECONDS = 120.0
 # How long the pinned folder's item id is trusted: as long as the library's.
 FOLDER_CACHE_TTL_SECONDS = DRIVE_CACHE_TTL_SECONDS
-# The only form of a folder item id that goes into a URL path.
-ITEM_ID_RE = re.compile(r"[A-Za-z0-9!._,-]{1,256}")
+# The only form of a folder item id that goes into a URL path; an id of
+# dots only (a `.` or `..` path segment) is refused as well.
+ITEM_ID_RE = re.compile(r"(?!\.+$)[A-Za-z0-9!._,-]{1,256}")
+# What one agent run (pydantic-ai's `ctx.run_id`) may store.
+MAX_RUN_UPLOADS = 3
+MAX_RUN_BUDGETS = 256
+RUN_BUDGET_SECONDS = 3600.0
 XLSX_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 
 UNKNOWN_HINT = "check the folder before trying again"
+
+# Every code an upload answers with.
+ERROR_CODES = frozenset({
+    "invalid_name", "invalid_sheets", "too_large", "upload_budget",
+    "site_not_found", "library_not_found", "folder_not_found", "name_taken",
+    "graph_unauthorized", "graph_forbidden", "graph_throttled", "graph_error",
+    "graph_unreachable", "destination_error", "token_failed", "upload_failed",
+    "upload_outcome_unknown",
+})
 
 
 def _unknown() -> Refused:
@@ -167,6 +194,47 @@ class WorkbookUpload:
         self._clock = clock or utc_now
         # (deadline, item id) of the pinned folder.
         self._folder_item: tuple[float, str] | None = None
+        # Per run: [uploads counted, last use]. An upload is counted when it
+        # starts (so two calls at once cannot both pass) and given back when it
+        # ends in a refusal that stored nothing.
+        self._budgets: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _budget(self, run_id: str | None) -> list[float]:
+        """The run's ``[uploads, used_at]`` (a new one when unknown or idle
+        longer than ``RUN_BUDGET_SECONDS``); the table stays bounded."""
+        now = _monotonic()
+        for key in [k for k, v in self._budgets.items() if now - v[1] > RUN_BUDGET_SECONDS]:
+            del self._budgets[key]
+        key = run_id if isinstance(run_id, str) else ""
+        spent = self._budgets.get(key)
+        if spent is None:
+            spent = self._budgets[key] = [0, now]
+        spent[1] = now
+        self._budgets.move_to_end(key)
+        while len(self._budgets) > MAX_RUN_BUDGETS:
+            self._budgets.popitem(last=False)
+        return spent
+
+    async def upload_in_run(self, run_id: str | None, name: Any, sheets: Any) -> dict[str, Any]:
+        """:meth:`upload` within the budget of the run ``run_id``."""
+        spent = self._budget(run_id)
+        if spent[0] >= MAX_RUN_UPLOADS:
+            return Refused("upload_budget", "this run already stored its workbooks; "
+                           "start a new run for more").as_error()
+        spent[0] += 1
+        stored = False
+        try:
+            result = await self.upload(name, sheets)
+            error = result.get("error")
+            stored = not isinstance(error, dict) or error.get("code") == "upload_outcome_unknown"
+            return result
+        except BaseException:
+            # A cancellation may have sent the PUT: it stays counted.
+            stored = True
+            raise
+        finally:
+            if not stored:
+                spent[0] -= 1
 
     async def _folder_id(self, drive: str) -> str:
         """The pinned folder's item id, read before any upload: a Graph upload
@@ -177,14 +245,10 @@ class WorkbookUpload:
         if cached is not None and cached[0] > _monotonic():
             return cached[1]
         path = "/".join(quote(part, safe="") for part in self._folder.split("/"))
-        _install_once()
-        quiet = _downloading.set(True)
-        try:
-            item = await self._library._get(
+        with quiet_request_lines():
+            item = await self._library.get(
                 "folder", f"/drives/{quote(drive, safe='!')}/root:/{path}",
                 **{"$select": "id,folder"})
-        finally:
-            _downloading.reset(quiet)
         if not isinstance(item.get("folder"), dict):
             raise _no_folder()
         item_id = item.get("id")
@@ -266,40 +330,37 @@ class WorkbookUpload:
             content=data,
             headers={"Content-Type": XLSX_TYPE},
         )
-        _install_once()
         deadline = asyncio.timeout(UPLOAD_DEADLINE_SECONDS)
         # The request line names the folder: httpx must not log it. Set and
-        # reset in this coroutine.
-        quiet = _downloading.set(True)
-        try:
-            async with deadline:
-                response = await self._http.send(
-                    request, auth=send, follow_redirects=False, stream=True)
-                try:
-                    status = response.status_code
-                    if status not in (200, 201):
-                        # Never the body of such an answer.
-                        raise self._refusal(status)
-                    body = bytearray()
-                    async for chunk in response.aiter_bytes():
-                        body += chunk
-                        if len(body) > MAX_ANSWER_BYTES:
-                            logger.warning("builtin:sharepoint: upload answer over its cap")
-                            raise _unknown()
-                finally:
-                    await response.aclose()
-        except Refused:
-            raise
-        except (httpx.HTTPError, TimeoutError) as e:
-            what = "deadline" if deadline.expired() else type(e).__name__
-            if not send.sent:
-                logger.warning("builtin:sharepoint: upload not sent (%s)", what)
-                raise Refused("graph_unreachable", "Microsoft Graph could not be reached",
-                              "try again later") from None
-            logger.warning("builtin:sharepoint: upload outcome unknown (%s)", what)
-            raise _unknown() from None
-        finally:
-            _downloading.reset(quiet)
+        # reset in this coroutine, the filter installed again first.
+        with quiet_request_lines():
+            try:
+                async with deadline:
+                    response = await self._http.send(
+                        request, auth=send, follow_redirects=False, stream=True)
+                    try:
+                        status = response.status_code
+                        if status not in (200, 201):
+                            # Never the body of such an answer.
+                            raise self._refusal(status)
+                        body = bytearray()
+                        async for chunk in response.aiter_bytes():
+                            body += chunk
+                            if len(body) > MAX_ANSWER_BYTES:
+                                logger.warning("builtin:sharepoint: upload answer over its cap")
+                                raise _unknown()
+                    finally:
+                        await response.aclose()
+            except Refused:
+                raise
+            except (httpx.HTTPError, TimeoutError) as e:
+                what = "deadline" if deadline.expired() else type(e).__name__
+                if not send.sent:
+                    logger.warning("builtin:sharepoint: upload not sent (%s)", what)
+                    raise Refused("graph_unreachable", "Microsoft Graph could not be reached",
+                                  "try again later") from None
+                logger.warning("builtin:sharepoint: upload outcome unknown (%s)", what)
+                raise _unknown() from None
         try:
             item = json.loads(bytes(body))
         except ValueError:
@@ -340,7 +401,8 @@ def register_upload(
 
     target = WorkbookUpload(http, library, folder, clock)
 
-    async def upload_workbook(name: str, sheets: list[SheetSpec]) -> dict[str, Any]:
+    async def upload_workbook(ctx: RunContext[Any], name: str,
+                              sheets: list[SheetSpec]) -> dict[str, Any]:
         """Save a new Excel workbook in the SharePoint folder an administrator
         configured.
 
@@ -349,7 +411,8 @@ def register_upload(
         `web_url` (null when unknown). An `error` object means the upload did
         not happen, EXCEPT the code `upload_outcome_unknown`: then it may have
         happened; do not upload again, tell the user to check the folder.
-        Never repeat an upload by yourself.
+        Never repeat an upload by yourself. One run stores at most 3 workbooks
+        (`upload_budget` beyond that).
 
         Args:
             name: The file's name without extension: 1 to 80 letters, digits,
@@ -358,6 +421,6 @@ def register_upload(
             sheets: The worksheets: each a name, its header row (`columns`)
                 and its data rows.
         """
-        return await target.upload(name, sheets)
+        return await target.upload_in_run(getattr(ctx, "run_id", None), name, sheets)
 
-    toolset.tool_plain(upload_workbook)
+    toolset.tool(upload_workbook)

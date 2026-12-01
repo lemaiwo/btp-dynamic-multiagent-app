@@ -258,6 +258,12 @@ def _folder_steps(drive: str, folder: str, upload: bool, headers: dict[str, str]
         print(f"PASS  upload: HTTP {r.status_code} file={name} size={len(body)} "
               "(not deleted: remove it by hand)")
         return 0
+    if r.status_code >= 500 or 300 <= r.status_code < 400 or r.status_code < 200:
+        # The workbook may have been written (a 5xx after the write, a
+        # redirect that is not followed): never read as "nothing happened".
+        print(f"FAIL  upload: outcome unknown (HTTP {r.status_code}), check the folder for "
+              f"{name}")
+        return 1
     print(f"FAIL  upload: HTTP {r.status_code}"
           + ("  (403: the site grant is not write)" if r.status_code == 403 else ""))
     return 1
