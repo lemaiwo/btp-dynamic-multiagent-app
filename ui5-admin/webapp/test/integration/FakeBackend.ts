@@ -1764,10 +1764,10 @@ export default class FakeBackend {
                     }
                     const bad = value.findIndex((item) => typeof item !== "string" || item.length < 1
                         || item.length > 60 || item.trim() !== item || item.normalize("NFC") !== item
-                        || !oneLine(item));
+                        || item.includes(",") || !oneLine(item));
                     if (bad > -1) {
                         return refuse(i, `oauth.${field}[${bad}]: a text of 1 to 60 characters on one line, `
-                            + "in NFC, without edge whitespace or a control or format character");
+                            + "in NFC, without a comma, edge whitespace or a control or format character");
                     }
                     if (new Set(value).size !== value.length) {
                         return refuse(i, `oauth.${field}: the texts must be distinct`);

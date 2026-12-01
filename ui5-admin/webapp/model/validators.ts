@@ -286,9 +286,11 @@ export default {
             }
             if (value.some((item) => typeof item !== "string" || item.length < 1
                 || item.length > ARIBA_MAX_PIN_CHARS || item.trim() !== item
-                || item.normalize("NFC") !== item || NOT_ONE_LINE_RE.test(item))) {
+                || item.normalize("NFC") !== item || NOT_ONE_LINE_RE.test(item) || item.includes(","))) {
+                // A comma never comes back from the comma-separated field.
                 return `${label}: each text must be 1 to ${ARIBA_MAX_PIN_CHARS} characters on one `
-                    + "line, without leading or trailing whitespace, in composed (NFC) characters.";
+                    + "line, without a comma or leading or trailing whitespace, in composed (NFC) "
+                    + "characters.";
             }
             if (new Set(value).size !== value.length) {
                 return `${label} must not repeat a value.`;
