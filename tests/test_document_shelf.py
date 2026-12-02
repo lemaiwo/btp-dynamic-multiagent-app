@@ -39,12 +39,15 @@ def test_defaults():
     assert shelf.ttl_seconds == 1800.0
 
 
-def test_the_document_is_frozen_and_its_bytes_stay_out_of_its_repr():
-    d = doc(data=b"%PDF-SECRET")
+def test_the_document_is_frozen_and_its_repr_names_ids_only():
+    d = doc(data=b"%PDF-SECRET", file_name="secret-offer.pdf",
+            supplier_name="Secret Supplier")
     with pytest.raises(dataclasses.FrozenInstanceError):
         d.file_name = "other"  # type: ignore[misc]
-    assert "SECRET" not in repr(d)
-    assert "offer.pdf" in repr(d)
+    shown = repr(d)
+    assert "SECRET" not in shown
+    assert "secret-offer.pdf" not in shown and "Secret Supplier" not in shown
+    assert "Doc1" in shown and "S1" in shown and "d1" in shown
 
 
 def test_put_then_get_by_event_supplier_and_document():

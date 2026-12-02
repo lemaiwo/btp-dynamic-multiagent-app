@@ -34,16 +34,17 @@ _Key = tuple[str, str, str]
 
 @dataclass(frozen=True)
 class ShelvedDocument:
-    """One document as the reading tool got it. ``data`` stays out of the
-    ``repr`` (a log line or a traceback must not carry a supplier's file)."""
+    """One document as the reading tool got it. ``data``, ``file_name`` and
+    ``supplier_name`` stay out of the ``repr``: a log line or a traceback must
+    carry neither a supplier's file nor a file or supplier name, only ids."""
 
     event_id: str
     supplier: str
     document_id: str
     data: bytes = field(repr=False)
     media_type: str
-    file_name: str
-    supplier_name: str
+    file_name: str = field(repr=False)
+    supplier_name: str = field(repr=False)
 
 
 class DocumentShelf:
