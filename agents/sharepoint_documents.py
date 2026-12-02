@@ -44,14 +44,21 @@ from agents.sharepoint_upload import (
 )
 from agents.sharepoint_workbook import Refused
 
-__all__ = ["register_documents", "document_file_name", "DocumentUpload",
+__all__ = ["register_documents", "document_file_name", "DocumentUpload", "event_id_ok",
+           "document_id_ok", "EVENT_ID_RE", "DOCUMENT_ID_RE",
            "MAX_RUN_DOCUMENT_UPLOADS", "ERROR_CODES", "PDF_TYPE"]
 
 PDF_TYPE = "application/pdf"
 # What one agent run (pydantic-ai's `ctx.run_id`) may store.
 MAX_RUN_DOCUMENT_UPLOADS = 6
-# The ids that go into the file name.
-ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
+# The ids that go into the file name: exactly the forms ``builtin:ariba``
+# takes and answers (its ``_ID_RE`` for an event, ``_DOCUMENT_ID_RE`` for its
+# opaque document id), repeated here rather than imported so this module never
+# imports ``agents.ariba_*``; a test pins the two equal. An event id of dots
+# only is refused, as there.
+EVENT_ID_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+DOCUMENT_ID_RE = re.compile(r"d[0-9a-f]{1,64}")
+_DOTS_RE = re.compile(r"\.+")
 MAX_SUPPLIER_ARG = 256
 SUPPLIER_PART_CHARS = 40
 NAME_PART_CHARS = 60
@@ -79,15 +86,22 @@ def document_file_name(doc: Any) -> str:
     or nothing of it is left), the name part the file name without a
     trailing ``.pdf`` (``file`` when nothing is left). No clock: the same
     document always gets the same name. The two ids are checked by the
-    caller (:data:`ID_RE`)."""
+    caller (:func:`event_id_ok`, :func:`document_id_ok`)."""
     supplier = _part(doc.supplier_name or "", SUPPLIER_PART_CHARS) \
         or _part(doc.supplier, SUPPLIER_PART_CHARS) or "supplier"
     name = _part(_PDF_SUFFIX.sub("", doc.file_name or ""), NAME_PART_CHARS) or "file"
     return f"{doc.event_id}_{supplier}_{name}_{doc.document_id}.pdf"
 
 
-def _id_ok(value: Any) -> bool:
-    return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+def event_id_ok(value: Any) -> bool:
+    """An event id ``builtin:ariba`` takes (not dots alone)."""
+    return isinstance(value, str) and EVENT_ID_RE.fullmatch(value) is not None \
+        and _DOTS_RE.fullmatch(value) is None
+
+
+def document_id_ok(value: Any) -> bool:
+    """A document id of the form ``builtin:ariba`` answers."""
+    return isinstance(value, str) and DOCUMENT_ID_RE.fullmatch(value) is not None
 
 
 class DocumentUpload(FolderUpload):
@@ -120,7 +134,7 @@ class DocumentUpload(FolderUpload):
 
     async def _store(self, send: _SendOnce, event_id: Any, supplier: Any,
                      document_id: Any) -> dict[str, Any]:
-        if not (_id_ok(event_id) and _id_ok(document_id) and isinstance(supplier, str)
+        if not (event_id_ok(event_id) and document_id_ok(document_id) and isinstance(supplier, str)
                 and 0 < len(supplier) <= MAX_SUPPLIER_ARG):
             raise Refused("invalid_id", "the event, supplier or document id is not one "
                           "this tool takes", "use the ids list_documents answered")

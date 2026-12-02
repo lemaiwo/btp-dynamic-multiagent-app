@@ -418,7 +418,7 @@ async def test_refusals_and_already_stored_give_the_budget_back():
         out = await _store(toolset, document_id="d0", run_id="r")
         assert out.get("already_stored") is True
     for _ in range(8):
-        assert (await _store(toolset, document_id="nope", run_id="r"))["error"]["code"] \
+        assert (await _store(toolset, document_id="dfff", run_id="r"))["error"]["code"] \
             == "unknown_document"
     graph.put = lambda r: httpx.Response(403)
     for _ in range(8):
