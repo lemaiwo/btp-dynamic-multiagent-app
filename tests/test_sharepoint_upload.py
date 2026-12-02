@@ -321,6 +321,7 @@ UNKNOWN_HINT = "check the folder before trying again"
 @pytest.mark.parametrize("status, code", [
     (409, "name_taken"), (401, "graph_unauthorized"), (403, "graph_forbidden"),
     (404, "folder_not_found"), (429, "graph_throttled"), (400, "graph_error"),
+    (413, "too_large"),
     (500, "upload_outcome_unknown"), (502, "upload_outcome_unknown"),
     (503, "upload_outcome_unknown"), (504, "upload_outcome_unknown"),
     (302, "upload_outcome_unknown"), (202, "upload_outcome_unknown"),
