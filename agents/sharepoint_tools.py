@@ -169,7 +169,7 @@ _parse_turns: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semap
 # registry gives each server of an agent that has several (``sharepoint_``,
 # or ``sharepoint_0_`` when two entries share the slug).
 _TOOL_NAME_RE = re.compile(
-    r"(?:sharepoint(?:_[0-9]+)?_)?(read_table|read_calendar|upload_workbook)")
+    r"(?:sharepoint(?:_[0-9]+)?_)?(read_table|read_calendar|upload_workbook|upload_document)")
 _CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 
@@ -598,6 +598,11 @@ def activity_summary(tool_name: Any, result: Any) -> str | None:
     if tool == "upload_workbook":
         return f"{tool}: {_count(result.get('sheets'))} sheets, " \
                f"{_count(result.get('rows'))} rows"
+    if tool == "upload_document":
+        # Never the file name: it carries the supplier's name.
+        if result.get("already_stored") is True:
+            return f"{tool}: already stored"
+        return f"{tool}: stored, {_count(result.get('size'))} bytes"
     skipped = _count(result.get("skipped_rows"))
     if tool == "read_table":
         rows = result.get("rows")
@@ -626,7 +631,9 @@ def sharepoint_toolset(
     ``http``, ``download_transport`` and ``clock`` (the time an uploaded
     file is named after) are test seams. ``shelf`` is the agent's document
     shelf (:mod:`agents.document_shelf`, ``None`` for most agents), kept on the
-    toolset as ``document_shelf``; the registry clears it with the build.
+    toolset as ``document_shelf``; the registry clears it with the build. With a
+    shelf, an entry that may upload also gets ``upload_document``
+    (:mod:`agents.sharepoint_documents`); without one the tools are unchanged.
 
     The reading tools exist when the entry has a workbook (``path`` and
     ``views``), ``upload_workbook`` (:mod:`agents.sharepoint_upload`) when its
@@ -663,7 +670,7 @@ def sharepoint_toolset(
 
             register_upload(toolset, session,
                             SharePointLibrary(session, oauth["site"], oauth["library"]),
-                            folder, clock)
+                            folder, clock, shelf=shelf)
         return toolset
     views = parsed
     source = SharePointFile(
@@ -785,6 +792,6 @@ def sharepoint_toolset(
         from agents.sharepoint_upload import register_upload
 
         # The workbook's library is the upload's: resolved once for both.
-        register_upload(toolset, session, source, folder, clock)
+        register_upload(toolset, session, source, folder, clock, shelf=shelf)
 
     return toolset
