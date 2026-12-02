@@ -105,6 +105,7 @@ from agents.bitbucket_tools import BitbucketAuth, _install_once, _sending, _show
 from agents.confluence_tools import _TIMESTAMP_RE
 from agents.destination import DestinationError
 from agents.destination_auth import PLACEHOLDER_BASE, resolver_for
+from agents.document_shelf import DocumentShelf, ShelvedDocument
 from agents.errors import exception_class
 
 logger = logging.getLogger(__name__)
@@ -421,6 +422,13 @@ class AribaClient:
         # The entry's event type / status pins (agents/ariba_filter.py); None
         # without a pin, and then nothing below asks it anything.
         self.event_filter: EventFilter | None = None
+        # The agent's document shelf (agents/document_shelf.py): a PDF
+        # read_document handed to the model is kept there for another tool of
+        # the agent. None for an agent without one: nothing is kept.
+        self.shelf: DocumentShelf | None = None
+        # event id -> {invitation id: supplier name}, read with the
+        # invitations, for the shelf only (bounded like `_invited`).
+        self._supplier_names: OrderedDict[str, dict[str, str]] = OrderedDict()
 
     # -- HTTP ------------------------------------------------------------------
 
@@ -554,6 +562,13 @@ class AribaClient:
         self._invited.move_to_end(event_id)
         while len(self._invited) > MAX_CACHED_EVENTS:
             self._invited.popitem(last=False)
+        self._supplier_names[event_id] = {
+            r["invitationId"]: _text(_obj(r.get("organization")).get("name"),
+                                     MAX_NAME_CHARS) or ""
+            for r in rows}
+        self._supplier_names.move_to_end(event_id)
+        while len(self._supplier_names) > MAX_CACHED_EVENTS:
+            self._supplier_names.popitem(last=False)
         return rows
 
     async def get_event(self, event_id: Any) -> dict[str, Any]:
@@ -765,6 +780,15 @@ class AribaClient:
         spent[0] += 1
         spent[1] += bound
         spent[2] += len(body)
+        if self.shelf is not None:
+            # Only a document the model now holds; still no await, so what is
+            # kept is exactly what this call hands over.
+            self.shelf.put(ShelvedDocument(
+                event_id=ref.event_id, supplier=ref.supplier,
+                document_id=ref.document_id, data=body, media_type="application/pdf",
+                file_name=ref.file_name,
+                supplier_name=self._supplier_names.get(ref.event_id, {}).get(
+                    ref.supplier, "")))
         result = {
             "file_name": shown["file_name"],
             "format": "pdf",
@@ -814,6 +838,7 @@ def ariba_toolset(
     sleep: Callable[[float], Awaitable[None]] | None = None,
     clock: Callable[[], float] | None = None,
     wall: Callable[[], float] | None = None,
+    shelf: DocumentShelf | None = None,
 ) -> FunctionToolset:
     """The Ariba toolset of one agent, ready for ``Agent(toolsets=...)``.
 
@@ -821,7 +846,10 @@ def ariba_toolset(
     ``destination`` defaults to ``oauth["destination"]``. ``resolver``,
     ``transport``, ``sleep``, ``clock`` and ``wall`` are test seams. The
     client is on the toolset as ``ariba_client`` (``read_document`` builds on
-    it), the HTTP client as ``http_client`` (closed by the registry)."""
+    it), the HTTP client as ``http_client`` (closed by the registry).
+    ``shelf`` (the registry's, per agent; ``None`` keeps nothing) receives
+    every PDF ``read_document`` hands to the model; it is on the toolset as
+    ``document_shelf``, which the registry clears when it retires the build."""
     oauth = oauth or {}
     if auth_mode not in (None, "destination"):
         raise ValueError(
@@ -854,7 +882,9 @@ def ariba_toolset(
         clock=clock or time.monotonic, wall=wall or time.time)
     if pins.active:
         client.event_filter = EventFilter(pins, clock=client._clock)
+    client.shelf = shelf
     toolset = FunctionToolset()
+    toolset.document_shelf = shelf  # type: ignore[attr-defined]
     toolset.http_client = http  # type: ignore[attr-defined]
     toolset.ariba_client = client  # type: ignore[attr-defined]
 
