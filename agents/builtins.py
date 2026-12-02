@@ -200,7 +200,9 @@ def build_builtin_toolset(
     and ``builtin:ina`` receive their snapshot and the agent name,
     ``builtin:git`` the agent name alone, and ``builtin:reconcile`` the agent
     name and ``mcp_server_for``; every other factory is called exactly as
-    before, so none has to accept keywords it ignores.
+    before, so none has to accept keywords it ignores. ``document_shelf``
+    (the agent's :class:`agents.document_shelf.DocumentShelf`, or ``None``)
+    goes to ``builtin:ariba`` and ``builtin:sharepoint`` only, as ``shelf``.
 
     ``builtin:odata`` is always built with the storing audit recorder of
     this process. It is not read from ``context``: no caller can build the
@@ -243,4 +245,7 @@ def build_builtin_toolset(
         return factory(oauth or {}, server_key=key, auth_mode=auth_mode,
                        server_for=context.get("mcp_server_for"),
                        agent_name=context.get("agent_name") or "")
+    if key in (BUILTIN_ARIBA_URL, BUILTIN_SHAREPOINT_URL):
+        return factory(oauth or {}, server_key=key, auth_mode=auth_mode,
+                       shelf=(context or {}).get("document_shelf"))
     return factory(oauth or {}, server_key=key, auth_mode=auth_mode)

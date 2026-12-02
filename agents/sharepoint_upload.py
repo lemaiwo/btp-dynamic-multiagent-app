@@ -49,7 +49,7 @@ import re
 import time
 from collections import OrderedDict
 from datetime import datetime, timezone
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 from urllib.parse import quote
 
 import httpx
@@ -68,7 +68,7 @@ from agents.sharepoint_tools import (
 from agents.sharepoint_views import site_host
 from agents.sharepoint_workbook import Refused
 
-__all__ = ["register_upload", "NAME_RE", "name_ok", "MAX_UPLOAD_BYTES",
+__all__ = ["register_upload", "FolderUpload", "NAME_RE", "name_ok", "MAX_UPLOAD_BYTES",
            "MAX_RUN_UPLOADS", "ERROR_CODES", "upload_file_name", "utc_now"]
 
 logger = logging.getLogger(__name__)
@@ -104,10 +104,10 @@ ERROR_CODES = frozenset({
 })
 
 
-def _unknown() -> Refused:
+def _unknown(what: str = "workbook") -> Refused:
     """The outcome of an upload that may have reached SharePoint."""
     return Refused("upload_outcome_unknown",
-                   "it is not known whether the workbook reached SharePoint", UNKNOWN_HINT)
+                   f"it is not known whether the {what} reached SharePoint", UNKNOWN_HINT)
 
 
 def _monotonic() -> float:
@@ -182,22 +182,40 @@ def _web_url(value: Any, host: str) -> str | None:
     return value
 
 
-class WorkbookUpload:
-    """One entry's upload: folder, library and the client to send with."""
+class FolderUpload:
+    """What every upload into the pinned folder shares: the folder read, the
+    one PUT (:class:`_SendOnce`), the mapping of its answer and of a failure,
+    and the budget per run. A subclass names what it stores (``what``), its
+    budget (:meth:`_max_run_uploads`, ``budget_message``) and which answers
+    consume it (:meth:`_consumed`)."""
 
-    def __init__(self, http: httpx.AsyncClient, library: SharePointLibrary, folder: str,
-                 clock: Callable[[], datetime] | None = None) -> None:
+    what = "file"
+    budget_message = "this run already stored its files; start a new run for more"
+
+    def __init__(self, http: httpx.AsyncClient, library: SharePointLibrary,
+                 folder: str) -> None:
         self._http = http
         self._library = library
         self._folder = folder
         self._host = site_host(library.site)
-        self._clock = clock or utc_now
         # (deadline, item id) of the pinned folder.
         self._folder_item: tuple[float, str] | None = None
         # Per run: [uploads counted, last use]. An upload is counted when it
         # starts (so two calls at once cannot both pass) and given back when it
-        # ends in a refusal that stored nothing.
+        # ends in an answer that stored nothing.
         self._budgets: OrderedDict[str, list[float]] = OrderedDict()
+
+    def _max_run_uploads(self) -> int:
+        raise NotImplementedError
+
+    def _consumed(self, result: dict[str, Any]) -> bool:
+        """Whether ``result`` may have stored something: a success or an
+        unknown outcome."""
+        error = result.get("error")
+        return not isinstance(error, dict) or error.get("code") == "upload_outcome_unknown"
+
+    def _unknown(self) -> Refused:
+        return _unknown(self.what)
 
     def _budget(self, run_id: str | None) -> list[float]:
         """The run's ``[uploads, used_at]`` (a new one when unknown or idle
@@ -215,18 +233,17 @@ class WorkbookUpload:
             self._budgets.popitem(last=False)
         return spent
 
-    async def upload_in_run(self, run_id: str | None, name: Any, sheets: Any) -> dict[str, Any]:
-        """:meth:`upload` within the budget of the run ``run_id``."""
+    async def _in_budget(self, run_id: str | None,
+                         call: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        """``call()`` within the budget of the run ``run_id``."""
         spent = self._budget(run_id)
-        if spent[0] >= MAX_RUN_UPLOADS:
-            return Refused("upload_budget", "this run already stored its workbooks; "
-                           "start a new run for more").as_error()
+        if spent[0] >= self._max_run_uploads():
+            return Refused("upload_budget", self.budget_message).as_error()
         spent[0] += 1
         stored = False
         try:
-            result = await self.upload(name, sheets)
-            error = result.get("error")
-            stored = not isinstance(error, dict) or error.get("code") == "upload_outcome_unknown"
+            result = await call()
+            stored = self._consumed(result)
             return result
         except BaseException:
             # A cancellation may have sent the PUT: it stays counted.
@@ -260,53 +277,27 @@ class WorkbookUpload:
         self._folder_item = (_monotonic() + FOLDER_CACHE_TTL_SECONDS, item_id)
         return item_id
 
-    async def upload(self, name: Any, sheets: Any) -> dict[str, Any]:
+    async def _guarded(self, send: _SendOnce,
+                       body: Callable[[], Awaitable[dict[str, Any]]]) -> dict[str, Any]:
+        """``body()``, every failure an answer: a :class:`Refused` as it is, a
+        destination or token failure by its code (or as an unknown outcome once
+        the PUT was handed over), anything else by its class only."""
         from agents.client_credentials import ClientCredentialsError
         from agents.destination import DestinationError
-        from agents.webchat import docgen
 
-        send = _SendOnce(self._http.auth)
         try:
-            if not name_ok(name):
-                raise Refused("invalid_name", "the name is not one this tool takes",
-                              "1 to 80 letters, digits, spaces, _ . -; starting with a "
-                              "letter or digit, not ending in a space or a dot")
-            try:
-                specs = TypeAdapter(list[docgen.SheetSpec]).validate_python(sheets)
-            except ValidationError:
-                raise Refused("invalid_sheets", "each sheet needs a name, columns and rows "
-                              "of text, numbers, booleans or null") from None
-            try:
-                data = await asyncio.to_thread(docgen.build_xlsx, specs)
-            except docgen.SheetError as e:
-                # docgen's messages are fixed texts.
-                raise Refused("invalid_sheets", str(e)) from None
-            if len(data) > MAX_UPLOAD_BYTES:
-                raise Refused("too_large", "the workbook is larger than 4 MB",
-                              "write fewer rows or split it into several workbooks")
-            drive = await self._library.drive_id()
-            folder_id = await self._folder_id(drive)
-            file_name = upload_file_name(name, self._clock())
-            answer = await self._put(send, drive, folder_id, file_name, data)
-            return {
-                "file_name": file_name,
-                "size": answer.get("size") if type(answer.get("size")) is int
-                and answer["size"] >= 0 else None,
-                "web_url": _web_url(answer.get("webUrl"), self._host),
-                "sheets": len(specs),
-                "rows": sum(len(s.rows) for s in specs),
-            }
+            return await body()
         except Refused as refused:
             return refused.as_error()
         except DestinationError as e:
             if send.sent:
-                return _unknown().as_error()
+                return self._unknown().as_error()
             logger.warning("builtin:sharepoint: destination failed (%s)", type(e).__name__)
             return Refused("destination_error", "the BTP destination could not be used",
                            _ADMIN).as_error()
         except ClientCredentialsError:
             if send.sent:
-                return _unknown().as_error()
+                return self._unknown().as_error()
             logger.warning("builtin:sharepoint: no application token")
             return Refused("token_failed", "no application token could be obtained",
                            _ADMIN).as_error()
@@ -314,11 +305,12 @@ class WorkbookUpload:
             # The class only: a frame or text may name the folder.
             logger.warning("builtin:sharepoint: upload failed (%s)", type(e).__name__)
             if send.sent:
-                return _unknown().as_error()
-            return Refused("upload_failed", "the workbook could not be uploaded").as_error()
+                return self._unknown().as_error()
+            return Refused("upload_failed",
+                           f"the {self.what} could not be uploaded").as_error()
 
     async def _put(self, send: _SendOnce, drive: str, folder_id: str, file_name: str,
-                   data: bytes) -> dict[str, Any]:
+                   data: bytes, content_type: str) -> dict[str, Any]:
         """The one PUT. Answers the drive item, or raises a :class:`Refused`."""
         # The query is written as Graph documents it ('@' not encoded);
         # `DestinationAuth` keeps a request's query as it is.
@@ -328,7 +320,7 @@ class WorkbookUpload:
             f"/{quote(file_name, safe='')}:/content"
             "?@microsoft.graph.conflictBehavior=fail",
             content=data,
-            headers={"Content-Type": XLSX_TYPE},
+            headers={"Content-Type": content_type},
         )
         deadline = asyncio.timeout(UPLOAD_DEADLINE_SECONDS)
         # The request line names the folder: httpx must not log it. Set and
@@ -348,7 +340,7 @@ class WorkbookUpload:
                             body += chunk
                             if len(body) > MAX_ANSWER_BYTES:
                                 logger.warning("builtin:sharepoint: upload answer over its cap")
-                                raise _unknown()
+                                raise self._unknown()
                     finally:
                         await response.aclose()
             except Refused:
@@ -360,14 +352,14 @@ class WorkbookUpload:
                     raise Refused("graph_unreachable", "Microsoft Graph could not be reached",
                                   "try again later") from None
                 logger.warning("builtin:sharepoint: upload outcome unknown (%s)", what)
-                raise _unknown() from None
+                raise self._unknown() from None
         try:
             item = json.loads(bytes(body))
         except ValueError:
             item = None
         if not isinstance(item, dict) or not isinstance(item.get("name"), str):
             logger.warning("builtin:sharepoint: upload answered without a drive item")
-            raise _unknown()
+            raise self._unknown()
         return item
 
     def _refusal(self, status: int) -> Refused:
@@ -380,12 +372,75 @@ class WorkbookUpload:
             self._folder_item = None
             logger.warning("builtin:sharepoint: upload refused (HTTP 404)")
             return _no_folder()
+        if status == 413:
+            logger.warning("builtin:sharepoint: upload refused (HTTP 413)")
+            return Refused("too_large", "Microsoft Graph refused the file as too large "
+                           "(HTTP 413)")
         if 400 <= status < 500:
             logger.warning("builtin:sharepoint: upload refused (HTTP %d)", status)
             return _status_refusal("folder", status)
         # A redirect, another 2xx, a 5xx: it may have been written.
         logger.warning("builtin:sharepoint: upload outcome unknown (HTTP %d)", status)
-        return _unknown()
+        return self._unknown()
+
+    def _stored_size(self, answer: dict[str, Any]) -> int | None:
+        size = answer.get("size")
+        return size if type(size) is int and size >= 0 else None
+
+
+class WorkbookUpload(FolderUpload):
+    """One entry's workbook upload: folder, library and the client to send with."""
+
+    what = "workbook"
+    budget_message = "this run already stored its workbooks; start a new run for more"
+
+    def __init__(self, http: httpx.AsyncClient, library: SharePointLibrary, folder: str,
+                 clock: Callable[[], datetime] | None = None) -> None:
+        super().__init__(http, library, folder)
+        self._clock = clock or utc_now
+
+    def _max_run_uploads(self) -> int:
+        return MAX_RUN_UPLOADS
+
+    async def upload_in_run(self, run_id: str | None, name: Any, sheets: Any) -> dict[str, Any]:
+        """:meth:`upload` within the budget of the run ``run_id``."""
+        return await self._in_budget(run_id, lambda: self.upload(name, sheets))
+
+    async def upload(self, name: Any, sheets: Any) -> dict[str, Any]:
+        send = _SendOnce(self._http.auth)
+        return await self._guarded(send, lambda: self._upload(send, name, sheets))
+
+    async def _upload(self, send: _SendOnce, name: Any, sheets: Any) -> dict[str, Any]:
+        from agents.webchat import docgen
+
+        if not name_ok(name):
+            raise Refused("invalid_name", "the name is not one this tool takes",
+                          "1 to 80 letters, digits, spaces, _ . -; starting with a "
+                          "letter or digit, not ending in a space or a dot")
+        try:
+            specs = TypeAdapter(list[docgen.SheetSpec]).validate_python(sheets)
+        except ValidationError:
+            raise Refused("invalid_sheets", "each sheet needs a name, columns and rows "
+                          "of text, numbers, booleans or null") from None
+        try:
+            data = await asyncio.to_thread(docgen.build_xlsx, specs)
+        except docgen.SheetError as e:
+            # docgen's messages are fixed texts.
+            raise Refused("invalid_sheets", str(e)) from None
+        if len(data) > MAX_UPLOAD_BYTES:
+            raise Refused("too_large", "the workbook is larger than 4 MB",
+                          "write fewer rows or split it into several workbooks")
+        drive = await self._library.drive_id()
+        folder_id = await self._folder_id(drive)
+        file_name = upload_file_name(name, self._clock())
+        answer = await self._put(send, drive, folder_id, file_name, data, XLSX_TYPE)
+        return {
+            "file_name": file_name,
+            "size": self._stored_size(answer),
+            "web_url": _web_url(answer.get("webUrl"), self._host),
+            "sheets": len(specs),
+            "rows": sum(len(s.rows) for s in specs),
+        }
 
 
 def register_upload(
@@ -394,9 +449,12 @@ def register_upload(
     library: SharePointLibrary,
     folder: str,
     clock: Callable[[], datetime] | None = None,
+    shelf: Any = None,
 ) -> None:
-    """Adds ``upload_workbook`` to ``toolset``. Call only for an entry whose
-    ``allow_upload`` is exactly ``true``."""
+    """Adds ``upload_workbook`` to ``toolset``, and ``upload_document``
+    (:mod:`agents.sharepoint_documents`) when the agent has a document
+    ``shelf``. Call only for an entry whose ``allow_upload`` is exactly
+    ``true``."""
     from agents.webchat.docgen import SheetSpec
 
     target = WorkbookUpload(http, library, folder, clock)
@@ -424,3 +482,7 @@ def register_upload(
         return await target.upload_in_run(getattr(ctx, "run_id", None), name, sheets)
 
     toolset.tool(upload_workbook)
+    if shelf is not None:
+        from agents.sharepoint_documents import register_documents
+
+        register_documents(toolset, http, library, folder, shelf)

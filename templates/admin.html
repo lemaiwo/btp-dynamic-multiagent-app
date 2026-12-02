@@ -2974,7 +2974,7 @@ function destinationFieldsHtml() {
                     </span>
                 </label>
                 <label class="full dest-field-allow_upload">
-                    <input type="checkbox" class="dest-allow_upload" disabled> Allow upload (new workbooks into the upload folder)
+                    <input type="checkbox" class="dest-allow_upload" disabled> Allow upload (new workbooks into the upload folder; for an agent that also has an Ariba entry, the PDFs it read from Ariba can be stored there too)
                 </label>
                 <label class="full dest-field-views">Views (JSON)
                     <textarea class="dest-views" rows="10" placeholder='{"team": {"kind": "table", "table": "TeamMembers", "columns": ["Name", "ID"]}, "planning": {"kind": "calendar", "sheet": "{year}", "date_row": 8, "first_row": 10, "first_date_column": "D", "labels": {"member": "A", "kind": "C"}, "kinds": ["Presence", "Guard"], "codes": {"H": "unavailable"}}}'></textarea>
@@ -3318,7 +3318,7 @@ function syncDestinationFields(row) {
                 ? 'Acting as the signed-in user is on by default for a new server. Its Authentication must be a user-propagating type (OAuth2UserTokenExchange, OAuth2JWTBearer, OAuth2SAMLBearerAssertion); scheduled runs cannot use it, so untick it for those.'
                 : 'It holds an app-level credential: every caller reaches the server as the destination\'s technical user.');
     } else if (builtin === SHAREPOINT_BUILTIN) {
-        hint = 'The destination reaches Microsoft Graph with an application credential (OAuth2ClientCredentials) that is granted access to the one site. The agent can only name a view, and with "Allow upload" write a new workbook into the upload folder; site, file, views and folder are pinned here. Give a file path with views, an upload folder, or both. Site, library, file path and upload folder are stored exactly as typed.';
+        hint = 'The destination reaches Microsoft Graph with an application credential (OAuth2ClientCredentials) that is granted access to the one site. The agent can only name a view, and with "Allow upload" write a new workbook into the upload folder (for an agent that also has an Ariba entry, the PDFs it read from Ariba can be stored there too); site, file, views and folder are pinned here. Give a file path with views, an upload folder, or both. Site, library, file path and upload folder are stored exactly as typed.';
     } else if (builtin === HANA_BUILTIN) {
         hint = HANA_TOOLSET_LABEL + '. ' + HANA_HINT;
     } else if (builtin === GIT_BUILTIN) {
