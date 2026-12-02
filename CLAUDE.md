@@ -749,7 +749,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   elsewhere by id (2.52.0). Standard library only, no `agents.*` import (pinned by a
   test), so `builtin:ariba` and `builtin:sharepoint` share it without importing each
   other. Bounded by age (30 minutes, not extended by a read) and by size (48 MiB over all
-  entries, oldest out first; a document larger than the shelf is not kept); keyed by
+  entries of one shelf, so per agent row that qualifies, not per process; a retired
+  build's shelves live until that build's runs have ended; oldest out first; a document
+  larger than the shelf is not kept); keyed by
   event, supplier and document id; the `repr` of an entry shows ids only. The registry
   builds ONE shelf per agent row that has a `builtin:ariba` entry and a
   `builtin:sharepoint` entry with `allow_upload: true` (never shared between agents) and

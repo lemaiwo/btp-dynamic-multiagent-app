@@ -141,3 +141,28 @@ async def test_a_retired_build_clears_its_shelves(seen):
     registry._retired.append(build)
     await registry._close_idle_retired()
     assert len(shelf) == 0
+
+
+@pytest.mark.usefixtures("real_agents_and_mcp", "binding")
+async def test_no_upload_document_when_the_ariba_toolset_failed_to_build(seen, monkeypatch):
+    """The shelf would only ever answer ``unknown_document``: the SharePoint
+    toolset is built without ``upload_document`` (and keeps ``upload_workbook``)."""
+    from agents import registry as registry_module
+
+    recording = registry_module.build_builtin_toolset
+
+    def ariba_fails(url, oauth, auth_mode=None, *, context=None):
+        if str(url).lower() == "builtin:ariba":
+            raise ValueError("ariba misconfigured")
+        return recording(url, oauth, auth_mode, context=context)
+
+    monkeypatch.setattr(registry_module, "build_builtin_toolset", ariba_fails)
+    await _build({
+        "buyer": [sharepoint(allow_upload=True), ARIBA],
+        "fine": [ARIBA, sharepoint(allow_upload=True)],
+    })
+    [(_, broken)] = _of(seen, "buyer", "builtin:sharepoint")
+    assert set(broken.tools) == {"upload_workbook"}
+    assert broken.document_shelf is None
+    [(_, fine)] = _of(seen, "fine", "builtin:sharepoint")
+    assert "upload_document" not in fine.tools  # its Ariba failed as well

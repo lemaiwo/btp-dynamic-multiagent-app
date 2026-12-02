@@ -196,6 +196,22 @@ def _keeps_documents(specs: list[dict]) -> bool:
         for key, s in zip(keys, specs))
 
 
+def _drop_document_upload(toolsets: list[Any], shelf: Any, agent: str) -> None:
+    """The row's ``builtin:ariba`` toolset was not built, so nothing will ever
+    be put on its shelf: take ``upload_document`` off the SharePoint toolset
+    that holds the shelf (it would only answer ``unknown_document``) and the
+    shelf with it. ``upload_workbook`` stays."""
+    for toolset in toolsets:
+        if getattr(toolset, "document_shelf", None) is not shelf:
+            continue
+        tools = getattr(toolset, "tools", None)
+        if isinstance(tools, dict) and tools.pop("upload_document", None) is not None:
+            logger.warning(
+                "Agent '%s': its builtin:ariba entry could not be built; the agent is "
+                "built without upload_document", agent)
+        toolset.document_shelf = None
+
+
 def _sibling_lookup(by_endpoint: dict[str, Any]) -> Callable[[str], Any | None]:
     """``mcp_server_for`` of one agent: its remote MCP servers by endpoint.
 
@@ -1130,6 +1146,7 @@ async def build_orchestrator() -> BuildResult:
         # upload. Never shared between agents; cleared with the build.
         shelf = (DocumentShelf()
                  if not no_ariba and _keeps_documents(specs) else None)
+        ariba_built = False
         for idx, (spec, prefix) in enumerate(zip(specs, prefixes)):
             if no_bitbucket and _is_bitbucket_entry(spec):
                 continue
@@ -1160,6 +1177,8 @@ async def build_orchestrator() -> BuildResult:
                     )
                     servers.append(toolset.prefixed(prefix) if prefix else toolset)
                     closable.append(toolset)
+                    if _server_key_of(spec) == BUILTIN_ARIBA_URL:
+                        ariba_built = True
                     if str(spec["url"]).strip().lower() == BUILTIN_ODATA_URL:
                         # Only once the toolset exists: an entry that could
                         # not be built must not advertise tools.
@@ -1222,6 +1241,8 @@ async def build_orchestrator() -> BuildResult:
                     spec.get("url"),
                     row.name,
                 )
+        if shelf is not None and not ariba_built:
+            _drop_document_upload(closable, shelf, row.name)
         if not servers:
             logger.warning("Agent %s has no usable MCP servers; skipping", row.name)
             continue
