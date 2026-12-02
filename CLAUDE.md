@@ -534,8 +534,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   caller can build it with writes that are not recorded. `builtin:sharepoint`
   is the one that is application-level
   in both of its modes (`app_only`, `destination`): `user_context` is refused;
-  its one write, `upload_workbook`, exists only with `upload_folder` and
-  `allow_upload: true` (`agents/sharepoint_upload.py`).
+  its writes, `upload_workbook` and, only for an agent that also has a
+  `builtin:ariba` entry, `upload_document`, exist only with `upload_folder` and
+  `allow_upload: true` (`agents/sharepoint_upload.py`, `agents/sharepoint_documents.py`).
+  `context["document_shelf"]` (the agent's `DocumentShelf` or `None`) goes to `builtin:ariba`
+  and `builtin:sharepoint` only, as `shelf`.
   `builtin:bitbucket` has one mode, `destination`, as the destination's
   technical user (the table line `app` under `destination` only):
   `user_context` is refused. `builtin:hana` (`agents/hana/`) has one mode
@@ -720,6 +723,40 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (409 assumed), and whether the folder `GET` and the `PUT` behave as
   recorded in the tests. `scripts/probe_sharepoint.py --folder ... --upload`
   is the check on a landscape
+- `agents/sharepoint_documents.py` — `upload_document(event_id, supplier, document_id)`,
+  the second write of `builtin:sharepoint` (2.52.0), registered only when the entry pins
+  an `upload_folder`, says `allow_upload: true` AND the registry handed the toolset the
+  agent's document shelf (else the toolset is what it was). The model sends only the
+  ids it already holds; the PDF comes from the shelf, so it never handles the bytes. Not
+  on the shelf (never read in this build, older than 30 minutes, the build reloaded) is
+  `unknown_document`. The name is the code's (`document_file_name`: `<event id>_<supplier
+  name>_<file name>_<document id>.pdf`, each part reduced to safe characters and
+  length-capped), deterministic, so a second store of the same document hits
+  `conflictBehavior=fail`: a 409 is `already_stored` (a result, not an error). The folder
+  read, the ONE `PUT` (sent once, no redirect, outcome unknown reported as such) and the
+  mapping of its answer are `FolderUpload` of `agents/sharepoint_upload.py` (the base
+  class both uploads share; a 413 is `too_large`). **At most `MAX_RUN_DOCUMENT_UPLOADS`
+  (6) per agent run**, a budget of its own, not shared with the workbook's. What is
+  stored: the activity lines `upload_document: stored, n bytes` / `already stored` /
+  `error: <code>`; no file name, supplier name, URL or Graph text in a log line or an
+  error. With two servers on the agent the tools are prefixed, so the model calls it
+  `sharepoint_upload_document`. Denied in ABAP Assistant sessions (not in
+  `READONLY_POLICY`). Unit-tested only (`tests/test_sharepoint_documents.py`): **never run
+  against a real tenant**; not known: a PDF over 4 MB through the single `PUT` (Graph's
+  simple upload limit), and Graph's 409 for an existing name
+- `agents/document_shelf.py` — `DocumentShelf`, the per-agent in-memory shelf of files a
+  reading tool handed to the model, so a writing tool of the same agent can store them
+  elsewhere by id (2.52.0). Standard library only, no `agents.*` import (pinned by a
+  test), so `builtin:ariba` and `builtin:sharepoint` share it without importing each
+  other. Bounded by age (30 minutes, not extended by a read) and by size (48 MiB over all
+  entries, oldest out first; a document larger than the shelf is not kept); keyed by
+  event, supplier and document id; the `repr` of an entry shows ids only. The registry
+  builds ONE shelf per agent row that has a `builtin:ariba` entry and a
+  `builtin:sharepoint` entry with `allow_upload: true` (never shared between agents) and
+  clears it when it retires the build; in memory, per process: a restart or a reload
+  empties it, another app instance has its own. Reaches the toolsets through
+  `build_builtin_toolset`'s `context["document_shelf"]` (`shelf=` of the two factories;
+  every other builtin is called exactly as before)
 - `agents/sharepoint_views.py` — the one reading of a `builtin:sharepoint`
   config, standard library only: the save-time gate, storage and the toolset
   all call `check_entry` (the whole block: `check_pins`, the workbook pair,
@@ -3114,7 +3151,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `format`, `pages`, `digital_signature`, `signatures` (`signer`, `signed_at`,
   `covers_whole_file`, `readable`) and `unreadable_signatures` from
   `agents/ariba_pdf.py`, and whose `content` hands the PDF itself to the model
-  as a `BinaryContent` with the identifier `tool:ariba:<document_id>`). **A
+  as a `BinaryContent` with the identifier `tool:ariba:<document_id>`). **Shelving**:
+  when the registry handed the toolset a document shelf (`context["document_shelf"]`,
+  `shelf=` of `ariba_toolset`: only for an agent row with a `builtin:ariba` entry AND a
+  `builtin:sharepoint` entry with `allow_upload: true`), each PDF that passed the
+  checks is also put on the shelf (`agents/document_shelf.py`) with its ids, so
+  `sharepoint_upload_document` can store it without the model handling the bytes; no
+  shelf, no change (an agent without one behaves as on 2.51.0). **A
   per-run budget**: every PDF stays in the run's context and is sent again with
   each further request, so one agent run (pydantic-ai's `ctx.run_id`, not
   `current_run_id`: a deep sub-agent's run has its own) reads at most 6
@@ -4934,7 +4977,17 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `allow_upload` needs the site grant `write` for the app registration (`read` is enough
   for the views). Unverified: the upload against a real tenant (the probe's `--upload` is
   the check), Graph's answer to `conflictBehavior=fail` on an existing name, and the
-  status text Ariba gives a completed event
+  status text Ariba gives a completed event;
+  2.52.0 lets an agent that has both a `builtin:ariba` entry and a `builtin:sharepoint`
+  entry with `allow_upload` store the PDFs it read from Ariba in the upload folder: a
+  per-agent document shelf (`agents/document_shelf.py`) that `read_document` fills and the
+  new tool `upload_document` (`agents/sharepoint_documents.py`) reads, one `PUT` per
+  document, sent once, a second store of the same document answered `already_stored`; an
+  agent without both entries behaves exactly as on 2.51.0. Both admin UIs say so under
+  "Allow upload". No new resource, environment variable, role, table or column (HANA
+  schema generation unchanged, still 14); the stored blocks of existing entries are
+  unchanged. Unverified: the upload against a real tenant, a PDF over 4 MB through the
+  single `PUT`, and Graph's 409 for an existing name
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
