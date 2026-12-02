@@ -617,13 +617,16 @@ def sharepoint_toolset(
     auth_mode: str | None = None,
     download_transport: httpx.AsyncBaseTransport | None = None,
     clock: Callable[[], datetime] | None = None,
+    shelf: Any = None,
 ) -> FunctionToolset:
     """The SharePoint toolset for one agent, ready for ``Agent(toolsets=...)``.
 
     Misconfiguration is refused here, at registry build time, so it reads as
     a clear error on reload rather than a refusal in the middle of a run.
     ``http``, ``download_transport`` and ``clock`` (the time an uploaded
-    file is named after) are test seams.
+    file is named after) are test seams. ``shelf`` is the agent's document
+    shelf (:mod:`agents.document_shelf`, ``None`` for most agents), kept on the
+    toolset as ``document_shelf``; the registry clears it with the build.
 
     The reading tools exist when the entry has a workbook (``path`` and
     ``views``), ``upload_workbook`` (:mod:`agents.sharepoint_upload`) when its
@@ -653,6 +656,7 @@ def sharepoint_toolset(
     toolset = FunctionToolset()
     # The registry closes `http_client` on old toolsets when it swaps a build.
     toolset.http_client = session  # type: ignore[attr-defined]
+    toolset.document_shelf = shelf  # type: ignore[attr-defined]
     if parsed is None:
         if allow_upload and folder is not None:
             from agents.sharepoint_upload import register_upload
