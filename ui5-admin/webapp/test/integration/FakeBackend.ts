@@ -1,7 +1,7 @@
 import type {
     Agent, CredentialProblem, CredentialStatus, JobRunDetail, ODataDefinition, ODataEntityOp, ODataEntitySet, ODataField,
     NotificationItem, ODataDestination, ODataDestinationList, ODataMetadataPreview, ODataPreviewEntitySet, ODataPreviewOperation, ODataService,
-    ODataServiceInput, ODataServiceSummary, ODataTestResult, ODataUsedBy, Skill, WorkflowDetail, WorkflowRunDetail
+    ODataServiceInput, ODataServiceSummary, ODataTestResult, ODataUsedBy, Skill, WorkflowDetail, WorkflowRunDetail, WorkflowStep
 } from "com/agent/admin/service/types";
 import { DEEP_DEFAULTS } from "com/agent/admin/service/types";
 import FakeCostMonths from "./FakeCostMonths";
@@ -475,6 +475,36 @@ export default class FakeBackend {
             created_at: null, updated_at: null,
             mcp_url: "", auth_mode: "jwt"
         };
+    }
+
+    /** The server's check of the fan-out step's config
+     * (`validate_workflow_parts` + `FanOutConfig`): `max_new_items` absent or
+     * null is no cap, else a JSON integer 1..500 (a bool, string or float is
+     * refused). The config of any other agent step is ignored and stored
+     * empty, as the server does; that rewrite happens on `body` in place. */
+    private static fanOutConfigRefusal(body: Record<string, unknown> | undefined): string | null {
+        const steps = (body?.steps ?? []) as WorkflowStep[];
+        for (const step of steps) {
+            if ((step.kind ?? "agent") !== "agent") {
+                continue;
+            }
+            if (!step.fan_out) {
+                step.config = {};
+                continue;
+            }
+            const cap = (step.config ?? {})["max_new_items"];
+            if (cap === undefined || cap === null) {
+                step.config = {};
+                continue;
+            }
+            if (typeof cap !== "number" || !Number.isInteger(cap)) {
+                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be a valid integer`;
+            }
+            if (cap < 1 || cap > 500) {
+                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be between 1 and 500`;
+            }
+        }
+        return null;
     }
 
     private makeWorkflow(name: string): WorkflowDetail {
@@ -2033,6 +2063,12 @@ export default class FakeBackend {
         if (path === "workflows" && method === "GET") {
             // Mirrors Workflow.to_dict(): the list carries no branches/steps.
             return this.json(this.workflows.map(({ branches, steps, ...rest }) => rest));
+        }
+        if ((path === "workflows" && method === "POST") || (/^workflows\/\d+$/.test(path) && method === "PUT")) {
+            const refusal = FakeBackend.fanOutConfigRefusal(body);
+            if (refusal) {
+                return this.json({ detail: refusal }, 422);
+            }
         }
         if (path === "workflows" && method === "POST") {
             const created = {

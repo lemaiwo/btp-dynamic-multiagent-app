@@ -1,4 +1,4 @@
-import validators, { validateDeep, validateWorkflowSteps } from "com/agent/admin/model/validators";
+import validators, { parseMaxNewItems, validateDeep, validateWorkflowSteps } from "com/agent/admin/model/validators";
 import { DEEP_DEFAULTS } from "com/agent/admin/service/types";
 import type { WorkflowStep } from "com/agent/admin/service/types";
 
@@ -474,6 +474,42 @@ QUnit.test("the fan-out step must be an agent", function (assert) {
     ])[0];
     assert.ok(msg && msg.indexOf("fan-out") > -1, msg);
     assert.deepEqual(validateWorkflowSteps([wfStep({ fan_out: true })]), {}, "an agent fan-out is fine");
+});
+
+QUnit.test("parseMaxNewItems: blank is no cap, 1..500 whole numbers only", function (assert) {
+    assert.strictEqual(parseMaxNewItems(""), undefined, "blank: no cap");
+    assert.strictEqual(parseMaxNewItems("   "), undefined, "whitespace: no cap");
+    assert.strictEqual(parseMaxNewItems(undefined), undefined, "missing: no cap");
+    assert.strictEqual(parseMaxNewItems("1"), 1);
+    assert.strictEqual(parseMaxNewItems(" 25 "), 25, "edge whitespace is not part of the number");
+    assert.strictEqual(parseMaxNewItems("500"), 500);
+    assert.strictEqual(parseMaxNewItems(42), 42, "a number from the model");
+    assert.strictEqual(parseMaxNewItems("0"), null, "0 is refused");
+    assert.strictEqual(parseMaxNewItems("501"), null, "501 is refused");
+    assert.strictEqual(parseMaxNewItems("2.5"), null, "a fraction is refused");
+    assert.strictEqual(parseMaxNewItems("2.0"), null, "a decimal point is refused");
+    assert.strictEqual(parseMaxNewItems("-3"), null, "a negative is refused");
+    assert.strictEqual(parseMaxNewItems("1e2"), null, "an exponent is refused");
+    assert.strictEqual(parseMaxNewItems("ten"), null, "text is refused");
+});
+
+QUnit.test("the fan-out step's max_new_items mirrors the server", function (assert) {
+    const fan = (config: Record<string, unknown>): string =>
+        validateWorkflowSteps([wfStep({ fan_out: true, config })])[0];
+    assert.strictEqual(fan({}), undefined, "no cap");
+    assert.strictEqual(fan({ max_new_items: 1 }), undefined);
+    assert.strictEqual(fan({ max_new_items: 500 }), undefined);
+    assert.ok(fan({ max_new_items: 0 }), "0");
+    assert.ok(fan({ max_new_items: 501 }), "501");
+    assert.ok(fan({ max_new_items: 2.5 }), "2.5");
+    assert.ok(fan({ max_new_items: "5" }), "a string, not a number");
+    assert.ok(fan({ max_new_items: true }), "a boolean");
+    const msg = fan({ max_new_items: 777 });
+    assert.ok(msg.indexOf("max_new_items") > -1 && msg.indexOf("777") === -1, "names the field, not the value");
+    assert.deepEqual(
+        validateWorkflowSteps([wfStep({ fan_out: false, config: { max_new_items: 0 } })]), {},
+        "another agent step's config is ignored, as on the server"
+    );
 });
 
 QUnit.test("an unknown kind is rejected", function (assert) {

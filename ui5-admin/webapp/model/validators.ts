@@ -710,6 +710,30 @@ export default {
  * would say, minus the position prefix the caller adds. The server remains
  * authoritative -- python code, say, is only compiled there.
  */
+/** The highest `max_new_items` the server accepts on the fan-out step. */
+export const MAX_NEW_ITEMS_CEILING = 500;
+
+/**
+ * The fan-out step's "Max new items per run" field as the wire value:
+ * `undefined` for a blank field (no cap), the number for a whole number
+ * 1..500 written in digits only, `null` for anything else (0, 501, 2.5,
+ * text). The rule is the server's (`FanOutConfig`), nothing added.
+ */
+export function parseMaxNewItems(value: string | number | null | undefined): number | null | undefined {
+    if (value === null || value === undefined) {
+        return undefined;
+    }
+    const text = String(value).trim();
+    if (!text) {
+        return undefined;
+    }
+    if (!/^[0-9]+$/.test(text)) {
+        return null;
+    }
+    const n = Number(text);
+    return n >= 1 && n <= MAX_NEW_ITEMS_CEILING ? n : null;
+}
+
 export function validateWorkflowSteps(steps: WorkflowStep[]): Record<number, string> {
     const errors: Record<number, string> = {};
     const kinds: string[] = ["agent", "condition", "transform", "http", "python"];
@@ -731,6 +755,15 @@ export function validateWorkflowSteps(steps: WorkflowStep[]): Record<number, str
         if (kind === "agent") {
             if (!(step.agent_name || "").trim()) {
                 errors[index] = "An agent step must name an agent.";
+                return;
+            }
+            // Only the fan-out step has a config; another agent step's is
+            // ignored by the server.
+            const cap = step.fan_out ? (step.config || {}).max_new_items : undefined;
+            if (cap !== undefined && cap !== null && !(
+                typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= MAX_NEW_ITEMS_CEILING
+            )) {
+                errors[index] = `The fan-out step has an invalid config: max_new_items must be a whole number from 1 to ${MAX_NEW_ITEMS_CEILING}.`;
             }
             return;
         }
