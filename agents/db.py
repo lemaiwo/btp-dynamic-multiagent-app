@@ -4889,6 +4889,15 @@ def validate_workflow_parts(
                     f"Step {s.get('position')} names agent {agent!r}, which does not "
                     "exist or is disabled."
                 )
+            if s.get("fan_out"):
+                # The fan-out step's item cap (FanOutConfig); the config of
+                # any other agent step is ignored, as before.
+                try:
+                    validate_step_config(kind, s.get("config"), fan_out=True)
+                except ValueError as e:
+                    raise ValueError(
+                        f"Step {s.get('position')} (fan-out) has an invalid config: {e}"
+                    ) from None
         else:
             if s.get("fan_out"):
                 raise ValueError(
@@ -5078,7 +5087,8 @@ async def upsert_workflow(
             fan_out=1 if s.get("fan_out") else 0,
             step_timeout_seconds=int(s.get("step_timeout_seconds") or 600),
             kind=kind,
-            config_json=config_to_json(kind, s.get("config")),
+            config_json=config_to_json(kind, s.get("config"),
+                                       fan_out=bool(s.get("fan_out"))),
         ))
     if commit:
         await session.commit()

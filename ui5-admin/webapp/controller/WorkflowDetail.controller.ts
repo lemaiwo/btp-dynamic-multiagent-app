@@ -15,7 +15,7 @@ import { counterText } from "../model/textStats";
 import formatter from "../model/formatter";
 import { LAST_RUNS_LIMIT, RUN_REFRESH_DELAYS_MS, canonical, isDirty, runsCountLabel } from "../model/runsPanel";
 import { MAIN_LINE_KEY } from "../model/NullableKey";
-import { validateWorkflowSteps } from "../model/validators";
+import { parseMaxNewItems, validateWorkflowSteps } from "../model/validators";
 import type Event from "sap/ui/base/Event";
 import type { Route$PatternMatchedEvent } from "sap/ui/core/routing/Route";
 import type Control from "sap/ui/core/Control";
@@ -67,6 +67,12 @@ interface UiStep extends WorkflowStep {
     /** Flat editor copy of `config` for the per-kind forms; see
      * model/stepKinds.ts. Mapped back to `config` by `collectSteps()`. */
     cfg?: UiStepConfig;
+    /** Editor copy of the fan-out step's `config.max_new_items` ("" = no
+     * cap), as the number field holds it; mapped back by `collectSteps()`. */
+    max_new_items_text?: string;
+    /** Set when the save refused `max_new_items_text`; shows the field's
+     * error state until the field is edited again. Not part of the payload. */
+    max_new_items_invalid?: boolean;
     /** Whether the move buttons are live for this row; see `workflowOrder`.
      * Precomputed per row because the table binding has no row index to
      * hand a formatter. */
@@ -215,7 +221,8 @@ export default class WorkflowDetail extends BaseController {
                 // none; it is an agent step. `cfg` is the editor copy of the
                 // stored config, built once here and mapped back on save.
                 steps: (workflow.steps ?? []).map((s) => ({
-                    ...s, kind: kindOf(s), cfg: uiConfigFromWire(kindOf(s), s.config)
+                    ...s, kind: kindOf(s), cfg: uiConfigFromWire(kindOf(s), s.config),
+                    max_new_items_text: WorkflowDetail.capText(s)
                 }))
             } as UiWorkflowData);
             model.setProperty("/title", workflow.name);
@@ -450,6 +457,7 @@ export default class WorkflowDetail extends BaseController {
             kind: "agent",
             config: {},
             cfg: emptyUiConfig("agent"),
+            max_new_items_text: "",
             agentOptions: this.buildAgentOptions(""),
             branchOptions: this.buildBranchOptionsForStep(null)
         });
@@ -647,6 +655,14 @@ export default class WorkflowDetail extends BaseController {
         this.regroupSteps();
     }
 
+    /** The cap field was edited: drop the error state a refused save set. */
+    public onMaxNewItemsChange(event: Event): void {
+        const path = WorkflowDetail.stepPath(event);
+        if (path) {
+            (this.getModel("workflow") as JSONModel).setProperty(`${path}/max_new_items_invalid`, false);
+        }
+    }
+
     // --- step kinds ---------------------------------------------------------
 
     /** The model path of the step row a press/change event came from
@@ -736,7 +752,7 @@ export default class WorkflowDetail extends BaseController {
      * globally instead of per group rejects every save for a reason the
      * operator did nothing to cause.
      */
-    private static collectSteps(steps: UiStep[], strict = false): WorkflowStep[] {
+    private static collectSteps(steps: UiStep[], strict = false, capInvalid = ""): WorkflowStep[] {
         const counters: Record<string, number> = {};
         return steps.map((s, index) => {
             const branchKey = (s.branch_key || "").trim() || null;
@@ -749,7 +765,21 @@ export default class WorkflowDetail extends BaseController {
             // save is strict and reports it with the row number.
             const kind = kindOf(s);
             let config: WorkflowStep["config"] = {};
-            if (kind !== "agent") {
+            if (kind === "agent" && s.fan_out) {
+                // The fan-out step's item cap: blank is no cap ({}), a whole
+                // number 1..500 goes out as a JSON number. Anything else
+                // stops a strict collection; the lenient one keeps the text
+                // so the dirty check still sees the edit.
+                const cap = parseMaxNewItems(s.max_new_items_text);
+                if (cap === null) {
+                    if (strict) {
+                        throw new Error(`${index + 1}\u0000${capInvalid}`);
+                    }
+                    config = { max_new_items_text: s.max_new_items_text };
+                } else if (cap !== undefined) {
+                    config = { max_new_items: cap };
+                }
+            } else if (kind !== "agent") {
                 try {
                     config = wireConfigFromUi(kind, s.cfg);
                 } catch (error) {
@@ -769,6 +799,13 @@ export default class WorkflowDetail extends BaseController {
                 config
             };
         });
+    }
+
+    /** The fan-out step's stored cap as the number field's text; "" for
+     * none, or for any step that is not the fan-out agent step. */
+    private static capText(step: WorkflowStep): string {
+        const cap = kindOf(step) === "agent" && step.fan_out ? step.config?.max_new_items : undefined;
+        return cap === undefined || cap === null ? "" : String(cap);
     }
 
     /** The wire shape of the form. `steps` defaults to the lenient
@@ -800,10 +837,14 @@ export default class WorkflowDetail extends BaseController {
         // not parse stops the save here, naming the row, instead of sending
         // an empty object the operator never typed.
         let steps: WorkflowStep[];
+        const capInvalid = this.text("stepMaxNewItemsInvalid");
         try {
-            steps = WorkflowDetail.collectSteps(data.steps, true);
+            steps = WorkflowDetail.collectSteps(data.steps, true, capInvalid);
         } catch (error) {
             const [row, message] = String((error as Error).message).split("\u0000");
+            if (message === capInvalid) {
+                model.setProperty(`/data/steps/${Number(row) - 1}/max_new_items_invalid`, true);
+            }
             // Select the row the message names, so the field is in view
             // once the message is dismissed.
             this.selectStep(Number(row) - 1);

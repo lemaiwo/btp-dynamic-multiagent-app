@@ -298,5 +298,47 @@ async def main() -> None:
     sys.exit(1 if FAILED else 0)
 
 
+
+# --- the item cap of the fan-out step (pytest-collected; the script part
+# above stays as it was) ---------------------------------------------------
+
+def _cap_payload(name, config):
+    return {
+        **GOOD, "name": name, "api_slug": name, "branches": [],
+        "steps": [
+            {"branch_key": None, "position": 1, "agent_name": "reader",
+             "instructions": "list", "fan_out": True, "step_timeout_seconds": 600,
+             "config": config},
+            {"branch_key": None, "position": 2, "agent_name": "drafter",
+             "instructions": "draft", "fan_out": False, "step_timeout_seconds": 600,
+             "config": {}},
+        ],
+    }
+
+
+async def test_fan_out_cap_through_the_admin_api():
+    await init_db()
+    async with SessionLocal() as s:
+        for n in ("reader", "drafter"):
+            await upsert_agent(s, name=n, description=n, instructions=n,
+                               mcp_servers=SERVERS, run_as_principal="svc@example.com")
+    transport = ASGITransport(app=app_module.app)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        r = await c.post("/admin/api/workflows",
+                         json=_cap_payload("cap-api", {"max_new_items": 25}))
+        assert r.status_code in (200, 201), r.text[:200]
+        wf_id = r.json()["id"]
+        body = (await c.get(f"/admin/api/workflows/{wf_id}")).json()
+        by_pos = {st["position"]: st for st in body["steps"]}
+        assert by_pos[1]["config"] == {"max_new_items": 25}
+        assert by_pos[2]["config"] == {}
+
+        r = await c.post("/admin/api/workflows",
+                         json=_cap_payload("cap-api-bad", {"max_new_items": 9999}))
+        assert 400 <= r.status_code < 500, r.text[:200]
+        assert "Step 1 (fan-out) has an invalid config: max_new_items: " in r.text
+        assert "9999" not in r.text
+
+
 if __name__ == "__main__":
     asyncio.run(main())

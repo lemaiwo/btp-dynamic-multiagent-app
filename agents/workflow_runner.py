@@ -51,6 +51,7 @@ from agents.step_kinds import (  # noqa: E402
     StepFailed,
     context_from_sources,
     execute_step,
+    fan_out_config,
     step_label,
 )
 
@@ -831,6 +832,23 @@ async def _run_main_line(run_id, workflow, branches, steps, agent_rows,
     before = main_line if fan_index is None else main_line[:fan_index]
     after = [] if fan_index is None else main_line[fan_index + 1:]
 
+    cap = None
+    if fan_index is not None:
+        fan_step = main_line[fan_index]
+        try:
+            cap = fan_out_config(fan_step.config_json).max_new_items
+        except ValueError as e:
+            # Only a row written past the save-time gate gets here. Running
+            # every item would ignore a limit the admin set, so nothing runs,
+            # and nothing before the fan-out either: checked before any step
+            # spends tokens. The text names the field and the rule, never the
+            # stored value.
+            await _finalize(
+                run_id, status="failed",
+                error=f"Step {fan_step.position} (fan-out) has an invalid config: {e}",
+            )
+            return
+
     previous: list[tuple[str, str]] = []
     for index, step in enumerate(before):
         try:
@@ -873,13 +891,69 @@ async def _run_main_line(run_id, workflow, branches, steps, agent_rows,
 
     await _run_items(run_id, workflow, branches, branch_steps, after,
                      agent_rows, fan_step, dedupe_items(list(items or []), run_id),
-                     counts)
+                     counts, cap)
+
+
+async def _apply_item_cap(workflow, items, cap: int):
+    """Split the listed items by the fan-out step's ``max_new_items`` cap.
+
+    Walks the items in listed order. With ``skip_seen_items`` an item that
+    succeeded in an earlier run is kept (``process`` records it ``skipped``)
+    and does not count; of the others the first ``cap`` are kept. The rest
+    wait for a later run: no item row, no step, nothing recorded, so the next
+    run lists them again. A lookup that raises counts the item as new: it is
+    kept and ``process`` looks it up again and handles the error as it always
+    did. Without ``skip_seen_items`` nothing is ever seen, so the first
+    ``cap`` listed items run on every run.
+
+    Returns the kept items, the lookups that answered (by item key, so
+    ``process`` does not ask twice) and the number of waiting items.
+    """
+    kept: list[WorkItem] = []
+    seen_before: dict[str, bool] = {}
+    new = 0
+    waiting = 0
+    for item in items:
+        if workflow.skip_seen_items:
+            item_key = item_key_for(item.id)
+            try:
+                async with SessionLocal() as session:
+                    seen = await item_succeeded_before(
+                        session, workflow_id=workflow.id, item_key=item_key
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Workflow %s: the seen-item lookup failed (%s); the item "
+                    "counts as new", workflow.id, type(exc).__name__,
+                )
+            else:
+                seen_before[item_key] = seen
+                if seen:
+                    kept.append(item)
+                    continue
+        if new < cap:
+            new += 1
+            kept.append(item)
+        else:
+            waiting += 1
+    return kept, seen_before, waiting
 
 
 async def _run_items(run_id, workflow, branches, branch_steps, after,
-                     agent_rows, fan_step, items, counts) -> None:
-    """Run every discovered item through the post-fan-out steps."""
+                     agent_rows, fan_step, items, counts,
+                     cap: int | None = None) -> None:
+    """Run every discovered item through the post-fan-out steps.
+
+    ``cap`` is the fan-out step's ``max_new_items`` (its config, read and
+    checked by ``_run_main_line`` before any step ran): it limits how many
+    new items this run processes; see ``_apply_item_cap``. Without a cap
+    every item runs, exactly as before the cap existed.
+    """
     counts["items_total"] = len(items)
+    seen_before: dict[str, bool] = {}
+    waiting = 0
+    if cap is not None:
+        items, seen_before, waiting = await _apply_item_cap(workflow, items, cap)
     semaphore = asyncio.Semaphore(max(1, workflow.max_parallel_items))
     lock = asyncio.Lock()
 
@@ -900,10 +974,13 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
             item_key = item_key_for(item.id)
             try:
                 if workflow.skip_seen_items:
-                    async with SessionLocal() as session:
-                        seen = await item_succeeded_before(
-                            session, workflow_id=workflow.id, item_key=item_key
-                        )
+                    # The cap's walk may have asked already; else ask now.
+                    seen = seen_before.get(item_key)
+                    if seen is None:
+                        async with SessionLocal() as session:
+                            seen = await item_succeeded_before(
+                                session, workflow_id=workflow.id, item_key=item_key
+                            )
                     if seen:
                         async with SessionLocal() as session:
                             item_run = await create_item_run(
@@ -991,9 +1068,12 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
         status = "partial" if counts["items_succeeded"] or counts["items_skipped"] else "failed"
     else:
         status = "success"
+    # Waiting items never change the status: they were not run.
+    waiting_text = f", {waiting} waiting for a later run" if waiting else ""
     summary = (
         f"{counts['items_total']} item(s): {counts['items_succeeded']} succeeded, "
-        f"{counts['items_failed']} failed, {counts['items_skipped']} skipped."
+        f"{counts['items_failed']} failed, {counts['items_skipped']} skipped"
+        f"{waiting_text}."
     )
     await _finalize(run_id, status=status, summary=summary, counts=counts)
 
