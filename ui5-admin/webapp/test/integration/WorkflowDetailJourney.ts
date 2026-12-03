@@ -1568,7 +1568,10 @@ opaTest(
             success: function (element: UI5Element) {
                 const input = element as Input;
                 Opa5.assert.ok(input.getEnabled(), "enabled on the fan-out step");
-                Opa5.assert.strictEqual(input.getType(), "Number", "a number field");
+                Opa5.assert.strictEqual(
+                    input.getType(), "Text",
+                    "a text field: a number field reports text it cannot parse as blank"
+                );
                 Opa5.assert.strictEqual(input.getValue(), "25", "loaded from config.max_new_items");
             }
         });
@@ -1589,9 +1592,40 @@ opaTest(
         When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
         iSeeAndCloseTheError(Then, When, "whole number from 1 to 500", "a fraction was refused in the UI");
 
+        // Text a number field would report as "" (blank = no cap) is refused,
+        // never sent as {}; the field shows its error state until edited.
+        iTypeTheCap(When, "8-");
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        iSeeAndCloseTheError(Then, When, "whole number from 1 to 500", "an unreadable cap was refused in the UI");
+        Then.waitFor({
+            id: "stepMaxNewItems",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) { return (element as Input).getValueState() === "Error"; },
+            success: function (element: UI5Element) {
+                const input = element as Input;
+                Opa5.assert.strictEqual(input.getValue(), "8-", "the typed text is kept");
+                Opa5.assert.ok(
+                    input.getValueStateText().indexOf("whole number from 1 to 500") !== -1
+                        && input.getValueStateText().indexOf("8-") === -1,
+                    "the value state text states the rule, not the value"
+                );
+                Opa5.assert.strictEqual(
+                    backend.requests.indexOf(`PUT workflows/${WORKFLOW_ID}`), -1, "nothing was sent"
+                );
+            }
+        });
+
         // A server refusal of the config reaches the operator with the
         // server's own text.
         iTypeTheCap(When, "40");
+        Then.waitFor({
+            id: "stepMaxNewItems",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) { return (element as Input).getValueState() === "None"; },
+            success: function () {
+                Opa5.assert.ok(true, "editing the field cleared its error state");
+            }
+        });
         When.waitFor({
             success: function () {
                 backend.failNext = {

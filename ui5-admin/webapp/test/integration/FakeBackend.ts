@@ -500,8 +500,11 @@ export default class FakeBackend {
             if (typeof cap !== "number" || !Number.isInteger(cap)) {
                 return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be a valid integer`;
             }
-            if (cap < 1 || cap > 500) {
-                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be between 1 and 500`;
+            if (cap < 1) {
+                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be greater than or equal to 1`;
+            }
+            if (cap > 500) {
+                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be less than or equal to 500`;
             }
         }
         return null;
