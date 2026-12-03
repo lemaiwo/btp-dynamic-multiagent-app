@@ -717,11 +717,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (`activity_summary`, plain or prefixed), and `run_activity.redact_args`
   keeps of the call only `name` (when `name_ok`) and the number of sheets,
   never a cell. Denied in ABAP Assistant sessions (not in `READONLY_POLICY`).
-  Unit-tested only (`tests/test_sharepoint_upload.py`): **never run against
-  a real tenant** (the app registration had no Graph permission yet); not
-  known: Graph's answer to `conflictBehavior=fail` on a name that exists
-  (409 assumed), and whether the folder `GET` and the `PUT` behave as
-  recorded in the tests. `scripts/probe_sharepoint.py --folder ... --upload`
+  Unit-tested (`tests/test_sharepoint_upload.py`) and **ran on a landscape
+  (2026-12-03)**: a web chat run stored one workbook (with four PDFs, see
+  `upload_document`), read back through Graph; Graph answers 409 to
+  `conflictBehavior=fail` on an existing name (seen with the probe). Not seen
+  through the app: the 409 as `name_taken`. `scripts/probe_sharepoint.py --folder ... --upload`
   is the check on a landscape
 - `agents/sharepoint_documents.py` — `upload_document(event_id, supplier, document_id)`,
   the second write of `builtin:sharepoint` (2.52.0), registered only when the entry pins
@@ -741,9 +741,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `error: <code>`; no file name, supplier name, URL or Graph text in a log line or an
   error. With two servers on the agent the tools are prefixed, so the model calls it
   `sharepoint_upload_document`. Denied in ABAP Assistant sessions (not in
-  `READONLY_POLICY`). Unit-tested only (`tests/test_sharepoint_documents.py`): **never run
-  against a real tenant**; not known: a PDF over 4 MB through the single `PUT` (Graph's
-  simple upload limit), and Graph's 409 for an existing name
+  `READONLY_POLICY`). Unit-tested (`tests/test_sharepoint_documents.py`) and **ran on a landscape
+  (2026-12-03)**: a chat run stored four PDFs, read back through Graph; Graph answers 409
+  to `conflictBehavior=fail` on an existing name (seen with the probe). Still not seen:
+  `already_stored` through the app, and a PDF over 4 MB through the single `PUT` (Graph's
+  simple upload limit)
 - `agents/document_shelf.py` — `DocumentShelf`, the per-agent in-memory shelf of files a
   reading tool handed to the model, so a writing tool of the same agent can store them
   elsewhere by id (2.52.0). Standard library only, no `agents.*` import (pinned by a
@@ -4094,10 +4096,29 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
   every start, never-raising `_finalize` with its three attempts, shutdown
   cancel). Steps hand plain text to each other; the join
-  step sees one `## From` block per branch taken. See
+  step sees one `## From` block per branch taken. **Item cap** (2.53.0): an
+  optional `max_new_items` in the fan-out step's `config` limits how many NEW
+  items one run processes (`_apply_item_cap`). The items are walked in listed
+  order; with `skip_seen_items` an item that succeeded before is kept (it is
+  recorded `skipped` as always) and does not count against the cap, and the
+  first `max_new_items` of the others are kept. The rest wait for a later run:
+  no item row, no step, nothing recorded, so the next run lists them again;
+  they never change the run's status, and the summary ends `, n waiting for a
+  later run` only when n > 0. The cap walk opens one short DB session per
+  listed item (`item_succeeded_before`); a lookup that raises counts the item
+  as new (kept, WARNING with the class) and `process` asks again. Without
+  `skip_seen_items` nothing is ever seen, so a capped workflow runs the first N
+  listed items on every run. No cap: the run is unchanged. A stored cap config
+  that fails validation fails the run. See
   `docs/superpowers/specs/2026-08-31-agent-workflows-design.md`
-- `agents/step_kinds.py` — the deterministic step kinds a `WorkflowStep.kind`
-  can name besides `agent`: `condition` (first matching rule wins; `stop`
+- `agents/step_kinds.py` — `FanOutConfig` (2.53.0): the only agent step with a
+  config, and only the fan-out one: exactly `{"max_new_items": N}`, `N` a whole
+  number 1..500 (`StrictInt`, `extra="forbid"`, absent or `null` = no cap);
+  `validate_step_config(..., fan_out=True)` is the save-time gate (also in
+  `validate_workflow_parts`, which refuses with `Step <n> (fan-out) has an
+  invalid config`), `fan_out_config` the reading the runner uses; the config
+  of any other agent step is ignored as before. The deterministic step kinds a
+  `WorkflowStep.kind` can name besides `agent`: `condition` (first matching rule wins; `stop`
   ends the main line successfully, skips the rest of a branch for one item,
   or skips the rest of the join), `transform` (extract_json → regex →
   template → truncate), `http` (a BTP destination via `agents.destination`,
@@ -4314,7 +4335,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   and is not pinned. A refusal names the rule, never a value of the schema
   or of the result
 - `agents/cf_api.py` — CF v3 API restart helper (optional, password grant)
-- `templates/admin.html` — Admin UI (single-page, vanilla JS); attaches
+- `templates/admin.html` — Admin UI (single-page, vanilla JS); the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast; sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
   catalogue services to an agent (checkbox list and Allow writes), the
   catalogue itself is edited only in `ui5-admin/`. An agent save or delete
   reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
@@ -4393,7 +4414,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   counts (`runCost`, `runCostText`, `runCostHtml`: `≈ € 0.04`, `< € 0.01` below a cent,
   `(partly priced)` when `complete` is false, `no price for this model` in place of an
   amount when `complete` is false and the amount 0; nothing for `null`); `tests/test_admin_ui.py`
-- `ui5-admin/` — SAPUI5 (TypeScript) rebuild of the admin UI, deployed to the
+- `ui5-admin/` — SAPUI5 (TypeScript) rebuild of the admin UI (the workflow detail's fan-out step has an "Max new items per run" input, `stepMaxNewItems`: blank = no cap, 1 to 500 checked by `validators.ts`, sent as the step's `config`), deployed to the
   BTP HTML5 Application Repository and served at `/ui5admin`. Runs **alongside**
   `templates/admin.html`, which is still the supported admin at `/admin`. All HTTP goes through `webapp/service/AdminService.ts`, which sends
   `X-Requested-With: XMLHttpRequest` on every call, GET included (so the
@@ -4988,8 +5009,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   agent without both entries behaves exactly as on 2.51.0. Both admin UIs say so under
   "Allow upload". No new resource, environment variable, role, table or column (HANA
   schema generation unchanged, still 14); the stored blocks of existing entries are
-  unchanged. Unverified: the upload against a real tenant, a PDF over 4 MB through the
-  single `PUT`, and Graph's 409 for an existing name
+  unchanged. Ran on a landscape (2026-12-03): a chat run stored four PDFs and one
+  workbook, read back through Graph, and Graph's 409 for an existing name was seen with
+  the probe. Unverified: `already_stored` through the app and a PDF over 4 MB through the
+  single `PUT`;
+  2.53.0 adds the item cap of a workflow's fan-out step (`max_new_items` in the step's
+  config, 1 to 500; items beyond it wait for a later run, no row and no step; both admin
+  UIs edit it): no new resource, environment variable, role, table or column (HANA schema
+  generation unchanged, still 14); a workflow without the key runs as before
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
