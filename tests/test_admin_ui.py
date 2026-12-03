@@ -1121,6 +1121,54 @@ async function main() {
     assert.deepStrictEqual(rows().map(r => r.querySelector('.wf-step-num').textContent),
         ['Step 1', 'Step 2'], 'renumbered after a remove');
 
+    // 8. Fan-out cap: loaded, saved back, blank, disabled, refused.
+    DEF.steps = [
+        {branch_key: null, position: 1, kind: 'agent', agent_name: 'reader',
+         instructions: 'x', fan_out: true, step_timeout_seconds: 300, config: {max_new_items: 8}},
+        {branch_key: null, position: 2, kind: 'agent', agent_name: 'drafter',
+         instructions: 'y', fan_out: false, step_timeout_seconds: 400, config: {}},
+    ];
+    await editWorkflow(3);
+    const cap1 = rows()[0].querySelector('.wf-step-maxnew');
+    const cap2 = rows()[1].querySelector('.wf-step-maxnew');
+    assert.ok(cap1 && cap2, 'number input .wf-step-maxnew on agent rows');
+    assert.strictEqual(cap1.value, '8');
+    assert.strictEqual(cap1.disabled, false);
+    assert.strictEqual(cap2.disabled, true, 'disabled unless fan-out is ticked');
+    assert.ok(rows()[0].querySelector('.wf-step-maxnew-label').textContent.includes('max new items per run'));
+    assert.strictEqual(cap1.title, 'Blank = no limit. Items beyond the limit wait for the next run.');
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps.map(s => s.config), [{max_new_items: 8}, {}]);
+    cap1.value = '';
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[0].config, {}, 'blank sends an empty config');
+    const toastEl2 = document.getElementById('toast');
+    for (const bad of ['0', '501', '2.5', '-3']) {
+        cap1.value = bad;
+        saved = null;
+        await saveWorkflow();
+        assert.strictEqual(saved, null, 'refused before the save: ' + bad);
+        assert.strictEqual(toastEl2.textContent,
+            'Max new items per run: a whole number from 1 to 500');
+        toastEl2.textContent = '';
+    }
+    cap1.value = '500';
+    const fanBox = rows()[0].querySelector('.wf-step-fanout');
+    fanBox.checked = false;
+    onWorkflowFanOutChange(fanBox);
+    assert.strictEqual(cap1.disabled, true);
+    assert.strictEqual(cap1.value, '', 'unticking fan-out clears the cap');
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[0].config, {});
+    fanBox.checked = true;
+    onWorkflowFanOutChange(fanBox);
+    cap1.value = '500';
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[0].config, {max_new_items: 500});
+
     console.log('workflow step card / text editor scenarios passed');
 }
 

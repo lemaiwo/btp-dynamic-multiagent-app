@@ -1460,6 +1460,15 @@ async function editWorkflow(id) {
 
 async function saveWorkflow() {
     const id = document.getElementById('workflow-id').value;
+    const badCap = Array.from(document.querySelectorAll('#workflow-steps .wf-step-row'))
+        .some(row => {
+            const k = row.querySelector('.wf-step-kind');
+            return (!k || k.value === 'agent') && !stepMaxNewItems(row).ok;
+        });
+    if (badCap) {
+        toast('Max new items per run: a whole number from 1 to 500', 'error');
+        return;
+    }
     const body = JSON.stringify({
         name: document.getElementById('workflow-name').value.trim(),
         description: document.getElementById('workflow-description').value.trim(),
@@ -1561,7 +1570,15 @@ function addWorkflowStepRow(step) {
             ).join('')}
         </select>
         <label class="wf-step-fanout-label" style="${isAgent ? '' : 'display:none'}" title="This step returns the work items">
-            <input type="checkbox" class="wf-step-fanout" ${step.fan_out ? 'checked' : ''}> fan-out
+            <input type="checkbox" class="wf-step-fanout" ${step.fan_out ? 'checked' : ''}
+                   onchange="onWorkflowFanOutChange(this)"> fan-out
+        </label>
+        <label class="wf-step-maxnew-label" style="${isAgent ? '' : 'display:none'}"
+               title="Blank = no limit. Items beyond the limit wait for the next run.">max new items per run
+            <input type="number" class="wf-step-maxnew" style="width:80px;margin-left:4px" min="1" max="500" step="1"
+                   title="Blank = no limit. Items beyond the limit wait for the next run."
+                   value="${step.fan_out && step.config && Number.isInteger(step.config.max_new_items) ? step.config.max_new_items : ''}"
+                   ${step.fan_out ? '' : 'disabled'}>
         </label>
         <label class="wf-step-timeout-label" title="Step timeout (seconds)">timeout
             <input type="number" class="wf-step-timeout" style="width:80px;margin-left:4px" title="Step timeout (seconds)"
@@ -1751,9 +1768,31 @@ function collectWorkflowSteps() {
             instructions: isAgent ? row.querySelector('.wf-step-instructions').value : '',
             fan_out: isAgent && row.querySelector('.wf-step-fanout').checked,
             step_timeout_seconds: parseInt(row.querySelector('.wf-step-timeout').value, 10) || 600,
-            config: isAgent ? {} : collectStepConfig(kind, row, counters[groupKey]),
+            config: isAgent
+                ? (stepMaxNewItems(row).value !== null ? {max_new_items: stepMaxNewItems(row).value} : {})
+                : collectStepConfig(kind, row, counters[groupKey]),
         };
     });
+}
+
+// The fan-out cap of an agent step: {value: n | null (no cap), ok}. Only a
+// ticked fan-out box with a non-blank input counts; anything but a whole
+// number 1..500 is not ok (the server judges it again).
+function stepMaxNewItems(row) {
+    const fan = row.querySelector('.wf-step-fanout');
+    const input = row.querySelector('.wf-step-maxnew');
+    const raw = input ? input.value.trim() : '';
+    if (!fan || !fan.checked || !input || raw === '') return {value: null, ok: true};
+    if (!/^[0-9]{1,4}$/.test(raw)) return {value: null, ok: false};
+    const n = parseInt(raw, 10);
+    return n >= 1 && n <= 500 ? {value: n, ok: true} : {value: null, ok: false};
+}
+
+function onWorkflowFanOutChange(box) {
+    const input = box.closest('.wf-step-row').querySelector('.wf-step-maxnew');
+    if (!input) return;
+    input.disabled = !box.checked;
+    if (!box.checked) input.value = '';
 }
 
 function collectWorkflowBranches() {
@@ -1961,13 +2000,18 @@ function onWorkflowStepKindChange(select) {
     show('wf-step-instructions', isAgent);
     show('wf-step-agent-body', isAgent);
     show('wf-step-fanout-label', isAgent);
+    show('wf-step-maxnew-label', isAgent);
     show('wf-step-kind-hint', !isAgent);
     // The "open agent" link (attachStepAgentLink) follows the agent select.
     const openLink = row.querySelector('.wf-step-open-agent');
     if (openLink) openLink.hidden = !isAgent || openLink.getAttribute('href') === '#';
     const hint = row.querySelector('.wf-step-kind-hint');
     if (hint) hint.textContent = STEP_KIND_HINTS[kind] || '';
-    if (isAgent) row.querySelector('.wf-step-fanout').checked = false;
+    if (isAgent) {
+        row.querySelector('.wf-step-fanout').checked = false;
+        const cap = row.querySelector('.wf-step-maxnew');
+        if (cap) { cap.value = ''; cap.disabled = true; }
+    }
     const box = row.querySelector('.wf-step-config');
     if (isAgent) {
         box.style.display = 'none';
