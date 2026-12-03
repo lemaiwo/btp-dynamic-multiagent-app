@@ -832,6 +832,23 @@ async def _run_main_line(run_id, workflow, branches, steps, agent_rows,
     before = main_line if fan_index is None else main_line[:fan_index]
     after = [] if fan_index is None else main_line[fan_index + 1:]
 
+    cap = None
+    if fan_index is not None:
+        fan_step = main_line[fan_index]
+        try:
+            cap = fan_out_config(fan_step.config_json).max_new_items
+        except ValueError as e:
+            # Only a row written past the save-time gate gets here. Running
+            # every item would ignore a limit the admin set, so nothing runs,
+            # and nothing before the fan-out either: checked before any step
+            # spends tokens. The text names the field and the rule, never the
+            # stored value.
+            await _finalize(
+                run_id, status="failed",
+                error=f"Step {fan_step.position} (fan-out) has an invalid config: {e}",
+            )
+            return
+
     previous: list[tuple[str, str]] = []
     for index, step in enumerate(before):
         try:
@@ -874,7 +891,7 @@ async def _run_main_line(run_id, workflow, branches, steps, agent_rows,
 
     await _run_items(run_id, workflow, branches, branch_steps, after,
                      agent_rows, fan_step, dedupe_items(list(items or []), run_id),
-                     counts)
+                     counts, cap)
 
 
 async def _apply_item_cap(workflow, items, cap: int):
@@ -923,25 +940,16 @@ async def _apply_item_cap(workflow, items, cap: int):
 
 
 async def _run_items(run_id, workflow, branches, branch_steps, after,
-                     agent_rows, fan_step, items, counts) -> None:
+                     agent_rows, fan_step, items, counts,
+                     cap: int | None = None) -> None:
     """Run every discovered item through the post-fan-out steps.
 
-    The fan-out step's ``max_new_items`` cap (its config) limits how many new
-    items this run processes; see ``_apply_item_cap``. Without a cap every
-    item runs, exactly as before the cap existed.
+    ``cap`` is the fan-out step's ``max_new_items`` (its config, read and
+    checked by ``_run_main_line`` before any step ran): it limits how many
+    new items this run processes; see ``_apply_item_cap``. Without a cap
+    every item runs, exactly as before the cap existed.
     """
     counts["items_total"] = len(items)
-    try:
-        cap = fan_out_config(fan_step.config_json).max_new_items
-    except ValueError as e:
-        # Only a row written past the save-time gate gets here. Running every
-        # item would ignore a limit the admin set, so nothing runs.
-        await _finalize(
-            run_id, status="failed",
-            summary=f"Step {fan_step.position} (fan-out) has an invalid config: {e}",
-            counts=counts,
-        )
-        return
     seen_before: dict[str, bool] = {}
     waiting = 0
     if cap is not None:

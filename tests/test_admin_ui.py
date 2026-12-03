@@ -1154,6 +1154,19 @@ async function main() {
             'Max new items per run: a whole number from 1 to 500');
         toastEl2.textContent = '';
     }
+    // Text a number input cannot parse ("8-", "1e") reads back as "" with
+    // validity.badInput set. jsdom does not implement badInput, so it is
+    // stubbed on the element: blank-with-bad-input is a refusal, not "no cap".
+    cap1.value = '';
+    Object.defineProperty(cap1, 'validity',
+        {value: {badInput: true}, configurable: true});
+    saved = null;
+    await saveWorkflow();
+    assert.strictEqual(saved, null, 'unparsable input is refused, not saved as no cap');
+    assert.strictEqual(toastEl2.textContent,
+        'Max new items per run: a whole number from 1 to 500');
+    toastEl2.textContent = '';
+    delete cap1.validity;
     cap1.value = '500';
     const fanBox = rows()[0].querySelector('.wf-step-fanout');
     fanBox.checked = false;
