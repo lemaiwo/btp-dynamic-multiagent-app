@@ -70,6 +70,9 @@ interface UiStep extends WorkflowStep {
     /** Editor copy of the fan-out step's `config.max_new_items` ("" = no
      * cap), as the number field holds it; mapped back by `collectSteps()`. */
     max_new_items_text?: string;
+    /** Set when the save refused `max_new_items_text`; shows the field's
+     * error state until the field is edited again. Not part of the payload. */
+    max_new_items_invalid?: boolean;
     /** Whether the move buttons are live for this row; see `workflowOrder`.
      * Precomputed per row because the table binding has no row index to
      * hand a formatter. */
@@ -652,6 +655,14 @@ export default class WorkflowDetail extends BaseController {
         this.regroupSteps();
     }
 
+    /** The cap field was edited: drop the error state a refused save set. */
+    public onMaxNewItemsChange(event: Event): void {
+        const path = WorkflowDetail.stepPath(event);
+        if (path) {
+            (this.getModel("workflow") as JSONModel).setProperty(`${path}/max_new_items_invalid`, false);
+        }
+    }
+
     // --- step kinds ---------------------------------------------------------
 
     /** The model path of the step row a press/change event came from
@@ -826,10 +837,14 @@ export default class WorkflowDetail extends BaseController {
         // not parse stops the save here, naming the row, instead of sending
         // an empty object the operator never typed.
         let steps: WorkflowStep[];
+        const capInvalid = this.text("stepMaxNewItemsInvalid");
         try {
-            steps = WorkflowDetail.collectSteps(data.steps, true, this.text("stepMaxNewItemsInvalid"));
+            steps = WorkflowDetail.collectSteps(data.steps, true, capInvalid);
         } catch (error) {
             const [row, message] = String((error as Error).message).split("\u0000");
+            if (message === capInvalid) {
+                model.setProperty(`/data/steps/${Number(row) - 1}/max_new_items_invalid`, true);
+            }
             // Select the row the message names, so the field is in view
             // once the message is dismissed.
             this.selectStep(Number(row) - 1);

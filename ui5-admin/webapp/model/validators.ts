@@ -699,17 +699,6 @@ export default {
 };
 
 // --- step kinds ---
-/**
- * Client-side mirror of the per-step rules in `validate_workflow_parts`
- * (agents/db.py) and the config models in agents/step_kinds.py, for the
- * workflow editor: an agent is required only for kind "agent", the fan-out
- * step must be an agent, timeouts have the server's bounds, a python step
- * needs code, an http step needs a destination and a confined relative path.
- *
- * Keyed by step index in the submitted list; the message is what the server
- * would say, minus the position prefix the caller adds. The server remains
- * authoritative -- python code, say, is only compiled there.
- */
 /** The highest `max_new_items` the server accepts on the fan-out step. */
 export const MAX_NEW_ITEMS_CEILING = 500;
 
@@ -734,6 +723,17 @@ export function parseMaxNewItems(value: string | number | null | undefined): num
     return n >= 1 && n <= MAX_NEW_ITEMS_CEILING ? n : null;
 }
 
+/**
+ * Client-side mirror of the per-step rules in `validate_workflow_parts`
+ * (agents/db.py) and the config models in agents/step_kinds.py, for the
+ * workflow editor: an agent is required only for kind "agent", the fan-out
+ * step must be an agent, timeouts have the server's bounds, a python step
+ * needs code, an http step needs a destination and a confined relative path.
+ *
+ * Keyed by step index in the submitted list; the message is what the server
+ * would say, minus the position prefix the caller adds. The server remains
+ * authoritative -- python code, say, is only compiled there.
+ */
 export function validateWorkflowSteps(steps: WorkflowStep[]): Record<number, string> {
     const errors: Record<number, string> = {};
     const kinds: string[] = ["agent", "condition", "transform", "http", "python"];
