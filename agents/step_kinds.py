@@ -57,6 +57,7 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    StrictInt,
     ValidationError,
     field_validator,
     model_validator,
@@ -348,13 +349,11 @@ def _describe_validation_error(e: ValidationError) -> str:
     return "; ".join(parts)
 
 
-def parse_step_config(kind: str, config: Any) -> BaseModel:
-    """The typed config for ``kind``, or ValueError naming what is wrong."""
-    model = CONFIG_MODELS.get(kind)
-    if model is None:
-        raise ValueError(
-            f"unknown step kind {kind!r}; expected one of {', '.join(STEP_KINDS)}"
-        )
+def _validate_model(model: type[BaseModel], config: Any) -> BaseModel:
+    """``config`` (a dict, a JSON text or None) through ``model``.
+
+    ValueError naming the field and the rule, never the value.
+    """
     if config is None:
         config = {}
     if isinstance(config, str):
@@ -370,17 +369,63 @@ def parse_step_config(kind: str, config: Any) -> BaseModel:
         raise ValueError(_describe_validation_error(e)) from None
 
 
-def validate_step_config(kind: str, config: Any) -> None:
-    """Save-time gate for one step's kind + config. Raises ValueError."""
+def parse_step_config(kind: str, config: Any) -> BaseModel:
+    """The typed config for ``kind``, or ValueError naming what is wrong."""
+    model = CONFIG_MODELS.get(kind)
+    if model is None:
+        raise ValueError(
+            f"unknown step kind {kind!r}; expected one of {', '.join(STEP_KINDS)}"
+        )
+    return _validate_model(model, config)
+
+
+class FanOutConfig(BaseModel):
+    """The config of the fan-out agent step: the only agent step that has one.
+
+    ``max_new_items`` caps how many NEW items one run processes. Items listed
+    beyond the cap wait for a later run: they get no item row and nothing is
+    recorded for them, so the next run lists them again. An item that
+    succeeded in an earlier run (only with ``skip_seen_items``) is recorded
+    ``skipped`` as before and does not count against the cap. Without
+    ``skip_seen_items`` nothing is ever "seen", so a capped workflow runs the
+    first N listed items on every run (allowed: the admin chose both).
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    max_new_items: StrictInt | None = Field(default=None, ge=1, le=500)
+
+
+def fan_out_config(config: Any) -> FanOutConfig:
+    """The fan-out step's config; an empty or missing one means no cap."""
+    return _validate_model(FanOutConfig, config)  # type: ignore[return-value]
+
+
+def validate_step_config(kind: str, config: Any, *, fan_out: bool = False) -> None:
+    """Save-time gate for one step's kind + config. Raises ValueError.
+
+    An agent step has no config, except the fan-out step (``FanOutConfig``);
+    the config of any other agent step is ignored, not refused (the admin UIs
+    send ``{}`` for every agent step).
+    """
     if kind == AGENT_KIND:
+        if fan_out:
+            fan_out_config(config)
         return
     parse_step_config(kind, config)
 
 
-def config_to_json(kind: str, config: Any) -> str | None:
-    """What goes into ``WorkflowStep.config_json``: normalised, or None for agents."""
+def config_to_json(kind: str, config: Any, *, fan_out: bool = False) -> str | None:
+    """What goes into ``WorkflowStep.config_json``: normalised, or None.
+
+    None for an agent step, except a fan-out step with a cap, which stores
+    exactly ``{"max_new_items": N}``.
+    """
     if kind == AGENT_KIND:
-        return None
+        if not fan_out:
+            return None
+        cap = fan_out_config(config).max_new_items
+        return None if cap is None else json.dumps({"max_new_items": cap})
     parsed = parse_step_config(kind, config)
     return json.dumps(parsed.model_dump(by_alias=True), ensure_ascii=False)
 

@@ -15,6 +15,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import pytest  # noqa: E402
+
 from tests.testdb import use_test_database  # noqa: E402
 
 use_test_database()
@@ -388,6 +390,88 @@ async def main() -> None:
 
     print(f"\n==== {PASSED} passed, {FAILED} failed ====")
     sys.exit(1 if FAILED else 0)
+
+
+
+# --- the item cap of the fan-out step (pytest-collected; the script part
+# above stays as it was) ---------------------------------------------------
+
+CAP_KNOWN = {"reader", "drafter"}
+
+
+def _cap_refusal(config, *, fan_out: bool = True) -> str | None:
+    steps = [{**READER, "fan_out": fan_out, "config": config}, DRAFTER]
+    try:
+        validate_workflow_parts([], steps, CAP_KNOWN, enabled=True)
+    except ValueError as e:
+        return str(e)
+    return None
+
+
+@pytest.mark.parametrize("cap", [1, 500])
+def test_fan_out_cap_accepts_the_bounds(cap):
+    assert _cap_refusal({"max_new_items": cap}) is None
+
+
+@pytest.mark.parametrize("config", [None, {}, {"max_new_items": None}])
+def test_fan_out_without_a_cap_is_accepted(config):
+    assert _cap_refusal(config) is None
+
+
+@pytest.mark.parametrize("bad", [0, 501, True, "3", 2.0, -7])
+def test_fan_out_cap_refuses_without_echoing_the_value(bad):
+    msg = _cap_refusal({"max_new_items": bad})
+    assert msg is not None
+    assert msg.startswith("Step 1 (fan-out) has an invalid config: max_new_items: "), msg
+    rule = msg.removeprefix("Step 1 (fan-out) has an invalid config: max_new_items: ")
+    assert str(bad) not in rule and repr(bad) not in rule, msg
+
+
+def test_fan_out_cap_refuses_an_extra_key_without_its_value():
+    msg = _cap_refusal({"max_new_items": 2, "colour": "leak-me"})
+    assert msg is not None and msg.startswith("Step 1 (fan-out) has an invalid config: ")
+    assert "leak-me" not in msg
+
+
+def test_fan_out_cap_refuses_a_config_that_is_no_object():
+    msg = _cap_refusal(["leak-me"])
+    assert msg is not None and "leak-me" not in msg
+
+
+def test_a_plain_agent_step_ignores_its_config():
+    # The admin UIs send {} for every agent step; an unknown key on an agent
+    # step that is not the fan-out step is dropped, as before.
+    assert _cap_refusal({"anything": "x", "max_new_items": 0}, fan_out=False) is None
+
+
+async def test_fan_out_cap_round_trips_through_storage_and_export():
+    await init_db()
+    async with SessionLocal() as s:
+        for n in ("reader", "drafter"):
+            await upsert_agent(s, name=n, description=n, instructions=n,
+                               mcp_servers=[{"url": "https://x.example.com/mcp",
+                                             "auth_mode": "none"}])
+        wf = await upsert_workflow(
+            s, name="cap-roundtrip", description="d", enabled=True, branches=[],
+            steps=[{**READER, "config": {"max_new_items": 7}},
+                   {**DRAFTER, "config": {"ignored": 1}}],
+        )
+        branches, steps = await get_workflow_parts(s, wf.id)
+        exported = wf.to_export(branches, steps)
+        by_pos = {st.position: st for st in steps}
+        check_raw = (by_pos[1].config_json, by_pos[2].config_json)
+
+        wf2 = await upsert_workflow(
+            s, name="cap-roundtrip-none", description="d", enabled=True, branches=[],
+            steps=[{**READER, "config": {}}, DRAFTER],
+        )
+        _, steps2 = await get_workflow_parts(s, wf2.id)
+    out = {st["position"]: st for st in exported["steps"]}
+    assert out[1]["config"] == {"max_new_items": 7}
+    assert out[2]["config"] == {}
+    assert check_raw[1] is None
+    assert json.loads(check_raw[0]) == {"max_new_items": 7}
+    assert all(st.config_json is None for st in steps2)
 
 
 if __name__ == "__main__":
