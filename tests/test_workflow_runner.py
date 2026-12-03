@@ -1513,24 +1513,72 @@ async def test_fan_out_without_a_cap_runs_as_before():
     assert len(drafter.prompts) == 3
 
 
-async def test_a_stored_cap_past_the_gate_fails_the_run_without_running_items():
-    await _cap_workflow("cap-handwritten", cap=2, skip_seen=False)
+async def _store_cap_past_the_gate(name):
+    """Write a cap the save-time gate refuses straight into the fan-out row."""
     from sqlalchemy import update  # noqa: PLC0415
 
     from agents.db import WorkflowStep  # noqa: PLC0415
 
     async with SessionLocal() as s:
-        wf = await get_workflow_by_name(s, "cap-handwritten")
+        wf = await get_workflow_by_name(s, name)
         await s.execute(update(WorkflowStep)
                         .where(WorkflowStep.workflow_id == wf.id,
                                WorkflowStep.fan_out == 1)
                         .values(config_json='{"max_new_items": 9999}'))
         await s.commit()
-    row, items, drafter, _ = await _cap_run("cap-handwritten", _cap_items("a", "b"))
-    assert items == {} and drafter.prompts == []
+
+
+async def test_a_stored_cap_past_the_gate_fails_the_run_without_running_items():
+    await _cap_workflow("cap-handwritten", cap=2, skip_seen=False)
+    await _store_cap_past_the_gate("cap-handwritten")
+    reader = FakeAgent("reader", answers=[_cap_items("a", "b")])
+    drafter = FakeAgent("drafter")
+    with _Fakes({"reader": reader, "drafter": drafter}):
+        run_id = await run_workflow("cap-handwritten")
+    async with SessionLocal() as s:
+        row = await get_workflow_run(s, run_id)
+        item_rows = await list_item_runs(s, run_id)
+        step_rows = await list_step_runs(s, run_id)
+    assert item_rows == [] and step_rows == []
+    # Checked before the fan-out agent runs: no tokens spent on a run that
+    # cannot go on.
+    assert reader.prompts == [] and drafter.prompts == []
     assert row.status == "failed"
-    assert row.summary.startswith("Step 1 (fan-out) has an invalid config: max_new_items: ")
-    assert "9999" not in row.summary
+    # Reported as the run's error, like every other failure of the runner.
+    assert row.error.startswith("Step 1 (fan-out) has an invalid config: max_new_items: ")
+    assert "9999" not in row.error
+    assert not row.summary
+
+
+async def test_a_stored_cap_past_the_gate_runs_no_step_before_the_fan_out():
+    await init_db()
+    await seed_agents(["reader", "drafter"])
+    async with SessionLocal() as s:
+        await upsert_workflow(
+            s, name="cap-before", description="d", enabled=True, branches=[],
+            skip_seen_items=False, max_parallel_items=1,
+            steps=[
+                {"branch_key": None, "position": 1, "agent_name": "drafter",
+                 "instructions": "prepare", "fan_out": False,
+                 "step_timeout_seconds": 60, "config": {}},
+                {"branch_key": None, "position": 2, "agent_name": "reader",
+                 "instructions": "list", "fan_out": True,
+                 "step_timeout_seconds": 60, "config": {"max_new_items": 2}},
+            ],
+        )
+    await _store_cap_past_the_gate("cap-before")
+    reader = FakeAgent("reader", answers=[_cap_items("a")])
+    drafter = FakeAgent("drafter")
+    with _Fakes({"reader": reader, "drafter": drafter}):
+        run_id = await run_workflow("cap-before")
+    async with SessionLocal() as s:
+        row = await get_workflow_run(s, run_id)
+        step_rows = await list_step_runs(s, run_id)
+    assert step_rows == []
+    assert reader.prompts == [] and drafter.prompts == []
+    assert row.status == "failed"
+    assert row.error.startswith("Step 2 (fan-out) has an invalid config: max_new_items: ")
+    assert "9999" not in row.error
 
 
 if __name__ == "__main__":

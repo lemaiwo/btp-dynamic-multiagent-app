@@ -1777,12 +1777,16 @@ function collectWorkflowSteps() {
 
 // The fan-out cap of an agent step: {value: n | null (no cap), ok}. Only a
 // ticked fan-out box with a non-blank input counts; anything but a whole
-// number 1..500 is not ok (the server judges it again).
+// number 1..500 is not ok (the server judges it again). A browser reads text
+// a number input cannot parse ("8-", "1e") back as "" with validity.badInput
+// set: that is a refusal, never "no cap", or an edited cap would be wiped.
 function stepMaxNewItems(row) {
     const fan = row.querySelector('.wf-step-fanout');
     const input = row.querySelector('.wf-step-maxnew');
-    const raw = input ? input.value.trim() : '';
-    if (!fan || !fan.checked || !input || raw === '') return {value: null, ok: true};
+    if (!fan || !fan.checked || !input) return {value: null, ok: true};
+    if (input.validity && input.validity.badInput) return {value: null, ok: false};
+    const raw = input.value.trim();
+    if (raw === '') return {value: null, ok: true};
     if (!/^[0-9]{1,4}$/.test(raw)) return {value: null, ok: false};
     const n = parseInt(raw, 10);
     return n >= 1 && n <= 500 ? {value: n, ok: true} : {value: null, ok: false};

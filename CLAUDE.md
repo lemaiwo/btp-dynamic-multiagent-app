@@ -4108,8 +4108,16 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   listed item (`item_succeeded_before`); a lookup that raises counts the item
   as new (kept, WARNING with the class) and `process` asks again. Without
   `skip_seen_items` nothing is ever seen, so a capped workflow runs the first N
-  listed items on every run. No cap: the run is unchanged. A stored cap config
-  that fails validation fails the run. See
+  listed items on every run. An item that failed before is not seen, so it
+  counts as new and takes a cap slot on every run in listed order: with N items
+  that fail every time and a cap of N, nothing listed behind them is ever
+  reached. `items_total` counts every listed item, the waiting ones included
+  (the number waiting is only in the summary text). No cap: the run is
+  unchanged. The stored cap is checked when the run starts, before any step
+  (the steps before the fan-out and the fan-out agent included) runs: a config
+  that fails validation fails the run with the fixed `error` `Step <n>
+  (fan-out) has an invalid config: <field>: <rule>` (no stored value) and
+  nothing runs. See
   `docs/superpowers/specs/2026-08-31-agent-workflows-design.md`
 - `agents/step_kinds.py` — `FanOutConfig` (2.53.0): the only agent step with a
   config, and only the fan-out one: exactly `{"max_new_items": N}`, `N` a whole
@@ -4335,7 +4343,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   and is not pinned. A refusal names the rule, never a value of the schema
   or of the result
 - `agents/cf_api.py` — CF v3 API restart helper (optional, password grant)
-- `templates/admin.html` — Admin UI (single-page, vanilla JS); the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast; sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
+- `templates/admin.html` — Admin UI (single-page, vanilla JS); the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
   catalogue services to an agent (checkbox list and Allow writes), the
   catalogue itself is edited only in `ui5-admin/`. An agent save or delete
   reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
