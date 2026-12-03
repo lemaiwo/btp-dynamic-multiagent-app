@@ -1377,5 +1377,209 @@ async def main() -> None:
     sys.exit(1 if FAILED else 0)
 
 
+
+# --- the item cap of the fan-out step (pytest-collected; the script part
+# above stays as it was) ---------------------------------------------------
+
+class _Fakes:
+    """Install fake specialists and approve credentials; restore on exit.
+
+    Also counts the calls of ``item_succeeded_before`` the runner makes, so
+    a test can pin that a run without a cap asks exactly what it asked before.
+    """
+
+    def __init__(self, mapping, *, fail_lookup_for: str | None = None):
+        self.mapping = mapping
+        self.fail_lookup_for = fail_lookup_for
+        self.lookups: list[str] = []
+
+    def __enter__(self):
+        self._build = registry._build
+        self._creds = job_runner._has_usable_credentials
+        self._lookup = wr.item_succeeded_before
+        real = self._lookup
+
+        async def counting(session, *, workflow_id, item_key):
+            self.lookups.append(item_key)
+            if item_key == self.fail_lookup_for:
+                raise RuntimeError("lookup failed")
+            return await real(session, workflow_id=workflow_id, item_key=item_key)
+
+        wr.item_succeeded_before = counting
+        job_runner._has_usable_credentials = stub_credentials()
+        install_specialists(self.mapping)
+        return self
+
+    def __exit__(self, *exc):
+        registry._build = self._build
+        job_runner._has_usable_credentials = self._creds
+        wr.item_succeeded_before = self._lookup
+        return False
+
+
+def _cap_items(*ids):
+    return [wr.WorkItem(id=i, title=i, branches=[], text=f"body {i}") for i in ids]
+
+
+async def _cap_workflow(name, *, cap, skip_seen):
+    await init_db()
+    await seed_agents(["reader", "drafter"])
+    config = {} if cap is None else {"max_new_items": cap}
+    async with SessionLocal() as s:
+        await upsert_workflow(
+            s, name=name, description="d", enabled=True, branches=[],
+            skip_seen_items=skip_seen, max_parallel_items=3,
+            steps=[
+                {"branch_key": None, "position": 1, "agent_name": "reader",
+                 "instructions": "list", "fan_out": True,
+                 "step_timeout_seconds": 60, "config": config},
+                {"branch_key": None, "position": 2, "agent_name": "drafter",
+                 "instructions": "draft", "fan_out": False,
+                 "step_timeout_seconds": 60, "config": {}},
+            ],
+        )
+
+
+async def _cap_run(name, items, **fakes_kwargs):
+    drafter = FakeAgent("drafter")
+    with _Fakes({"reader": FakeAgent("reader", answers=[list(items)]),
+                 "drafter": drafter}, **fakes_kwargs) as fakes:
+        run_id = await run_workflow(name)
+    async with SessionLocal() as s:
+        row = await get_workflow_run(s, run_id)
+        item_rows = await list_item_runs(s, run_id)
+    return row, {i.item_key: i.status for i in item_rows}, drafter, fakes
+
+
+async def test_fan_out_cap_runs_n_new_items_and_leaves_the_rest_waiting():
+    await _cap_workflow("cap-five", cap=2, skip_seen=True)
+    await _cap_run("cap-five", _cap_items("s1"))
+
+    row, items, drafter, fakes = await _cap_run(
+        "cap-five", _cap_items("a", "s1", "b", "c", "d"))
+    assert items == {"s1": "skipped", "a": "success", "b": "success"}
+    assert row.status == "success"
+    assert (row.items_total, row.items_succeeded, row.items_failed,
+            row.items_skipped) == (5, 2, 0, 1)
+    assert row.summary == (
+        "5 item(s): 2 succeeded, 0 failed, 1 skipped, 2 waiting for a later run.")
+    assert sorted(p.split("body ")[-1][:1] for p in drafter.prompts) == ["a", "b"]
+    # One lookup per listed item: the walk's answer is reused by the item.
+    assert sorted(fakes.lookups) == ["a", "b", "c", "d", "s1"]
+
+    row, items, drafter, _ = await _cap_run(
+        "cap-five", _cap_items("a", "s1", "b", "c", "d"))
+    assert items == {"s1": "skipped", "a": "skipped", "b": "skipped",
+                     "c": "success", "d": "success"}
+    assert row.status == "success"
+    assert row.summary == "5 item(s): 2 succeeded, 0 failed, 3 skipped."
+
+
+async def test_fan_out_cap_without_skip_seen_runs_the_first_n_every_time():
+    await _cap_workflow("cap-noskip", cap=2, skip_seen=False)
+    for _ in range(2):
+        row, items, _, fakes = await _cap_run("cap-noskip", _cap_items("a", "b", "c"))
+        assert items == {"a": "success", "b": "success"}
+        assert row.summary == (
+            "3 item(s): 2 succeeded, 0 failed, 0 skipped, 1 waiting for a later run.")
+        assert row.status == "success"
+        assert fakes.lookups == []
+
+
+async def test_fan_out_cap_counts_an_item_whose_lookup_fails_as_new():
+    await _cap_workflow("cap-boom", cap=1, skip_seen=True)
+    row, items, _, _ = await _cap_run("cap-boom", _cap_items("boom", "a"),
+                                      fail_lookup_for="boom")
+    # The failed lookup keeps the item (it takes the one slot) and the item
+    # fails as it did before the cap; "a" waits and is never recorded.
+    # (a lookup that raises inside the item leaves no row, as before).
+    assert items == {}
+    assert row.items_failed == 1 and row.items_succeeded == 0
+    assert row.status == "failed"
+    assert row.summary == (
+        "2 item(s): 0 succeeded, 1 failed, 0 skipped, 1 waiting for a later run.")
+
+
+async def test_fan_out_without_a_cap_runs_as_before():
+    await _cap_workflow("cap-none", cap=None, skip_seen=True)
+    await _cap_run("cap-none", _cap_items("s1"))
+    row, items, drafter, fakes = await _cap_run(
+        "cap-none", _cap_items("s1", "a", "b", "c"))
+    assert items == {"s1": "skipped", "a": "success", "b": "success", "c": "success"}
+    assert row.summary == "4 item(s): 3 succeeded, 0 failed, 1 skipped."
+    assert row.status == "success"
+    # Exactly one lookup per item, made by the item itself, as before.
+    assert sorted(fakes.lookups) == ["a", "b", "c", "s1"]
+    assert len(drafter.prompts) == 3
+
+
+async def _store_cap_past_the_gate(name):
+    """Write a cap the save-time gate refuses straight into the fan-out row."""
+    from sqlalchemy import update  # noqa: PLC0415
+
+    from agents.db import WorkflowStep  # noqa: PLC0415
+
+    async with SessionLocal() as s:
+        wf = await get_workflow_by_name(s, name)
+        await s.execute(update(WorkflowStep)
+                        .where(WorkflowStep.workflow_id == wf.id,
+                               WorkflowStep.fan_out == 1)
+                        .values(config_json='{"max_new_items": 9999}'))
+        await s.commit()
+
+
+async def test_a_stored_cap_past_the_gate_fails_the_run_without_running_items():
+    await _cap_workflow("cap-handwritten", cap=2, skip_seen=False)
+    await _store_cap_past_the_gate("cap-handwritten")
+    reader = FakeAgent("reader", answers=[_cap_items("a", "b")])
+    drafter = FakeAgent("drafter")
+    with _Fakes({"reader": reader, "drafter": drafter}):
+        run_id = await run_workflow("cap-handwritten")
+    async with SessionLocal() as s:
+        row = await get_workflow_run(s, run_id)
+        item_rows = await list_item_runs(s, run_id)
+        step_rows = await list_step_runs(s, run_id)
+    assert item_rows == [] and step_rows == []
+    # Checked before the fan-out agent runs: no tokens spent on a run that
+    # cannot go on.
+    assert reader.prompts == [] and drafter.prompts == []
+    assert row.status == "failed"
+    # Reported as the run's error, like every other failure of the runner.
+    assert row.error.startswith("Step 1 (fan-out) has an invalid config: max_new_items: ")
+    assert "9999" not in row.error
+    assert not row.summary
+
+
+async def test_a_stored_cap_past_the_gate_runs_no_step_before_the_fan_out():
+    await init_db()
+    await seed_agents(["reader", "drafter"])
+    async with SessionLocal() as s:
+        await upsert_workflow(
+            s, name="cap-before", description="d", enabled=True, branches=[],
+            skip_seen_items=False, max_parallel_items=1,
+            steps=[
+                {"branch_key": None, "position": 1, "agent_name": "drafter",
+                 "instructions": "prepare", "fan_out": False,
+                 "step_timeout_seconds": 60, "config": {}},
+                {"branch_key": None, "position": 2, "agent_name": "reader",
+                 "instructions": "list", "fan_out": True,
+                 "step_timeout_seconds": 60, "config": {"max_new_items": 2}},
+            ],
+        )
+    await _store_cap_past_the_gate("cap-before")
+    reader = FakeAgent("reader", answers=[_cap_items("a")])
+    drafter = FakeAgent("drafter")
+    with _Fakes({"reader": reader, "drafter": drafter}):
+        run_id = await run_workflow("cap-before")
+    async with SessionLocal() as s:
+        row = await get_workflow_run(s, run_id)
+        step_rows = await list_step_runs(s, run_id)
+    assert step_rows == []
+    assert reader.prompts == [] and drafter.prompts == []
+    assert row.status == "failed"
+    assert row.error.startswith("Step 2 (fan-out) has an invalid config: max_new_items: ")
+    assert "9999" not in row.error
+
+
 if __name__ == "__main__":
     asyncio.run(main())

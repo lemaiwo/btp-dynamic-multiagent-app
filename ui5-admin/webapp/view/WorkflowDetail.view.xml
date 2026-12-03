@@ -399,6 +399,21 @@
                                                 enabled="{= ${workflow>kind} === 'agent' }"
                                                 select=".onStepRowChange" />
                                         </VBox>
+                                        <VBox class="sapUiSmallMarginBegin sapUiTinyMarginBottom" visible="{= ${workflow>kind} === 'agent' }">
+                                            <Label text="{i18n>stepMaxNewItems}" labelFor="stepMaxNewItems" />
+                                            <Input
+                                                id="stepMaxNewItems"
+                                                type="Text"
+                                                value="{workflow>max_new_items_text}"
+                                                enabled="{= ${workflow>kind} === 'agent' &amp;&amp; !!${workflow>fan_out} }"
+                                                valueState="{= ${workflow>max_new_items_invalid} ? 'Error' : 'None' }"
+                                                valueStateText="{i18n>stepMaxNewItemsInvalid}"
+                                                change=".onMaxNewItemsChange"
+                                                liveChange=".onMaxNewItemsChange"
+                                                placeholder="{i18n>stepMaxNewItemsPlaceholder}"
+                                                tooltip="{i18n>stepMaxNewItemsHint}"
+                                                width="10rem" />
+                                        </VBox>
                                     </HBox>
 
                                     <!-- agent -->
