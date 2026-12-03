@@ -669,7 +669,11 @@ export type StepKind = "agent" | "condition" | "transform" | "http" | "python";
 /** Wire shape of a step's config. Kept loose on purpose: the server owns the
  * schema (agents/step_kinds.py) and rejects what it does not accept; the UI
  * edits a flattened copy (see model/stepKinds.ts) and maps back. */
-export type StepConfig = Record<string, unknown>;
+export type StepConfig = Record<string, unknown> & {
+    /** Fan-out agent step only: how many NEW items one run processes, a JSON
+     * integer 1..500. Absent (`{}`) is no cap. */
+    max_new_items?: number;
+};
 
 export type ConditionSource = "text" | "item" | "json";
 export type ConditionOp =
