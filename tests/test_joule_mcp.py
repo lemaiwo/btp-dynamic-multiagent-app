@@ -10,7 +10,8 @@ the app's own ``JWTBindingMiddleware``:
 * ``tools/list``: ``list_agents`` plus one ``ask_<slug>`` per agent of
   ``registry.build.joule_agents`` the caller's tier allows, read per request;
 * ``list_agents`` answers ``[{name, slug, description}]`` of the same set;
-* ``ask_<slug>`` answers a fixed "not yet available" tool error (task 21).
+* ``ask_<slug>`` of an agent the build has no specialist for is the fixed
+  "unknown tool" (the runs: ``tests/test_joule_mcp_ask.py``).
 
 Run:  pytest tests/test_joule_mcp.py
 """
@@ -297,13 +298,13 @@ async def test_no_registry_yet_lists_only_list_agents(validator, monkeypatch):
 # --------------------------------------------------------------------------
 # tools/call refusals
 # --------------------------------------------------------------------------
-async def test_ask_is_not_yet_available(validator, build):
+async def test_ask_without_a_built_specialist_is_unknown_tool(validator, build):
     async def fn(session):
         return await session.call_tool("ask_alpha_one", {"question": "hi"})
 
     result = await _session_call("basic", fn)
     assert result.isError
-    assert result.content[0].text == joule_mcp.NOT_YET_AVAILABLE
+    assert result.content[0].text == joule_mcp.UNKNOWN_TOOL
 
 
 async def test_hidden_or_unknown_tool_is_a_fixed_error(validator, build):

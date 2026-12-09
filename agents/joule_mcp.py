@@ -8,8 +8,8 @@ switches an agent off removes its tool at once, with nothing to rebuild here.
 Tools: ``list_agents()`` (``[{name, slug, description}]``) and one
 ``ask_<slug>(question, conversation_id?)`` per agent the caller's tier allows
 (``agents/access.py``: an advanced agent only for the developer or admin
-scope). ``ask_<slug>`` answers a fixed "not yet available" tool error until
-the runs are built (task 21 of the Joule Work plan).
+scope). ``ask_<slug>`` runs that agent as the caller
+(``agents/joule_mcp_ask.py``).
 
 **Transport.** Streamable HTTP through the SDK's
 ``StreamableHTTPSessionManager`` in stateless JSON mode: nothing of a caller
@@ -27,8 +27,8 @@ contextvars (``current_jwt``, ``current_claims``...) are NOT visible inside a
 handler. The wrapper therefore hands the validated caller to the handlers in
 the ASGI scope (:data:`SCOPE_KEY`), which the SDK passes on as
 ``request_context.request``; a handler reads it with :func:`_caller` and,
-when it runs something as the user (task 21), binds and resets the
-contextvars itself, in its own task.
+when it runs something as the user (``joule_mcp_ask.ask``), binds and resets
+the contextvars itself, in its own task.
 
 **Authorization discovery (RFC 9728).** A 401 carries ``WWW-Authenticate:
 Bearer resource_metadata="<public base>/.well-known/oauth-protected-resource
@@ -58,7 +58,7 @@ from mcp.server.lowlevel import Server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
 from starlette.concurrency import run_in_threadpool
 
-from agents import access, auth
+from agents import access, auth, joule_mcp_ask
 
 logger = logging.getLogger(__name__)
 
@@ -72,7 +72,6 @@ ASK_PREFIX = "ask_"
 MAX_TOOL_NAME = 64
 MAX_DESCRIPTION = 1000
 
-NOT_YET_AVAILABLE = "Asking an agent through Joule Work is not yet available."
 UNKNOWN_TOOL = "Unknown tool."
 CALL_FAILED = "The tool call failed."
 _UNAUTHORIZED = "Authentication required"
@@ -223,10 +222,17 @@ def _caller() -> Caller | None:
 
 
 def _offers_for_caller() -> list[Offer]:
+    return _caller_and_offers()[2]
+
+
+def _caller_and_offers() -> tuple[Caller | None, Any, list[Offer]]:
+    """The caller, the build and what it may ask, read once per request so
+    a call runs on the build its offer was taken from."""
     caller = _caller()
     if caller is None:  # never through the wrapper: offer nothing
-        return []
-    return offered(_current_build(), caller.tier)
+        return None, None, []
+    build = _current_build()
+    return caller, build, offered(build, caller.tier)
 
 
 def _tools(offers: list[Offer]) -> list[types.Tool]:
@@ -263,7 +269,7 @@ async def _call_tool(req: types.CallToolRequest) -> types.ServerResult:
     across all callers."""
     try:
         name = req.params.name
-        offers = _offers_for_caller()
+        caller, build, offers = _caller_and_offers()
         if name == LIST_AGENTS:
             listing = [{"name": o.name, "slug": o.slug, "description": o.description}
                        for o in offers]
@@ -271,9 +277,10 @@ async def _call_tool(req: types.CallToolRequest) -> types.ServerResult:
                 content=[types.TextContent(type="text", text=json.dumps(listing))],
                 structuredContent={"agents": listing},
             ))
-        if any(o.tool == name for o in offers):
-            return _error(NOT_YET_AVAILABLE)
-        return _error(UNKNOWN_TOOL)
+        offer = next((o for o in offers if o.tool == name), None)
+        if offer is None or caller is None:
+            return _error(UNKNOWN_TOOL)
+        return await joule_mcp_ask.ask(build, offer, caller, req.params.arguments)
     except Exception as exc:  # noqa: BLE001 - never an error text to the client
         logger.warning("Joule Work MCP: a tool call failed (%s)", type(exc).__name__)
         return _error(CALL_FAILED)
