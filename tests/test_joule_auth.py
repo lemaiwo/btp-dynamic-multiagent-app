@@ -184,3 +184,47 @@ def test_dev_mode_without_validator(monkeypatch):
     out = auth.require_joule_user(_req())
     assert out["user_name"] == "local-dev"
     assert "joule" in out["scope"]
+
+
+# --- approuter routes of the MCP server (agents/joule_mcp.py) ---------------
+
+def _approuter_routes():
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "approuter" / "xs-app.json"
+    return json.loads(path.read_text())["routes"]
+
+
+def test_approuter_mcp_route_is_xsuaa_joule_before_catch_all():
+    import re
+
+    routes = _approuter_routes()
+    idx = next(i for i, r in enumerate(routes) if r["source"] == "^/mcp/agents(/)?$")
+    r = routes[idx]
+    assert r["target"] == "/mcp/agents$1"
+    assert r["destination"] == "pydantic-agent-backend"
+    assert r["authenticationType"] == "xsuaa"
+    assert r["csrfProtection"] is False
+    assert r["scope"] == "$XSAPPNAME.joule"
+    assert idx < next(i for i, x in enumerate(routes) if x["source"] == "^(.*)$")
+    # Exactly the two paths the app serves; nothing deeper.
+    assert re.match(r["source"], "/mcp/agents") and re.match(r["source"], "/mcp/agents/")
+    assert not re.match(r["source"], "/mcp/agents/x")
+    assert not re.match(r["source"], "/mcp/agentsx")
+
+
+def test_approuter_metadata_route_is_anonymous_and_exact():
+    import re
+    from agents import joule_mcp
+
+    routes = _approuter_routes()
+    idx = next(i for i, r in enumerate(routes)
+               if r["source"] == "^/.well-known/oauth-protected-resource/mcp/agents$")
+    r = routes[idx]
+    assert r["authenticationType"] == "none"
+    assert r["csrfProtection"] is False
+    assert "scope" not in r
+    assert r["target"] == joule_mcp.METADATA_PATH
+    assert re.match(r["source"], joule_mcp.METADATA_PATH)
+    assert not re.match(r["source"], "/.well-known/oauth-protected-resource")
+    assert idx < next(i for i, x in enumerate(routes) if x["source"] == "^(.*)$")

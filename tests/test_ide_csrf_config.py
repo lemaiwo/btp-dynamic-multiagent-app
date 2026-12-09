@@ -19,6 +19,9 @@ BASELINE = {
         "^/a2a$": False,
         # The invoke API: server-to-server, like /a2a (agents/invoke.py).
         "^/api/invoke/(.*)$": False,
+        # The Joule Work MCP server and its anonymous RFC 9728 metadata.
+        "^/mcp/agents(/)?$": False,
+        "^/.well-known/oauth-protected-resource/mcp/agents$": False,
         "^/ui5admin/resources/(.*)$": False,
         "^/ui5admin/backend/(.*)$": False,
         "^/ui5admin/?$": False,
