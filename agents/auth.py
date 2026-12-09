@@ -502,6 +502,43 @@ def require_invoke(request: Request) -> dict[str, Any]:
     return _require_scope(request, "invoke", "Invoke scope required")
 
 
+def require_joule(request: Request) -> dict[str, Any]:
+    """Ensure the caller holds the `<xsappname>.joule` scope (agents made
+    available to SAP Joule). The `a2a` scope and the orchestrator's `/a2a`
+    route are a separate path and keep their own check (`require_a2a`).
+    """
+    return _require_scope(request, "joule", "Joule scope required")
+
+
+_JOULE_USER_REQUIRED = "A signed-in user is required"
+
+
+def _names_a_user(value: Any) -> bool:
+    return isinstance(value, str) and bool(value.strip())
+
+
+def require_joule_user(request: Request) -> dict[str, Any]:
+    """`require_joule`, and the token must stand for a signed-in user.
+
+    The per-agent paths run an agent as the person who asks: a technical
+    token (client credentials) would run it with no one behind it, so it is
+    refused even when it carries the scope. Only `grant_type`, `user_name`
+    and `user_uuid` of the validated claims are read; the refusal is a fixed
+    text that names nothing of the token. In local dev (no validator) the
+    caller is `local-dev`, as for every other scope.
+    """
+    claims = require_joule(request)
+    if get_validator() is None:
+        return claims
+    if claims.get("grant_type") == "client_credentials" or not (
+        _names_a_user(claims.get("user_name")) or _names_a_user(claims.get("user_uuid"))
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=_JOULE_USER_REQUIRED
+        )
+    return claims
+
+
 def require_jobscheduler(request: Request) -> dict[str, Any]:
     """Ensure the caller holds the `<xsappname>.JOBSCHEDULER` scope.
 
