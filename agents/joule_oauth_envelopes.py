@@ -57,6 +57,6 @@ def open_sealed(key: bytes, token: Any, prefix: str = "",
     raw = b64d(parts[0])
     try:
         payload = json.loads(raw) if raw is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     return payload if isinstance(payload, dict) else None

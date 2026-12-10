@@ -38,7 +38,12 @@ def clean_uri(uri: Any) -> Any:
         return None
     if not SCHEME.fullmatch(parts.scheme) or "@" in parts.netloc:
         return None
-    segments = parts.path.lower().replace("%2e", ".").split("/")
+    path = parts.path.lower()
+    # An encoded "/" or "\" could become a separator (and "%2F.." a dot
+    # segment) wherever the path is decoded later: refused outright.
+    if "%2f" in path or "%5c" in path:
+        return None
+    segments = path.replace("%2e", ".").split("/")
     if any(s in (".", "..") for s in segments):
         return None
     if parts.scheme in ("http", "https"):

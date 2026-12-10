@@ -41,7 +41,9 @@ in the descriptor): an open registration lets an attacker register their own
 redirect URI and send a signed-in user a link; XSUAA would issue without
 asking, and the code would go to the attacker. Default EMPTY: every
 registration is refused. An entry is an exact ``https`` URI; an ``https`` URI
-ending in ``*`` (same scheme, host and port, path prefix);
+ending in ``*`` (same scheme, host and port, path prefix: a STRING prefix, so
+write it ending in ``/``: ``https://a.example/cb*`` also admits ``/cbevil`` on
+that host);
 ``http://localhost:*`` or ``http://127.0.0.1:*`` (that loopback host, any
 port); an exact custom-scheme URI or ``<scheme>:*`` for a native client.
 Userinfo and fragments are always refused, and so are dot segments in a path.
@@ -207,11 +209,25 @@ def facade() -> Facade | None:
                    "the authorization server is off", SIGNING_SECRET_ENV, MIN_SECRET_BYTES)
         return None
     return Facade(
-        base=base, origin=f"{parts.scheme}://{parts.netloc}", uaa_url=uaa_url.rstrip("/"),
+        base=base, origin=_origin(parts), uaa_url=uaa_url.rstrip("/"),
         client_id=client_id, client_secret=client_secret,
         xsappname=_str(creds.get("xsappname")) or auth.get_xsappname(),
         secret=(secret or client_secret).encode(),
     )
+
+
+def _origin(parts: Any) -> str:
+    """The origin a browser sends for this base: scheme and host in lower
+    case, the port only when it is not the scheme's default (a base spelled
+    with ``:443`` would otherwise never equal the ``Origin`` header, and every
+    Approve would be refused)."""
+    host = (parts.hostname or "").lower()
+    if ":" in host:
+        host = f"[{host}]"
+    port = parts.port
+    if port is None or (parts.scheme, port) in (("https", 443), ("http", 80)):
+        return f"{parts.scheme}://{host}"
+    return f"{parts.scheme}://{host}:{port}"
 
 
 def enabled() -> bool:
@@ -391,7 +407,7 @@ async def register(request: Request) -> Response:
     body = await _read_body(request)
     try:
         data = json.loads(body) if body is not None else None
-    except ValueError:
+    except (ValueError, RecursionError):  # 16 KB of "[" is too deep for json
         data = None
     if not isinstance(data, dict):
         return _oauth_error("invalid_client_metadata", _BAD_METADATA)
@@ -603,7 +619,8 @@ async def callback(request: Request) -> Response:
     values, repeated = _single(list(request.query_params.multi_items()))
     payload = open_sealed(fac.key("joule-mcp/state/v1"), values.get("state"), max_len=8192)
     if repeated or payload is None or not _fresh(payload):
-        logger.warning("Joule MCP OAuth: callback with an invalid or expired state")
+        # INFO: anybody can call this route; a WARNING per call would flood.
+        logger.info("Joule MCP OAuth: callback with an invalid or expired state")
         return sign_in_failed()
     redirect_uri, client_hash = payload.get("r"), payload.get("c")
     consent_id, browser = payload.get("k"), payload.get("b")
@@ -616,7 +633,7 @@ async def callback(request: Request) -> Response:
     cookie = _cookie_names(fac, consent_id)[1]
     nonce = _read_nonce(request, cookie)
     if nonce is None or not hmac.compare_digest(digest(nonce), browser):
-        logger.warning("Joule MCP OAuth: callback not in the browser that approved")
+        logger.info("Joule MCP OAuth: callback not in the browser that approved")
         return sign_in_failed("This sign-in was not approved in this browser, or has "
                                "already completed. Start it again from your application.")
     if not allowed_redirect(redirect_uri):
@@ -670,7 +687,7 @@ async def _xsuaa_token(fac: Facade, step: str, data: dict[str, str]) -> dict[str
         request_log_quiet.reset(quiet)
     try:
         answer = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         answer = None
     if not isinstance(answer, dict) or not _str(answer.get("access_token")):
         logger.warning("Joule MCP OAuth: %s at XSUAA gave no access token", step)
@@ -678,9 +695,17 @@ async def _xsuaa_token(fac: Facade, step: str, data: dict[str, str]) -> dict[str
     return answer
 
 
-async def _checked_claims(access_token: str) -> tuple[dict[str, Any] | None, str]:
-    """The claims of a token this facade may hand out (valid for this app,
-    the ``joule`` scope, a user), else ``(None, description)``."""
+WIDENED = "The token carries more than this server may hand out."
+
+
+async def _checked_claims(fac: Facade,
+                          access_token: str) -> tuple[dict[str, Any] | None, str]:
+    """The claims of a token this facade may hand out, else ``(None,
+    description)``: valid for this app, the ``joule`` scope, a user, and NO
+    other scope of this app. The narrowed ``scope`` sent to XSUAA is only a
+    request; if XSUAA ignored or widened it, an admin's full token would reach
+    the MCP client, so the token itself is checked (on both grants). Scopes of
+    other applications (``openid``, ``uaa.user``) are not this app's."""
     validator = auth.get_validator()
     if validator is None:
         return None, "The token could not be checked."
@@ -695,6 +720,12 @@ async def _checked_claims(access_token: str) -> tuple[dict[str, Any] | None, str
     if not auth.is_user_token(claims):
         logger.warning("Joule MCP OAuth: token that is not a user token refused")
         return None, "A signed-in user is required."
+    own, joule = f"{fac.xsappname}.", f"{fac.xsappname}.joule"
+    scopes = claims.get("scope") or []
+    if not isinstance(scopes, list) or any(
+            not isinstance(s, str) or (s.startswith(own) and s != joule) for s in scopes):
+        logger.warning("Joule MCP OAuth: token with scopes of this app beyond joule refused")
+        return None, WIDENED
     return claims, ""
 
 
@@ -707,7 +738,7 @@ async def _issue(fac: Facade, client: Client, step: str, data: dict[str, str]) -
     if answer is None:
         return _oauth_error("invalid_grant", "The grant was refused.")
     access_token = answer["access_token"]
-    claims, description = await _checked_claims(access_token)
+    claims, description = await _checked_claims(fac, access_token)
     if claims is None:
         return _oauth_error("invalid_grant", description)
     expires_in = answer.get("expires_in")

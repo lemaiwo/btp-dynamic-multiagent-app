@@ -926,3 +926,164 @@ async def test_real_app_serves_the_facade_anonymously_on_cf(uaa, monkeypatch):
         r = await _token(http, grant_type="refresh_token", client_id="jmc.a.b",
                          refresh_token="x")
         assert r.status_code == 401 and r.json()["error"] == "invalid_client"
+
+
+# ---------------------------------------------------------------------------
+# Review fix round 1
+# ---------------------------------------------------------------------------
+TOKENS["at-admin"] = {**USER_CLAIMS, "scope": [f"{XSAPP}.joule", f"{XSAPP}.admin", "openid"]}
+TOKENS["at-foreign-app"] = {**USER_CLAIMS,
+                            "scope": [f"{XSAPP}.joule", "openid", "otherapp!t2.admin"]}
+
+
+async def test_code_grant_refuses_a_widened_token(uaa, caplog):
+    uaa.answer = (200, {"access_token": "at-admin", "refresh_token": "rt-x", "expires_in": 60})
+    caplog.set_level(logging.INFO, logger="agents.joule_oauth")
+    async with _http() as http:
+        cid = await _client_id(http)
+        code = await _through_callback(http, cid)
+        r = await _token(http, **_code_form(code, cid))
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert "at-admin" not in r.text and "rt-x" not in r.text
+    warnings = [rec.getMessage() for rec in caplog.records if rec.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "admin" not in warnings[0] and XSAPP not in warnings[0]
+
+
+async def test_refresh_grant_refuses_a_widened_token(uaa):
+    async with _http() as http:
+        cid = await _client_id(http)
+        rt = await _refresh_token(http, cid)
+        uaa.answer = (200, {"access_token": "at-admin", "refresh_token": "rt-2"})
+        r = await _token(http, grant_type="refresh_token", refresh_token=rt, client_id=cid)
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert "at-admin" not in r.text
+
+
+async def test_scopes_of_another_app_do_not_widen(uaa):
+    uaa.answer = (200, {"access_token": "at-foreign-app", "expires_in": 60})
+    async with _http() as http:
+        cid = await _client_id(http)
+        code = await _through_callback(http, cid)
+        r = await _token(http, **_code_form(code, cid))
+    assert r.status_code == 200
+
+
+@pytest.mark.parametrize("body", [b"[" * 16000, b'{"a":' * 3000 + b"1" + b"}" * 3000],
+                         ids=["lists", "objects"])
+async def test_deeply_nested_registration_body(uaa, body):
+    async with _http() as http:
+        r = await http.post(joule_oauth.REGISTER_PATH, content=body,
+                            headers={"content-type": "application/json"})
+    assert r.status_code == 400
+    assert r.json()["error"] == "invalid_client_metadata"
+
+
+async def test_deeply_nested_xsuaa_answer(uaa):
+    async with _http() as http:
+        cid = await _client_id(http)
+        code = await _through_callback(http, cid)
+        joule_oauth._transport = httpx.MockTransport(
+            lambda req: httpx.Response(200, content=b"[" * 60000))
+        r = await _token(http, **_code_form(code, cid))
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+
+
+def _forge(label: str, payload: dict[str, Any], prefix: str = "") -> str:
+    fac = joule_oauth.facade()
+    assert fac is not None
+    return joule_oauth.seal(fac.key(label), payload, prefix)
+
+
+@pytest.mark.parametrize("kind", ["state", "client_id", "code_under_state_key",
+                                  "code_under_client_key"])
+async def test_envelopes_do_not_cross_purposes_as_code(uaa, kind):
+    async with _http() as http:
+        cid = await _client_id(http)
+        state = _q(await _to_xsuaa(http, cid))["state"][0]
+        shaped = {"x": "uaa-code", "c": joule_oauth.digest(cid),
+                  "r": joule_oauth.digest(CLIENT_REDIRECT), "exp": int(joule_oauth._now()) + 60}
+        code = {
+            "state": state,
+            "client_id": cid,
+            "code_under_state_key": _forge("joule-mcp/state/v1", shaped, "jmcode."),
+            "code_under_client_key": _forge("joule-mcp/dcr-client/v1", shaped, "jmcode."),
+        }[kind]
+        r = await _token(http, **_code_form(code, cid))
+    assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert not uaa.requests
+
+
+async def test_code_envelope_is_no_refresh_token(uaa):
+    async with _http() as http:
+        cid = await _client_id(http)
+        code = await _through_callback(http, cid)
+        for rt in (code, "jmrt." + code[len("jmcode."):],
+                   _forge("joule-mcp/code/v1", {"t": "rt-1", "c": joule_oauth.digest(cid)},
+                          "jmrt.")):
+            r = await _token(http, grant_type="refresh_token", refresh_token=rt, client_id=cid)
+            assert r.status_code == 400 and r.json()["error"] == "invalid_grant"
+    assert not uaa.requests
+
+
+async def test_state_signed_under_the_code_key_is_refused(uaa):
+    async with _http() as http:
+        cid = await _client_id(http)
+        state = _q(await _to_xsuaa(http, cid))["state"][0]
+        payload = json.loads(base64.urlsafe_b64decode(
+            state.split(".")[0] + "=" * (-len(state.split(".")[0]) % 4)))
+        forged = _forge("joule-mcp/code/v1", payload)
+        r = await http.get(joule_oauth.CALLBACK_PATH, params={"state": forged, "code": "c"})
+    assert r.status_code == 400 and "location" not in r.headers
+
+
+@pytest.mark.parametrize("uri,ok", [
+    ("https://OTHER.example.test/cb/x", True),          # a host is case-insensitive
+    ("https://other.example.test:443/cb/x", False),     # an entry without a port: no port
+    ("https://other.example.test./cb/x", False),        # trailing-dot host
+    ("https://other.example.test//evil.example.test/x", False),
+    ("https://other.example.test/cb/%2F../evil", False),
+    ("https://other.example.test/cb/%2f..%2fevil", False),
+    ("https://other.example.test/cb/%5C../evil", False),
+])
+async def test_allow_list_redirect_tricks(uaa, uri, ok):
+    async with _http() as http:
+        r = await _register(http, [uri])
+    assert (r.status_code == 201) is ok, (uri, r.text)
+
+
+async def test_exact_entry_is_case_sensitive(uaa):
+    async with _http() as http:
+        r = await _register(http, ["https://CLIENT.example.test/oauth/callback"])
+    assert r.status_code == 400
+
+
+async def test_prefix_entry_without_trailing_slash_is_a_string_prefix(uaa, monkeypatch):
+    """Documented: a prefix entry should end in ``/``; without it ``/cb*``
+    admits ``/cbevil`` on the same host."""
+    monkeypatch.setenv(joule_oauth.REDIRECT_ENV, "https://a.example.test/cb*")
+    async with _http() as http:
+        assert (await _register(http, ["https://a.example.test/cbevil"])).status_code == 201
+        assert (await _register(http, ["https://b.example.test/cb"])).status_code == 400
+
+
+async def test_public_base_with_default_port(uaa, monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://agents.example.test:443")
+    fac = joule_oauth.facade()
+    assert fac is not None and fac.origin == BASE
+    async with _http() as http:
+        cid = await _client_id(http)
+        r = await _consent(http, cid, origin=BASE)
+    assert r.status_code == 303
+
+
+async def test_bad_callback_logs_info_not_warning(uaa, caplog):
+    caplog.set_level(logging.INFO, logger="agents.joule_oauth")
+    async with _http() as http:
+        await http.get(joule_oauth.CALLBACK_PATH, params={"state": "x.y", "code": "c"})
+        cid = await _client_id(http)
+        state = _q(await _to_xsuaa(http, cid))["state"][0]
+    async with _http() as other:
+        await other.get(joule_oauth.CALLBACK_PATH, params={"state": state, "code": "c"})
+    assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len([r for r in caplog.records if r.levelno == logging.INFO]) >= 2

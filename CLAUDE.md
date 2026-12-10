@@ -4016,9 +4016,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   URI must pass the allow-list **`JOULE_MCP_REDIRECT_URIS`** (not in the
   descriptor; comma-separated; default EMPTY = every registration refused,
   `invalid_redirect_uri`): an exact `https` URI, an `https` URI ending in `*`
-  (same host and port, path prefix), `http://localhost:*` / `http://127.0.0.1:*`
+  (same host and port, path prefix; a string prefix, so end the entry in `/`:
+  `https://a.example/cb*` also admits `/cbevil`), `http://localhost:*` / `http://127.0.0.1:*`
   (that host, any port), an exact custom-scheme URI or `<scheme>:*` for a native
-  client; userinfo, fragments, dot segments and dangerous schemes always refused;
+  client; userinfo, fragments, dot segments, an encoded `/` or `\` in the path
+  and dangerous schemes always refused; a port must match the entry's exactly
+  (`:443` against an entry without a port is refused);
   a refused registration is one WARNING with scheme and host of each URI, never
   path or query (so an operator learns the client's callback host). Reason: an
   open registration lets an attacker register their own redirect URI, and XSUAA
@@ -4060,7 +4063,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   with our client credentials and the client's `code_verifier` (XSUAA enforces
   PKCE and single use) and validates the access token with the app's validator:
   the `joule` scope and a user token (`auth.is_user_token`), else `invalid_grant`
-  ("The user lacks the Agent Joule User role" for a missing scope). Refresh
+  ("The user lacks the Agent Joule User role" for a missing scope), and NO other
+  `<xsappname>.` scope on either grant (the narrowed request is only a request: a
+  token XSUAA widened is `invalid_grant` with one WARNING naming no scope). Refresh
   tokens handed out are envelopes `jmrt.` bound to the client id (key bound to
   the XSUAA URL and client id); a raw or foreign one is `invalid_grant` before
   XSUAA is asked; a rotation keeps the binding. Errors are RFC 6749 JSON with
