@@ -463,3 +463,8 @@ def test_main_prints_summary_on_sigterm():
     assert lines[i + 1:i + 3] == ["WEB_USER_TOKEN yes", "WEB_TOKEN_ISSUER xsuaa"]
     assert len(lines[i + 1:]) == 8
     _assert_clean(out)
+
+
+def test_stop_wait_fits_cloud_foundrys_grace_period():
+    # CF sends SIGKILL about 10 s after SIGTERM; the summary follows the wait.
+    assert 0 < probe.PUSH_WAIT_SECONDS <= 8.0
