@@ -160,6 +160,7 @@ OTHER_CHAT_MESSAGES = {"id", "conversation_id", "sender", "body", "created_at"}
 # Columns of agent_configs an older version of this app did not have yet.
 LATER_AGENT_COLUMNS = {
     "tier", "share_tools", "expose_invoke", "result_schema_json", "invoke_limits_json",
+    "expose_joule",
 }
 SCHEMA = "pydantic_agent"
 

@@ -72,12 +72,14 @@ from agents.db import (
     AUTH_MODE_SESSION,
     BITBUCKET_APPROVER_CHAT_MESSAGE,
     BITBUCKET_APPROVER_INVOKE_MESSAGE,
+    BITBUCKET_APPROVER_JOULE_MESSAGE,
     BITBUCKET_APPROVER_SHARE_MESSAGE,
     BITBUCKET_SINGLE_ENTRY_MESSAGE,
     BUILTIN_PUBLIC_KEYS,
     GIT_SINGLE_ENTRY_MESSAGE,
     HANA_CHAT_MESSAGE,
     HANA_INVOKE_MESSAGE,
+    HANA_JOULE_MESSAGE,
     HANA_SHARE_MESSAGE,
     INA_ENTRY_KEYS,
     INA_SINGLE_ENTRY_MESSAGE,
@@ -1242,6 +1244,9 @@ class AgentPayload(BaseModel):
     expose_invoke: bool = False
     result_schema: dict[str, Any] | None = None
     invoke_limits: dict[str, Any] | None = None
+    # --- SAP Joule --- An absent key keeps what is stored (`joule_kwargs`);
+    # an explicit false switches off.
+    expose_joule: bool = False
     # --- access tier (agents/access.py) --- None (absent) keeps the stored
     # value; a new row is "basic". Any other string is a 422 at the field.
     tier: Literal["basic", "advanced"] | None = None
@@ -1252,6 +1257,8 @@ class AgentPayload(BaseModel):
     # Whether the body held the JSON boolean true itself (the import's rule:
     # the string "true" of a hand-written bundle must not share anything).
     _share_tools_json_true: bool = PrivateAttr(default=False)
+    # The same for the SAP Joule switch (`joule_kwargs(strict=True)`).
+    _expose_joule_json_true: bool = PrivateAttr(default=False)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -1259,6 +1266,7 @@ class AgentPayload(BaseModel):
         model = handler(data)
         if isinstance(data, dict):
             model._share_tools_json_true = data.get("share_tools") is True
+            model._expose_joule_json_true = data.get("expose_joule") is True
         return model
 
     @field_validator("share_tools")
@@ -1415,6 +1423,9 @@ class AgentPayload(BaseModel):
         # The invoke API's caller chooses the prompt as a chat user does.
         if self.expose_invoke is True and bitbucket_approves(self.to_servers_list()):
             raise ValueError(BITBUCKET_APPROVER_INVOKE_MESSAGE)
+        # So does the user of SAP Joule.
+        if self.expose_joule is True and bitbucket_approves(self.to_servers_list()):
+            raise ValueError(BITBUCKET_APPROVER_JOULE_MESSAGE)
         return self
 
     @model_validator(mode="after")
@@ -1432,6 +1443,8 @@ class AgentPayload(BaseModel):
             return self
         if self.expose_invoke is True:
             raise ValueError(HANA_INVOKE_MESSAGE)
+        if self.expose_joule is True:
+            raise ValueError(HANA_JOULE_MESSAGE)
         if self.expose_chat is not False and self.tier != "advanced":
             raise ValueError(HANA_CHAT_MESSAGE)
         return self
@@ -1452,6 +1465,17 @@ class AgentPayload(BaseModel):
         if "invoke_limits" in sent:
             out["invoke_limits"] = self.invoke_limits
         return out
+
+    def joule_kwargs(self, *, strict: bool = False) -> dict[str, Any]:
+        """``upsert_agent``'s ``expose_joule`` when the client sent the key;
+        nothing (KEEP) otherwise, so an older client or bundle keeps what is
+        stored. ``strict`` (the import and the seed): on only for the JSON
+        boolean true of the body, not for what the lax bool accepts."""
+        if "expose_joule" not in self.model_fields_set:
+            return {}
+        if strict:
+            return {"expose_joule": self._expose_joule_json_true}
+        return {"expose_joule": self.expose_joule is True}
 
     def tier_kwargs(self) -> dict[str, Any]:
         """``upsert_agent``'s ``tier`` when the client sent one; nothing
@@ -1707,6 +1731,7 @@ async def api_create_agent(payload: AgentPayload) -> dict[str, Any]:
                 **payload.invoke_kwargs(),
                 **payload.tier_kwargs(),
                 **payload.share_tools_kwargs(),
+                **payload.joule_kwargs(),
             )
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
@@ -1968,6 +1993,7 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
         invoke = payload.invoke_kwargs()
         invoke_on = invoke.get("expose_invoke", bool(row.expose_invoke))
         share_on = payload.share_tools_kwargs().get("share_tools", bool(row.share_tools))
+        joule_on = payload.joule_kwargs().get("expose_joule", bool(row.expose_joule))
         try:
             primary, extras, primary_oauth_json = prepare_servers(
                 payload.to_servers_list(), row
@@ -1990,6 +2016,7 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
                 peers=list(row.peers) if payload.peers is None else payload.peers,
                 expose_invoke=invoke_on,
                 share_tools=share_on,
+                expose_joule=joule_on,
             )
             # The builtin:hana rules on the tier the row will hold (an absent
             # tier keeps the stored one).
@@ -2003,6 +2030,7 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
                 peers=list(row.peers) if payload.peers is None else payload.peers,
                 expose_invoke=invoke_on,
                 share_tools=share_on,
+                expose_joule=joule_on,
             )
             skills_json = await normalize_skills_json(session, payload.skills)
 
@@ -2017,6 +2045,8 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
                 raise ValueError("expose_api requires an api_slug")
             if invoke_on and not slug:
                 raise ValueError("expose_invoke requires an api_slug")
+            if joule_on and not slug:
+                raise ValueError("expose_joule requires an api_slug")
             if payload.enabled:
                 await check_delegation_name_collision(
                     session, payload.name, exclude_id=agent_id
@@ -2075,6 +2105,8 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
         # schema and limits were checked (and the limits cleaned) by the
         # payload's validators, the functions storage uses.
         row.expose_invoke = 1 if invoke_on else 0
+        # --- SAP Joule --- read per request like the invoke switch.
+        row.expose_joule = 1 if joule_on else 0
         if "result_schema" in invoke:
             schema = invoke["result_schema"]
             row.result_schema_json = json.dumps(schema) if schema is not None else None
@@ -3341,6 +3373,7 @@ async def api_import(payload: ImportPayload = Body(...)) -> dict[str, Any]:
                         **agent.tier_kwargs(),
                         # Only the JSON boolean true shares.
                         **agent.share_tools_kwargs(strict=True),
+                        **agent.joule_kwargs(strict=True),
                     )
                 except ValueError as e:
                     errors.append(f"Agent '{agent.name}': {e}")
@@ -3626,6 +3659,7 @@ async def seed_from_file_if_empty(seed_path: Path) -> None:
                     **payload.invoke_kwargs(),
                     **payload.tier_kwargs(),
                     **payload.share_tools_kwargs(strict=True),
+                    **payload.joule_kwargs(strict=True),
                 )
             except ValueError as e:
                 logger.warning("Skipping invalid seed entry '%s': %s",

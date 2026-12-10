@@ -55,6 +55,7 @@ const EMPTY_AGENT: AgentInput = {
     model_name: "",
     deep: { ...DEEP_DEFAULTS },
     expose_invoke: false,
+    expose_joule: false,
     result_schema: null,
     invoke_limits: null
 };
@@ -265,6 +266,7 @@ export default class AgentDetail extends BaseController {
                 deep: { ...DEEP_DEFAULTS, ...(agent.deep ?? {}) } as DeepConfig,
                 // --- invoke API --- An older server sends none of the three.
                 expose_invoke: agent.expose_invoke === true,
+                expose_joule: agent.expose_joule === true,
                 result_schema: agent.result_schema ?? null,
                 invoke_limits: agent.invoke_limits ?? null
             } as AgentInput);
@@ -1124,6 +1126,7 @@ export default class AgentDetail extends BaseController {
         const agentId = this.agentId;
         const toSave = JSON.parse(JSON.stringify(data)) as AgentInput;
         toSave.expose_invoke = data.expose_invoke === true;
+        toSave.expose_joule = data.expose_joule === true;
         // Always sent: an absent key keeps what is stored on the server.
         toSave.tier = data.tier === "advanced" ? "advanced" : "basic";
         toSave.share_tools = data.share_tools === true;
@@ -1235,6 +1238,11 @@ export default class AgentDetail extends BaseController {
         // in a strip under it.
         if (fieldErrors.share_tools) {
             errors.share_tools = fieldErrors.share_tools;
+        }
+        // --- expose_joule --- same: a Switch has no value state, the
+        // server's text shows in a strip under it.
+        if (fieldErrors.expose_joule) {
+            errors.expose_joule = fieldErrors.expose_joule;
         }
 
         const serverMessages = Object.keys(fieldErrors)

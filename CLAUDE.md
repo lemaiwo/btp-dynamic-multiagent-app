@@ -58,7 +58,22 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `check_bitbucket_approver_reach`), `result_schema_json` and
   `invoke_limits_json` (both checked by `agents/invoke_config.py` at every
   write, `upsert_agent` keeps a value that is not sent); together with the
-  index `ix_odata_audit_log_run_id` they are HANA schema generation 3. Six more
+  index `ix_odata_audit_log_run_id` they are HANA schema generation 3.
+  `AgentConfig.expose_joule` (`agent_configs.expose_joule`, `Integer` NOT NULL,
+  `server_default` `"0"`, `_ensure_column` adds it to an existing Postgres or
+  SQLite table) makes the agent available to SAP Joule Work through
+  `agents/joule_mcp.py`: it is **the whole of HANA schema generation 15** (one
+  column added in place, nothing undeployed, no `HANA_HDI_ALLOW_DROP`). Stored
+  1 only for the JSON boolean `true` (`upsert_agent(expose_joule=)`: KEEP when
+  not sent, like `share_tools`; the admin payload parses it as pydantic's lax
+  bool, the import, the seed and `scripts/import_bundle.py` store 1 only for
+  `true` and the script refuses any other value); it needs an `api_slug`
+  (`ValueError`, a 422 on the admin routes: the tool is `ask_<slug>`); and it
+  is refused where a chat user's prompt must not reach: an approving
+  `builtin:bitbucket` entry (`BITBUCKET_APPROVER_JOULE_MESSAGE`, in
+  `check_bitbucket_approver_reach`) and any `builtin:hana` entry
+  (`HANA_JOULE_MESSAGE`, in `check_hana_reach`: its answers would leave the app
+  to SAP Joule), at the `AgentPayload` gate and in storage. Six more
   tables back the workflow engine: `Workflow`, `WorkflowBranch`,
   `WorkflowStep` (the definition), and `WorkflowRun`, `WorkflowItemRun`,
   `WorkflowStepRun` (what happened on a run). `validate_workflow_parts` is
@@ -342,8 +357,18 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `require_user`/`require_admin`/`require_developer` FastAPI dependencies
   (`require_developer` = the `$XSAPPNAME.developer` scope, for the ABAP Assistant),
   `require_a2a` (the `a2a` scope, on `/a2a`) and `require_jobscheduler` (the
-  `JOBSCHEDULER` scope, on the two scheduler run endpoints), and `run_as`, the
-  context manager a "Run now" job uses to run under the agent's principal
+  `JOBSCHEDULER` scope, on the two scheduler run endpoints), `require_joule`
+  (the `joule` scope, for the Joule Work MCP server) and `require_joule_user`
+  (`require_joule` plus a signed-in user: a `client_credentials` token, or a
+  token with neither `user_name` nor `user_uuid`, is 403 with the fixed text
+  "A signed-in user is required", since the server runs an agent as the person
+  who asks; no validator, i.e. local dev, passes as `local-dev`. **Known gap:**
+  an OIDC token (no BTP) has neither claim, so under `OIDC_ISSUER` the Joule
+  server refuses every caller; decide before using it on the no-BTP stack;
+  the rule itself is `is_user_token(claims)`, which the OAuth facade
+  `agents/joule_oauth.py` applies too), and
+  `run_as`, the context manager a "Run now" job uses to run under the agent's
+  principal
 - **Without BTP** (test branch `test/local-docker-sso`; `deploy/local/README.md`
   is the guide): the app in Docker next to PostgreSQL, an OIDC provider
   (Keycloak) and oauth2-proxy, reaching on-premise SAP directly.
@@ -4222,6 +4247,180 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   workflow) by its name (only when it has the form of a name) and the field
   locations and error types of the refusal, or the exception class: never
   the entry or the text of the error, which hold secrets, pins and input
+- `agents/joule_mcp.py` + `agents/joule_mcp_ask.py` — the **MCP server for SAP
+  Joule Work** (web and desktop adds it as a connector) at `/mcp/agents`, so
+  Joule's user asks the app's agents as themselves. An admin ticks "Available to
+  Joule" (`expose_joule`, above); the server offers exactly
+  `registry.build.joule_agents` (`api_slug -> agent name`, filled by
+  `registry._offer_to_joule`: enabled, built, `expose_joule` with a slug, no
+  approving `builtin:bitbucket` entry and no `builtin:hana` entry; a hand-written
+  row that breaks that is built but not offered, one WARNING naming the agent and
+  the rule), read on EVERY request, so a reload that switches an agent off
+  removes its tool at once. **Tools:** `list_agents()` (`[{name, slug,
+  description}]`, also as `structuredContent`) and one `ask_<slug>(question,
+  conversation_id?)` per agent the caller's tier allows (`access.agent_allowed`:
+  an `advanced` agent only for the developer or admin scope; the tool name is
+  `ask_` + the slug with `-` as `_`; a slug whose name passes 64 characters is
+  left out, and so are BOTH agents when two slugs make one tool name, one WARNING
+  per build). Tier and switch are checked per call, never cached across callers:
+  an unknown, hidden or disabled tool is the fixed `Unknown tool.` and the name
+  the client sent is never echoed. **Transport:** the SDK's
+  `StreamableHTTPSessionManager` in `stateless=True, json_response=True` mode
+  (mcp 1.26.0: nothing of a caller is kept between requests, so one instance or
+  several alike); the manager can run once, so `joule_mcp.running()` makes a new
+  one for each run of the lifespan (`app.py`, around the `yield`, so it ends before
+  the shutdown drains). `joule_mcp.install(app)` adds the two exact routes
+  `/mcp/agents` and `/mcp/agents/` (a mount would redirect the bare path) before
+  the chat app's catch-all. **The handlers are registered directly** in
+  `server.request_handlers` (`ListToolsRequest`, `CallToolRequest`) and not
+  through the SDK's `list_tools` / `call_tool` decorators: those answer an
+  exception or a schema violation with its text (the input included) and share
+  one tool cache across all callers. **Identity travels in the ASGI scope:** the
+  SDK runs the handlers in the session manager's task group, created in the
+  LIFESPAN's context, so the request's contextvars (`current_jwt`,
+  `current_claims`...) are NOT visible in a handler. `JouleMcpApp` (the wrapper)
+  calls `auth.require_joule_user` itself (a route runs no FastAPI dependency; it
+  runs in a thread: the validation may read the JWKS), builds a `Caller`
+  (`claims`, `principal`, `jwt`, `tier`: advanced for the developer or admin
+  scope) from the contextvars `JWTBindingMiddleware` bound for this request and
+  passes it as `scope["agents.joule_mcp.caller"]`; a handler reads it from
+  `request_context.request` (`_caller()`). `joule_mcp_ask.ask` then binds and
+  resets `current_jwt`, `current_principal`, `current_claims` and the tier
+  (`current_access`) itself, in the handler's own task, so MCP servers that
+  forward the user's JWT, user-propagating destinations and the agent register
+  see the Joule user; without a principal, or without a JWT where tokens are
+  enforced, nothing runs (`A signed-in user is required to ask an agent.`), never
+  a fallback to the application's identity. The middleware leaves this path to
+  the wrapper (`is_joule_mcp`, not `needs_jwt`) so that its 401 carries the
+  challenge: a missing, invalid or identity-less token is 401 with
+  `WWW-Authenticate: Bearer resource_metadata="<base>/.well-known/oauth-protected-resource/mcp/agents"`
+  (RFC 9728), a missing scope or user is 403 with a fixed text, an unavailable
+  validator or manager 503. **Discovery:** `GET
+  /.well-known/oauth-protected-resource/mcp/agents` (anonymous) answers
+  `{resource, authorization_servers: [<the app's OAuth facade, i.e. the public
+  base, when `agents/joule_oauth.py` is on; else the OIDC issuer, or locally the
+  validator's URL>], bearer_methods_supported: ["header"]}`, 404 with a fixed
+  text when either is unknown. The base URL is `PUBLIC_BASE_URL` (or `A2A_PUBLIC_URL`;
+  `auth.public_base_url()`, set to the approuter's route in `mta.yaml`) and
+  nothing else wherever tokens are enforced (forwarded Host headers are the
+  caller's); locally the request's base is the fallback; a value that is not a
+  plain ASCII `http(s)` URL without userinfo, query or fragment is left out
+  (the challenge is then a bare `Bearer`). **A call** runs ONE specialist
+  straight (as the web chat runs `admin:<name>`) as the caller and answers ONE
+  text content, the JSON `{"answer", "conversation_id"}` without ASCII escapes
+  and no `structuredContent` (the `ask_` tools declare no `outputSchema`, and
+  mcp 1.26.0 would require it). Arguments: exactly `question` (at most
+  `MAX_QUESTION_CHARS` 20,000) and optional `conversation_id`
+  (`[A-Za-z0-9_-]{1,64}`); any other key is refused naming no value.
+  **Conversations:** history is in memory in the A2A store
+  (`agents.a2a._ConversationStore`, TTL `A2A_CONTEXT_TTL`), keyed by the
+  principal and `<slug>/<conversation_id>`, so another user's id or another
+  agent's never reaches it; per process, gone at a restart, not shared between
+  instances. The store caps nothing, so `trim_history` keeps at most
+  `MAX_HISTORY_MESSAGES` (40) of a conversation, cut only where a turn starts
+  so a tool call stays with its return. **Caps:** an answer over
+  `MAX_RESULT_CHARS` (60,000, measured on the text sent) is `result_too_large`,
+  never cut. **Deadline:** `JOULE_MCP_TIMEOUT_SECONDS` (default 300, held to
+  10..3600, read per call, a code default and so NOT in `mta.yaml`) bounds a
+  run; the fixed `RUN_TIMEOUT` text. **A client disconnect does not cancel a
+  run** in stateless JSON mode (the SDK waits on the handler without reading
+  `receive`): the run goes on until it ends or the deadline. A failed run is
+  the exception CLASS and a fixed sentence (an httpx error's text names the URL
+  as sent); no token, claim or argument value is echoed to the client or logged.
+  **Status: unit-tested only, never run against a real MCP client, a Joule Work
+  tenant or a landscape** (`tests/test_joule_mcp.py`, `tests/test_joule_mcp_ask.py`,
+  `tests/test_joule_auth.py`, `tests/test_joule_reach.py`,
+  `tests/test_joule_registry.py`, `tests/test_joule_switch_storage.py`,
+  `tests/test_admin_joule_fields.py`). **Unverified:** whether Joule Work
+  discovers the authorization server through RFC 9728 (assumed). The approuter
+  route is `authenticationType: none`: the backend answers an unauthenticated
+  request with its own challenge and validates the bearer token, the `joule`
+  scope and the user itself; it reads the token from `Authorization` (or
+  `AUTH_TOKEN_HEADER`) only, never from a cookie
+- `agents/joule_oauth.py` (+ `joule_oauth_envelopes.py`, `joule_oauth_redirects.py`,
+  `joule_oauth_pages.py`) — the **OAuth authorization-server facade** of the Joule
+  Work MCP server, in front of XSUAA on the app's own public host: XSUAA has no
+  dynamic client registration, its redirect URIs cover only the landscape's own
+  hosts and `XsuaaValidator` accepts only tokens of the app's own client, so an
+  external MCP client could not sign a user in. The design follows the MIT
+  library `@arc-mcp/xsuaa-auth` (re-implemented, not ported). All routes
+  anonymous (`is_facade_path` in the middleware's public list), 404 without an
+  XSUAA binding that has `url`, `clientid` and `clientsecret` (an x509 binding:
+  off), without a usable public base, with a base that has a path, or with a
+  `JOULE_MCP_SIGNING_SECRET` under 32 bytes. `GET
+  /.well-known/oauth-authorization-server` (RFC 8414; only the root form, the
+  issuer being the base without a path): issuer = the public base (never from
+  headers), the four endpoints, `code`, `authorization_code` / `refresh_token`,
+  `S256`, auth method `none`, `scopes_supported` `<xsappname>.joule openid`,
+  `authorization_response_iss_parameter_supported: true` (every redirect back to
+  a client carries `iss`, RFC 9207). `POST /mcp/oauth/register` (RFC 7591, public
+  clients; JSON <= 16 KB, 1..5 `redirect_uris`, optional `client_name`): every
+  URI must pass the allow-list **`JOULE_MCP_REDIRECT_URIS`** (not in the
+  descriptor; comma-separated; default EMPTY = every registration refused,
+  `invalid_redirect_uri`): an exact `https` URI, an `https` URI ending in `*`
+  (same host and port, path prefix; a string prefix, so end the entry in `/`:
+  `https://a.example/cb*` also admits `/cbevil`), `http://localhost:*` / `http://127.0.0.1:*`
+  (that host, any port), an exact custom-scheme URI or `<scheme>:*` for a native
+  client; userinfo, fragments, dot segments, an encoded `/` or `\` in the path
+  and dangerous schemes always refused; a port must match the entry's exactly
+  (`:443` against an entry without a port is refused);
+  a refused registration is one WARNING with scheme and host of each URI, never
+  path or query (so an operator learns the client's callback host). Reason: an
+  open registration lets an attacker register their own redirect URI, and XSUAA
+  would issue to it without asking. **Stateless**, nothing in memory or in a
+  table: every value is `base64url(JSON).base64url(HMAC-SHA256)` under a key per
+  purpose derived from `JOULE_MCP_SIGNING_SECRET` (>= 32 bytes) or else the
+  binding's XSUAA client secret, so any instance with the same secret and public
+  URL serves any step (several instances are fine); rotating the secret ends
+  every registration, flow and refresh token. Client ids `jmc.` (sorted URIs,
+  name cut to 100, issue time; `JOULE_MCP_DCR_TTL_SECONDS`, default 2592000, `0`
+  = no expiry; the allow-list is checked again at every later step). `GET
+  /mcp/oauth/authorize`: a bad client or redirect URI is a 400 page (never a
+  redirect); `response_type=code`, `S256` with a 43..128 challenge, `state` <=
+  512, `resource` = the MCP resource, else an error redirect to the client. Then
+  an **approval page** (MCP's confused-deputy rule: all clients share one XSUAA
+  client and XSUAA does not ask again): the server's origin, the client name
+  marked unverified (escaped, control and format characters removed), the full
+  return address, "Ask the agents made available to this client, as you",
+  native Deny / Approve forms, no script or external asset, CSP `default-src
+  'none'; frame-ancestors 'none'; base-uri 'none'; style-src 'unsafe-inline'`
+  (no `form-action`: in Chromium and WebKit it also blocks the redirect to XSUAA
+  after the form), `Referrer-Policy: origin`, `no-store`; a host-only
+  `HttpOnly` `Secure` `SameSite=Lax` consent cookie (600 s) and a signed proof
+  over the exact request. `POST /mcp/oauth/authorize` needs this server's
+  `Origin`, that cookie, the proof within 600 s; Deny is a 303 to the client with
+  `access_denied`; Approve sets a second cookie (600 s) whose digest goes into
+  the state and 303s to XSUAA with OUR client id, `redirect_uri=<base>/mcp/oauth/callback`,
+  the client's own `code_challenge` and **`scope=<xsappname>.joule openid`** only
+  (a token asked without a scope list carries every scope the user holds; the
+  token a client gets must not carry admin, developer, user, invoke or a2a). The
+  state holds only base64url characters and `.` (XSUAA echoes a literal `+` in
+  `state`). `GET /mcp/oauth/callback`: the state (600 s) and the cookie of the
+  browser that approved (single use), the redirect URI still allowed, then an
+  XSUAA `error` is passed on as `access_denied`; a code is handed to the client
+  inside a code envelope `jmcode.` (120 s) bound to its client id and redirect
+  URI; nothing is fetched there. `POST /mcp/oauth/token` (form <= 16 KB, a
+  repeated parameter refused): `authorization_code` checks the client, the
+  envelope, the redirect URI and the verifier's form, then exchanges XSUAA's code
+  with our client credentials and the client's `code_verifier` (XSUAA enforces
+  PKCE and single use) and validates the access token with the app's validator:
+  the `joule` scope and a user token (`auth.is_user_token`), else `invalid_grant`
+  ("The user lacks the Agent Joule User role" for a missing scope), and NO other
+  `<xsappname>.` scope on either grant (the narrowed request is only a request: a
+  token XSUAA widened is `invalid_grant` with one WARNING naming no scope). Refresh
+  tokens handed out are envelopes `jmrt.` bound to the client id (key bound to
+  the XSUAA URL and client id); a raw or foreign one is `invalid_grant` before
+  XSUAA is asked; a rotation keeps the binding. Errors are RFC 6749 JSON with
+  fixed texts and `no-store`; nothing a caller sent is echoed; XSUAA's answer
+  is used only for the tokens and `expires_in`; httpx 15 s, no redirect, an
+  error body never read; the log names a step and a status or class, never a
+  token, code, verifier, state, client id or query (`tests/test_joule_oauth.py`).
+  Since the token carries only `joule`, every Joule Work caller is tier `basic`
+  (`access.is_developer` sees no developer scope): advanced agents are not
+  offered there. **Unverified**: never run against XSUAA or a real MCP client;
+  whether XSUAA accepts the narrowed `scope` parameter and the forwarded PKCE
+  challenge; whether the approuter passes `Cookie`, `Set-Cookie` and `Origin` on
+  the `none` routes (a deploy check: without them every approval is refused)
 - `agents/a2a.py` — A2A (Agent-to-Agent) protocol server: agent card at
   `/.well-known/agent-card.json`, JSON-RPC at `/a2a` (`message/send`,
   `message/stream`, `tasks/get`, `tasks/cancel`). Used by SAP Joule. The
@@ -4343,7 +4542,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   and is not pinned. A refusal names the rule, never a value of the schema
   or of the result
 - `agents/cf_api.py` — CF v3 API restart helper (optional, password grant)
-- `templates/admin.html` — Admin UI (single-page, vanilla JS); the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
+- `templates/admin.html` — Admin UI (single-page, vanilla JS); an "Available to
+  Joule" checkbox (`agent-expose-joule`, with a hint that it needs an API slug and
+  that answers leave the app to SAP Joule), always sent as `expose_joule`, and a
+  "Joule" tag on the list row; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
   catalogue services to an agent (checkbox list and Allow writes), the
   catalogue itself is edited only in `ui5-admin/`. An agent save or delete
   reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
@@ -4516,6 +4718,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     ("Saved, but not active yet": press Reload in Settings), through
     `BaseController.warnIfNotLive`; the two outcome keys are never sent back
     in a body
+  - "Available to Joule" (`expose_joule`): a `Switch` on the agent page (i18n
+    `exposeJoule*`; disabled without an API slug with the reason shown, as the
+    invoke switch; always sent as a boolean, since the server keeps the stored
+    value for an absent key; a 422 on it shows in a `MessageStrip`, as
+    `share_tools`) and a "Joule" `ObjectStatus` on the list row
+    (`AgentJourney.ts`, `FakeBackend.ts`)
   - Invoke API panel on the agent page (`model/invokeSettings.ts`, after Job
     settings): the switch "Expose to the invoke API" (disabled without an API
     slug, with the reason shown; stays enabled while on so it can always be
@@ -5024,7 +5232,25 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   2.53.0 adds the item cap of a workflow's fan-out step (`max_new_items` in the step's
   config, 1 to 500; items beyond it wait for a later run, no row and no step; both admin
   UIs edit it): no new resource, environment variable, role, table or column (HANA schema
-  generation unchanged, still 14); a workflow without the key runs as before
+  generation unchanged, still 14); a workflow without the key runs as before;
+  2.54.0 adds the MCP server for SAP Joule Work (`agents/joule_mcp.py`, `agents/joule_mcp_ask.py`)
+  and the per-agent switch `expose_joule` (both admin UIs): the new scope `$XSAPPNAME.joule`,
+  role template `AgentJouleUser` (`joule` only) and role collection `Agent Joule User` in
+  `xs-security.json` (the deploy updates `uaa-service`; the collection is assigned per
+  landscape), the OAuth facade `agents/joule_oauth.py` (stateless: safe with several
+  instances when the signing secret and the public URL agree; `JOULE_MCP_REDIRECT_URIS`,
+  `JOULE_MCP_SIGNING_SECRET` and `JOULE_MCP_DCR_TTL_SECONDS` are not in the descriptor, and
+  without `JOULE_MCP_REDIRECT_URIS` every client registration is refused), anonymous approuter
+  routes (`/mcp/agents`, the RFC 9728 and RFC 8414 metadata, the four `/mcp/oauth` paths), and
+  `agent_configs.expose_joule`, HANA schema generation 15 (one column added in place by the
+  HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource and no new
+  environment variable (`JOULE_MCP_TIMEOUT_SECONDS` has a code default and is not in the
+  descriptor; the challenge and the metadata use the existing `PUBLIC_BASE_URL`, which is the
+  approuter's route). The authorization server named in the metadata is the app's own facade.
+  Unit-tested only: never run against XSUAA, a real MCP client, Joule Work or a landscape;
+  unverified are whether XSUAA accepts the narrowed `scope` parameter, the approuter passing
+  cookies and `Origin` on the `none` routes, the OIDC stack (refused today) and a run cancelled
+  by a client disconnect (it is not; the deadline ends it)
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -5201,17 +5427,38 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   user, a supplier or contact name, a title, a file name or a body; raw answers
   only with `--dump` (supplier data: kept locally, never in the repo). Ran
   against a real realm on 2026-11-12 (`tests/test_probe_ariba.py`)
+- `scripts/probe_joule.py` — throw-away receiver probe for SAP Joule (standard
+  library only, nothing imported from the app), pushed as its own Cloud Foundry
+  app: it answers just enough A2A (`/a2a`, `/a2a/agents/probe`, a fixed agent
+  card with push notifications on) and MCP (`/mcp`: 401 with the RFC 9728
+  `resource_metadata` challenge, `initialize`, `tools/list`, `tools/call`,
+  `/.well-known/oauth-protected-resource`) for Joule and Joule Work Desktop to go
+  on, and prints per request only names (method, known path, JSON-RPC method,
+  auth scheme, header names, JWT claim KEYS, the host of `iss`, a fixed list of
+  `grant_type` values, counts, key names of `params`): never a token, header
+  value, claim value, the user's text or a name. On stop it prints a summary of
+  `KEY value` lines (`WEB_USER_TOKEN`, `WEB_TOKEN_ISSUER`, `WEB_PUSH_CONFIG_KEYS`,
+  `WEB_PUSH_POSTED`, `WEB_TASKID_ON_FOLLOWUP`, `DESKTOP_DISCOVERY`,
+  `DESKTOP_USER_TOKEN`, `DESKTOP_TOKEN_ISSUER`). A webhook push goes only to a host
+  in `PROBE_WEBHOOK_HOSTS` over https on 443 and follows no redirect. It was written
+  to answer what Joule sends on A2A and MCP; outbound A2A to a remote agent turned
+  out to be unsupported on SAP-managed Joule Work, so the A2A side is not used by
+  the shipped design and the probe has **never been pushed or run against Joule**
+  (`tests/test_probe_joule.py`)
 - `scripts/ensure_aicore_setup.py` — creates the `AICORE_RESOURCE_GROUP`
   resource group if missing, idempotent, no-op for `default`. Creates the
   group only; model deployments stay in `scripts/deploy_claude.py` because
   they bill and take minutes. Deployments are per group, so a fresh group
   has no models until that script runs against it. See
   `docs/AICORE_RESOURCE_GROUP.md`
-- `xs-security.json` — `admin`, `user`, `a2a`, `developer` and `invoke`
-  scopes with matching role templates and role collections (the `developer`
-  one is still named `ABAP IDE Developer`; its descriptions say ABAP
+- `xs-security.json` — `admin`, `user`, `a2a`, `developer`, `invoke` and
+  `joule` scopes with matching role templates and role collections (the
+  `developer` one is still named `ABAP IDE Developer`; its descriptions say ABAP
   Assistant; `AgentInvoker` / `Agent Invoker` grants `invoke` ONLY, not the
-  chat), plus the `JOBSCHEDULER` scope granted as authority to the
+  chat; `joule` is `$XSAPPNAME.joule`, role template `AgentJouleUser`
+  (scope reference `joule` ONLY, like `AgentInvoker`), role collection `Agent Joule User`,
+  assigned per landscape to the people who use the agents from Joule Work),
+  plus the `JOBSCHEDULER` scope granted as authority to the
   `agent-jobscheduler` instance (no role), and (2.48.0) the top-level
   `authorities: ["$XSAPPNAME.invoke"]`: a client-credentials token of any
   binding or service key of this instance carries `invoke` and may call the
@@ -5222,7 +5469,17 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   requires `a2a` scope, `/ui5ide` and `/ide/api` require `developer`,
   `/api/invoke/...` requires `invoke` (server-to-server, `csrfProtection`
   off, placed before the catch-all; `tests/test_ide_csrf_config.py` pins
-  every route's flag), `/.well-known/agent-card.json` is anonymous. The two IDE backend routes
+  every route's flag), `/mcp/agents` (`^/mcp/agents(/)?(\\?.*)?$`, the Joule Work MCP
+  server) is `authenticationType` none, no scope, csrf off (the backend validates
+  the bearer token, the `joule` scope and the user itself, and answers the RFC 9728
+  challenge; it never accepts a cookie session), and so are the exact routes (dots
+  escaped, before the catch-all) of `/.well-known/oauth-protected-resource/mcp/agents`,
+  `/.well-known/oauth-authorization-server` and `/mcp/oauth/register`, `authorize`
+  (GET page and POST decision: the form has its own cookie and signature binding),
+  `token` and `callback` (`agents/joule_oauth.py`); `/.well-known/agent-card.json`
+  is anonymous. The approuter matches `source` against the URL WITH its query
+  string, so a route that takes query parameters needs `(\\?.*)?` before `$` (and
+  no `target`, which would drop the query; seen on a landscape 2026-12-10). The two IDE backend routes
   (`/ui5ide/backend/...` and `/ide/api/...`, also in `ui5-ide/xs-app.json`)
   have `csrfProtection: true`; every other route has it off
 - `JOULE_A2A.md` — configuration guide for BTP + Joule Agent Hub

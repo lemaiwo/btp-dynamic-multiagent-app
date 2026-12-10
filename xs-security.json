@@ -39,6 +39,10 @@
       "description": "Invoke an agent with attachments on behalf of the signed-in user, or as an application client of this instance (invoke API)"
     },
     {
+      "name": "$XSAPPNAME.joule",
+      "description": "Ask agents exposed to SAP Joule as the signed-in user (Joule Work web and desktop)"
+    },
+    {
       "name": "$XSAPPNAME.JOBSCHEDULER",
       "description": "Trigger scheduled agent and workflow runs (Job Scheduling Service)",
       "grant-as-authority-to-apps": ["$XSSERVICENAME(agent-jobscheduler)"]
@@ -69,6 +73,11 @@
       "name": "AgentInvoker",
       "description": "Invoke an exposed agent with attachments as the signed-in user (invoke API)",
       "scope-references": ["$XSAPPNAME.invoke"]
+    },
+    {
+      "name": "AgentJouleUser",
+      "description": "Ask the agents made available to SAP Joule as the signed-in user (joule only; the chat needs Agent User)",
+      "scope-references": ["$XSAPPNAME.joule"]
     }
   ],
   "role-collections": [
@@ -96,6 +105,11 @@
       "name": "Agent Invoker",
       "description": "Users whose applications may invoke an exposed agent on their behalf (invoke API)",
       "role-template-references": ["$XSAPPNAME.AgentInvoker"]
+    },
+    {
+      "name": "Agent Joule User",
+      "description": "Users who may ask the agents made available to SAP Joule from Joule Work (web and desktop)",
+      "role-template-references": ["$XSAPPNAME.AgentJouleUser"]
     }
   ]
 }

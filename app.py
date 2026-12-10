@@ -40,7 +40,11 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from sqlalchemy import literal_column, select  # noqa: E402
 
-from agents import model_usage_store  # noqa: E402
+from agents import (  # noqa: E402
+    joule_mcp,
+    joule_oauth,
+    model_usage_store,  # noqa: E402
+)
 from agents.a2a import router as a2a_router  # noqa: E402
 from agents.admin import router as admin_router  # noqa: E402
 from agents.admin import seed_from_file_if_empty  # noqa: E402
@@ -426,7 +430,10 @@ async def lifespan(app: FastAPI):
 
     catalog_rebuild = asyncio.create_task(rebuild_safely(None, what="startup"))
     logger.info("Application startup complete")
-    yield
+    # The Joule Work MCP server (agents/joule_mcp.py): its session manager
+    # runs for the lifespan; it ends first at shutdown, before the drains.
+    async with joule_mcp.running():
+        yield
     # Shutdown: cancel in-flight runs so each finalizes as `interrupted`
     # rather than being killed mid-await and leaving its row `running`.
     for task in (heartbeat, keepwarm, ide_purge, catalog_rebuild):
@@ -547,14 +554,20 @@ class JWTBindingMiddleware:
             path == "/healthz"
             or path.startswith("/.well-known/")
             or path.startswith("/static/")
+            # The OAuth facade of the Joule Work MCP server: anonymous by
+            # design (agents/joule_oauth.py); it never reads a bearer token.
+            or joule_oauth.is_facade_path(path)
         )
         is_admin = path == "/admin" or path.startswith("/admin/")
+        # The Joule Work MCP server answers a missing or bad token itself:
+        # its 401 must carry the RFC 9728 challenge (agents/joule_mcp.py).
+        is_joule_mcp = joule_mcp.is_mcp_path(path)
         # /admin is left to require_admin for the *missing* token case so its
         # own 401 is what the UI sees; a token that is present but invalid is
         # rejected here like everywhere else.
         # Behind an OIDC proxy (no XSUAA, OIDC_ISSUER set) the same holds.
         enforced = ON_CF or auth_enforced()
-        needs_jwt = enforced and not is_public and not is_admin
+        needs_jwt = enforced and not is_public and not is_admin and not is_joule_mcp
         if needs_jwt and not token:
             logger.warning(
                 "Rejecting %s %s: no JWT — did you hit the approuter URL?",
@@ -640,6 +653,9 @@ class JWTBindingMiddleware:
         except InvalidToken as e:
             if not is_public:
                 logger.warning("Rejecting %s %s: %s", method, path, e)
+                if is_joule_mcp:
+                    await joule_mcp.send_unauthorized(send)
+                    return
                 await _send_json(send, 401, {"detail": f"Invalid bearer token: {e}"})
                 return
             # Anonymous paths (agent card, static assets) serve without an
@@ -649,6 +665,9 @@ class JWTBindingMiddleware:
             # Validated (or unverifiable in an open deployment) but carries no
             # usable identity: nothing downstream could key a user on it.
             logger.warning("Rejecting %s %s: token yields no principal", method, path)
+            if is_joule_mcp:
+                await joule_mcp.send_unauthorized(send)
+                return
             await _send_json(send, 401, {"detail": "Bearer token carries no user identity."})
             return
 
@@ -711,6 +730,11 @@ app.include_router(webchat_my_router)
 # The two routers share no path, so their order does not matter.
 app.include_router(ide_review_router)
 app.include_router(ide_router)
+# The MCP server for Joule Work (/mcp/agents and its RFC 9728 metadata under
+# /.well-known/), `joule` scope and a signed-in user; before the chat mount.
+joule_mcp.install(app)
+# Its OAuth authorization-server facade (agents/joule_oauth.py): anonymous.
+joule_oauth.install(app)
 # A refused request is a 422 that never echoes the input, on every route
 # (agents/validation_errors.py): a credential pasted into a refused field
 # must not come back, and a lone surrogate in it made FastAPI's own 422
