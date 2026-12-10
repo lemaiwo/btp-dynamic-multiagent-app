@@ -517,6 +517,16 @@ def _names_a_user(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+def is_user_token(claims: dict[str, Any]) -> bool:
+    """Whether validated ``claims`` stand for a signed-in user: not a
+    client-credentials token, and a ``user_name`` or ``user_uuid``. The one
+    rule of :func:`require_joule_user` and of the Joule MCP OAuth facade
+    (``agents/joule_oauth.py``), which checks a token before handing it out."""
+    return claims.get("grant_type") != "client_credentials" and (
+        _names_a_user(claims.get("user_name")) or _names_a_user(claims.get("user_uuid"))
+    )
+
+
 def require_joule_user(request: Request) -> dict[str, Any]:
     """`require_joule`, and the token must stand for a signed-in user.
 
@@ -530,9 +540,7 @@ def require_joule_user(request: Request) -> dict[str, Any]:
     claims = require_joule(request)
     if get_validator() is None:
         return claims
-    if claims.get("grant_type") == "client_credentials" or not (
-        _names_a_user(claims.get("user_name")) or _names_a_user(claims.get("user_uuid"))
-    ):
+    if not is_user_token(claims):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail=_JOULE_USER_REQUIRED
         )
