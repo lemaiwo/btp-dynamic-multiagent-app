@@ -1,0 +1,18 @@
+@EndUserText.label : 'Agent data: access log'
+@AbapCatalog.enhancement.category : #NOT_EXTENSIBLE
+@AbapCatalog.tableCategory : #TRANSPARENT
+@AbapCatalog.deliveryClass : #A
+@AbapCatalog.dataMaintenance : #RESTRICTED
+define table zagent_data_log {
+
+  key client  : mandt not null;
+  key log_id  : sysuuid_x16 not null;
+  username    : syuname;
+  object_name : abap.char(30);
+  operation   : abap.char(10);
+  filter_text : abap.char(255);
+  row_count   : abap.int4;
+  duration_ms : abap.int4;
+  logged_at   : timestampl;
+
+}

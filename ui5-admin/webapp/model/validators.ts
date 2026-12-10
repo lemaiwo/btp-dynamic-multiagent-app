@@ -32,6 +32,20 @@ const SHAREPOINT_MAX_KIND_CHARS = 60;
 /** `RUN_KEYS` in `agents/sharepoint_views.py`: the fields of a calendar run,
  * which a looked-up column must not be named like. */
 const SHAREPOINT_RUN_KEYS = ["member", "team", "kind", "status", "from", "to"];
+/** `MAX_PATH_CHARS` and `_PATH_FORBIDDEN` in `agents/sharepoint_views.py`. */
+const SHAREPOINT_MAX_PATH_CHARS = 400;
+const SHAREPOINT_PATH_FORBIDDEN_RE = /[\\%?#:*"<>|]/;
+/** `_FOLDER_RULE` in `agents/sharepoint_views.py`, as a sentence. */
+const SHAREPOINT_FOLDER_RULE = "Upload folder must be the path of a folder below the library root, "
+    + "without \\ % ? # : * \" < > |, without empty, '.' or '..' parts, not ending in .xlsx.";
+
+// --- ariba ---
+/** `MAX_PINS` and `MAX_PIN_CHARS` in `agents/ariba_filter.py`. */
+const ARIBA_MAX_PINS = 10;
+const ARIBA_MAX_PIN_CHARS = 60;
+/** `PIN_KEYS` in `agents/ariba_filter.py` with the label a message names. */
+const ARIBA_PIN_FIELDS: ReadonlyArray<[string, string]> = [
+    ["event_types", "Event types"], ["event_statuses", "Event statuses"]];
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
     return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -174,19 +188,115 @@ export default {
         if (libraryError) {
             return libraryError;
         }
-        const path = text(cfg.path);
-        if (!/\.xlsx$/i.test(path.trim())) {
+        // `check_entry`: path and views come together (a workbook) or not at
+        // all, and an entry has a workbook, an upload folder or both.
+        const present = (value: unknown): boolean => value !== undefined && value !== null;
+        const hasPath = present(cfg.path);
+        const hasViews = present(cfg.views);
+        if (hasPath && !hasViews) {
+            return "SharePoint requires at least one view with a file path.";
+        }
+        if (hasViews && !hasPath) {
+            // The same sentence as a wrong path: views need a file path.
             return "Path must be the path of an .xlsx file below the library root.";
         }
-        const pathError = exactPinError(path, "Path");
-        if (pathError) {
-            return pathError;
+        if (hasPath) {
+            const path = text(cfg.path);
+            if (!/\.xlsx$/i.test(path.trim())) {
+                return "Path must be the path of an .xlsx file below the library root.";
+            }
+            const pathError = exactPinError(path, "Path");
+            if (pathError) {
+                return pathError;
+            }
+            const views = cfg.views;
+            if (!isPlainObject(views) || Object.keys(views).length === 0) {
+                return "SharePoint requires at least one view.";
+            }
+            const viewsError = this.validateSharePointViews(views);
+            if (viewsError) {
+                return viewsError;
+            }
         }
-        const views = cfg.views;
-        if (!isPlainObject(views) || Object.keys(views).length === 0) {
-            return "SharePoint requires at least one view.";
+        const uploadError = this.validateSharePointUpload(cfg);
+        if (uploadError) {
+            return uploadError;
         }
-        return this.validateSharePointViews(views);
+        if (!hasPath && !present(cfg.upload_folder)) {
+            return "SharePoint requires a workbook (file path and views) or an upload folder.";
+        }
+        return "";
+    },
+
+    /**
+     * `upload_folder` and `allow_upload` of a `builtin:sharepoint` entry.
+     * Mirrors `upload_config` in `agents/sharepoint_views.py`: a folder below
+     * the library root in its exact form, not ending in .xlsx, and the switch
+     * a real boolean that needs the folder. The messages never quote a value.
+     */
+    validateSharePointUpload(cfg: Record<string, unknown>): string {
+        const folder = cfg.upload_folder;
+        if (folder !== undefined && folder !== null) {
+            if (typeof folder !== "string" || !folder) {
+                return SHAREPOINT_FOLDER_RULE;
+            }
+            const exactError = exactPinError(folder, "Upload folder");
+            if (exactError) {
+                return exactError;
+            }
+            if (folder.length > SHAREPOINT_MAX_PATH_CHARS) {
+                return `Upload folder must be at most ${SHAREPOINT_MAX_PATH_CHARS} characters.`;
+            }
+            if (SHAREPOINT_PATH_FORBIDDEN_RE.test(folder) || /\.xlsx$/i.test(folder)
+                || folder.split("/").some((part) => part.trim() !== part || part === ""
+                    || part === "." || part === "..")) {
+                return SHAREPOINT_FOLDER_RULE;
+            }
+        }
+        const allow = cfg.allow_upload;
+        if (allow !== undefined && allow !== null && typeof allow !== "boolean") {
+            return "Allow upload must be on or off.";
+        }
+        if (allow === true && (folder === undefined || folder === null)) {
+            return "Allow upload requires an upload folder.";
+        }
+        return "";
+    },
+
+    // --- ariba ---
+    /** True for `builtin:ariba`. */
+    isAriba(url: string): boolean {
+        return (url || "").trim().replace(/\/+$/, "").toLowerCase() === "builtin:ariba";
+    },
+
+    /**
+     * `event_types` and `event_statuses` of a `builtin:ariba` entry. Mirrors
+     * `check_pin_list` in `agents/ariba_filter.py`: each key optional; when
+     * present a list of 1 to 10 distinct texts of 1 to 60 characters, one
+     * line, NFC, without edge whitespace. The messages never quote a value.
+     */
+    validateAribaPins(cfg: Record<string, unknown>): string {
+        for (const [key, label] of ARIBA_PIN_FIELDS) {
+            const value = cfg[key];
+            if (value === undefined || value === null) {
+                continue;
+            }
+            if (!Array.isArray(value) || value.length < 1 || value.length > ARIBA_MAX_PINS) {
+                return `${label} must be a list of 1 to ${ARIBA_MAX_PINS} texts.`;
+            }
+            if (value.some((item) => typeof item !== "string" || item.length < 1
+                || item.length > ARIBA_MAX_PIN_CHARS || item.trim() !== item
+                || item.normalize("NFC") !== item || NOT_ONE_LINE_RE.test(item) || item.includes(","))) {
+                // A comma never comes back from the comma-separated field.
+                return `${label}: each text must be 1 to ${ARIBA_MAX_PIN_CHARS} characters on one `
+                    + "line, without a comma or leading or trailing whitespace, in composed (NFC) "
+                    + "characters.";
+            }
+            if (new Set(value).size !== value.length) {
+                return `${label} must not repeat a value.`;
+            }
+        }
+        return "";
     },
 
     /**
@@ -376,6 +486,13 @@ export default {
             const sharePointError = this.validateSharePoint(oauth, authMode);
             if (sharePointError) {
                 return sharePointError;
+            }
+        }
+        if (this.isAriba(url)) {
+            // --- ariba --- The two pin lists; the destination rules below.
+            const aribaError = this.validateAribaPins((oauth || {}) as Record<string, unknown>);
+            if (aribaError) {
+                return aribaError;
             }
         }
         if (authMode === "app_only") {
@@ -582,6 +699,30 @@ export default {
 };
 
 // --- step kinds ---
+/** The highest `max_new_items` the server accepts on the fan-out step. */
+export const MAX_NEW_ITEMS_CEILING = 500;
+
+/**
+ * The fan-out step's "Max new items per run" field as the wire value:
+ * `undefined` for a blank field (no cap), the number for a whole number
+ * 1..500 written in digits only, `null` for anything else (0, 501, 2.5,
+ * text). The rule is the server's (`FanOutConfig`), nothing added.
+ */
+export function parseMaxNewItems(value: string | number | null | undefined): number | null | undefined {
+    if (value === null || value === undefined) {
+        return undefined;
+    }
+    const text = String(value).trim();
+    if (!text) {
+        return undefined;
+    }
+    if (!/^[0-9]+$/.test(text)) {
+        return null;
+    }
+    const n = Number(text);
+    return n >= 1 && n <= MAX_NEW_ITEMS_CEILING ? n : null;
+}
+
 /**
  * Client-side mirror of the per-step rules in `validate_workflow_parts`
  * (agents/db.py) and the config models in agents/step_kinds.py, for the
@@ -614,6 +755,15 @@ export function validateWorkflowSteps(steps: WorkflowStep[]): Record<number, str
         if (kind === "agent") {
             if (!(step.agent_name || "").trim()) {
                 errors[index] = "An agent step must name an agent.";
+                return;
+            }
+            // Only the fan-out step has a config; another agent step's is
+            // ignored by the server.
+            const cap = step.fan_out ? (step.config || {}).max_new_items : undefined;
+            if (cap !== undefined && cap !== null && !(
+                typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= MAX_NEW_ITEMS_CEILING
+            )) {
+                errors[index] = `The fan-out step has an invalid config: max_new_items must be a whole number from 1 to ${MAX_NEW_ITEMS_CEILING}.`;
             }
             return;
         }

@@ -214,6 +214,30 @@ export type OAuthClient =
            * `kinds`. Validated server-side. See agents/sharepoint_views.py.
            */
           views?: Record<string, unknown>;
+          /**
+           * `builtin:sharepoint` only. A folder below the library root that
+           * new workbooks may be uploaded into; sent exactly as typed. `path`
+           * and `views` are then optional (together). See
+           * agents/sharepoint_views.py (`upload_config`).
+           */
+          upload_folder?: string;
+          /**
+           * `builtin:sharepoint` only. Registers the upload tool; needs
+           * `upload_folder`. Only sent as `true`.
+           */
+          allow_upload?: boolean;
+          // --- ariba ---
+          /**
+           * `builtin:ariba` only. The event types (`eventTypeName`) the
+           * agent may read: 1 to 10 distinct texts, absent = every type.
+           * See agents/ariba_filter.py.
+           */
+          event_types?: string[];
+          /**
+           * `builtin:ariba` only. The event statuses the agent may read, as
+           * `event_types`.
+           */
+          event_statuses?: string[];
           // --- destinations ---
           /**
            * `destination` only. On, the destination is resolved with the
@@ -403,6 +427,24 @@ export type RunStatus =
     | "interrupted"
     | "degraded";
 
+/** The tokens a finished run consumed, summed over its whole run tree. */
+export interface RunUsage {
+    input_tokens: number;
+    output_tokens: number;
+    cache_read_tokens: number;
+    total_tokens: number;
+    /** Model requests the run made. */
+    requests: number;
+}
+
+/** A run's estimated cost at today's model prices, next to its `usage`. */
+export interface RunCost {
+    amount: number;
+    currency: "EUR";
+    /** false when a model of the run has no price: the amount is a floor. */
+    complete: boolean;
+}
+
 export interface JobRun {
     id: string;
     agent_id: number;
@@ -415,6 +457,11 @@ export interface JobRun {
     error: string | null;
     notified: boolean;
     created_by: string | null;
+    /** null for a run that is still running, predates token counting, or
+     * never reached the model. Absent from an older backend. */
+    usage?: RunUsage | null;
+    /** null whenever `usage` is null. Absent from an older backend. */
+    cost?: RunCost | null;
 }
 
 /** One step of what a job run did; mirrors `agents/run_activity.py`.
@@ -623,7 +670,11 @@ export type StepKind = "agent" | "condition" | "transform" | "http" | "python";
 /** Wire shape of a step's config. Kept loose on purpose: the server owns the
  * schema (agents/step_kinds.py) and rejects what it does not accept; the UI
  * edits a flattened copy (see model/stepKinds.ts) and maps back. */
-export type StepConfig = Record<string, unknown>;
+export type StepConfig = Record<string, unknown> & {
+    /** Fan-out agent step only: how many NEW items one run processes, a JSON
+     * integer 1..500. Absent (`{}`) is no cap. */
+    max_new_items?: number;
+};
 
 export type ConditionSource = "text" | "item" | "json";
 export type ConditionOp =
@@ -720,6 +771,11 @@ export interface WorkflowRun {
     summary: string | null;
     error: string | null;
     created_by: string | null;
+    /** Summed over the run's steps; a running run answers what it has used
+     * so far. null for an old run or one whose steps never reached a model. */
+    usage?: RunUsage | null;
+    /** null whenever `usage` is null. Absent from an older backend. */
+    cost?: RunCost | null;
 }
 
 /** Statuses `agents/workflow_runner.py` assigns to a `WorkflowItemRun`.
@@ -757,6 +813,11 @@ export interface WorkflowStepRun {
     error: string | null;
     started_at: string | null;
     finished_at: string | null;
+    /** null for the deterministic step kinds (condition, transform, http,
+     * python), a skipped or blocked step and an old run. */
+    usage?: RunUsage | null;
+    /** null whenever `usage` is null. Absent from an older backend. */
+    cost?: RunCost | null;
 }
 
 /** GET /admin/api/workflow-runs/{run_id}: the run plus every item and step

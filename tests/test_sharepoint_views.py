@@ -365,3 +365,96 @@ def test_a_kinds_refusal_names_the_field_and_never_a_value(views, field):
 def test_kinds_at_their_limits_are_accepted():
     kinds = ["Presence", "Guard"] + [f"{i}" + "k" * 59 for i in range(8)]
     assert parse_views(_views(kinds=kinds))["planning"].kinds == tuple(kinds)
+
+
+# --- an upload folder: the entry without a workbook --------------------------
+
+from agents.sharepoint_views import check_entry, upload_config  # noqa: E402
+
+SITE = {"site": PINS["site"], "library": PINS["library"]}
+FOLDER = "Reports/RFP 2026"
+
+
+def test_an_entry_without_upload_keys_has_no_upload_folder():
+    assert upload_config({**PINS, "views": VIEWS}) == (None, False)
+
+
+def test_an_upload_folder_and_its_switch_are_read():
+    assert upload_config({**SITE, "upload_folder": FOLDER}) == (FOLDER, False)
+    assert upload_config({**SITE, "upload_folder": FOLDER, "allow_upload": True}) \
+        == (FOLDER, True)
+    assert upload_config({**SITE, "upload_folder": FOLDER, "allow_upload": False}) \
+        == (FOLDER, False)
+    # Not required to name a file, and a single folder below the root is one.
+    assert upload_config({**SITE, "upload_folder": "Reports"}) == ("Reports", False)
+    assert upload_config({**SITE, "upload_folder": "a" * 400}) == ("a" * 400, False)
+
+
+@pytest.mark.parametrize("folder", [
+    "", " Reports", "Reports ", "Reports/ RFP", "Reports /RFP", "/Reports", "Reports/",
+    "Reports//RFP", "Reports/./RFP", "Reports/../RFP", ".", "..",
+    "Reports\\RFP", "Reports%20", "Reports?x", "Reports#1", "Reports:1", "Reports*",
+    'Reports"', "Reports<", "Reports>", "Reports|", "Rep\x07orts", "Rep\torts",
+    "Rep orts", "Reports/Planning.xlsx", "Reports/PLANNING.XLSX",
+    "Plane\u0301", "a" * 401, 7, True, ["Reports"], {"x": SECRET},
+])
+def test_a_bad_upload_folder_is_refused_by_field(folder):
+    with pytest.raises(ViewConfigError) as refused:
+        upload_config({**SITE, "upload_folder": folder})
+    text = str(refused.value)
+    assert text.startswith("oauth.upload_folder:"), text
+    assert SECRET not in text and "Reports" not in text
+
+
+@pytest.mark.parametrize("value", ["true", 1, 0, "yes", [True], {"x": True}])
+def test_allow_upload_is_a_json_boolean(value):
+    with pytest.raises(ViewConfigError) as refused:
+        upload_config({**SITE, "upload_folder": FOLDER, "allow_upload": value})
+    assert str(refused.value).startswith("oauth.allow_upload:")
+
+
+def test_allow_upload_requires_an_upload_folder():
+    with pytest.raises(ViewConfigError) as refused:
+        upload_config({**PINS, "views": VIEWS, "allow_upload": True})
+    assert str(refused.value) == "oauth.allow_upload: requires oauth.upload_folder"
+    # Switched off it asks nothing.
+    assert upload_config({**PINS, "views": VIEWS, "allow_upload": False}) == (None, False)
+
+
+def test_an_entry_is_a_workbook_an_upload_folder_or_both():
+    assert set(check_entry({**PINS, "views": VIEWS})) == {"team", "planning"}
+    assert check_entry({**SITE, "upload_folder": FOLDER}) is None
+    assert check_entry({**SITE, "upload_folder": FOLDER, "allow_upload": True}) is None
+    both = check_entry({**PINS, "views": VIEWS, "upload_folder": FOLDER,
+                        "allow_upload": True})
+    assert set(both) == {"team", "planning"}
+
+
+@pytest.mark.parametrize("cfg, text", [
+    ({**PINS}, "oauth.views:"),
+    ({**PINS, "upload_folder": FOLDER}, "oauth.views:"),
+    ({**SITE, "views": VIEWS}, "oauth.path:"),
+    ({**SITE, "views": VIEWS, "upload_folder": FOLDER}, "oauth.path:"),
+    ({**SITE}, "oauth: needs a workbook (path and views) or an upload_folder"),
+    ({**SITE, "allow_upload": False},
+     "oauth: needs a workbook (path and views) or an upload_folder"),
+    ({**SITE, "allow_upload": True}, "oauth.allow_upload: requires oauth.upload_folder"),
+    ({"site": PINS["site"], "upload_folder": FOLDER}, "oauth.library:"),
+    ({"library": "Documents", "upload_folder": FOLDER}, "oauth.site:"),
+    ({**SITE, "upload_folder": "Team/" + SECRET + ".xlsx"}, "oauth.upload_folder:"),
+    ({**PINS, "views": {"Bad Name": VIEWS["team"]}}, "oauth.views:"),
+])
+def test_an_entry_that_is_neither_is_refused_by_field(cfg, text):
+    with pytest.raises(ViewConfigError) as refused:
+        check_entry(cfg)
+    assert str(refused.value).startswith(text), str(refused.value)
+    assert SECRET not in str(refused.value)
+
+
+def test_check_pins_still_checks_a_path_that_is_there():
+    # Absent: the entry decides (check_entry); present: the rule of today.
+    check_pins(SITE)
+    for path in ("", "Team/Planning.docx", 7):
+        with pytest.raises(ViewConfigError) as refused:
+            check_pins({**SITE, "path": path})
+        assert str(refused.value).startswith("oauth.path:")

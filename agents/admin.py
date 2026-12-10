@@ -52,6 +52,7 @@ from pydantic import (
 )
 
 from agents import git_config
+from agents.ariba_filter import pins_of as ariba_pins_of
 from agents.ariba_tools import BUILTIN_ARIBA_URL
 from agents.auth import current_base_url, current_principal, require_admin
 from agents.bitbucket_config import BUILTIN_BITBUCKET_URL
@@ -147,6 +148,7 @@ from agents.db import (
     upsert_workflow,
     validate_api_slug,
     validate_odata_service,
+    workflow_runs_usage,
 )
 
 # --- deep agents ---
@@ -163,6 +165,8 @@ from agents.ina.models import QUERY_NAME_RE, check_query_names, validate_ina_que
 from agents.invoke_config import check_result_schema, clean_limits
 from agents.jira_tools import BUILTIN_JIRA_URL
 from agents.mail_render import MailTheme
+from agents.model_prices import costs_for
+from agents.model_prices import load as load_prices
 from agents.odata import BUILTIN_ODATA_URL
 from agents.odata.models import MAX_DEFINITION_BYTES, SERVICE_NAME_RE
 from agents.outlook_tools import BUILTIN_OUTLOOK_URL
@@ -172,7 +176,7 @@ from agents.registry import registry
 from agents.sapnotedetail_tools import BUILTIN_SAPNOTEDETAIL_URL
 from agents.shared import available_models, default_model_name
 from agents.sharepoint_tools import BUILTIN_SHAREPOINT_URL
-from agents.sharepoint_views import check_pins, clean_views
+from agents.sharepoint_views import check_entry, clean_views, upload_config
 from agents.slack_tools import BUILTIN_SLACK_URL
 from agents.smtp_tools import BUILTIN_SMTP_URL, is_address
 from agents.teams_tools import BUILTIN_TEAMS_URL
@@ -378,6 +382,12 @@ class OAuthClientPayload(BaseModel):
     library: StrictStr = Field(default="", max_length=128)
     path: StrictStr = Field(default="", max_length=400)
     views: dict[str, Any] | None = None
+    # builtin:sharepoint only: a folder below the library root and the switch
+    # that will let the agent store files there. Handed on untrimmed like the
+    # pins; `allow_upload` only as true. agents/sharepoint_views.py
+    # (`upload_config`) is the gate.
+    upload_folder: StrictStr | None = Field(default=None, max_length=400)
+    allow_upload: StrictBool | None = None
     # builtin:bitbucket only. One workspace, optionally a list of its
     # repositories, the target branch, and the switches that let the agent
     # approve and that require green builds for it. Pinned here, never tool
@@ -413,6 +423,11 @@ class OAuthClientPayload(BaseModel):
     target: StrictStr = Field(default="", max_length=64)
     batch_size: StrictStr = Field(default="", max_length=6)
     mismatch_cap: StrictStr = Field(default="", max_length=7)
+    # builtin:ariba only: the event types (`eventTypeName`) and statuses
+    # (`status`) the agent may read. Any list as received: agents/ariba_filter.py
+    # is the gate and refuses a non-string or a text it would have to repair.
+    event_types: list[Any] | None = None
+    event_statuses: list[Any] | None = None
 
     model_config = ConfigDict(populate_by_name=True)
 
@@ -567,6 +582,7 @@ class OAuthClientPayload(BaseModel):
             "site": self.site,
             "library": self.library,
             "path": self.path,
+            "upload_folder": self.upload_folder,
             "workspace": self.workspace,
             "branch": self.branch,
             "provider": self.provider,
@@ -582,6 +598,8 @@ class OAuthClientPayload(BaseModel):
             config["theme"] = dict(self.theme)
         if self.views:
             config["views"] = copy.deepcopy(self.views)
+        if self.allow_upload:
+            config["allow_upload"] = True
         if self.allow_send:
             config["allow_send"] = True
         if self.allow_comment:
@@ -614,6 +632,10 @@ class OAuthClientPayload(BaseModel):
             config["allow_select"] = True
         if self.allow_select_all:
             config["allow_select_all"] = True
+        if self.event_types is not None:
+            config["event_types"] = list(self.event_types)
+        if self.event_statuses is not None:
+            config["event_statuses"] = list(self.event_statuses)
         return config
 
 
@@ -699,8 +721,9 @@ class McpServerPayload(BaseModel):
     def _validate_sharepoint(self) -> None:
         """Rules only builtin:sharepoint has, checked before the per-mode ones.
 
-        The pins and the views go through ``agents.sharepoint_views``, the
-        reading storage and the toolset use; a refusal names the field and
+        The pins, the views and the upload folder go through
+        ``agents.sharepoint_views.check_entry``, the reading storage and the
+        toolset use; a refusal names the field and
         the rule, never a value. The block checked is ``to_config()``: the
         one the route hands to storage.
         """
@@ -719,8 +742,7 @@ class McpServerPayload(BaseModel):
                 "application. Turn oauth.user_context off"
             )
         cfg = self.oauth.to_config() if self.oauth else {}
-        check_pins(cfg)
-        clean_views(cfg.get("views"))
+        check_entry(cfg)
 
     @staticmethod
     def _validate_oauth_urls(cfg: dict[str, Any]) -> None:
@@ -893,10 +915,12 @@ class McpServerPayload(BaseModel):
         is_sharepoint = _server_key(self.url) == BUILTIN_SHAREPOINT_URL
         if not is_sharepoint and self.oauth is not None and (
             self.oauth.site or self.oauth.library or self.oauth.path
-            or self.oauth.views is not None
+            or self.oauth.views is not None or self.oauth.upload_folder
+            or self.oauth.allow_upload
         ):
             raise ValueError(
-                "oauth.site, oauth.library, oauth.path and oauth.views belong to a "
+                "oauth.site, oauth.library, oauth.path, oauth.views, "
+                "oauth.upload_folder and oauth.allow_upload belong to a "
                 f"{BUILTIN_SHAREPOINT_URL} entry only; no other server reads them"
             )
         if is_sharepoint:
@@ -942,10 +966,21 @@ class McpServerPayload(BaseModel):
                 "credential of its own and reaches Confluence only through the BTP "
                 "destination named in oauth.destination"
             )
-        if _server_key(self.url) == BUILTIN_ARIBA_URL and self.auth_mode != AUTH_MODE_DESTINATION:
+        is_ariba = _server_key(self.url) == BUILTIN_ARIBA_URL
+        if not is_ariba and self.oauth is not None and (
+            self.oauth.event_types is not None or self.oauth.event_statuses is not None
+        ):
+            raise ValueError(
+                f"oauth.event_types and oauth.event_statuses belong to a {BUILTIN_ARIBA_URL} "
+                "entry only; no other server reads them"
+            )
+        if is_ariba and self.auth_mode != AUTH_MODE_DESTINATION:
             # As for Confluence: the destination holds the API key and the
             # realm, so any other mode would build and then drop the agent.
             raise ValueError(ARIBA_MODE_MESSAGE)
+        if is_ariba and self.oauth is not None:
+            # The pins as storage and the build read them (field and rule).
+            ariba_pins_of(self.oauth.to_config())
         # Before the per-mode rules, because the oauth2 branch below returns
         # early for DCR.
         if (
@@ -1737,8 +1772,10 @@ async def _reevaluate_agent_register() -> None:
 
 def _entry_signature(servers: Any, enabled: Any = True) -> list[Any]:
     """What an agent's ``builtin:odata``, ``builtin:ina``, ``builtin:bitbucket``,
-    ``builtin:git``, ``builtin:hana`` and ``builtin:reconcile`` entries (OData,
-    InA, Bitbucket, Git, HANA, reconcile) let it do. ``[]`` for an agent with
+    ``builtin:git``, ``builtin:hana``, ``builtin:reconcile``,
+    ``builtin:sharepoint`` and ``builtin:ariba`` entries (OData, InA, Bitbucket,
+    Git, HANA, reconcile, the SharePoint upload folder, the Ariba event pins)
+    let it do. Never a credential. ``[]`` for an agent with
     none of these entries. Every agent save rebuilds the running agents
     anyway (`_reload_after_agent_change`); the signature before and after a
     save decides whether the data catalogue graph is rebuilt too
@@ -1842,8 +1879,41 @@ def _entry_signature(servers: Any, enabled: Any = True) -> list[Any]:
             "" if block.get(k) is None else str(block.get(k))
             for k in ("arc1_server", "target", "batch_size", "mismatch_cap")
         )))
+    # A ``builtin:sharepoint`` entry's upload folder and its switch, read as
+    # the toolset reads them (`agents.sharepoint_views.upload_config`): a
+    # switched-off upload must not stay open until a manual reload. A false
+    # switch is the same as none.
+    sharepoint = []
+    for server in servers:
+        if not isinstance(server, dict) \
+                or _server_key(server.get("url")) != BUILTIN_SHAREPOINT_URL:
+            continue
+        block = server.get("oauth")
+        try:
+            upload: Any = list(upload_config(block if isinstance(block, dict) else {}))
+        except ValueError:
+            # A fixed marker: the block of an app_only entry holds its
+            # client secret, which has no place in a signature.
+            upload = "refused"
+        sharepoint.append(
+            (BUILTIN_SHAREPOINT_URL, json.dumps(upload, sort_keys=True, default=str))
+        )
+    # A ``builtin:ariba`` entry's event type / status pins, read as the
+    # toolset reads them (`agents.ariba_filter.pins_of`), sorted: a pin taken
+    # off must not stay in force until a manual reload. Pins only, never the
+    # destination or anything else of the block; a refused block is a marker.
+    ariba = []
+    for server in servers:
+        if not isinstance(server, dict) or _server_key(server.get("url")) != BUILTIN_ARIBA_URL:
+            continue
+        try:
+            stored = ariba_pins_of(server.get("oauth")).stored()
+            pins: Any = {k: sorted(v) for k, v in stored.items()}
+        except ValueError:
+            pins = "refused"
+        ariba.append((BUILTIN_ARIBA_URL, json.dumps(pins, sort_keys=True)))
     return (sorted(odata) + sorted(bitbucket) + sorted(git) + sorted(hana) + sorted(ina)
-            + sorted(reconcile))
+            + sorted(reconcile) + sorted(sharepoint) + sorted(ariba))
 
 
 async def _reload_after_agent_change(before: Any, after: Any, what: str) -> dict[str, bool]:
@@ -2413,7 +2483,9 @@ async def api_list_runs(
 
     async with SessionLocal() as session:
         rows = await list_job_runs(session, limit=limit, agent_id=agent_id)
-        return [r.to_dict() for r in rows]
+        # The estimated cost of each run: one grouped ledger read per list.
+        costs = await costs_for(session, "job", [r.id for r in rows])
+        return [{**r.to_dict(), "cost": costs.get(r.id)} for r in rows]
 
 
 @router.get("/api/runs/{run_id}", dependencies=[Depends(require_admin)])
@@ -2425,6 +2497,7 @@ async def api_get_run(run_id: str) -> dict[str, Any]:
         if row is None:
             raise HTTPException(status_code=404, detail="Run not found")
         data = row.to_dict()
+        data["cost"] = (await costs_for(session, "job", [run_id])).get(run_id)
         data["report"] = row.report
         # A live run's activity is only in memory; a finished one's is stored.
         from agents.run_activity import live_activity
@@ -2657,7 +2730,13 @@ async def api_list_workflow_runs(
 ) -> list[dict[str, Any]]:
     async with SessionLocal() as session:
         rows = await list_workflow_runs(session, limit=limit, workflow_id=workflow_id)
-        return [r.to_dict() for r in rows]
+        # The token total of each run, summed from its step rows in one
+        # grouped statement for the whole list.
+        usage = await workflow_runs_usage(session, [r.id for r in rows])
+        # Its estimated cost likewise, from the steps' ledger rows by run.
+        costs = await costs_for(session, "workflow_step", [r.id for r in rows], by="parent")
+        return [{**r.to_dict(), "usage": usage.get(r.id), "cost": costs.get(r.id)}
+                for r in rows]
 
 
 @router.get("/api/workflow-runs/{run_id}", dependencies=[Depends(require_admin)])
@@ -2668,10 +2747,14 @@ async def api_get_workflow_run(run_id: str) -> dict[str, Any]:
             raise HTTPException(status_code=404, detail="Run not found")
         items = await list_item_runs(session, run_id)
         steps = await list_step_runs(session, run_id)
+        usage = await workflow_runs_usage(session, [run_id])
+        book = await load_prices(session)
+        run_cost = await costs_for(session, "workflow_step", [run_id], by="parent", book=book)
+        step_costs = await costs_for(session, "workflow_step", [s.id for s in steps], book=book)
         return {
-            "run": row.to_dict(),
+            "run": {**row.to_dict(), "usage": usage.get(run_id), "cost": run_cost.get(run_id)},
             "items": [i.to_dict() for i in items],
-            "steps": [s.to_dict() for s in steps],
+            "steps": [{**s.to_dict(), "cost": step_costs.get(s.id)} for s in steps],
         }
 
 
@@ -4357,3 +4440,8 @@ router.include_router(_ina_router)
 from agents.model_provider_routes import router as _model_providers_router  # noqa: E402
 
 router.include_router(_model_providers_router)
+
+# The cost in euros: the model price table (/admin/api/model-prices).
+from agents.cost_routes import router as _cost_router  # noqa: E402
+
+router.include_router(_cost_router)

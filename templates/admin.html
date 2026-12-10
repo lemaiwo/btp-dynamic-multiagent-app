@@ -351,9 +351,9 @@
             <button class="secondary" onclick="loadWorkflowRuns()">Refresh</button>
         </div>
         <table>
-            <thead><tr><th>Workflow</th><th>Status</th><th>Items</th><th>Started</th><th></th></tr></thead>
+            <thead><tr><th>Workflow</th><th>Status</th><th>Items</th><th>Started</th><th style="text-align:right">Tokens</th><th></th></tr></thead>
             <tbody id="workflow-runs-tbody">
-                <tr><td colspan="5" style="color:var(--muted)">Loading…</td></tr>
+                <tr><td colspan="6" style="color:var(--muted)">Loading…</td></tr>
             </tbody>
         </table>
         <!-- --- run detail auto-refresh --- shown once a run is opened -->
@@ -531,7 +531,9 @@
                 <p class="hint" id="agent-endpoint-hint">Endpoint: <code>POST /api/agents/&lt;slug&gt;/run</code></p>
                 <label><input type="checkbox" id="agent-expose-invoke" onchange="updateEndpointHint()"> Expose to the invoke API</label>
                 <p class="hint" id="agent-invoke-hint">Endpoint: <code>POST /api/invoke/&lt;slug&gt;</code>
-                    (uses the API slug; the caller's own identity, <code>invoke</code> scope)</p>
+                    (uses the API slug; the caller's own identity, <code>invoke</code> scope;
+                    with "Available via API" and a run-as user as well, application clients of this
+                    app's XSUAA instance may call it too and run as the run-as user)</p>
                 <label><input type="checkbox" id="agent-expose-joule"> Available to Joule</label>
                 <p class="hint" id="agent-joule-hint">Needs an API slug; answers leave the app to SAP Joule</p>
                 <label>Result schema (JSON) <span style="color:var(--muted);font-weight:normal">(optional — the object <code>submit_result</code> must match)</span>
@@ -1469,6 +1471,15 @@ async function editWorkflow(id) {
 
 async function saveWorkflow() {
     const id = document.getElementById('workflow-id').value;
+    const badCap = Array.from(document.querySelectorAll('#workflow-steps .wf-step-row'))
+        .some(row => {
+            const k = row.querySelector('.wf-step-kind');
+            return (!k || k.value === 'agent') && !stepMaxNewItems(row).ok;
+        });
+    if (badCap) {
+        toast('Max new items per run: a whole number from 1 to 500', 'error');
+        return;
+    }
     const body = JSON.stringify({
         name: document.getElementById('workflow-name').value.trim(),
         description: document.getElementById('workflow-description').value.trim(),
@@ -1570,7 +1581,15 @@ function addWorkflowStepRow(step) {
             ).join('')}
         </select>
         <label class="wf-step-fanout-label" style="${isAgent ? '' : 'display:none'}" title="This step returns the work items">
-            <input type="checkbox" class="wf-step-fanout" ${step.fan_out ? 'checked' : ''}> fan-out
+            <input type="checkbox" class="wf-step-fanout" ${step.fan_out ? 'checked' : ''}
+                   onchange="onWorkflowFanOutChange(this)"> fan-out
+        </label>
+        <label class="wf-step-maxnew-label" style="${isAgent ? '' : 'display:none'}"
+               title="Blank = no limit. Items beyond the limit wait for the next run.">max new items per run
+            <input type="number" class="wf-step-maxnew" style="width:80px;margin-left:4px" min="1" max="500" step="1"
+                   title="Blank = no limit. Items beyond the limit wait for the next run."
+                   value="${step.fan_out && step.config && Number.isInteger(step.config.max_new_items) ? step.config.max_new_items : ''}"
+                   ${step.fan_out ? '' : 'disabled'}>
         </label>
         <label class="wf-step-timeout-label" title="Step timeout (seconds)">timeout
             <input type="number" class="wf-step-timeout" style="width:80px;margin-left:4px" title="Step timeout (seconds)"
@@ -1760,9 +1779,35 @@ function collectWorkflowSteps() {
             instructions: isAgent ? row.querySelector('.wf-step-instructions').value : '',
             fan_out: isAgent && row.querySelector('.wf-step-fanout').checked,
             step_timeout_seconds: parseInt(row.querySelector('.wf-step-timeout').value, 10) || 600,
-            config: isAgent ? {} : collectStepConfig(kind, row, counters[groupKey]),
+            config: isAgent
+                ? (stepMaxNewItems(row).value !== null ? {max_new_items: stepMaxNewItems(row).value} : {})
+                : collectStepConfig(kind, row, counters[groupKey]),
         };
     });
+}
+
+// The fan-out cap of an agent step: {value: n | null (no cap), ok}. Only a
+// ticked fan-out box with a non-blank input counts; anything but a whole
+// number 1..500 is not ok (the server judges it again). A browser reads text
+// a number input cannot parse ("8-", "1e") back as "" with validity.badInput
+// set: that is a refusal, never "no cap", or an edited cap would be wiped.
+function stepMaxNewItems(row) {
+    const fan = row.querySelector('.wf-step-fanout');
+    const input = row.querySelector('.wf-step-maxnew');
+    if (!fan || !fan.checked || !input) return {value: null, ok: true};
+    if (input.validity && input.validity.badInput) return {value: null, ok: false};
+    const raw = input.value.trim();
+    if (raw === '') return {value: null, ok: true};
+    if (!/^[0-9]{1,4}$/.test(raw)) return {value: null, ok: false};
+    const n = parseInt(raw, 10);
+    return n >= 1 && n <= 500 ? {value: n, ok: true} : {value: null, ok: false};
+}
+
+function onWorkflowFanOutChange(box) {
+    const input = box.closest('.wf-step-row').querySelector('.wf-step-maxnew');
+    if (!input) return;
+    input.disabled = !box.checked;
+    if (!box.checked) input.value = '';
 }
 
 function collectWorkflowBranches() {
@@ -1970,13 +2015,18 @@ function onWorkflowStepKindChange(select) {
     show('wf-step-instructions', isAgent);
     show('wf-step-agent-body', isAgent);
     show('wf-step-fanout-label', isAgent);
+    show('wf-step-maxnew-label', isAgent);
     show('wf-step-kind-hint', !isAgent);
     // The "open agent" link (attachStepAgentLink) follows the agent select.
     const openLink = row.querySelector('.wf-step-open-agent');
     if (openLink) openLink.hidden = !isAgent || openLink.getAttribute('href') === '#';
     const hint = row.querySelector('.wf-step-kind-hint');
     if (hint) hint.textContent = STEP_KIND_HINTS[kind] || '';
-    if (isAgent) row.querySelector('.wf-step-fanout').checked = false;
+    if (isAgent) {
+        row.querySelector('.wf-step-fanout').checked = false;
+        const cap = row.querySelector('.wf-step-maxnew');
+        if (cap) { cap.value = ''; cap.disabled = true; }
+    }
     const box = row.querySelector('.wf-step-config');
     if (isAgent) {
         box.style.display = 'none';
@@ -2019,7 +2069,7 @@ async function loadWorkflowRuns() {
 function renderWorkflowRuns() {
     const tbody = document.getElementById('workflow-runs-tbody');
     if (allWorkflowRuns.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="5" style="color:var(--muted)">No workflow runs yet.</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" style="color:var(--muted)">No workflow runs yet.</td></tr>';
         return;
     }
     tbody.innerHTML = allWorkflowRuns.map(r => {
@@ -2032,6 +2082,7 @@ function renderWorkflowRuns() {
                 <td><span class="status-badge status-${escapeHtml(r.status)}">${escapeHtml(r.status)}</span></td>
                 <td>${escapeHtml(counts)}</td>
                 <td>${r.started_at ? escapeHtml(new Date(r.started_at).toLocaleString()) : ''}</td>
+                <td class="run-tokens" style="text-align:right" title="${escapeHtml(runTokensSplit(r.usage))}">${escapeHtml(runTokensTotal(r.usage))}${runCostHtml(r.cost)}</td>
                 <td class="row-actions">
                     <button class="small secondary">View</button>
                 </td>
@@ -2087,6 +2138,7 @@ async function showWorkflowRun(runId) {
             <td>${s.position}</td>
             <td>${escapeHtml(s.agent_name)}</td>
             <td><span class="status-badge status-${escapeHtml(s.status)}">${escapeHtml(s.status)}</span></td>
+            <td class="step-tokens" style="text-align:right" title="${escapeHtml(runTokensSplit(s.usage))}">${escapeHtml(runTokensTotal(s.usage))}${runCostHtml(s.cost)}</td>
             <td>${body}</td>
         </tr>
     `;
@@ -2096,14 +2148,16 @@ async function showWorkflowRun(runId) {
     el.innerHTML = `
         <h3>${escapeHtml(run.workflow_name)} — <span class="status-badge status-${escapeHtml(run.status)}">${escapeHtml(run.status)}</span></h3>
         <p class="hint">Trigger: ${escapeHtml(run.trigger)} · Started: ${run.started_at ? escapeHtml(new Date(run.started_at).toLocaleString()) : ''}${run.finished_at ? ' · Finished: ' + escapeHtml(new Date(run.finished_at).toLocaleString()) : ''}</p>
+        ${runUsage(run.usage) ? `<p class="hint run-tokens">Tokens: ${escapeHtml(runTokensLine(run.usage))}</p>` : ''}
+        ${runCostText(run.cost) ? `<p class="hint run-cost">Estimated cost: ${escapeHtml(runCostText(run.cost))}</p>` : ''}
         ${run.summary ? `<p>${escapeHtml(run.summary)}</p>` : ''}
         ${run.error ? `<p class="error">${escapeHtml(run.error)}</p>` : ''}
         <h4>Items</h4>
         <table><thead><tr><th>Item</th><th>Status</th><th>Branches taken</th><th>Error</th></tr></thead>
             <tbody>${itemRows || '<tr><td colspan="4" style="color:var(--muted)">No items.</td></tr>'}</tbody></table>
         <h4>Steps</h4>
-        <table><thead><tr><th>Item</th><th>Branch</th><th>#</th><th>Agent</th><th>Status</th><th>Output</th></tr></thead>
-            <tbody>${stepRows || '<tr><td colspan="6" style="color:var(--muted)">No steps recorded.</td></tr>'}</tbody></table>
+        <table><thead><tr><th>Item</th><th>Branch</th><th>#</th><th>Agent</th><th>Status</th><th style="text-align:right">Tokens</th><th>Output</th></tr></thead>
+            <tbody>${stepRows || '<tr><td colspan="7" style="color:var(--muted)">No steps recorded.</td></tr>'}</tbody></table>
     `;
     markDetailShown(el, runId);
     restoreScroll(scrollMark);
@@ -2165,7 +2219,9 @@ function updateEndpointHint() {
     const invokeHint = document.getElementById('agent-invoke-hint');
     if (invokeHint) {
         invokeHint.innerHTML = 'Endpoint: <code>POST /api/invoke/' + shown + '</code> '
-            + '(uses the API slug; the caller\'s own identity, <code>invoke</code> scope)';
+            + '(uses the API slug; the caller\'s own identity, <code>invoke</code> scope; '
+            + 'with "Available via API" and a run-as user as well, application clients of this '
+            + 'app\'s XSUAA instance may call it too and run as the run-as user)';
     }
     // Rows were added or removed, or the API switch moved: which row holds
     // the one builtin:odata entry and its job-run warning follow both.
@@ -2480,6 +2536,56 @@ function switchTab(name) {
     }
 }
 
+// --- run token usage --- `usage` is null (a running or old run, or one that
+// never reached the model) or {input_tokens, output_tokens, cache_read_tokens,
+// total_tokens, requests}. Anything else, or a count that is not a finite,
+// non-negative number, is treated as no usage and renders empty.
+const RUN_USAGE_KEYS = ['input_tokens', 'output_tokens', 'cache_read_tokens', 'total_tokens', 'requests'];
+function runUsage(usage) {
+    if (!usage || typeof usage !== 'object' || Array.isArray(usage)) return null;
+    return RUN_USAGE_KEYS.every(k => typeof usage[k] === 'number' && Number.isFinite(usage[k]) && usage[k] >= 0)
+        ? usage : null;
+}
+// `cost` is null (no price set, or a run before 2.50.0) or {amount, currency: "EUR", complete}.
+function runCost(cost) {
+    if (!cost || typeof cost !== 'object' || Array.isArray(cost)) return null;
+    return typeof cost.amount === 'number' && Number.isFinite(cost.amount) && cost.amount >= 0
+        && cost.currency === 'EUR' && typeof cost.complete === 'boolean' ? cost : null;
+}
+function runCostText(cost) {
+    const c = runCost(cost);
+    if (!c) return '';
+    // Nothing of the run was priced: an amount of 0 would read as "it cost nothing".
+    if (!c.complete && c.amount === 0) return 'no price for this model';
+    // Half up to cents, as the other UIs show it (toFixed alone shows 0.045 as 0.04;
+    // toPrecision first so 1.005 * 100 = 100.49999... still rounds up).
+    const cents = Math.round(Number((c.amount * 100).toPrecision(12))) / 100;
+    const text = c.amount > 0 && c.amount < 0.005 ? '< \u20ac 0.01' : `\u2248 \u20ac ${cents.toFixed(2)}`;
+    return c.complete ? text : `${text} (partly priced)`;
+}
+function runCostHtml(cost) {
+    const t = runCostText(cost);
+    return t ? `<div class="run-cost hint" title="Estimate at today's model prices">${escapeHtml(t)}</div>` : '';
+}
+function runTokensTotal(usage) {
+    const u = runUsage(usage);
+    return u ? u.total_tokens.toLocaleString() : '';
+}
+function runTokensSplit(usage) {
+    const u = runUsage(usage);
+    return u ? `in ${u.input_tokens.toLocaleString()} · out ${u.output_tokens.toLocaleString()}` : '';
+}
+// "12,345 total (10,000 in, 2,345 out, 1,200 cached) · 7 model requests";
+// the cached part only when something was read from cache.
+function runTokensLine(usage) {
+    const u = runUsage(usage);
+    if (!u) return '';
+    const cached = u.cache_read_tokens > 0 ? `, ${u.cache_read_tokens.toLocaleString()} cached` : '';
+    const requests = `${u.requests.toLocaleString()} model request${u.requests === 1 ? '' : 's'}`;
+    return `${u.total_tokens.toLocaleString()} total (${u.input_tokens.toLocaleString()} in, `
+        + `${u.output_tokens.toLocaleString()} out${cached}) · ${requests}`;
+}
+
 async function loadRuns() {
     const res = await fetch('/admin/api/runs');
     if (!res.ok) { toast('Failed to load runs', 'error'); return; }
@@ -2487,12 +2593,13 @@ async function loadRuns() {
     const el = document.getElementById('runs-list');
     if (!runs.length) { el.innerHTML = '<p class="hint">No runs yet.</p>'; return; }
     el.innerHTML = '<table><thead><tr><th>Agent</th><th>Status</th><th>Started</th>'
-        + '<th>Trigger</th><th>Summary</th></tr></thead><tbody>'
+        + '<th>Trigger</th><th style="text-align:right">Tokens</th><th>Summary</th></tr></thead><tbody>'
         + runs.map(r => `<tr class="run-row" data-id="${esc(r.id)}">
             <td>${esc(r.agent_name)}</td>
             <td><span class="status-badge status-${esc(r.status)}">${esc(r.status)}</span></td>
             <td>${r.started_at ? esc(new Date(r.started_at).toLocaleString()) : ''}</td>
             <td>${esc(r.trigger)}</td>
+            <td class="run-tokens" style="text-align:right" title="${esc(runTokensSplit(r.usage))}">${esc(runTokensTotal(r.usage))}${runCostHtml(r.cost)}</td>
             <td>${esc(r.summary || r.error || '')}</td>
           </tr>`).join('') + '</tbody></table>';
     el.querySelectorAll('.run-row').forEach(row =>
@@ -2604,6 +2711,8 @@ async function showRun(id) {
     const scrollMark = markScroll();
     el.innerHTML = `<h3>${esc(run.agent_name)} — <span class="status-badge status-${esc(run.status)}">${esc(run.status)}</span></h3>`
         + `<p class="hint">Trigger: ${esc(run.trigger)} · Started: ${run.started_at ? esc(new Date(run.started_at).toLocaleString()) : ''}${run.finished_at ? ' · Finished: ' + esc(new Date(run.finished_at).toLocaleString()) : ''}</p>`
+        + (runUsage(run.usage) ? `<p class="hint run-tokens">Tokens: ${esc(runTokensLine(run.usage))}</p>` : '')
+        + (runCostText(run.cost) ? `<p class="hint run-cost">Estimated cost: ${esc(runCostText(run.cost))}</p>` : '')
         + (run.summary ? `<p>${esc(run.summary)}</p>` : '')
         + (run.error ? `<p class="error">${esc(run.error)}</p>` : '');
     try {
@@ -2737,8 +2846,10 @@ const DESTINATION_FIELDS = {
     // Reads pages as the destination's technical user: no user_context, no
     // comment switch. The space pin and the REST prefix are all it stores.
     'builtin:confluence':    ['spaces', 'api_base'],
-    // Sourcing events as the destination's technical user: only the destination name.
-    'builtin:ariba':         [],
+    // Sourcing events as the destination's technical user: the destination
+    // name and two optional pins, lists of event types and statuses
+    // (agents/ariba_tools.py refuses an empty list, so a blank field is no key).
+    'builtin:ariba':         ['event_types', 'event_statuses'],
     'builtin:slack':         ['channels', 'lookback', 'allow_send'],
     'builtin:gmail':         ['user_context', 'mailbox'],
     'builtin:outlook':       ['user_context', 'mailbox', 'lookback', 'recipients', 'allow_send', 'theme'],
@@ -2746,9 +2857,11 @@ const DESTINATION_FIELDS = {
     'builtin:sapnotes':      ['min_score', 'lookback'],
     'builtin:sapnotedetail': [],
     'builtin:smtp':          ['recipients', 'from', 'allow_send', 'theme'],
-    // One pinned workbook, read as the application: no user_context. The
-    // `views` object is edited as JSON (agents/sharepoint_views.py is the gate).
-    'builtin:sharepoint':    ['site', 'library', 'path', 'views'],
+    // One pinned workbook, read as the application, and/or one upload folder
+    // new workbooks are written to: no user_context. The `views` object is
+    // edited as JSON (agents/sharepoint_views.py is the gate); path and views
+    // go together, and an entry needs them or an upload folder, or both.
+    'builtin:sharepoint':    ['site', 'library', 'path', 'views', 'upload_folder', 'allow_upload'],
     // Reviews pull requests as the destination's technical user: no
     // user_context. The server refuses any other key (agents/bitbucket_config.py).
     'builtin:bitbucket':     ['workspace', 'repositories', 'branch', 'allow_comment', 'allow_approve', 'require_green_builds'],
@@ -2846,11 +2959,18 @@ function destinationFieldsFor(builtin) {
 const DESTINATION_TEXT_KEYS = ['destination', 'mailbox', 'team', 'channels', 'recipients', 'from',
     'lookback', 'project', 'status', 'labels', 'spaces', 'api_base', 'min_score',
     'arc1_server', 'target', 'batch_size', 'mismatch_cap'];
-// The pins of builtin:sharepoint, and the workspace and branch of
+// The pins of builtin:sharepoint (its upload folder too), and the workspace and branch of
 // builtin:bitbucket, are sent exactly as typed, never trimmed: the server
 // refuses a pin with edge whitespace instead of repairing it, so what is
 // stored is always what the admin saw.
-const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'workspace', 'branch'];
+const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'upload_folder', 'workspace', 'branch'];
+const SHAREPOINT_BUILTIN = 'builtin:sharepoint';
+const ARIBA_BUILTIN = 'builtin:ariba';
+// The two list pins of builtin:ariba, edited as comma-separated fields.
+const ARIBA_LIST_KEYS = ['event_types', 'event_statuses'];
+// Fixed texts of the SharePoint checks; neither quotes what was typed.
+const SHAREPOINT_NO_VIEWS = 'SharePoint requires at least one view.';
+const SHAREPOINT_PATH_AND_VIEWS = 'SharePoint: a file path and views go together: fill in both or neither.';
 
 function destinationFieldsHtml() {
     return `
@@ -2907,6 +3027,16 @@ function destinationFieldsHtml() {
                 <label class="dest-field-path">File path
                     <input type="text" class="dest-path" placeholder="Planning/Planning.xlsx">
                 </label>
+                <label class="full dest-field-upload_folder">Upload folder
+                    <input type="text" class="dest-upload_folder" placeholder="Reports/Generated; blank = no uploads">
+                    <span style="display:block;color:var(--muted);font-size:12px;font-weight:normal">
+                        A folder below the library root that must already exist; new workbooks are written
+                        there and never overwrite a file. Stored exactly as typed.
+                    </span>
+                </label>
+                <label class="full dest-field-allow_upload">
+                    <input type="checkbox" class="dest-allow_upload" disabled> Allow upload (new workbooks into the upload folder; for an agent that also has an Ariba entry, the PDFs it read from Ariba can be stored there too)
+                </label>
                 <label class="full dest-field-views">Views (JSON)
                     <textarea class="dest-views" rows="10" placeholder='{"team": {"kind": "table", "table": "TeamMembers", "columns": ["Name", "ID"]}, "planning": {"kind": "calendar", "sheet": "{year}", "date_row": 8, "first_row": 10, "first_date_column": "D", "labels": {"member": "A", "kind": "C"}, "kinds": ["Presence", "Guard"], "codes": {"H": "unavailable"}}}'></textarea>
                 </label>
@@ -2930,6 +3060,12 @@ function destinationFieldsHtml() {
                 </label>
                 <label class="dest-field-spaces">Spaces
                     <input type="text" class="dest-spaces" placeholder="comma-separated space keys; blank = every space the credential can see">
+                </label>
+                <label class="full dest-field-event_types">Event types
+                    <input type="text" class="dest-event_types" placeholder="comma-separated, e.g. RFP; blank = every type">
+                </label>
+                <label class="full dest-field-event_statuses">Event statuses
+                    <input type="text" class="dest-event_statuses" placeholder="comma-separated, e.g. Open; blank = every status">
                 </label>
                 <label class="dest-field-api_base">API base path
                     <input type="text" class="dest-api_base" placeholder="blank means /rest/api/2">
@@ -3033,6 +3169,20 @@ function fillDestinationFields(row, oauth) {
     row.querySelector('.dest-user_context').checked = oauth.user_context === true;
     row.querySelector('.dest-allow_send').checked = oauth.allow_send === true;
     row.querySelector('.dest-allow_comment').checked = oauth.allow_comment === true;
+    // builtin:sharepoint. The folder and the switch of a sharepoint row only;
+    // the switch only when stored as the JSON boolean true.
+    const isSharePoint = destinationBuiltinOf(row) === SHAREPOINT_BUILTIN;
+    if (!isSharePoint) row.querySelector('.dest-upload_folder').value = '';
+    row.querySelector('.dest-allow_upload').checked = isSharePoint && oauth.allow_upload === true;
+    wireSharePointUpload(row);
+    sharePointSyncUploadBox(row);
+    // builtin:ariba. The two lists of an ariba row only, the stored items
+    // joined by ', ' (an item that is not a string is left out).
+    const isAriba = destinationBuiltinOf(row) === ARIBA_BUILTIN;
+    ARIBA_LIST_KEYS.forEach(k => {
+        row.querySelector('.dest-' + k).value = isAriba && Array.isArray(oauth[k])
+            ? oauth[k].filter(v => typeof v === 'string').join(', ') : '';
+    });
     // builtin:bitbucket. The two switches of ANOTHER type's block are never
     // loaded: making such a row a bitbucket row later must not start with
     // approving on or the build check off.
@@ -3111,6 +3261,21 @@ function fillDestinationFields(row, oauth) {
         views && typeof views === 'object' && Object.keys(views).length ? JSON.stringify(views, null, 2) : '';
 }
 
+/** "Allow upload" can be ticked only while an upload folder is typed; emptied, it is unticked. */
+function sharePointSyncUploadBox(row) {
+    const box = row.querySelector('.dest-allow_upload');
+    const hasFolder = row.querySelector('.dest-upload_folder').value !== '';
+    if (!hasFolder) box.checked = false;
+    box.disabled = !hasFolder;
+}
+
+function wireSharePointUpload(row) {
+    const folder = row.querySelector('.dest-upload_folder');
+    if (folder.dataset.wired === '1') return;
+    folder.dataset.wired = '1';
+    folder.addEventListener('input', () => sharePointSyncUploadBox(row));
+}
+
 /** The user flipped the act-as-user switch: stop following the new-server default. */
 function userContextToggled(row) {
     row.dataset.userContextTouched = '1';
@@ -3163,6 +3328,11 @@ function syncDestinationFields(row) {
         HANA_COVERED.set(row, new Set());
         hanaSyncAllBox(row);
     }
+    // "Allow upload" belongs to builtin:sharepoint alone: a URL edited into
+    // another known type unticks it, as for "Allow SELECT" above.
+    if (builtin !== SHAREPOINT_BUILTIN && destinationFieldsFor(builtin) !== null) {
+        row.querySelector('.dest-allow_upload').checked = false;
+    }
     row.dataset.destBuiltin = builtin;
     // One repositories field for two toolsets with two shapes.
     row.querySelector('.dest-repositories').placeholder = builtin === GIT_BUILTIN
@@ -3208,8 +3378,8 @@ function syncDestinationFields(row) {
             + (userContext
                 ? 'Acting as the signed-in user is on by default for a new server. Its Authentication must be a user-propagating type (OAuth2UserTokenExchange, OAuth2JWTBearer, OAuth2SAMLBearerAssertion); scheduled runs cannot use it, so untick it for those.'
                 : 'It holds an app-level credential: every caller reaches the server as the destination\'s technical user.');
-    } else if (builtin === 'builtin:sharepoint') {
-        hint = 'The destination reaches Microsoft Graph with an application credential (OAuth2ClientCredentials) that is granted read on the one site. The agent can only name a view; site, file and views are pinned here. Site, library and file path are stored exactly as typed.';
+    } else if (builtin === SHAREPOINT_BUILTIN) {
+        hint = 'The destination reaches Microsoft Graph with an application credential (OAuth2ClientCredentials) that is granted access to the one site. The agent can only name a view, and with "Allow upload" write a new workbook into the upload folder (for an agent that also has an Ariba entry, the PDFs it read from Ariba can be stored there too); site, file, views and folder are pinned here. Give a file path with views, an upload folder, or both. Site, library, file path and upload folder are stored exactly as typed.';
     } else if (builtin === HANA_BUILTIN) {
         hint = HANA_TOOLSET_LABEL + '. ' + HANA_HINT;
     } else if (builtin === GIT_BUILTIN) {
@@ -3219,7 +3389,7 @@ function syncDestinationFields(row) {
     } else if (builtin === 'builtin:smtp') {
         hint = 'A destination of Type MAIL: mail.smtp.host/port, mail.user, mail.password, mail.smtp.from. The server certificate is always verified.';
     } else if (builtin === 'builtin:ariba') {
-        hint = 'Reads RFP events, invited suppliers and submitted documents through a BTP destination. Responses can be read only after the event closes.';
+        hint = 'Reads RFP events, invited suppliers and submitted documents through a BTP destination. Responses can be read only after the event closes. Event types and event statuses, when given, limit the events the agent lists and opens; blank means every type or status. A type or status cannot contain a comma.';
     } else if (builtin === 'builtin:sapnotedetail') {
         hint = 'The me.sap.com session cookie is read from the destination\'s URL.headers.Cookie property.';
     } else if (builtin === 'builtin:sapnotes') {
@@ -3716,6 +3886,19 @@ function collectDestinationConfig(row) {
         // Only ever sent as false: absent means the builds must be successful.
         if (!row.querySelector('.dest-require_green_builds').checked) oauth.require_green_builds = false;
     }
+    if (builtin === ARIBA_BUILTIN) {
+        // Split on commas, the blank around each item dropped; no item left
+        // means the key is absent (the server refuses an empty list).
+        ARIBA_LIST_KEYS.forEach(k => {
+            const items = row.querySelector('.dest-' + k).value.split(',').map(s => s.trim()).filter(Boolean);
+            if (items.length) oauth[k] = items;
+        });
+    }
+    // Only ever sent as true, and only with an upload folder.
+    if (wanted.includes('allow_upload') && oauth.upload_folder !== undefined
+        && row.querySelector('.dest-allow_upload').checked) {
+        oauth.allow_upload = true;
+    }
     // The look of originated mail (MailTheme in agents/mail_render.py). Only
     // the JSON shape is checked here; the server's 422 names a bad key.
     const themeText = wanted.includes('theme') ? row.querySelector('.dest-theme').value.trim() : '';
@@ -3736,7 +3919,12 @@ function collectDestinationConfig(row) {
     // text: a parser message would quote what was typed.
     if (wanted.includes('views')) {
         const viewsText = row.querySelector('.dest-views').value.trim();
-        if (!viewsText) throw new Error('SharePoint requires at least one view.');
+        const hasPath = oauth.path !== undefined;
+        const hasFolder = oauth.upload_folder !== undefined;
+        // An upload folder alone needs no workbook: path and views both blank.
+        if (!viewsText && !hasPath && hasFolder) return oauth;
+        if (!viewsText) throw new Error(SHAREPOINT_NO_VIEWS);
+        if (!hasPath && hasFolder) throw new Error(SHAREPOINT_PATH_AND_VIEWS);
         let views;
         try {
             views = JSON.parse(viewsText);
@@ -3746,7 +3934,7 @@ function collectDestinationConfig(row) {
         if (!views || typeof views !== 'object' || Array.isArray(views)) {
             throw new Error('Views must be a JSON object.');
         }
-        if (!Object.keys(views).length) throw new Error('SharePoint requires at least one view.');
+        if (!Object.keys(views).length) throw new Error(SHAREPOINT_NO_VIEWS);
         oauth.views = views;
     }
     return oauth;

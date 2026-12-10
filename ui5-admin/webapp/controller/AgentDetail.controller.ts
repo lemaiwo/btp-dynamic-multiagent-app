@@ -15,8 +15,10 @@ import inaEntry from "../model/inaEntry";
 import InaEntryPart from "./agent/InaEntryPart";
 import hanaEntry from "../model/hanaEntry";
 import HanaEntryPart from "./agent/HanaEntryPart";
+import AribaEntryPart from "./agent/AribaEntryPart";
 import type Table from "sap/m/Table";
 import type { HanaServerRefusal } from "./agent/HanaEntryPart";
+import type { AribaEntryState } from "./agent/AribaEntryPart";
 import type { ODataEntryGiven, ODataEntryOpens, ODataEntryRow } from "../model/odataEntry";
 import { AUTH_MODE_TEXT_KEYS, BUILTINS, authModesFor, findBuiltin } from "../model/builtins";
 import formatter from "../model/formatter";
@@ -107,6 +109,8 @@ export default class AgentDetail extends BaseController {
     // server refused in it at the last save (marked when its row opens).
     private hana!: HanaEntryPart;
     private hanaRefusal: HanaServerRefusal | null = null;
+    // --- ariba --- The event type and status pins.
+    private readonly ariba = new AribaEntryPart();
 
     public onInit(): void {
         this.setModel(new JSONModel({
@@ -356,7 +360,7 @@ export default class AgentDetail extends BaseController {
         // --- git --- Likewise: its own state, its canonical spelling.
         const isGit = gitEntry.isGitUrl(server.url);
         const git = ((isGit ? server.oauth : undefined) ?? {}) as Record<string, unknown>;
-        const blankOAuth = { dcr: false, client_id: "", client_secret: "", uaa_url: "", authorize_url: "", token_url: "", scope: "", mailbox: "", allow_send: false, lookback: "", destination: "", project: "", status: "", api_base: "", labels: "", spaces: "", allow_comment: false, min_score: "", recipients: "", from: "", team: "", channels: "", user_context: false, arc1_server: "", target: "", batch_size: "", mismatch_cap: "" };
+        const blankOAuth = { dcr: false, client_id: "", client_secret: "", uaa_url: "", authorize_url: "", token_url: "", scope: "", mailbox: "", allow_send: false, lookback: "", destination: "", project: "", status: "", api_base: "", labels: "", spaces: "", allow_comment: false, min_score: "", recipients: "", from: "", team: "", channels: "", user_context: false, upload_folder: "", allow_upload: false, arc1_server: "", target: "", batch_size: "", mismatch_cap: "" };
         const opening = ++this.odataOpening;
         this.odataCatalogue = null;
         this.odataDefinitions = {};
@@ -387,6 +391,7 @@ export default class AgentDetail extends BaseController {
             },
             ina,
             hana,
+            ariba: this.ariba.begin(server),
             oauth: isOData || isIna || isHana || !server.oauth ? blankOAuth
                 : isBitbucket ? { ...blankOAuth, destination: typeof pins.destination === "string" ? pins.destination : "" }
                     : isGit ? { ...blankOAuth, destination: typeof git.destination === "string" ? git.destination : "" }
@@ -901,6 +906,8 @@ export default class AgentDetail extends BaseController {
         delete oauthRaw.systems;
         delete oauthRaw.allow_select;
         delete oauthRaw.allow_select_all;
+        // --- ariba --- Its lists from the two fields, on its own url only.
+        this.ariba.apply(url, serverModel.getProperty("/ariba") as AribaEntryState | undefined, oauthRaw);
         if (gitEntry.isGitUrl(url)) {
             // Only the entry's own values reach cleanOAuth: the destination
             // name and what the Git fields hold now, as typed.

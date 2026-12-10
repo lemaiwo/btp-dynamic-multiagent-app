@@ -1,12 +1,14 @@
 import type {
     Agent, CredentialProblem, CredentialStatus, JobRunDetail, ODataDefinition, ODataEntityOp, ODataEntitySet, ODataField,
     NotificationItem, ODataDestination, ODataDestinationList, ODataMetadataPreview, ODataPreviewEntitySet, ODataPreviewOperation, ODataService,
-    ODataServiceInput, ODataServiceSummary, ODataTestResult, ODataUsedBy, Skill, WorkflowDetail, WorkflowRunDetail
+    ODataServiceInput, ODataServiceSummary, ODataTestResult, ODataUsedBy, Skill, WorkflowDetail, WorkflowRunDetail, WorkflowStep
 } from "com/agent/admin/service/types";
 import { DEEP_DEFAULTS } from "com/agent/admin/service/types";
+import FakeCostMonths from "./FakeCostMonths";
 import FakeDataCatalog from "./FakeDataCatalog";
 import FakeEmbeddings from "./FakeEmbeddings";
 import FakeIna from "./FakeIna";
+import FakeModelPrices from "./FakeModelPrices";
 import FakeModelProviders from "./FakeModelProviders";
 
 /** What `FakeBackend#failNext` accepts: the next call to `path` answers with `body`/`status` instead. */
@@ -56,6 +58,10 @@ export default class FakeBackend {
     public ina = new FakeIna();
     /** The `model-providers...` routes: the direct model providers, never a key in an answer. */
     public modelProviders = new FakeModelProviders();
+    /** The `model-prices` route: the CU price, the rate per model and the stamp (409 when stale). */
+    public modelPrices = new FakeModelPrices();
+    /** The `cost/months` route: the bill and the estimate per month (`usageService` sets the state). */
+    public costMonths = new FakeCostMonths();
     /**
      * --- hana --- A refusal of the next agent save at
      * `mcp_servers[server]` naming `oauth.systems[system].<field>`, as
@@ -172,6 +178,8 @@ export default class FakeBackend {
         this.embeddings.reset();
         this.ina.reset();
         this.modelProviders.reset();
+        this.modelPrices.reset();
+        this.costMonths.reset();
         this.hanaRefuseNext = null;
         this.requests = [];
         this.bodies = {};
@@ -246,7 +254,8 @@ export default class FakeBackend {
         }];
         // Newest first, as the server lists them. run-1 (finished, with a
         // report) stays first: RunReportJourney opens the first row. run-2
-        // is still running, for the auto-refresh journeys; run-3 belongs to
+        // is still running, for the auto-refresh journeys (run-1 has token
+        // usage, run-2 has none yet); run-3 belongs to
         // the other agent, so a per-agent filter can be told from no filter.
         this.runs = [
             {
@@ -254,13 +263,18 @@ export default class FakeBackend {
                 status: "success", started_at: "2026-08-24T10:00:00",
                 finished_at: "2026-08-24T10:01:30", summary: "All good", error: null,
                 notified: false, created_by: "tester",
-                report: { body_md: "# Report\n\n| a | b |\n|---|---|\n| 1 | 2 |" }
+                report: { body_md: "# Report\n\n| a | b |\n|---|---|\n| 1 | 2 |" },
+                usage: {
+                    input_tokens: 10000, output_tokens: 2345, cache_read_tokens: 1200,
+                    total_tokens: 12345, requests: 7
+                },
+                cost: { amount: 0.0421, currency: "EUR", complete: true }
             },
             {
                 id: "run-2", agent_id: 100, agent_name: "btp-agent", trigger: "schedule",
                 status: "running", started_at: "2026-08-24T09:00:00",
                 finished_at: null, summary: null, error: null,
-                notified: false, created_by: "scheduler", report: null
+                notified: false, created_by: "scheduler", report: null, usage: null, cost: null
             },
             {
                 id: "run-3", agent_id: 101, agent_name: "gmail-agent", trigger: "manual",
@@ -304,7 +318,13 @@ export default class FakeBackend {
                 trigger: "manual", status: "success",
                 started_at: "2026-08-24T10:00:00", finished_at: "2026-08-24T10:05:00",
                 items_total: 2, items_succeeded: 1, items_failed: 0, items_skipped: 1,
-                summary: "Processed 2 items.", error: null, created_by: "tester"
+                summary: "Processed 2 items.", error: null, created_by: "tester",
+                usage: {
+                    input_tokens: 3000, output_tokens: 500, cache_read_tokens: 0,
+                    total_tokens: 3500, requests: 2
+                },
+                // One model of the run has no price: the amount is a floor.
+                cost: { amount: 0.0123, currency: "EUR", complete: false }
             },
             items: [
                 {
@@ -323,13 +343,22 @@ export default class FakeBackend {
                     id: "step-1", workflow_run_id: "wf-run-1", item_run_id: null, branch_key: null,
                     position: 1, agent_name: "gmail-agent", status: "success",
                     output: "Found 2 items.", error: null,
-                    started_at: "2026-08-24T10:00:00", finished_at: "2026-08-24T10:00:05"
+                    started_at: "2026-08-24T10:00:00", finished_at: "2026-08-24T10:00:05",
+                    // No model usage, as a deterministic step (condition,
+                    // transform, http, python) or an old step answers.
+                    usage: null,
+                    cost: null
                 },
                 {
                     id: "step-2", workflow_run_id: "wf-run-1", item_run_id: "item-1",
                     branch_key: "billing", position: 1, agent_name: "btp-agent", status: "success",
                     output: "Drafted a billing reply.", error: null,
-                    started_at: "2026-08-24T10:00:05", finished_at: "2026-08-24T10:02:00"
+                    started_at: "2026-08-24T10:00:05", finished_at: "2026-08-24T10:02:00",
+                    usage: {
+                        input_tokens: 3000, output_tokens: 500, cache_read_tokens: 0,
+                        total_tokens: 3500, requests: 2
+                    },
+                    cost: { amount: 0.003, currency: "EUR", complete: true }
                 }
             ]
         }, {
@@ -338,7 +367,7 @@ export default class FakeBackend {
                 trigger: "schedule", status: "running",
                 started_at: "2026-08-25T08:00:00", finished_at: null,
                 items_total: 0, items_succeeded: 0, items_failed: 0, items_skipped: 0,
-                summary: null, error: null, created_by: "scheduler"
+                summary: null, error: null, created_by: "scheduler", usage: null, cost: null
             },
             items: [],
             steps: []
@@ -446,6 +475,39 @@ export default class FakeBackend {
             created_at: null, updated_at: null,
             mcp_url: "", auth_mode: "jwt"
         };
+    }
+
+    /** The server's check of the fan-out step's config
+     * (`validate_workflow_parts` + `FanOutConfig`): `max_new_items` absent or
+     * null is no cap, else a JSON integer 1..500 (a bool, string or float is
+     * refused). The config of any other agent step is ignored and stored
+     * empty, as the server does; that rewrite happens on `body` in place. */
+    private static fanOutConfigRefusal(body: Record<string, unknown> | undefined): string | null {
+        const steps = (body?.steps ?? []) as WorkflowStep[];
+        for (const step of steps) {
+            if ((step.kind ?? "agent") !== "agent") {
+                continue;
+            }
+            if (!step.fan_out) {
+                step.config = {};
+                continue;
+            }
+            const cap = (step.config ?? {})["max_new_items"];
+            if (cap === undefined || cap === null) {
+                step.config = {};
+                continue;
+            }
+            if (typeof cap !== "number" || !Number.isInteger(cap)) {
+                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be a valid integer`;
+            }
+            if (cap < 1) {
+                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be greater than or equal to 1`;
+            }
+            if (cap > 500) {
+                return `Step ${step.position} (fan-out) has an invalid config: max_new_items: Input should be less than or equal to 500`;
+            }
+        }
+        return null;
     }
 
     private makeWorkflow(name: string): WorkflowDetail {
@@ -1681,6 +1743,75 @@ export default class FakeBackend {
     }
 
     /**
+     * What the server's gate refuses in a `builtin:sharepoint` upload folder
+     * (`upload_config` and `check_entry` in agents/sharepoint_views.py) and in
+     * the `builtin:ariba` event pins (`check_pin_list` in
+     * agents/ariba_filter.py), with the server's field-and-rule texts.
+     */
+    private checkSharePointAribaEntries(body: Record<string, unknown> | undefined): HanaValidationDetail[] | null {
+        const servers = (body?.mcp_servers ?? []) as { url: string; oauth?: Record<string, unknown> }[];
+        const key = (url: string) => String(url).trim().replace(/\/+$/, "").toLowerCase();
+        const refuse = (i: number, msg: string): HanaValidationDetail[] => (
+            [{ loc: ["body", "mcp_servers", i], msg: `Value error, ${msg}`, type: "value_error" }]);
+        const oneLine = (text: string) => !/[\p{C}\p{Zl}\p{Zp}]/u.test(text);
+        for (let i = 0; i < servers.length; i++) {
+            const cfg = servers[i].oauth ?? {};
+            if (key(servers[i].url) === "builtin:sharepoint") {
+                const hasPath = cfg.path !== undefined && cfg.path !== null;
+                const hasViews = cfg.views !== undefined && cfg.views !== null;
+                if (hasPath && !hasViews) {
+                    return refuse(i, "oauth.views: required with oauth.path");
+                }
+                if (hasViews && !hasPath) {
+                    return refuse(i, "oauth.path: required with oauth.views");
+                }
+                const folder = cfg.upload_folder;
+                const rule = "oauth.upload_folder: must be the path of a folder below the library root, "
+                    + "without \\ % ? # : * \" < > |, not ending in .xlsx";
+                if (folder !== undefined && folder !== null) {
+                    if (typeof folder !== "string" || !folder || folder.length > 400 || !oneLine(folder)
+                        || folder.trim() !== folder || folder.normalize("NFC") !== folder
+                        || /[\\%?#:*"<>|]/.test(folder) || /\.xlsx$/i.test(folder)
+                        || folder.split("/").some((p) => p.trim() !== p || p === "" || p === "." || p === "..")) {
+                        return refuse(i, rule);
+                    }
+                }
+                if (cfg.allow_upload !== undefined && typeof cfg.allow_upload !== "boolean") {
+                    return refuse(i, "oauth.allow_upload: must be true or false");
+                }
+                if (cfg.allow_upload === true && (folder === undefined || folder === null)) {
+                    return refuse(i, "oauth.allow_upload: requires oauth.upload_folder");
+                }
+                if (!hasPath && (folder === undefined || folder === null)) {
+                    return refuse(i, "oauth: needs a workbook (path and views) or an upload_folder");
+                }
+            }
+            if (key(servers[i].url) === "builtin:ariba") {
+                for (const field of ["event_types", "event_statuses"]) {
+                    const value = cfg[field];
+                    if (value === undefined || value === null) {
+                        continue;
+                    }
+                    if (!Array.isArray(value) || value.length < 1 || value.length > 10) {
+                        return refuse(i, `oauth.${field}: a list of 1 to 10 texts`);
+                    }
+                    const bad = value.findIndex((item) => typeof item !== "string" || item.length < 1
+                        || item.length > 60 || item.trim() !== item || item.normalize("NFC") !== item
+                        || item.includes(",") || !oneLine(item));
+                    if (bad > -1) {
+                        return refuse(i, `oauth.${field}[${bad}]: a text of 1 to 60 characters on one line, `
+                            + "in NFC, without a comma, edge whitespace or a control or format character");
+                    }
+                    if (new Set(value).size !== value.length) {
+                        return refuse(i, `oauth.${field}: the texts must be distinct`);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
      * --- hana --- `builtin:hana` entries as the server's gate reads them
      * (`_validate_raw_hana_entry` in agents/admin.py, agents/hana/config.py):
      * at most one per agent, refused at `mcp_servers`; per entry the
@@ -1789,6 +1920,14 @@ export default class FakeBackend {
         if (providers) {
             return providers;
         }
+        const prices = this.modelPrices.handle(path, method, body, (b, s, h) => this.json(b, s, h));
+        if (prices) {
+            return prices;
+        }
+        const cost = this.costMonths.handle(path, method, query, (b, s, h) => this.json(b, s, h));
+        if (cost) {
+            return cost;
+        }
         const ina = this.ina.handle(path, method, body, (b, s, h) => this.json(b, s, h), this.reloadKeys());
         if (ina) {
             return ina;
@@ -1848,6 +1987,10 @@ export default class FakeBackend {
                         msg: "Value error, expose_joule: an agent with a builtin:hana entry cannot be offered to Joule",
                         type: "value_error" }] }, 422);
                 }
+            }
+            const pinRefusal = this.checkSharePointAribaEntries(body);
+            if (pinRefusal) {
+                return this.json({ detail: pinRefusal }, 422);
             }
             const hanaRefusal = this.checkHanaEntries(body);
             if (hanaRefusal) {
@@ -1935,6 +2078,12 @@ export default class FakeBackend {
         if (path === "workflows" && method === "GET") {
             // Mirrors Workflow.to_dict(): the list carries no branches/steps.
             return this.json(this.workflows.map(({ branches, steps, ...rest }) => rest));
+        }
+        if ((path === "workflows" && method === "POST") || (/^workflows\/\d+$/.test(path) && method === "PUT")) {
+            const refusal = FakeBackend.fanOutConfigRefusal(body);
+            if (refusal) {
+                return this.json({ detail: refusal }, 422);
+            }
         }
         if (path === "workflows" && method === "POST") {
             const created = {

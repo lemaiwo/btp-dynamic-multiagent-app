@@ -53,6 +53,7 @@ from tests.ariba_helpers import (
     bid_row,
     event,
     identifiers,
+    invitations,
     standard,
 )
 from tests.ariba_pdf_helpers import (
@@ -101,7 +102,7 @@ def test_error_codes_are_the_closed_list_of_the_brief():
         "destination_error", "unauthorized", "forbidden", "bids_sealed", "not_found",
         "throttled", "ariba_error", "unreachable", "not_json", "invalid_id", "invalid_days",
         "unknown_supplier", "unknown_document", "too_large", "unsupported_type", "not_a_pdf",
-        "document_budget",
+        "document_budget", "event_not_allowed",
     })
     with pytest.raises(AssertionError):
         AribaError("something_else", "x")
@@ -847,3 +848,93 @@ async def test_an_eviction_during_the_download_does_not_reset_the_counters(monke
     evict["on"] = False
     assert code_of(await call(toolset, "read_document", *READ, run_id="r1")) == (
         "document_budget")
+
+
+# -- the document shelf ----------------------------------------------------------
+
+def build_shelved(fake: FakeAriba, *, oauth: dict[str, Any] | None = None):
+    from agents.document_shelf import DocumentShelf
+
+    shelf = DocumentShelf()
+    clock = FakeTime()
+    toolset = ariba_toolset(
+        oauth or {"destination": "ARIBA"}, auth_mode="destination",
+        resolver=FakeResolver(), transport=fake.transport(),
+        sleep=clock.sleep, clock=clock.clock, wall=lambda: NOW_MS / 1000, shelf=shelf)
+    return toolset, shelf
+
+
+def test_without_a_shelf_the_toolset_and_client_hold_none():
+    toolset, client, _ = build(standard())
+    assert toolset.document_shelf is None
+    assert client.shelf is None
+
+
+async def test_a_read_document_puts_exactly_one_document_on_the_shelf():
+    pdf = signed_pdf()
+    fake = standard().on(DOWNLOAD, document(pdf))
+    toolset, shelf = build_shelved(fake)
+    assert toolset.document_shelf is shelf
+    answer = await call(toolset, "read_document", EVENT, SUPPLIER_A, ALPHA_DOC)
+    assert isinstance(answer, ToolReturn)
+    kept = shelf.get(EVENT, SUPPLIER_A, ALPHA_DOC)
+    assert kept is not None
+    assert (kept.event_id, kept.supplier, kept.document_id) == (EVENT, SUPPLIER_A, ALPHA_DOC)
+    assert kept.data == pdf
+    assert kept.media_type == "application/pdf"
+    assert kept.file_name == FILE_A
+    assert kept.supplier_name == SUPPLIER_NAME_A
+    assert len(shelf) == 1
+    # What the model gets is unchanged by the shelf.
+    assert answer.return_value["file_name"] == FILE_A
+
+
+async def test_a_supplier_without_a_name_is_shelved_with_an_empty_name():
+    rows = invitations()
+    rows["payload"][0]["organization"] = {}
+    fake = standard().on(f"/events/{EVENT}/supplierInvitations", J(200, rows))
+    fake.on(DOWNLOAD, document(unsigned_pdf()))
+    toolset, shelf = build_shelved(fake)
+    await call(toolset, "read_document", EVENT, SUPPLIER_A, ALPHA_DOC)
+    assert shelf.get(EVENT, SUPPLIER_A, ALPHA_DOC).supplier_name == ""
+
+
+async def test_the_supplier_name_comes_from_get_events_cached_invitations():
+    fake = standard().on(DOWNLOAD, document(unsigned_pdf()))
+    toolset, shelf = build_shelved(fake)
+    await call(toolset, "get_event", EVENT)
+    await call(toolset, "read_document", EVENT, SUPPLIER_A, ALPHA_DOC)
+    assert shelf.get(EVENT, SUPPLIER_A, ALPHA_DOC).supplier_name == SUPPLIER_NAME_A
+    # The invitations were read once.
+    assert fake.paths().count(f"/events/{EVENT}/supplierInvitations") == 1
+
+
+@pytest.mark.parametrize("case", ["unsupported_type", "not_a_pdf", "too_large",
+                                  "document_budget", "event_not_allowed",
+                                  "unknown_document"])
+async def test_a_refused_read_document_shelves_nothing(case, monkeypatch):
+    fake = standard()
+    oauth = None
+    doc_id = ALPHA_DOC
+    if case == "unsupported_type":
+        fake.on(DOWNLOAD, document(xlsx_like(), content_type="application/octet-stream"))
+        rows = [bid_row(SUPPLIER_A, "1000000001", [{
+            "fieldId": "RQAATTACH", "value": {"attachmentValue": {
+                "id": ATT_ALPHA, "fileName": "prices.xlsx", "contentType": "x/y"}}}])]
+        fake.on(f"/events/{EVENT}/supplierBids", J(200, {"payload": rows}))
+    elif case == "not_a_pdf":
+        fake.on(DOWNLOAD, document(b"<html>sign in</html>" * 10))
+    elif case == "too_large":
+        fake.on(DOWNLOAD, document(unsigned_pdf(pages=21)))
+    elif case == "document_budget":
+        monkeypatch.setattr(ariba_tools, "MAX_RUN_DOCUMENTS", 0)
+        fake.on(DOWNLOAD, document(unsigned_pdf()))
+    elif case == "event_not_allowed":
+        oauth = {"destination": "ARIBA", "event_types": ["Auction"]}
+        fake.on(DOWNLOAD, document(unsigned_pdf()))
+    else:
+        doc_id = BETA_DOC
+    toolset, shelf = build_shelved(fake, oauth=oauth)
+    result = await call(toolset, "read_document", EVENT, SUPPLIER_A, doc_id)
+    assert code_of(result) == case
+    assert len(shelf) == 0

@@ -43,6 +43,7 @@ from agents.db import (
     odata_entries,
 )
 from agents.deep import deep_toolset, scoped_deep_instructions
+from agents.document_shelf import DocumentShelf
 from agents.errors import describe_exception, mask_text
 from agents.git_config import BUILTIN_GIT_URL
 from agents.git_tools import activity_summary as git_activity_summary
@@ -63,6 +64,7 @@ from agents.shared import (
     get_model,
     run_usage_limits,
 )
+from agents.sharepoint_tools import BUILTIN_SHAREPOINT_URL
 from agents.sharepoint_tools import activity_summary as sharepoint_activity_summary
 
 logger = logging.getLogger(__name__)
@@ -181,6 +183,33 @@ def _server_key_of(spec: dict) -> str:
     """A server entry's URL as storage compares it (trimmed, no trailing
     slash, lower case)."""
     return str(spec.get("url") or "").strip().rstrip("/").lower()
+
+
+def _keeps_documents(specs: list[dict]) -> bool:
+    """A row with a ``builtin:ariba`` entry and a ``builtin:sharepoint``
+    entry whose ``allow_upload`` is exactly ``True`` (as the toolset reads it):
+    the one kind of agent that gets a document shelf."""
+    keys = [_server_key_of(s) for s in specs]
+    return BUILTIN_ARIBA_URL in keys and any(
+        key == BUILTIN_SHAREPOINT_URL and isinstance(s.get("oauth"), dict)
+        and s["oauth"].get("allow_upload") is True
+        for key, s in zip(keys, specs))
+
+
+def _drop_document_upload(toolsets: list[Any], shelf: Any, agent: str) -> None:
+    """The row's ``builtin:ariba`` toolset was not built, so nothing will ever
+    be put on its shelf: take ``upload_document`` off the SharePoint toolset
+    that holds the shelf (it would only answer ``unknown_document``) and the
+    shelf with it. ``upload_workbook`` stays."""
+    for toolset in toolsets:
+        if getattr(toolset, "document_shelf", None) is not shelf:
+            continue
+        tools = getattr(toolset, "tools", None)
+        if isinstance(tools, dict) and tools.pop("upload_document", None) is not None:
+            logger.warning(
+                "Agent '%s': its builtin:ariba entry could not be built; the agent is "
+                "built without upload_document", agent)
+        toolset.document_shelf = None
 
 
 def _sibling_lookup(by_endpoint: dict[str, Any]) -> Callable[[str], Any | None]:
@@ -1119,6 +1148,12 @@ async def build_orchestrator() -> BuildResult:
         # row: a built-in never reaches another agent's server.
         by_endpoint: dict[str, Any] = {}
         server_for = _sibling_lookup(by_endpoint)
+        # One document shelf per row that reads Ariba documents AND may
+        # upload to SharePoint: the PDFs read_document read wait there for the
+        # upload. Never shared between agents; cleared with the build.
+        shelf = (DocumentShelf()
+                 if not no_ariba and _keeps_documents(specs) else None)
+        ariba_built = False
         for idx, (spec, prefix) in enumerate(zip(specs, prefixes)):
             if no_bitbucket and _is_bitbucket_entry(spec):
                 continue
@@ -1144,10 +1179,13 @@ async def build_orchestrator() -> BuildResult:
                             "ina_queries": ina_by_name,
                             "agent_name": row.name,
                             "mcp_server_for": server_for,
+                            "document_shelf": shelf,
                         },
                     )
                     servers.append(toolset.prefixed(prefix) if prefix else toolset)
                     closable.append(toolset)
+                    if _server_key_of(spec) == BUILTIN_ARIBA_URL:
+                        ariba_built = True
                     if str(spec["url"]).strip().lower() == BUILTIN_ODATA_URL:
                         # Only once the toolset exists: an entry that could
                         # not be built must not advertise tools.
@@ -1210,6 +1248,8 @@ async def build_orchestrator() -> BuildResult:
                     spec.get("url"),
                     row.name,
                 )
+        if shelf is not None and not ariba_built:
+            _drop_document_upload(closable, shelf, row.name)
         if not servers:
             logger.warning("Agent %s has no usable MCP servers; skipping", row.name)
             continue
@@ -1789,6 +1829,11 @@ class Registry:
                 still_busy.append(build)
                 continue
             for server in build.mcp_clients:
+                # The agent's document shelf (held by its Ariba and SharePoint
+                # toolsets): a retired build keeps no supplier file in memory.
+                shelf = getattr(server, "document_shelf", None)
+                if shelf is not None:
+                    shelf.clear()
                 try:
                     client = getattr(server, "_http_client", None) or getattr(
                         server, "http_client", None

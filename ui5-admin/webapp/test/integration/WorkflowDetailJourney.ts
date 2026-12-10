@@ -1502,3 +1502,201 @@ opaTest(
         Then.iStopTheApp();
     }
 );
+
+// --- the fan-out step's item cap ---------------------------------------------
+
+/** Types `text` into the cap field the way an operator's edit lands: the
+ * value set on the control, then its `change` fired (no picker, no keys). */
+function iTypeTheCap(When: Common, text: string): void {
+    When.waitFor({
+        id: "stepMaxNewItems",
+        viewName: "WorkflowDetail",
+        success: function (element: UI5Element) {
+            const input = element as Input;
+            input.setValue(text);
+            input.fireChange({ value: text });
+        }
+    });
+}
+
+/** The open error box carries `needle`; then it is dismissed. */
+function iSeeAndCloseTheError(Then: Common, When: Common, needle: string, what: string): void {
+    Then.waitFor({
+        controlType: "sap.m.Dialog",
+        searchOpenDialogs: true,
+        matchers: function (element: UI5Element) {
+            const dialog = element as Dialog;
+            return dialog.getTitle() === "Error"
+                && (dialog.getDomRef()?.textContent ?? "").indexOf(needle) !== -1;
+        },
+        success: function () {
+            Opa5.assert.ok(true, what);
+        },
+        errorMessage: `No 'Error' dialog containing "${needle}" appeared`
+    });
+    When.waitFor({
+        controlType: "sap.m.Button",
+        searchOpenDialogs: true,
+        matchers: function (element: UI5Element) { return (element as Button).getVisible(); },
+        actions: new Press()
+    });
+}
+
+opaTest(
+    "the fan-out step's max new items is loaded, refused out of range, and saved as a number",
+    function (Given: Common, When: Common, Then: Common) {
+        Given.iStartTheApp(`workflows/${WORKFLOW_ID}`);
+
+        // The seeded workflow's first step is the fan-out step; give it a
+        // cap on the server, as GET /workflows/{id} answers it, and reload
+        // the (clean) form so it is read from there.
+        When.waitFor({
+            id: "workflowName",
+            viewName: "WorkflowDetail",
+            success: function () {
+                const stored = backend.workflows.find((w) => w.id === WORKFLOW_ID);
+                if (stored) {
+                    stored.steps[0].config = { max_new_items: 25 };
+                }
+            }
+        });
+        When.waitFor({ id: "refreshWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            id: "stepMaxNewItems",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) { return (element as Input).getValue() === "25"; },
+            success: function (element: UI5Element) {
+                const input = element as Input;
+                Opa5.assert.ok(input.getEnabled(), "enabled on the fan-out step");
+                Opa5.assert.strictEqual(
+                    input.getType(), "Text",
+                    "a text field: a number field reports text it cannot parse as blank"
+                );
+                Opa5.assert.strictEqual(input.getValue(), "25", "loaded from config.max_new_items");
+            }
+        });
+
+        // Out of range: refused before anything is sent, with a text that
+        // quotes no value.
+        iTypeTheCap(When, "501");
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        iSeeAndCloseTheError(Then, When, "whole number from 1 to 500", "the out-of-range cap was refused in the UI");
+        Then.waitFor({
+            success: function () {
+                Opa5.assert.strictEqual(
+                    backend.requests.indexOf(`PUT workflows/${WORKFLOW_ID}`), -1, "nothing was sent"
+                );
+            }
+        });
+        iTypeTheCap(When, "2.5");
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        iSeeAndCloseTheError(Then, When, "whole number from 1 to 500", "a fraction was refused in the UI");
+
+        // Text a number field would report as "" (blank = no cap) is refused,
+        // never sent as {}; the field shows its error state until edited.
+        iTypeTheCap(When, "8-");
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        iSeeAndCloseTheError(Then, When, "whole number from 1 to 500", "an unreadable cap was refused in the UI");
+        Then.waitFor({
+            id: "stepMaxNewItems",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) { return (element as Input).getValueState() === "Error"; },
+            success: function (element: UI5Element) {
+                const input = element as Input;
+                Opa5.assert.strictEqual(input.getValue(), "8-", "the typed text is kept");
+                Opa5.assert.ok(
+                    input.getValueStateText().indexOf("whole number from 1 to 500") !== -1
+                        && input.getValueStateText().indexOf("8-") === -1,
+                    "the value state text states the rule, not the value"
+                );
+                Opa5.assert.strictEqual(
+                    backend.requests.indexOf(`PUT workflows/${WORKFLOW_ID}`), -1, "nothing was sent"
+                );
+            }
+        });
+
+        // A server refusal of the config reaches the operator with the
+        // server's own text.
+        iTypeTheCap(When, "40");
+        Then.waitFor({
+            id: "stepMaxNewItems",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) { return (element as Input).getValueState() === "None"; },
+            success: function () {
+                Opa5.assert.ok(true, "editing the field cleared its error state");
+            }
+        });
+        When.waitFor({
+            success: function () {
+                backend.failNext = {
+                    path: `workflows/${WORKFLOW_ID}`,
+                    status: 422,
+                    body: { detail: "Step 1 (fan-out) has an invalid config: max_new_items: refused by the server" }
+                };
+            }
+        });
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        iSeeAndCloseTheError(Then, When, "refused by the server", "the server's refusal was shown");
+
+        // Saved: the cap travels as a JSON number on the fan-out step only.
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            check: function () {
+                const stored = backend.workflows.find((w) => w.id === WORKFLOW_ID);
+                return !!stored && stored.steps[0].config?.max_new_items === 40;
+            },
+            success: function () {
+                const sent = backend.bodies[`PUT workflows/${WORKFLOW_ID}`] as unknown as { steps: WorkflowStep[] };
+                const fan = sent.steps.filter((s) => s.fan_out)[0];
+                Opa5.assert.deepEqual(fan.config, { max_new_items: 40 }, "sent as {max_new_items: 40}");
+                Opa5.assert.strictEqual(typeof fan.config?.max_new_items, "number", "a number, not text");
+                Opa5.assert.ok(
+                    sent.steps.filter((s) => !s.fan_out).every((s) => JSON.stringify(s.config) === "{}"),
+                    "the other steps carry no cap"
+                );
+            }
+        });
+
+        Then.iStopTheApp();
+    }
+);
+
+opaTest(
+    "a blank cap, or fan-out switched off, sends an empty config",
+    function (Given: Common, When: Common, Then: Common) {
+        Given.iStartTheApp(`workflows/${WORKFLOW_ID}`);
+
+        iTypeTheCap(When, "");
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            check: function () { return !!backend.bodies[`PUT workflows/${WORKFLOW_ID}`]; },
+            success: function () {
+                const sent = backend.bodies[`PUT workflows/${WORKFLOW_ID}`] as unknown as { steps: WorkflowStep[] };
+                Opa5.assert.deepEqual(sent.steps.filter((s) => s.fan_out)[0].config, {}, "blank is no cap: {}");
+            }
+        });
+        Then.iStopTheApp();
+
+        Given.iStartTheApp(`workflows/${WORKFLOW_ID}`);
+        When.waitFor({ id: "stepFanOut", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            id: "stepMaxNewItems",
+            viewName: "WorkflowDetail",
+            enabled: false,
+            check: function (element: UI5Element) { return !(element as Input).getEnabled(); },
+            success: function () {
+                Opa5.assert.ok(true, "the cap is disabled once the step is no longer the fan-out step");
+            }
+        });
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            check: function () { return !!backend.bodies[`PUT workflows/${WORKFLOW_ID}`]; },
+            success: function () {
+                const sent = backend.bodies[`PUT workflows/${WORKFLOW_ID}`] as unknown as { steps: WorkflowStep[] };
+                Opa5.assert.ok(sent.steps.every((s) => !s.fan_out), "no fan-out step left");
+                Opa5.assert.deepEqual(sent.steps[0].config, {}, "the former fan-out step sends {}");
+            }
+        });
+        Then.iStopTheApp();
+    }
+);
