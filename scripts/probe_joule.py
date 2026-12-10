@@ -620,7 +620,9 @@ class ProbeHandler(BaseHTTPRequestHandler):
             self._answer(404, {"error": "not_found"})
 
 
-PUSH_WAIT_SECONDS = 12.0
+# Cloud Foundry kills an app about 10 s after SIGTERM: the wait for pushes
+# still scheduled must end before that, or the summary is lost on `cf stop`.
+PUSH_WAIT_SECONDS = 8.0
 
 
 def finish(state: ProbeState, wait: float = PUSH_WAIT_SECONDS) -> list[str]:
