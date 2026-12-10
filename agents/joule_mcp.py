@@ -33,8 +33,10 @@ the contextvars itself, in its own task.
 **Authorization discovery (RFC 9728).** A 401 carries ``WWW-Authenticate:
 Bearer resource_metadata="<public base>/.well-known/oauth-protected-resource
 /mcp/agents"``, and that document (served anonymously, :data:`router`) names
-this resource and the XSUAA tenant (or the OIDC issuer) as its authorization
-server, the standard MCP authorization discovery.
+this resource and its authorization server: on XSUAA the app's own OAuth
+facade (``agents/joule_oauth.py``, the public base), without it the OIDC
+issuer (or, locally, the validator's URL); the standard MCP authorization
+discovery.
 
 **What leaves.** Refusals are fixed texts: no token, claim or argument value
 is echoed to the client or written to the log; tool names a client sends are
@@ -421,12 +423,19 @@ async def protected_resource_metadata() -> JSONResponse:
     before it signs in). 404 with a fixed text when no usable public base
     (:func:`_base_url`: where tokens are enforced, only a configured one) or
     no authorization server is known."""
+    from agents import joule_oauth  # it imports this module
+
     base = _base_url()
-    try:
-        validator = auth.get_validator()
-    except auth.AuthConfigurationError:
-        validator = None
-    issuer = getattr(validator, "uaa_url", None) or getattr(validator, "issuer", None)
+    if joule_oauth.enabled():
+        # The OAuth facade of this app (agents/joule_oauth.py) is the
+        # authorization server a client talks to; XSUAA stays behind it.
+        issuer = base
+    else:
+        try:
+            validator = auth.get_validator()
+        except auth.AuthConfigurationError:
+            validator = None
+        issuer = getattr(validator, "uaa_url", None) or getattr(validator, "issuer", None)
     if not base or not issuer:
         return JSONResponse({"detail": "Not found"}, status_code=404)
     return JSONResponse({

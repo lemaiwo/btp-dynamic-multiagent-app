@@ -40,7 +40,7 @@ from fastapi import FastAPI  # noqa: E402
 from fastapi.staticfiles import StaticFiles  # noqa: E402
 from sqlalchemy import literal_column, select  # noqa: E402
 
-from agents import joule_mcp  # noqa: E402
+from agents import joule_mcp, joule_oauth  # noqa: E402
 from agents.a2a import router as a2a_router  # noqa: E402
 from agents.admin import router as admin_router  # noqa: E402
 from agents.admin import seed_from_file_if_empty  # noqa: E402
@@ -541,6 +541,9 @@ class JWTBindingMiddleware:
             path == "/healthz"
             or path.startswith("/.well-known/")
             or path.startswith("/static/")
+            # The OAuth facade of the Joule Work MCP server: anonymous by
+            # design (agents/joule_oauth.py); it never reads a bearer token.
+            or joule_oauth.is_facade_path(path)
         )
         is_admin = path == "/admin" or path.startswith("/admin/")
         # The Joule Work MCP server answers a missing or bad token itself:
@@ -717,6 +720,8 @@ app.include_router(ide_router)
 # The MCP server for Joule Work (/mcp/agents and its RFC 9728 metadata under
 # /.well-known/), `joule` scope and a signed-in user; before the chat mount.
 joule_mcp.install(app)
+# Its OAuth authorization-server facade (agents/joule_oauth.py): anonymous.
+joule_oauth.install(app)
 # A refused request is a 422 that never echoes the input, on every route
 # (agents/validation_errors.py): a credential pasted into a refused field
 # must not come back, and a lone surrogate in it made FastAPI's own 422
