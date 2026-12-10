@@ -1,0 +1,16 @@
+@EndUserText.label : 'Agent data: field exposure and labels'
+@AbapCatalog.enhancement.category : #NOT_EXTENSIBLE
+@AbapCatalog.tableCategory : #TRANSPARENT
+@AbapCatalog.deliveryClass : #C
+@AbapCatalog.dataMaintenance : #ALLOWED
+define table zagent_data_fld {
+
+  key client      : mandt not null;
+  key object_name : abap.char(30) not null;
+  key fieldname   : fieldname not null;
+  exposed         : abap_boolean;
+  field_label     : abap.char(60);
+  changed_at      : timestampl;
+  changed_by      : syuname;
+
+}

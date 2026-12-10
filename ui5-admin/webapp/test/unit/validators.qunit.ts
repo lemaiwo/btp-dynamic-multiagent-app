@@ -1,4 +1,4 @@
-import validators, { validateDeep, validateWorkflowSteps } from "com/agent/admin/model/validators";
+import validators, { parseMaxNewItems, validateDeep, validateWorkflowSteps } from "com/agent/admin/model/validators";
 import { DEEP_DEFAULTS } from "com/agent/admin/service/types";
 import type { WorkflowStep } from "com/agent/admin/service/types";
 
@@ -476,6 +476,42 @@ QUnit.test("the fan-out step must be an agent", function (assert) {
     assert.deepEqual(validateWorkflowSteps([wfStep({ fan_out: true })]), {}, "an agent fan-out is fine");
 });
 
+QUnit.test("parseMaxNewItems: blank is no cap, 1..500 whole numbers only", function (assert) {
+    assert.strictEqual(parseMaxNewItems(""), undefined, "blank: no cap");
+    assert.strictEqual(parseMaxNewItems("   "), undefined, "whitespace: no cap");
+    assert.strictEqual(parseMaxNewItems(undefined), undefined, "missing: no cap");
+    assert.strictEqual(parseMaxNewItems("1"), 1);
+    assert.strictEqual(parseMaxNewItems(" 25 "), 25, "edge whitespace is not part of the number");
+    assert.strictEqual(parseMaxNewItems("500"), 500);
+    assert.strictEqual(parseMaxNewItems(42), 42, "a number from the model");
+    assert.strictEqual(parseMaxNewItems("0"), null, "0 is refused");
+    assert.strictEqual(parseMaxNewItems("501"), null, "501 is refused");
+    assert.strictEqual(parseMaxNewItems("2.5"), null, "a fraction is refused");
+    assert.strictEqual(parseMaxNewItems("2.0"), null, "a decimal point is refused");
+    assert.strictEqual(parseMaxNewItems("-3"), null, "a negative is refused");
+    assert.strictEqual(parseMaxNewItems("1e2"), null, "an exponent is refused");
+    assert.strictEqual(parseMaxNewItems("ten"), null, "text is refused");
+});
+
+QUnit.test("the fan-out step's max_new_items mirrors the server", function (assert) {
+    const fan = (config: Record<string, unknown>): string =>
+        validateWorkflowSteps([wfStep({ fan_out: true, config })])[0];
+    assert.strictEqual(fan({}), undefined, "no cap");
+    assert.strictEqual(fan({ max_new_items: 1 }), undefined);
+    assert.strictEqual(fan({ max_new_items: 500 }), undefined);
+    assert.ok(fan({ max_new_items: 0 }), "0");
+    assert.ok(fan({ max_new_items: 501 }), "501");
+    assert.ok(fan({ max_new_items: 2.5 }), "2.5");
+    assert.ok(fan({ max_new_items: "5" }), "a string, not a number");
+    assert.ok(fan({ max_new_items: true }), "a boolean");
+    const msg = fan({ max_new_items: 777 });
+    assert.ok(msg.indexOf("max_new_items") > -1 && msg.indexOf("777") === -1, "names the field, not the value");
+    assert.deepEqual(
+        validateWorkflowSteps([wfStep({ fan_out: false, config: { max_new_items: 0 } })]), {},
+        "another agent step's config is ignored, as on the server"
+    );
+});
+
 QUnit.test("an unknown kind is rejected", function (assert) {
     const msg = validateWorkflowSteps([wfStep({ kind: "shell" as WorkflowStep["kind"] })])[0];
     assert.ok(msg && msg.indexOf("shell") > -1, msg);
@@ -815,4 +851,94 @@ QUnit.test("the rule reads approving and names as the server does", function (as
     assert.strictEqual(validators.approverProblem(
         me({ expose_chat: false, peers: ["rev", "old-rev"] }),
         [{ name: "old-rev", mcp_servers: asks(true), peers: ["rev"] }], "old-rev"), null);
+});
+
+// --- sharepoint: upload folder ---
+QUnit.module("validators — sharepoint upload folder");
+
+const SP_UPLOAD = {
+    destination: "GRAPH",
+    site: "example.sharepoint.com:/sites/team",
+    library: "Documents",
+    upload_folder: "Reports/Out"
+};
+
+QUnit.test("an upload-only entry, and a workbook with a folder, pass", function (assert) {
+    assert.strictEqual(validators.validateSharePoint(SP_UPLOAD, "destination"), "");
+    assert.strictEqual(validators.validateSharePoint({ ...SP_UPLOAD, allow_upload: true }, "destination"), "");
+    assert.strictEqual(validators.validateSharePoint({ ...SP_ENTRY, upload_folder: "Out", allow_upload: true },
+        "destination"), "");
+});
+
+QUnit.test("path and views come together, and an entry needs one of the two parts", function (assert) {
+    const { views: _v, ...pathOnly } = SP_ENTRY;
+    assert.ok(validators.validateSharePoint(pathOnly, "destination").indexOf("at least one view") > -1);
+    const { path: _p, ...viewsOnly } = SP_ENTRY;
+    assert.ok(validators.validateSharePoint(viewsOnly, "destination").indexOf(".xlsx") > -1);
+    const { upload_folder: _f, ...nothing } = SP_UPLOAD;
+    assert.ok(validators.validateSharePoint(nothing, "destination").indexOf("or an upload folder") > -1);
+});
+
+QUnit.test("the folder is a folder below the library root in its exact form", function (assert) {
+    const refused = (folder: string, part: string): void => {
+        const msg = validators.validateSharePoint({ ...SP_UPLOAD, upload_folder: folder }, "destination");
+        assert.ok(msg.indexOf(part) > -1, `${JSON.stringify(folder)}: ${msg}`);
+        if (folder.length > 3) {
+            assert.strictEqual(msg.indexOf(folder), -1, "the value is never quoted");
+        }
+    };
+    const rule = "Upload folder must be the path of a folder below the library root";
+    ["Reports/../Out", "Reports//Out", "./Out", "Reports\\Out", "Reports?x", "Rep%20orts", "Re#p",
+        "C:/Out", "a*b", "a\"b", "a<b", "a>b", "a|b", "Reports /Out", "/Reports", "Reports/",
+        "Reports/Book.xlsx", "Reports/BOOK.XLSX", ""].forEach((folder) => refused(folder, rule));
+    refused(" Reports", "no leading or trailing whitespace");
+    refused("Cafe\u0301", "no leading or trailing whitespace");
+    refused("Re\u0007ports", "one line");
+    refused("a".repeat(401), "at most 400 characters");
+    assert.strictEqual(validators.validateSharePoint({ ...SP_UPLOAD, upload_folder: "a".repeat(400) },
+        "destination"), "", "400 characters pass");
+    assert.strictEqual(validators.validateSharePoint({ ...SP_UPLOAD, upload_folder: "RFP reports/2026" },
+        "destination"), "", "spaces inside a part pass");
+});
+
+QUnit.test("Allow upload needs the folder and is a real boolean", function (assert) {
+    const { upload_folder: _f, ...noFolder } = SP_UPLOAD;
+    const msg = validators.validateSharePoint({ ...noFolder, ...SP_ENTRY, allow_upload: true }, "destination");
+    assert.ok(msg.indexOf("Allow upload requires an upload folder") > -1, msg);
+    assert.ok(validators.validateSharePoint({ ...SP_UPLOAD, allow_upload: "true" } as unknown as typeof SP_UPLOAD, "destination")
+        .indexOf("Allow upload must be on or off") > -1);
+    assert.strictEqual(validators.validateSharePoint({ ...SP_UPLOAD, allow_upload: false }, "destination"), "");
+});
+
+// --- ariba: event pins ---
+QUnit.module("validators — ariba event pins");
+
+QUnit.test("absent pins and lists of 1 to 10 distinct texts pass", function (assert) {
+    assert.strictEqual(validators.validateOAuth({ destination: "ARIBA" }, "destination", "builtin:ariba"), "");
+    assert.strictEqual(validators.validateOAuth({ destination: "ARIBA", event_types: ["RFP"],
+        event_statuses: ["Pending Selection", "Completed"] }, "destination", "builtin:ariba"), "");
+    const ten = Array.from({ length: 10 }, (_x, i) => `S${i}`);
+    assert.strictEqual(validators.validateAribaPins({ event_statuses: ten }), "");
+    assert.strictEqual(validators.validateAribaPins({ event_types: ["x".repeat(60)] }), "");
+});
+
+QUnit.test("each pin list is refused by field and rule, never by value", function (assert) {
+    const refused = (cfg: Record<string, unknown>, part: string): void => {
+        const msg = validators.validateOAuth({ destination: "ARIBA", ...cfg }, "destination", "builtin:ariba");
+        assert.ok(msg.indexOf(part) > -1, `${JSON.stringify(cfg)}: ${msg}`);
+        assert.strictEqual(msg.indexOf("SECRET"), -1, "the value is never quoted");
+    };
+    refused({ event_types: [] }, "Event types must be a list of 1 to 10 texts");
+    refused({ event_types: "RFP" }, "Event types must be a list of 1 to 10 texts");
+    refused({ event_statuses: Array.from({ length: 11 }, (_x, i) => `S${i}`) },
+        "Event statuses must be a list of 1 to 10 texts");
+    refused({ event_types: ["SECRET", "SECRET"] }, "Event types must not repeat a value");
+    refused({ event_types: ["SECRET".repeat(11)] }, "Event types: each text");
+    refused({ event_types: [""] }, "Event types: each text");
+    refused({ event_types: [" SECRET"] }, "Event types: each text");
+    refused({ event_statuses: ["SECRET\nX"] }, "Event statuses: each text");
+    refused({ event_statuses: ["SECRE\u0301T"] }, "Event statuses: each text");
+    refused({ event_statuses: [7] }, "Event statuses: each text");
+    refused({ event_statuses: ["SECRET, X"] }, "Event statuses: each text");
+    refused({ event_types: ["RFP", "SECRET,"] }, "without a comma");
 });

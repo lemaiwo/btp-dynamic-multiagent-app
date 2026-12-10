@@ -1,0 +1,17 @@
+{
+  "name": "ZAGENT_OBJECT_TYPE",
+  "description": "Agent data: object type",
+  "typeKind": "domain",
+  "typeName": "ZAGENT_OBJECT_TYPE",
+  "dataType": "CHAR",
+  "length": 4,
+  "decimals": 0,
+  "shortLabel": "Type",
+  "shortLength": 10,
+  "mediumLabel": "Object type",
+  "mediumLength": 20,
+  "longLabel": "Object type",
+  "longLength": 40,
+  "headingLabel": "Object type",
+  "headingLength": 20
+}

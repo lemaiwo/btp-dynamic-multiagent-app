@@ -1121,6 +1121,67 @@ async function main() {
     assert.deepStrictEqual(rows().map(r => r.querySelector('.wf-step-num').textContent),
         ['Step 1', 'Step 2'], 'renumbered after a remove');
 
+    // 8. Fan-out cap: loaded, saved back, blank, disabled, refused.
+    DEF.steps = [
+        {branch_key: null, position: 1, kind: 'agent', agent_name: 'reader',
+         instructions: 'x', fan_out: true, step_timeout_seconds: 300, config: {max_new_items: 8}},
+        {branch_key: null, position: 2, kind: 'agent', agent_name: 'drafter',
+         instructions: 'y', fan_out: false, step_timeout_seconds: 400, config: {}},
+    ];
+    await editWorkflow(3);
+    const cap1 = rows()[0].querySelector('.wf-step-maxnew');
+    const cap2 = rows()[1].querySelector('.wf-step-maxnew');
+    assert.ok(cap1 && cap2, 'number input .wf-step-maxnew on agent rows');
+    assert.strictEqual(cap1.value, '8');
+    assert.strictEqual(cap1.disabled, false);
+    assert.strictEqual(cap2.disabled, true, 'disabled unless fan-out is ticked');
+    assert.ok(rows()[0].querySelector('.wf-step-maxnew-label').textContent.includes('max new items per run'));
+    assert.strictEqual(cap1.title, 'Blank = no limit. Items beyond the limit wait for the next run.');
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps.map(s => s.config), [{max_new_items: 8}, {}]);
+    cap1.value = '';
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[0].config, {}, 'blank sends an empty config');
+    const toastEl2 = document.getElementById('toast');
+    for (const bad of ['0', '501', '2.5', '-3']) {
+        cap1.value = bad;
+        saved = null;
+        await saveWorkflow();
+        assert.strictEqual(saved, null, 'refused before the save: ' + bad);
+        assert.strictEqual(toastEl2.textContent,
+            'Max new items per run: a whole number from 1 to 500');
+        toastEl2.textContent = '';
+    }
+    // Text a number input cannot parse ("8-", "1e") reads back as "" with
+    // validity.badInput set. jsdom does not implement badInput, so it is
+    // stubbed on the element: blank-with-bad-input is a refusal, not "no cap".
+    cap1.value = '';
+    Object.defineProperty(cap1, 'validity',
+        {value: {badInput: true}, configurable: true});
+    saved = null;
+    await saveWorkflow();
+    assert.strictEqual(saved, null, 'unparsable input is refused, not saved as no cap');
+    assert.strictEqual(toastEl2.textContent,
+        'Max new items per run: a whole number from 1 to 500');
+    toastEl2.textContent = '';
+    delete cap1.validity;
+    cap1.value = '500';
+    const fanBox = rows()[0].querySelector('.wf-step-fanout');
+    fanBox.checked = false;
+    onWorkflowFanOutChange(fanBox);
+    assert.strictEqual(cap1.disabled, true);
+    assert.strictEqual(cap1.value, '', 'unticking fan-out clears the cap');
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[0].config, {});
+    fanBox.checked = true;
+    onWorkflowFanOutChange(fanBox);
+    cap1.value = '500';
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[0].config, {max_new_items: 500});
+
     console.log('workflow step card / text editor scenarios passed');
 }
 
@@ -1695,13 +1756,17 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
         # builtin:sharepoint: destination mode only on this page. Three pins
         # and the views as JSON; the server gate is the authority.
         check("sharepoint is a known destination built-in",
-              "'builtin:sharepoint':" in html and "['site', 'library', 'path', 'views']" in html)
+              "'builtin:sharepoint':" in html
+              and "['site', 'library', 'path', 'views', 'upload_folder', 'allow_upload']" in html)
+        check("sharepoint upload fields exist",
+              'class="dest-upload_folder"' in html and 'class="dest-allow_upload"' in html)
         check("sharepoint views field exists", 'class="dest-views"' in html)
         check("the hint list names builtin:sharepoint", "builtin:smtp, builtin:sharepoint," in html)
         # The server refuses a pin with edge whitespace instead of repairing
         # it, so the page must send the three pins as typed.
         check("the sharepoint pins are collected apart from the trimmed text keys",
-              "const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'workspace', 'branch'];" in html)
+              "const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'upload_folder', 'workspace', 'branch'];"
+              in html)
         # builtin:bitbucket: destination mode only, as a technical user. The
         # server refuses every other key and edge whitespace in a pin.
         check("bitbucket is a known destination built-in",
@@ -1718,7 +1783,10 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
               "'builtin:confluence':" in html and "['spaces', 'api_base']" in html)
         check("confluence has its spaces field", 'class="dest-spaces"' in html)
         check("the hint list names builtin:confluence", "builtin:jira, builtin:confluence," in html)
-        check("ariba is a destination built-in with no pinned field", "'builtin:ariba':         []" in html)
+        check("ariba is a destination built-in with its two event pins",
+              "'builtin:ariba':         ['event_types', 'event_statuses']" in html)
+        check("ariba has its pin fields",
+              'class="dest-event_types"' in html and 'class="dest-event_statuses"' in html)
         check("the hint list names builtin:ariba", "builtin:confluence, builtin:ariba," in html)
         # builtin:git (addendum h of the web chat design): destination mode
         # only, as a technical user; provider, repositories, base branch,
@@ -2175,6 +2243,115 @@ for (const k of ['site', 'library', 'path', 'views']) {
         k + ' is hidden');
     assert.ok(!(k in out.oauth), k + ' is not sent');
 }
+
+// 7c2. builtin:sharepoint with an upload folder: the folder is sent as typed,
+//      "Allow upload" only as true and only with a folder; file path and views
+//      may both be blank when a folder is given. A stored entry round-trips.
+const SP_UP = { destination: 'GRAPH', site: 'example.sharepoint.com:/sites/team',
+    library: 'Documents', upload_folder: 'Reports/Out', allow_upload: true };
+({ row, out } = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(SP_UP)) }));
+for (const k of ['upload_folder', 'allow_upload']) {
+    assert.strictEqual(row.querySelector('.dest-field-' + k).style.display, '', k + ' is shown');
+}
+assert.strictEqual(row.querySelector('.dest-upload_folder').value, 'Reports/Out');
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, true);
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, false);
+assert.deepStrictEqual(out, { url: 'builtin:sharepoint', auth_mode: 'destination', oauth: SP_UP },
+    'an upload-only entry round-trips unchanged');
+console.log('SPUPLOAD:' + JSON.stringify(out));
+// Workbook and upload folder together round-trip too.
+const SP_BOTH = { ...SP_OAUTH, upload_folder: 'Reports', allow_upload: true };
+({ row, out } = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(SP_BOTH)) }));
+assert.deepStrictEqual(out.oauth, SP_BOTH);
+// The folder is sent as typed, never trimmed.
+row.querySelector('.dest-upload_folder').value = ' Reports ';
+assert.strictEqual(collectMcpServers()[0].oauth.upload_folder, ' Reports ');
+// Unticked: the switch is not sent at all.
+row.querySelector('.dest-upload_folder').value = 'Reports';
+row.querySelector('.dest-allow_upload').checked = false;
+assert.ok(!('allow_upload' in collectMcpServers()[0].oauth));
+// A folder emptied: the switch is unticked and disabled, neither key is sent.
+row.querySelector('.dest-allow_upload').checked = true;
+row.querySelector('.dest-upload_folder').value = '';
+row.querySelector('.dest-upload_folder').dispatchEvent(new window.Event('input'));
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, true);
+let spNoFolder = collectMcpServers()[0].oauth;
+assert.ok(!('upload_folder' in spNoFolder) && !('allow_upload' in spNoFolder));
+// Typed again: enabled, not ticked by itself.
+row.querySelector('.dest-upload_folder').value = 'Reports';
+row.querySelector('.dest-upload_folder').dispatchEvent(new window.Event('input'));
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, false);
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+// No views: refused when a path is given, or when there is no upload folder.
+row.querySelector('.dest-views').value = '';
+assert.throws(() => collectMcpServers(), e => e.message === 'SharePoint requires at least one view.');
+row.querySelector('.dest-path').value = '';
+assert.deepStrictEqual(collectMcpServers()[0].oauth,
+    { destination: 'GRAPH', site: 'example.sharepoint.com:/sites/planning', library: 'Documents',
+      upload_folder: 'Reports' }, 'a folder without a workbook needs neither path nor views');
+row.querySelector('.dest-upload_folder').value = '';
+assert.throws(() => collectMcpServers(), e => e.message === 'SharePoint requires at least one view.');
+// Views without a path (with a folder): a fixed text that quotes nothing.
+row.querySelector('.dest-upload_folder').value = 'SECRETFOLDER';
+row.querySelector('.dest-views').value = JSON.stringify(SP_VIEWS);
+assert.throws(() => collectMcpServers(), e => {
+    assert.strictEqual(e.message, 'SharePoint: a file path and views go together: fill in both or neither.');
+    return true;
+});
+// A new sharepoint row starts with the switch off and disabled.
+document.getElementById('agent-mcp-servers').innerHTML = '';
+addMcpServerRow({ url: 'builtin:sharepoint', auth_mode: 'destination', oauth: { destination: 'G' } });
+row = document.querySelector('.mcp-server-row');
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+assert.strictEqual(row.querySelector('.dest-allow_upload').disabled, true);
+// Another built-in's block never loads the switch or the folder.
+({ row, out } = addAndCollect({ url: 'builtin:teams', auth_mode: 'destination',
+    oauth: { destination: 'G', team: 't', upload_folder: 'X', allow_upload: true } }));
+assert.strictEqual(row.querySelector('.dest-field-upload_folder').style.display, 'none');
+assert.ok(!('upload_folder' in out.oauth) && !('allow_upload' in out.oauth));
+// A sharepoint row whose URL is edited into another known type loses the tick.
+({ row } = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(SP_UP)) }));
+row.querySelector('.mcp-url').value = 'builtin:jira';
+syncDestinationFields(row);
+row.querySelector('.mcp-url').value = 'builtin:sharepoint';
+syncDestinationFields(row);
+assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+
+// 7c3. builtin:ariba: event types and statuses as comma-separated pins.
+const AR_OAUTH = { destination: 'ARIBA', event_types: ['RFP', 'Request for Information'],
+    event_statuses: ['Open', 'Pending Selection'] };
+({ row, out } = addAndCollect({ url: 'builtin:ariba', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(AR_OAUTH)) }));
+for (const k of ['event_types', 'event_statuses', 'destination']) {
+    assert.strictEqual(row.querySelector('.dest-field-' + k).style.display, '', k + ' is shown');
+}
+assert.strictEqual(row.querySelector('.dest-event_types').value, 'RFP, Request for Information');
+assert.deepStrictEqual(out, { url: 'builtin:ariba', auth_mode: 'destination', oauth: AR_OAUTH },
+    'a stored ariba entry round-trips unchanged');
+assert.ok(row.querySelector('.dest-hint').textContent.includes('Event types and event statuses'),
+    'the ariba hint names the two pins');
+console.log('ARIBA:' + JSON.stringify(out));
+// Split on commas, the blank around each item dropped, empty items dropped.
+row.querySelector('.dest-event_types').value = ' RFP ,, Auction  ,';
+row.querySelector('.dest-event_statuses').value = '';
+let arOut = collectMcpServers()[0].oauth;
+assert.deepStrictEqual(arOut.event_types, ['RFP', 'Auction']);
+assert.ok(!('event_statuses' in arOut), 'blank: the key is absent');
+row.querySelector('.dest-event_types').value = ' , ';
+assert.ok(!('event_types' in collectMcpServers()[0].oauth), 'no item left: the key is absent');
+// No pins at all: only the destination, as before.
+({ out } = addAndCollect({ url: 'builtin:ariba', auth_mode: 'destination', oauth: { destination: 'ARIBA' } }));
+assert.deepStrictEqual(out.oauth, { destination: 'ARIBA' });
+// Another built-in's block never loads them.
+({ row, out } = addAndCollect({ url: 'builtin:jira', auth_mode: 'destination',
+    oauth: { destination: 'J', project: 'ABC', event_types: ['RFP'] } }));
+assert.strictEqual(row.querySelector('.dest-field-event_types').style.display, 'none');
+assert.strictEqual(row.querySelector('.dest-event_types').value, '');
+assert.ok(!('event_types' in out.oauth));
 
 // 7d. builtin:bitbucket: workspace, repository list, branch and three switches.
 const BB_OAUTH = { destination: 'BITBUCKET', workspace: 'acme-ws', repositories: ['svc-a', 'svc-b'],
@@ -3678,6 +3855,37 @@ assert.ok(errText({ detail: [{ loc: ['body', 'mcp_servers', 0], type: 'value_err
                                       r.status_code == 422, f"{r.status_code} {r.text[:200]}")
                             finally:
                                 await client.delete(f"/admin/api/agents/{sp_id}")
+                    # The upload-only SharePoint entry and the Ariba entry
+                    # with event pins: the server accepts each collected entry
+                    # and stores it unchanged.
+                    for prefix, agent_name in (("SPUPLOAD:", "uisharepointupload"),
+                                               ("ARIBA:", "uiariba")):
+                        entry = next((json.loads(line[len(prefix):])
+                                      for line in result.stdout.splitlines()
+                                      if line.startswith(prefix)), None)
+                        check(f"the form collected the {prefix[:-1]} entry", entry is not None)
+                        if entry is None:
+                            continue
+                        agent_body = {
+                            "name": agent_name, "description": "UI test agent.",
+                            "instructions": "You are a UI test agent.", "enabled": True,
+                            "mcp_servers": [entry],
+                        }
+                        r = await client.post("/admin/api/agents", json=agent_body)
+                        check(f"the API accepts the collected {prefix[:-1]} entry",
+                              r.status_code == 201, r.text[:300])
+                        if r.status_code != 201:
+                            continue
+                        new_id = r.json()["id"]
+                        try:
+                            r = await client.get(f"/admin/api/agents/{new_id}")
+                            got = r.json()["mcp_servers"]
+                            for e in got:
+                                e.get("oauth", {}).pop("has_client_secret", None)
+                            check(f"the stored {prefix[:-1]} entry is the collected one",
+                                  got == [entry], str(got)[-700:])
+                        finally:
+                            await client.delete(f"/admin/api/agents/{new_id}")
                     # What the form collects for builtin:bitbucket is an
                     # entry the server gate accepts and stores unchanged.
                     bb_entry = next((json.loads(line[len("BITBUCKET:"):])
@@ -4295,6 +4503,189 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
                 )
             finally:
                 os.unlink(detail_runs_harness_path)
+
+            # --- run token usage --- the Job Runs table's Tokens column and the
+            # run detail's token line: the total with grouping and the in/out
+            # split as a title for a run with usage, empty for null and for a
+            # usage that is not the promised object of finite counts.
+            run_tokens_harness = r"""
+'use strict';
+const assert = require('node:assert');
+const { JSDOM } = require('jsdom');
+
+const dom = new JSDOM(`<!doctype html><html><body>
+  <div id="toast"></div>
+  <div id="runs-list"></div>
+  <div id="run-detail"></div>
+  <table><tbody id="workflow-runs-tbody"></tbody></table>
+  <div id="workflow-run-detail"></div>
+</body></html>`);
+global.window = dom.window;
+global.document = dom.window.document;
+
+""" + js_no_autoinvoke + r"""
+
+const USAGE = { input_tokens: 10000, output_tokens: 2345, cache_read_tokens: 1200,
+                total_tokens: 12345, requests: 7 };
+const runs = [
+    { id: 'r-1', agent_name: 'a', status: 'success', trigger: 'manual',
+      started_at: null, summary: 'ok', error: null, usage: USAGE },
+    { id: 'r-2', agent_name: 'a', status: 'running', trigger: 'manual',
+      started_at: null, summary: null, error: null, usage: null },
+    { id: 'r-3', agent_name: 'a', status: 'success', trigger: 'manual',
+      started_at: null, summary: null, error: null,
+      usage: { ...USAGE, total_tokens: '<b>1</b>' } },
+    { id: 'r-4', agent_name: 'a', status: 'success', trigger: 'manual',
+      started_at: null, summary: null, error: null, usage: '12345' },
+];
+let answer = runs;
+global.fetch = async () => ({ ok: true, json: async () => answer });
+const byId = id => document.getElementById(id);
+
+async function main() {
+    await loadRuns();
+    const heads = [...byId('runs-list').querySelectorAll('th')].map(th => th.textContent);
+    assert.deepStrictEqual(heads, ['Agent', 'Status', 'Started', 'Trigger', 'Tokens', 'Summary']);
+    const cells = [...byId('runs-list').querySelectorAll('td.run-tokens')];
+    assert.strictEqual(cells.length, 4);
+    assert.strictEqual(cells[0].textContent, (12345).toLocaleString(), 'grouped total');
+    assert.strictEqual(cells[0].title,
+        `in ${(10000).toLocaleString()} · out ${(2345).toLocaleString()}`, 'in/out as the title');
+    for (const i of [1, 2, 3]) {
+        assert.strictEqual(cells[i].textContent, '', `run ${i + 1}: no usage, empty cell`);
+        assert.strictEqual(cells[i].title, '', `run ${i + 1}: no title`);
+    }
+    assert.ok(!byId('runs-list').querySelector('b'), 'a non-number count is never rendered');
+
+    answer = { ...runs[0], report: null };
+    await showRun('r-1');
+    const line = byId('run-detail').querySelector('.run-tokens');
+    assert.ok(line, 'the detail shows a token line');
+    assert.strictEqual(line.textContent, `Tokens: ${(12345).toLocaleString()} total (`
+        + `${(10000).toLocaleString()} in, ${(2345).toLocaleString()} out, `
+        + `${(1200).toLocaleString()} cached) · 7 model requests`);
+
+    answer = { ...runs[0], report: null, usage: { ...USAGE, cache_read_tokens: 0, requests: 1 } };
+    await showRun('r-1');
+    assert.strictEqual(byId('run-detail').querySelector('.run-tokens').textContent,
+        `Tokens: ${(12345).toLocaleString()} total (${(10000).toLocaleString()} in, `
+        + `${(2345).toLocaleString()} out) · 1 model request`, 'no cached part when nothing was cached');
+
+    answer = { ...runs[1], report: null };
+    await showRun('r-2');
+    assert.ok(!byId('run-detail').querySelector('.run-tokens'), 'no token line without usage');
+
+    // Workflow runs: the same column in the list, the header line and a
+    // value per step (empty for a step with usage null).
+    answer = [
+        { id: 'w-1', workflow_name: 'wf', status: 'success', trigger: 'manual', started_at: null,
+          items_total: 1, items_succeeded: 1, items_failed: 0, items_skipped: 0, usage: USAGE },
+        { id: 'w-2', workflow_name: 'wf', status: 'running', trigger: 'manual', started_at: null,
+          items_total: 0, items_succeeded: 0, items_failed: 0, items_skipped: 0, usage: null },
+        { id: 'w-3', workflow_name: 'wf', status: 'success', trigger: 'manual', started_at: null,
+          items_total: 0, items_succeeded: 0, items_failed: 0, items_skipped: 0,
+          usage: { ...USAGE, requests: Infinity } },
+    ];
+    await loadWorkflowRuns();
+    const wfCells = [...byId('workflow-runs-tbody').querySelectorAll('td.run-tokens')];
+    assert.strictEqual(wfCells.length, 3);
+    assert.strictEqual(wfCells[0].textContent, (12345).toLocaleString(), 'workflow run total');
+    assert.strictEqual(wfCells[0].title,
+        `in ${(10000).toLocaleString()} · out ${(2345).toLocaleString()}`);
+    assert.strictEqual(wfCells[1].textContent, '', 'no usage: empty');
+    assert.strictEqual(wfCells[2].textContent, '', 'a non-finite count: empty');
+
+    const STEP_USAGE = { input_tokens: 3000, output_tokens: 500, cache_read_tokens: 0,
+                         total_tokens: 3500, requests: 2 };
+    answer = {
+        run: { id: 'w-1', workflow_name: 'wf', status: 'success', trigger: 'manual',
+               started_at: null, finished_at: null, summary: null, error: null, usage: STEP_USAGE },
+        items: [],
+        steps: [
+            { id: 's-1', item_run_id: null, branch_key: null, position: 1, agent_name: 'reader',
+              status: 'success', output: 'x', error: null, usage: STEP_USAGE },
+            { id: 's-2', item_run_id: null, branch_key: null, position: 2, agent_name: 'transform#2',
+              status: 'success', output: 'y', error: null, usage: null },
+        ],
+    };
+    await showWorkflowRun('w-1');
+    const wfLine = byId('workflow-run-detail').querySelector('p.run-tokens');
+    assert.ok(wfLine, 'the workflow run detail shows a token line');
+    assert.strictEqual(wfLine.textContent, `Tokens: ${(3500).toLocaleString()} total (`
+        + `${(3000).toLocaleString()} in, 500 out) · 2 model requests`);
+    const stepCells = [...byId('workflow-run-detail').querySelectorAll('td.step-tokens')];
+    assert.strictEqual(stepCells.length, 2);
+    assert.strictEqual(stepCells[0].textContent, (3500).toLocaleString(), 'agent step total');
+    assert.strictEqual(stepCells[0].title, `in ${(3000).toLocaleString()} · out 500`);
+    assert.strictEqual(stepCells[1].textContent, '', 'deterministic step: empty');
+
+    answer = { ...answer, run: { ...answer.run, usage: null } };
+    await showWorkflowRun('w-1');
+    assert.ok(!byId('workflow-run-detail').querySelector('p.run-tokens'), 'no line without usage');
+
+    // Estimated cost under the tokens.
+    const C = (amount, complete = true) => ({ amount, currency: 'EUR', complete });
+    answer = [
+        { ...runs[0], id: 'c-1', cost: C(0.0421) },
+        { ...runs[0], id: 'c-2', cost: C(0.003) },
+        { ...runs[0], id: 'c-3', cost: C(0.0421, false) },
+        { ...runs[0], id: 'c-4', cost: null },
+        { ...runs[0], id: 'c-5', cost: { amount: '<b>1</b>', currency: 'EUR', complete: true } },
+        { ...runs[0], id: 'c-6', cost: C(0.045) },
+        { ...runs[0], id: 'c-7', cost: C(1.005) },
+        { ...runs[0], id: 'c-8', cost: C(0.005) },
+        { ...runs[0], id: 'c-9', cost: C(0, false) },
+        { ...runs[0], id: 'c-10', cost: C(0.003, false) },
+    ];
+    await loadRuns();
+    const cc = [...byId('runs-list').querySelectorAll('td.run-tokens')]
+        .map(td => td.querySelector('.run-cost'));
+    assert.strictEqual(cc[0].textContent, '≈ € 0.04');
+    assert.strictEqual(cc[1].textContent, '< € 0.01');
+    assert.strictEqual(cc[2].textContent, '≈ € 0.04 (partly priced)');
+    assert.strictEqual(cc[3], null, 'null cost shows nothing');
+    assert.strictEqual(cc[4], null, 'malformed cost shows nothing');
+    assert.strictEqual(cc[5].textContent, '≈ € 0.05', 'half up, as the other UIs (toFixed alone: 0.04)');
+    assert.strictEqual(cc[6].textContent, '≈ € 1.01', 'half up despite 1.005 * 100 < 100.5 in binary');
+    assert.strictEqual(cc[7].textContent, '≈ € 0.01', '0.005 is a cent');
+    assert.strictEqual(cc[8].textContent, 'no price for this model', 'nothing priced: no amount, never a bare zero');
+    assert.strictEqual(cc[9].textContent, '< € 0.01 (partly priced)');
+    assert.ok(!byId('runs-list').querySelector('b'));
+    answer = { ...runs[0], report: null, cost: C(0.0421) };
+    await showRun('r-1');
+    assert.strictEqual(byId('run-detail').querySelector('p.run-cost').textContent,
+        'Estimated cost: ≈ € 0.04');
+    answer = { ...runs[0], report: null, cost: C(0, false) };
+    await showRun('r-1');
+    assert.strictEqual(byId('run-detail').querySelector('p.run-cost').textContent,
+        'Estimated cost: no price for this model');
+    answer = { ...runs[0], report: null, cost: null };
+    await showRun('r-1');
+    assert.ok(!byId('run-detail').querySelector('.run-cost'));
+    answer = [{ id: 'w-9', workflow_name: 'wf', status: 'success', trigger: 'manual', started_at: null,
+          items_total: 0, items_succeeded: 0, items_failed: 0, items_skipped: 0, usage: USAGE, cost: C(1.5) }];
+    await loadWorkflowRuns();
+    assert.strictEqual(byId('workflow-runs-tbody').querySelector('.run-cost').textContent, '≈ € 1.50');
+
+    console.log('run token usage scenario passed');
+}
+
+main().catch(err => { console.error(err); process.exitCode = 1; });
+"""
+            with tempfile.NamedTemporaryFile("w", suffix=".js", delete=False, dir=ROOT) as f:
+                f.write(run_tokens_harness)
+                run_tokens_harness_path = f.name
+            try:
+                result = subprocess.run(
+                    ["node", run_tokens_harness_path], capture_output=True, text=True, timeout=30,
+                )
+                check(
+                    "loadRuns()/showRun() and the workflow runs show tokens, empty without usage",
+                    result.returncode == 0,
+                    (result.stdout + result.stderr).strip()[:800],
+                )
+            finally:
+                os.unlink(run_tokens_harness_path)
 
             # --- run detail auto-refresh --- the poller under jsdom with hand
             # driven timers: starts for a live run, stops on a terminal

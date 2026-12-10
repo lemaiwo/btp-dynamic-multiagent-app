@@ -62,7 +62,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `AgentConfig.expose_joule` (`agent_configs.expose_joule`, `Integer` NOT NULL,
   `server_default` `"0"`, `_ensure_column` adds it to an existing Postgres or
   SQLite table) makes the agent available to SAP Joule Work through
-  `agents/joule_mcp.py`: it is **the whole of HANA schema generation 13** (one
+  `agents/joule_mcp.py`: it is **the whole of HANA schema generation 15** (one
   column added in place, nothing undeployed, no `HANA_HDI_ALLOW_DROP`). Stored
   1 only for the JSON boolean `true` (`upsert_agent(expose_joule=)`: KEEP when
   not sent, like `share_tools`; the admin payload parses it as pydantic's lax
@@ -187,6 +187,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   repairs, unchanged) and `_deploy_hana_schema` (HANA: `agents/hana_hdi.py`
   instead of all of that; the repairs are for rows of versions that never ran
   on HANA and are not run). The orchestrator row is ensured on all three.
+  **Cost tables** (2.50.0, HANA schema generation 14): `ModelUsage` (`model_usage`,
+  the ledger: `source`, `ref_id`, `parent_id`, `model`, four counts, `created_at`;
+  indexes `ix_model_usage_ref`, `ix_model_usage_parent`), `ModelPrice` (`model_prices`,
+  one row per model) and `OrchestratorConfig.capacity_unit_price` (BIGINT, 10^-9 units)
+  with `prices_updated_at`, both nullable and added last; `replace_model_usage`
+  (delete the rows of one `(source, ref_id)`, insert the new ones, no commit; a model
+  with 0 requests is skipped) and `write_model_usage_separately` (the same in a
+  transaction of its own that never raises). See `agents/model_usage.py` below.
   **On HANA the models are the only DDL: a new NOT NULL column needs a
   `server_default`** (HDI adds it to a table that holds rows;
   `tests/test_hana_hdi.py` pins the NOT NULL columns without one that exist
@@ -550,7 +558,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   always built with the storing audit recorder (`stored_recorder()`), so no
   caller can build it with writes that are not recorded. `builtin:sharepoint`
   is the one that is application-level
-  in both of its modes (`app_only`, `destination`): `user_context` is refused.
+  in both of its modes (`app_only`, `destination`): `user_context` is refused;
+  its writes, `upload_workbook` and, only for an agent that also has a
+  `builtin:ariba` entry, `upload_document`, exist only with `upload_folder` and
+  `allow_upload: true` (`agents/sharepoint_upload.py`, `agents/sharepoint_documents.py`).
+  `context["document_shelf"]` (the agent's `DocumentShelf` or `None`) goes to `builtin:ariba`
+  and `builtin:sharepoint` only, as `shelf`.
   `builtin:bitbucket` has one mode, `destination`, as the destination's
   technical user (the table line `app` under `destination` only):
   `user_context` is refused. `builtin:hana` (`agents/hana/`) has one mode
@@ -594,11 +607,20 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   application posts; `destination` follows `user_context` (posting only as
   the user). Unit-tested only; setup notes are in the module docstring
 - `agents/sharepoint_tools.py` — ONE Excel workbook in a SharePoint document
-  library, read through Microsoft Graph (`builtin:sharepoint`), read-only.
+  library, read through Microsoft Graph (`builtin:sharepoint`), and, since
+  2.51.0, optionally ONE upload folder of the same library that new workbooks
+  are written into (`agents/sharepoint_upload.py`, below): no longer
+  read-only when the entry allows the upload. An entry has a workbook
+  (`path` and `views`, together or not at all), an `upload_folder` or both;
+  an upload-only entry builds without the two reader tools.
   Scope is config, never a tool argument: `site`
   (`<tenant>.sharepoint.com:/sites/<site>`), `library` and `path` pin the
   file, `views` names what may be read from it; no site, path, sheet, range,
-  URL or destination ever comes from the model. Two tools:
+  URL or destination ever comes from the model. `SharePointLibrary` (site
+  and drive resolution, the read rules, the library id cache) is the base
+  class of `SharePointFile` (download, cache) and what an upload-only entry
+  gets; a workbook entry hands its `SharePointFile` to the upload, so the
+  drive is resolved once for both. The two reader tools:
   `read_table(view)` answers `{view, columns, rows, skipped_rows, row_count,
   last_modified}`, `read_calendar(view, date_from, date_to)` answers `{view,
   from, to, runs, conflicts, skipped_rows, unmapped, lookup_misses, sheets,
@@ -668,12 +690,115 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   are not in `READONLY_POLICY`). Unit-tested only
   (`tests/test_sharepoint_graph.py`, `tests/test_sharepoint_tools.py`):
   never run against a real tenant. Setup
-  notes (app registration with `Sites.Selected`, the destination) are in the
-  module docstring and in `docs/SHAREPOINT_SETUP.md` (local, not in repo)
+  notes (app registration with `Sites.Selected`, the destination; the site
+  grant `read` is enough for the views, an entry with `allow_upload` needs
+  `write`) are in the module docstring and in `docs/SHAREPOINT_SETUP.md`
+  (local, not in repo)
+- `agents/sharepoint_upload.py` — `upload_workbook(name, sheets)`, the write
+  side of `builtin:sharepoint`, registered only when the entry pins an
+  `upload_folder` and says `allow_upload: true` (else the tool does not
+  exist). Folder, site and library are pins; the model names only the file
+  (`NAME_RE` `[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}`, no trailing space or dot;
+  stored as `<name>_<YYYY-MM-DD_HHMMSS>.xlsx`, UTC) and its sheets (the
+  `SheetSpec` of `agents/webchat/docgen.py`, written by the same
+  `build_xlsx`; `invalid_sheets` for a list that does not validate; over 4 MB,
+  Graph's simple upload, `too_large`). **The folder is read first and never
+  created**: `GET /drives/{drive}/root:/{folder}?$select=id,folder` through
+  the library's read rules (404, or an item without a `folder` object, is
+  `folder_not_found`; an id outside `[A-Za-z0-9!._,-]{1,256}`, or of dots
+  only, is `graph_error` and never put into a URL; the read goes through the
+  public `SharePointLibrary.get`), cached per toolset for 900 s; then
+  ONE `PUT /drives/{drive}/items/{folder_id}:/{file}:/content` with the literal
+  `?@microsoft.graph.conflictBehavior=fail` (a new file only; 409 is
+  `name_taken`; a 404 drops the cached folder id, `folder_not_found`). **Sent
+  exactly once**: not after a 429 and not after a 401 (both Graph auths
+  prepare a retry after a 401; `_SendOnce` gives the answer back to them so a
+  refused credential is dropped, and never sends the retry); no redirect
+  followed, the body of an error status never read, one 120 s deadline. An
+  outcome that may have reached SharePoint (a 5xx, a redirect, a 202 / 204, a
+  timeout or transport error once the request was handed over, a 2xx that is
+  not a drive item, an answer over 1 MB) is `upload_outcome_unknown`, with the
+  hint to check the folder before trying again: never a success, never a
+  failure, never repeated. A success answers `{file_name` (our own name, never
+  Graph's text)`, size, web_url` (only `https` on the site's host, else
+  absent)`, sheets, rows}`. Other codes: `invalid_name`, `destination_error`,
+  `token_failed`, `graph_unreachable`, `upload_failed` (an unexpected error
+  before sending, logged by class), `upload_budget` (the closed list is
+  `ERROR_CODES`). **At most `MAX_RUN_UPLOADS` (3) uploads per agent run**
+  (pydantic-ai's `ctx.run_id`, calls without one share one bucket; a table
+  per toolset of at most 256 runs, an entry dropped an hour after its last
+  use, as the Ariba read budget): the fourth is `upload_budget` ("this run
+  already stored its workbooks; start a new run for more"), refused before
+  anything is built or sent; a success or an `upload_outcome_unknown` (a
+  cancellation too) consumes it, every other refusal does not (an upload is
+  counted when it starts, so calls at once cannot pass together). The request
+  lines of the folder read and of the PUT are kept out of the log by the
+  `httpx` filter of `sharepoint_tools.py`, installed again before each of the
+  two requests with its context variable set around each
+  (`sharepoint_tools.quiet_request_lines`, which reads the variable at call
+  time: before 2.51.0's fix an imported copy went stale when the module was
+  reloaded, and the folder path was logged). **What is stored**: the
+  activity line `upload_workbook: n sheets, r rows` or `error: <code>`
+  (`activity_summary`, plain or prefixed), and `run_activity.redact_args`
+  keeps of the call only `name` (when `name_ok`) and the number of sheets,
+  never a cell. Denied in ABAP Assistant sessions (not in `READONLY_POLICY`).
+  Unit-tested (`tests/test_sharepoint_upload.py`) and **ran on a landscape
+  (2026-12-03)**: a web chat run stored one workbook (with four PDFs, see
+  `upload_document`), read back through Graph; Graph answers 409 to
+  `conflictBehavior=fail` on an existing name (seen with the probe). Not seen
+  through the app: the 409 as `name_taken`. `scripts/probe_sharepoint.py --folder ... --upload`
+  is the check on a landscape
+- `agents/sharepoint_documents.py` — `upload_document(event_id, supplier, document_id)`,
+  the second write of `builtin:sharepoint` (2.52.0), registered only when the entry pins
+  an `upload_folder`, says `allow_upload: true` AND the registry handed the toolset the
+  agent's document shelf (else the toolset is what it was). The model sends only the
+  ids it already holds; the PDF comes from the shelf, so it never handles the bytes. Not
+  on the shelf (never read in this build, older than 30 minutes, the build reloaded) is
+  `unknown_document`. The name is the code's (`document_file_name`: `<event id>_<supplier
+  name>_<file name>_<document id>.pdf`, each part reduced to safe characters and
+  length-capped), deterministic, so a second store of the same document hits
+  `conflictBehavior=fail`: a 409 is `already_stored` (a result, not an error). The folder
+  read, the ONE `PUT` (sent once, no redirect, outcome unknown reported as such) and the
+  mapping of its answer are `FolderUpload` of `agents/sharepoint_upload.py` (the base
+  class both uploads share; a 413 is `too_large`). **At most `MAX_RUN_DOCUMENT_UPLOADS`
+  (6) per agent run**, a budget of its own, not shared with the workbook's. What is
+  stored: the activity lines `upload_document: stored, n bytes` / `already stored` /
+  `error: <code>`; no file name, supplier name, URL or Graph text in a log line or an
+  error. With two servers on the agent the tools are prefixed, so the model calls it
+  `sharepoint_upload_document`. Denied in ABAP Assistant sessions (not in
+  `READONLY_POLICY`). Unit-tested (`tests/test_sharepoint_documents.py`) and **ran on a landscape
+  (2026-12-03)**: a chat run stored four PDFs, read back through Graph; Graph answers 409
+  to `conflictBehavior=fail` on an existing name (seen with the probe). Still not seen:
+  `already_stored` through the app, and a PDF over 4 MB through the single `PUT` (Graph's
+  simple upload limit)
+- `agents/document_shelf.py` — `DocumentShelf`, the per-agent in-memory shelf of files a
+  reading tool handed to the model, so a writing tool of the same agent can store them
+  elsewhere by id (2.52.0). Standard library only, no `agents.*` import (pinned by a
+  test), so `builtin:ariba` and `builtin:sharepoint` share it without importing each
+  other. Bounded by age (30 minutes, not extended by a read) and by size (48 MiB over all
+  entries of one shelf, so per agent row that qualifies, not per process; a retired
+  build's shelves live until that build's runs have ended; oldest out first; a document
+  larger than the shelf is not kept); keyed by
+  event, supplier and document id; the `repr` of an entry shows ids only. The registry
+  builds ONE shelf per agent row that has a `builtin:ariba` entry and a
+  `builtin:sharepoint` entry with `allow_upload: true` (never shared between agents) and
+  clears it when it retires the build; in memory, per process: a restart or a reload
+  empties it, another app instance has its own. Reaches the toolsets through
+  `build_builtin_toolset`'s `context["document_shelf"]` (`shelf=` of the two factories;
+  every other builtin is called exactly as before)
 - `agents/sharepoint_views.py` — the one reading of a `builtin:sharepoint`
   config, standard library only: the save-time gate, storage and the toolset
-  all call `check_pins` and `parse_views` / `clean_views`, so none accepts
-  what another refuses. 1 to 10 views, named `[a-z][a-z0-9_]{0,31}`, of two
+  all call `check_entry` (the whole block: `check_pins`, the workbook pair,
+  `parse_views`, `upload_config`) and `clean_views`, so none accepts what
+  another refuses. `path` and `views` come together or not at all (`oauth.views:
+  required with oauth.path`, `oauth.path: required with oauth.views`); an
+  entry needs a workbook, an `upload_folder` or both (`oauth: needs a workbook
+  (path and views) or an upload_folder`). `upload_config` answers
+  `(upload_folder, allow_upload)`: the folder is checked like `path` (below
+  the library root, the same refused characters and parts, stored exactly as
+  given) and may not end in `.xlsx`; `allow_upload` is a JSON boolean, stored
+  only as `true`, and `true` needs the folder (`oauth.allow_upload: requires
+  oauth.upload_folder`). Both keys on any other server are a 422. 1 to 10 views, named `[a-z][a-z0-9_]{0,31}`, of two
   kinds: `table` (an Excel table by name and the `columns`, at most 50, that
   may be returned) and `calendar` (one column per day: `sheet`, which may
   hold `{year}`, `date_row`, `first_date_column`, `first_row`, `labels` with
@@ -695,7 +820,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (reached without the admin payload by `scripts/import_bundle.py` and direct
   `upsert_agent` callers), checks pins and views again, refuses
   `user_context: true`, keeps only the destination name or the client
-  credential, the three pins and the cleaned views, and the entry's URL is
+  credential, `site`, `library`, the `path` and cleaned views when present,
+  and `upload_folder` / `allow_upload` when present, and the entry's URL is
   stored in the canonical spelling `builtin:sharepoint`.
   `tests/test_sharepoint_views.py`, `tests/test_sharepoint_registration.py`
 - `agents/sharepoint_workbook.py` — workbook bytes to view data
@@ -2657,6 +2783,114 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   which answers `count` as the total, as the page length or not at all, is
   `tests/aicore_helpers.py`). 693 lines: the credential resolution is the split
   candidate (`agents/aicore_credentials.py`)
+- `agents/model_usage.py` + `agents/model_usage_store.py` + `agents/model_prices.py` +
+  `agents/cost_routes.py` + `agents/btp_usage.py` + `agents/cost_months.py` — the
+  **cost in euros** (2.50.0): an estimate per agent run, workflow step and run and web
+  chat conversation, and the billed AI Core cost per month next to it.
+  - `model_usage.py` — the collector, standard library only: `UsageCollector`,
+    `collecting()` (a ContextVar set and reset in the same task), `current()`, `add()`
+    (does nothing without a bound collector; a blank or non-string model name is dropped
+    silently, an unreadable usage or negative counts with one WARNING naming the class;
+    a name is stripped and cut to 128 characters; never raises). **What is counted is an answered
+    request**: `NexusLoggedModel.request` adds the response's own usage after the call
+    returned, and `request_stream` only when the stream context manager exits normally
+    (a consumer that raises or is cancelled records nothing), with the register on or off
+    (`get_model`'s fallback to the unwrapped model collects nothing). Bound at the job
+    runner (`execute_run`), the invoke run, each workflow agent step and the web chat
+    turn; **not** at the classic chat, A2A and the IDE, which have no ledger.
+  - **The ledger** (`model_usage`, rows per model with input, output, cache-read tokens
+    and requests; the table is in `agents/db.py`): the run's outcome is committed FIRST,
+    then the rows are written in a transaction of their own that never raises (a failing
+    ledger write is one WARNING naming the source and the class, and the run keeps its
+    status; a crash between the two commits loses that run's rows). Rows are replaced per
+    `(source, ref_id)`, so a repeated finish leaves one set: `source` `job` (ref the
+    `job_runs` id; also invoke runs), `workflow_step` (ref the step run id, `parent_id`
+    the workflow run id), `chat` (ref the assistant message id, `parent_id` the
+    conversation id). Written for every outcome after the model call (success, failure,
+    sign-in prompt, timeout, cancel). `model_usage_store.py` holds the grouped reads
+    (`counts_by_ref`, `counts_by_parent`: one `GROUP BY` statement per 500 ids,
+    `seen_models`, `chat_ledger_refs`) and the retention: `MODEL_USAGE_RETENTION_DAYS`
+    (default 400, `0` keeps, capped at 36,500) in the app's daily retention pass
+    (`purge_model_usage`); a chat purge leaves the rows.
+  - `model_prices.py` — the price table and the maths. A rate is **capacity units per
+    1,000 tokens** (`input_rate`, `output_rate`, optional `cache_read_rate`) and the
+    price of one capacity unit (`capacity_unit_price`, euro; the currency is fixed
+    `EUR`), stored as integers of 10^-9 (`parse_amount` takes a JSON number or an ASCII
+    decimal string of 0 to 1,000,000 with at most 9 decimals; a refusal names the field,
+    never the value). **Cost** = for each model `((input - cached) x input_rate + cached x
+    cache_rate + output x output_rate) / 1000 x capacity_unit_price`, where `cached` is
+    clamped to `[0, input]`, a missing `cache_read_rate` prices cached tokens at the
+    input rate and negative counts count as 0; summed as `Decimal` and rounded half up
+    to 6 decimals. `cost(book, by_model)` answers `{amount, currency: "EUR", complete}`
+    or `null`: **`null` when there is no capacity-unit price or no model has an answered
+    request; `complete: false` when a model with requests has no rate** (it adds 0, so
+    the amount is a floor). `costs_for(session, source, ids, by="ref"|"parent")` reads
+    the ledger and answers one cost per id (all `null` without reading when no price is
+    set). **Computed at read time, never stored on a run row**: a changed price table
+    changes the figures of past runs, which is the intent (an estimate, not an invoice).
+    The answers that carry `cost` next to `usage`: `GET /admin/api/runs[/{id}]`,
+    `/workflow-runs` (per run), `/workflow-runs/{id}` (the run and each step) and the web
+    chat's `/context` (`usage.cost`); not the invoke poll answer.
+  - `cost_routes.py` (each route its own `require_admin`): `GET /admin/api/model-prices`
+    answers `{currency, capacity_unit_price` (string or `null`)`, prices: [{model,
+    input_rate, output_rate, cache_read_rate}]` (sorted)`, unpriced_models` (models the
+    ledger has seen without a row)`, updated_at}`; `PUT` takes exactly
+    `{expected_updated_at, capacity_unit_price, prices}` (all three required, at most 200
+    rows, a model name 1 to 128 characters without control or format characters, edge
+    whitespace or a non-NFC form, no duplicate; body at most 64 KiB, else 413) and replaces
+    the table whole under a lock, stamping the rows and the orchestrator row with one
+    strictly increasing `prices_updated_at`. **`expected_updated_at: null` means "never
+    saved"**, not "no check" as in the OData routes: `null` on a saved table, or a stamp on
+    a never-saved one, is 409 `The prices were changed meanwhile: reload them` (stamps are
+    compared as instants); a missing settings row is 503. A save logs one INFO line naming
+    the principal and the number of models, never a rate, and reloads nothing.
+    `GET /admin/api/cost/months?months=1..12` (default 6, newest first, the current UTC
+    month included) answers `{usage_service, currency, months: [{month, actual,
+    actual_status, estimated, by_source, by_model}]}`: `estimated` is `cost()` over the
+    month's ledger rows (`created_at` in the UTC month), `by_source` per `job` /
+    `workflow_step` / `chat`, `by_model` the tokens and a per-model amount (`null` when
+    unpriced); `actual` is `{amount, currency, capacity_units, estimated}` from the usage
+    service or `null`, with `actual_status` one of `ok`, `no_data` (the service answered
+    but holds no AI Core row of this subaccount for that month), `unreadable` (that
+    month's rows are of two currencies) or, for every month at once, the service's state.
+  - `btp_usage.py` — the reader of the **Usage Data Management reporting API**
+    (`GET /reports/v1/monthlySubaccountsCost?fromDate=YYYYMM&toDate=YYYYMM`) through a
+    BTP destination: `BTP_USAGE` by default (the destination name is a code default,
+    `USAGE_DESTINATION` overrides it); **off when the destination does not exist**
+    (`usage_service: off`, no other call), and `no_subaccount` when the subaccount id is
+    unknown: `USAGE_SUBACCOUNT_ID` when set (blank counts as unset; a value that does not
+    have the form of an id is `no_subaccount`, never a fallback), else
+    `credentials.subaccountid` of the XSUAA binding.
+    **The credential reads the whole global account** (the API ignores a `subaccountId`
+    parameter), so the filter is the module's: a row is read at all only when its
+    `subaccountId` equals this subaccount exactly and its `serviceId` is `ai-core`, and
+    only such rows ever leave the module (a global-account row has `subaccountId: ""`,
+    which no accepted id equals). Per month it sums `cost` and the `capacity_units`
+    usage as `Decimal`, one currency per month. Fixed codes in `usage_service`: `ok`,
+    `off`, `no_subaccount`, `destination_error`, `unauthorized`, `usage_unavailable`,
+    `too_large`, `not_json`, `unreadable`; any unexpected error is `usage_unavailable`,
+    logged by class. Transport: `https` destination only, no redirect, `trust_env` off,
+    the destination's `content-length`, `content-type`, `transfer-encoding`, `host` and
+    `cookie` headers (any case) and `URL.queries.*` not sent, one 20 s deadline, a 4 MB read cap (the body of an error status is never read),
+    a 401 / 403 drops the cached destination; httpx's request line is kept out of the log
+    by the filter of `agents/bitbucket_tools.py`. **Cache**: per process, 6 h for an `ok`
+    answer, 5 min for any other, at most 32 keys; a change in the destination shows up
+    after the cache. `cost_months.py` builds the months (one ledger `GROUP BY` per month,
+    aware UTC bounds, no SQL date function).
+  - Tests: `tests/test_model_usage_collector.py`, `test_model_usage_ledger.py`,
+    `test_model_usage_ledger_workflow_chat.py`, `test_model_usage_retention.py`,
+    `test_model_prices.py`, `test_model_price_routes.py`, `test_cost_answers.py`,
+    `test_btp_usage.py`, `test_cost_months_route.py`, `test_hana_hdi.py` (generation 14);
+    the recorded answer is `tests/fixtures/btp_usage/` (synthetic values, real structure).
+    **Seen on the real API** (the probe's recording, 2026-11-27): the month still open is
+    flagged `estimated` by the API (`estimated: true` on its rows).
+  - **Not verified**: the reader has not run against the real usage API from the app
+    (only the recorded answer of a probe, as a fixture); the opt-in PostgreSQL and HANA suites were not run
+    for this release (the suite's HANA statement compile check ran over every statement);
+    the HDI deploy of generation 14 on a landscape has not run. Known limits: an
+    estimate prices the models the app saw, not other consumers of the same AI Core; a
+    request that failed is not counted; a stream left early by a consumer that does not
+    raise is counted with its partial usage.
 - `agents/nexus/` — the **agent register** integration: an optional side channel that
   reports every model request of the app to an agent register reached through a BTP
   destination, and registers the app's agents there so an admin of the register can assign
@@ -2723,7 +2957,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     of as the user (`user_fallback`) are logged at most once per 5 minutes as counts plus the
     last class or status, never a URL, body, header or exception text. A worker whose event
     loop closed counts as not running.
-  - `logged_model.py` — `NexusLoggedModel`, a pydantic-ai `WrapperModel`; **`agents/shared.get_model`
+  - `logged_model.py` — (2.50.0: the wrapper also feeds the cost collector,
+    `agents/model_usage.py`, after every answered request, whether the register is on or
+    off) `NexusLoggedModel`, a pydantic-ai `WrapperModel`; **`agents/shared.get_model`
     returns it** (the real model is at `.wrapped`; the per-name cache holds the wrapped
     object; a failure to import or build the wrapper falls back to the unwrapped model with
     one WARNING per process, class only). Every model request, from every entry point (web
@@ -2907,8 +3143,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `passwordAdapter` queries (`URL.queries.*`), sent by `DestinationAuth`; an
   OnPremise or non-`https` destination is `destination_error`. The entry stores
   exactly `{"url": "builtin:ariba", "auth_mode": "destination", "oauth":
-  {"destination": <name>}}` (`_ARIBA_DEST_KEYS` in `agents/db.py`, every other
-  key dropped), at most one per agent (`ARIBA_SINGLE_ENTRY_MESSAGE` at the gate
+  {"destination": <name>, "event_types": [...], "event_statuses": [...]}}`
+  (the two pins optional, see `agents/ariba_filter.py` below;
+  `_ARIBA_DEST_KEYS` in `agents/db.py`, every other key dropped), at most one
+  per agent (`ARIBA_SINGLE_ENTRY_MESSAGE` at the gate
   and in storage; a hand-written row with two gets no Ariba tools, one
   WARNING). Four tools: `list_events(days=30)` (1..365; `/events/identifiers`
   with a `createDateFrom` / `createDateTo` filter, at most 100, `more`),
@@ -2942,7 +3180,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `format`, `pages`, `digital_signature`, `signatures` (`signer`, `signed_at`,
   `covers_whole_file`, `readable`) and `unreadable_signatures` from
   `agents/ariba_pdf.py`, and whose `content` hands the PDF itself to the model
-  as a `BinaryContent` with the identifier `tool:ariba:<document_id>`). **A
+  as a `BinaryContent` with the identifier `tool:ariba:<document_id>`). **Shelving**:
+  when the registry handed the toolset a document shelf (`context["document_shelf"]`,
+  `shelf=` of `ariba_toolset`: only for an agent row with a `builtin:ariba` entry AND a
+  `builtin:sharepoint` entry with `allow_upload: true`), each PDF that passed the
+  checks is also put on the shelf (`agents/document_shelf.py`) with its ids, so
+  `sharepoint_upload_document` can store it without the model handling the bytes; no
+  shelf, no change (an agent without one behaves as on 2.51.0). **A
   per-run budget**: every PDF stays in the run's context and is sent again with
   each further request, so one agent run (pydantic-ai's `ctx.run_id`, not
   `current_run_id`: a deep sub-agent's run has its own) reads at most 6
@@ -2964,7 +3208,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `bids_sealed`, `not_found`, `throttled`, `ariba_error`, `unreachable`,
   `not_json`, `invalid_id`, `invalid_days`, `unknown_supplier`,
   `unknown_document`, `too_large`, `unsupported_type`, `not_a_pdf`,
-  `document_budget`), never
+  `document_budget`, `event_not_allowed`), never
   Ariba's text; httpx's request line (it carries realm and user) is kept out of
   the log by the contextvar filter of `agents/bitbucket_tools.py`. **What is
   stored**: the run activity keeps only the fixed lines of `activity_summary`
@@ -2989,6 +3233,42 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   handled).
   `tests/test_ariba_tools.py`, `tests/test_ariba_registration.py` (helpers
   `tests/ariba_helpers.py`)
+- `agents/ariba_filter.py` — the event type and status pins of a
+  `builtin:ariba` entry (2.51.0), standard library at import (`agents.db`
+  and `agents.admin` read the pins without loading the toolset). `pins_of` is
+  the one reading of the gate, storage and the build: `event_types` (Ariba's
+  `eventTypeName`) and `event_statuses` (Ariba's `status`), each optional, a
+  list of 1 to 10 distinct strings of 1 to 60 characters, one line, NFC,
+  without a comma (both admin UIs edit a pin list as one comma-separated
+  field; the UI5 admin's `validateAribaPins` refuses it too), edge whitespace
+  or a control or format character, stored exactly as checked; a refusal names the field and the position, never a value; both
+  keys on any other server are a 422; a bad pin in a stored row is a
+  `ValueError` at build. A match is exact (no case folding); a type or status
+  that is not a string is no match while that pin is set. **Without a pin
+  nothing changes**: every tool answers byte for byte as before (pinned by a
+  test). **Ariba filters nothing by type or state on its side** (probed on a
+  real realm, 2026-12-01): `/events/identifiers` filters on create and
+  modification dates only, `eventState eq n` is accepted and ignored,
+  `eventTypeName`, `eventType`, `status` and `eventStateName` are refused
+  (error 10132), and `/events` finds nothing for a date or state filter; so
+  type and status are read per event (`GET /events/{id}`). **With a pin**
+  (`EventFilter`): `list_events` reads the identifiers as before, then judges
+  each event, at most 40 single-event reads per call (each paced like every
+  other call), round the list from a cursor per `days` (in memory, per
+  toolset, gone at a reload); it answers the matching events with `title`,
+  `type` and `status` plus `checked`, `filtered_out`,
+  `filtered_out_by_status` (at most 10 keys), `unreadable` (a read that
+  failed, or a field a pin needs that is not a string) and `more`; a
+  throttled, unauthorized or unreachable read ends the call with its code.
+  Caches per toolset: an event's type for good (at most 2,000; an unreadable
+  type is never cached), its status and title 300 s. **The guard**:
+  `get_event`, `list_documents` and `read_document` first make sure the event
+  matches the pins, else `event_not_allowed` with a fixed text (the id the
+  model sent is not repeated; `invalid_id` is checked first). The activity
+  line of a filtered listing adds `c checked, f filtered out`. The tool
+  descriptions of a pinned `list_events` say what the counts mean. Not known:
+  the status text Ariba gives a completed event (the pins are compared with
+  what an admin types). Unit-tested only (`tests/test_ariba_filter.py`)
 - `agents/ariba_pdf.py` — what `read_document` says about a PDF besides
   handing it over, standard library plus `cryptography` (already installed
   through `pyjwt[crypto]`): `is_pdf(data)` and `inspect(data)` -> `{pages,
@@ -3096,7 +3376,34 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   checks for an active run; at startup every `running` row is swept. The
   runners' `_finalize` writes the outcome in up to three attempts
   (`FINALIZE_RETRY_DELAYS`, 0.5 s and 1 s apart) and never raises; a cancel
-  during the wait ends the retries and the sweep closes the row
+  during the wait ends the retries and the sweep closes the row. **Token
+  usage**: both run sites (`job_runner._execute_run`, `invoke._execute` /
+  `_attempt`) pass one `RunUsage` as `usage=` to `specialist.run`
+  (pydantic-ai accumulates into it in place; delegated peers and deep
+  sub-agents run with `usage=ctx.usage`, so it is the whole run tree) and
+  hand `job_runner.usage_counts(...)` to `_finalize` on every outcome after
+  the model call (success, sign-in prompt, timeout, exception, cancel,
+  `no_result`; invoke's `_interrupted` too). The row's `input_tokens`,
+  `output_tokens`, `cache_read_tokens`, `requests` stay NULL for a run that
+  got no model answer (pydantic-ai counts a request only once it was
+  answered: a run whose only model request failed stores nothing);
+  `JobRun.to_dict()` answers `usage`: `null`, or
+  `{input_tokens, output_tokens, cache_read_tokens, total_tokens, requests}`
+  (`GET /admin/api/runs[/{id}]`; a live run answers `null` until it ends).
+  The invoke API's poll answer does not carry it (`tests/test_run_token_usage.py`).
+  A workflow's agent step does the same with its own `RunUsage`
+  (`workflow_runner._run_step`, stored by `finish_step_run(..., usage=)` on
+  success, failure, timeout and cancel); a deterministic step kind and a
+  skipped or blocked step store nothing. The run's total is never stored:
+  `workflow_runs_usage` sums the step rows with recorded usage, one grouped
+  statement per 500 run ids, so a live run shows what its finished steps
+  used. `GET /admin/api/workflow-runs` answers `usage` on every run, `GET
+  /admin/api/workflow-runs/{id}` on the run and on each step; the shape and
+  the `null` rule are `db.usage_answer`, shared with `JobRun`
+  (`tests/test_workflow_token_usage.py`). **Cost**: the same answers carry a `cost`
+  next to each `usage` (`{amount, currency: "EUR", complete}` or `null`), computed at
+  read time from the model usage ledger and the price table, never stored on the run
+  row (`agents/model_prices.py`, `model_usage.py`; `tests/test_cost_answers.py`)
 - `agents/ide/` — the backend of the **ABAP Assistant** (the UI's name; the
   code, `/ide/api`, the `developer` scope and the role collection
   `ABAP IDE Developer` keep the old naming): a staged chat that analyses,
@@ -3593,7 +3900,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     and `parent`, `delegation_end` with `ok`, `output`, `usage`,
     `duration_ms`; all keyword arguments with defaults, so
     `agents/run_activity.py` and `agents/chat_app.py` are unchanged.
-    `tests/test_delegation_usage.py`
+    `tests/test_delegation_usage.py`. **Cost**: a turn's per-model counts go to the
+    ledger (`source` `chat`, `ref_id` the assistant message id, `parent_id` the
+    conversation id) by `finish_turn`, after the turn is stored; the context view's
+    `usage.cost` is the estimate of the whole conversation from the ledger, plus, for an
+    assistant message without ledger rows (before 2.50.0), its stored `usage` part counts
+    under the part's model (no model name: unpriced, `complete: false`); the web chat shows
+    it as an "Estimated cost" row of the context drawer with a hint
+    (`static/chat/state.js` `costLabel`, `render/contextDrawer.js`; `no price for this
+    model` instead of an amount when `complete` is false and the amount 0)
   - CSRF: the middleware's Origin check (`app.py`) covers `/chat/api` as well
     as `/admin`; the client sends `X-Requested-With: XMLHttpRequest` on every
     call. Tests: `tests/test_webchat_api.py`, `tests/test_webchat_docgen.py`,
@@ -3806,10 +4121,37 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
   every start, never-raising `_finalize` with its three attempts, shutdown
   cancel). Steps hand plain text to each other; the join
-  step sees one `## From` block per branch taken. See
+  step sees one `## From` block per branch taken. **Item cap** (2.53.0): an
+  optional `max_new_items` in the fan-out step's `config` limits how many NEW
+  items one run processes (`_apply_item_cap`). The items are walked in listed
+  order; with `skip_seen_items` an item that succeeded before is kept (it is
+  recorded `skipped` as always) and does not count against the cap, and the
+  first `max_new_items` of the others are kept. The rest wait for a later run:
+  no item row, no step, nothing recorded, so the next run lists them again;
+  they never change the run's status, and the summary ends `, n waiting for a
+  later run` only when n > 0. The cap walk opens one short DB session per
+  listed item (`item_succeeded_before`); a lookup that raises counts the item
+  as new (kept, WARNING with the class) and `process` asks again. Without
+  `skip_seen_items` nothing is ever seen, so a capped workflow runs the first N
+  listed items on every run. An item that failed before is not seen, so it
+  counts as new and takes a cap slot on every run in listed order: with N items
+  that fail every time and a cap of N, nothing listed behind them is ever
+  reached. `items_total` counts every listed item, the waiting ones included
+  (the number waiting is only in the summary text). No cap: the run is
+  unchanged. The stored cap is checked when the run starts, before any step
+  (the steps before the fan-out and the fan-out agent included) runs: a config
+  that fails validation fails the run with the fixed `error` `Step <n>
+  (fan-out) has an invalid config: <field>: <rule>` (no stored value) and
+  nothing runs. See
   `docs/superpowers/specs/2026-08-31-agent-workflows-design.md`
-- `agents/step_kinds.py` — the deterministic step kinds a `WorkflowStep.kind`
-  can name besides `agent`: `condition` (first matching rule wins; `stop`
+- `agents/step_kinds.py` — `FanOutConfig` (2.53.0): the only agent step with a
+  config, and only the fan-out one: exactly `{"max_new_items": N}`, `N` a whole
+  number 1..500 (`StrictInt`, `extra="forbid"`, absent or `null` = no cap);
+  `validate_step_config(..., fan_out=True)` is the save-time gate (also in
+  `validate_workflow_parts`, which refuses with `Step <n> (fan-out) has an
+  invalid config`), `fan_out_config` the reading the runner uses; the config
+  of any other agent step is ignored as before. The deterministic step kinds a
+  `WorkflowStep.kind` can name besides `agent`: `condition` (first matching rule wins; `stop`
   ends the main line successfully, skips the rest of a branch for one item,
   or skips the rest of the join), `transform` (extract_json → regex →
   template → truncate), `http` (a BTP destination via `agents.destination`,
@@ -4110,7 +4452,32 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `agent_not_built`, `credential_required`, `run_failed`), the masked
   exception text stays on the row for admins. **Identity is the caller's**:
   `current_principal` AND `current_jwt` from the validated JWT, inherited by
-  the run's task; no `run_as`, no `run_as_principal`. **Attachments are in
+  the run's task; no `run_as`, no `run_as_principal`. **A technical caller**
+  (since 2.48.0: an application client with a client-credentials token of
+  this XSUAA instance and no user, `agents.auth.is_client_token`; the
+  instance grants its own client `invoke` through the top-level
+  `authorities` of `xs-security.json`, so EVERY binding and service key of
+  the instance may call the API this way) runs as the agent's
+  `run_as_principal` like a scheduled run (`run_as`, credential preflight
+  under that principal, `run_as` falling back to the base URL the request
+  bound when `PUBLIC_BASE_URL` / `A2A_PUBLIC_URL` are unset, which helps off
+  Cloud Foundry only: on CF the middleware binds nothing else; no base URL at
+  all fails the run with `run_failed`), with NO bearer token bound
+  (`_technical_identity`): `jwt` servers and `user_context` destinations /
+  `builtin:odata` services refuse rather than receive the client's own
+  token. **Opt-in per agent**: a technical caller needs `expose_api` ("Available
+  via API", the admin's existing consent to runs as the run-as principal) AND
+  a non-blank `run_as_principal` on top of everything a user's call needs
+  (`_technical_run_as`); otherwise the same 404 at the POST, before a slot is
+  taken or the body read. Both are read again when the run starts: withdrawn
+  in between, the run fails with `credential_required` and nothing runs.
+  `expose_api` plays no role for a user caller. **XSUAA only**: an OIDC
+  deployment's client token (`azp`; `is_client_token` reads only XSUAA claims) stays a
+  user caller. The row stays the client's (`created_by` the client id; all bindings and
+  keys share it, so they can read each other's runs), its activity carries
+  the note `RUN_AS_NOTE` (names nobody), and the one-run-per-(principal,
+  agent) 409 does not apply to it (a fresh slot key per call), the instance
+  cap does (there is no separate sub-cap for technical slots). **Attachments are in
   memory for the run only**: the multipart body is read by the module's own
   reader (Starlette's spools a part over 1 MB to disk), never stored or
   logged, the activity gets `{name, media_type, size}` per file; the media
@@ -4160,7 +4527,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `agents/odata/tools.py` prefers over pydantic-ai's `ctx.run_id`: so the
   audit row of a job or invoke run carries the `job_runs` id (workflow runs
   do not call `recording`, chat runs keep pydantic-ai's id).
-  `tests/test_invoke_api.py`, `tests/test_invoke_limits.py`
+  `tests/test_invoke_api.py`, `tests/test_invoke_limits.py`,
+  `tests/test_auth_client_token.py`
 - `agents/invoke_config.py` — the one reading of an agent's invoke settings,
   standard library only, called by storage and the invoke API alike:
   `invoke_limits_json` (`media_types` among the three sniffable ones,
@@ -4177,7 +4545,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
 - `templates/admin.html` — Admin UI (single-page, vanilla JS); an "Available to
   Joule" checkbox (`agent-expose-joule`, with a hint that it needs an API slug and
   that answers leave the app to SAP Joule), always sent as `expose_joule`, and a
-  "Joule" tag on the list row; attaches
+  "Joule" tag on the list row; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
   catalogue services to an agent (checkbox list and Allow writes), the
   catalogue itself is edited only in `ui5-admin/`. An agent save or delete
   reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
@@ -4192,7 +4560,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   keys. It
   offers `builtin:sharepoint` in destination mode only, with the views
   edited as JSON and the three pins sent through `DESTINATION_EXACT_KEYS`
-  (as typed, never trimmed). A server stored on an auth mode this page does
+  (as typed, never trimmed). Since 2.51.0 a SharePoint row also has "Upload
+  folder" (sent as typed, never trimmed, absent when blank) and an "Allow
+  upload" checkbox (enabled only with a folder, sent only as `true`); path and
+  views may both be blank when an upload folder is given ("SharePoint requires
+  at least one view" only when a path is given or no upload folder is), and a
+  stored entry round-trips unchanged. An Ariba row has "Event types" and
+  "Event statuses", comma-separated (each item sent as typed apart from the
+  split on `,` and the blanks around it; blank = the key absent); the server
+  judges the pins. Fixed hint texts, no value in an error text. A server stored on an auth mode this page does
   not offer for its toolset (`app_only`, for every built-in; such an entry
   is made in `ui5-admin/`) keeps that mode: it gets an option of its own,
   the loaded block is posted back as it was loaded (no secret: the server
@@ -4243,8 +4619,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   another toolset unticks both), with a fixed question of its own at the
   tick and again at the save when the row lists a system its answer did not
   cover, and sent only as `true` next to `allow_select: true`; two such rows
-  are refused before the save
-- `ui5-admin/` — SAPUI5 (TypeScript) rebuild of the admin UI, deployed to the
+  are refused before the save. The runs list, the workflow runs list, both run details
+  and the workflow step rows show the answer's `cost` as an estimate under the token
+  counts (`runCost`, `runCostText`, `runCostHtml`: `≈ € 0.04`, `< € 0.01` below a cent,
+  `(partly priced)` when `complete` is false, `no price for this model` in place of an
+  amount when `complete` is false and the amount 0; nothing for `null`); `tests/test_admin_ui.py`
+- `ui5-admin/` — SAPUI5 (TypeScript) rebuild of the admin UI (the workflow detail's fan-out step has an "Max new items per run" input, `stepMaxNewItems`: blank = no cap, 1 to 500 checked by `validators.ts`, sent as the step's `config`), deployed to the
   BTP HTML5 Application Repository and served at `/ui5admin`. Runs **alongside**
   `templates/admin.html`, which is still the supported admin at `/admin`. All HTTP goes through `webapp/service/AdminService.ts`, which sends
   `X-Requested-With: XMLHttpRequest` on every call, GET included (so the
@@ -4265,7 +4645,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   auth modes the server accepts per built-in. For `builtin:sharepoint`
   (`app_only` or `destination`) the dialog edits the views as JSON and sends
   the three pins as typed, never trimmed (the server refuses edge whitespace
-  instead of repairing it). `model/bitbucketEntry.ts` mirrors
+  instead of repairing it); since 2.51.0 it has an "Upload folder" input and
+  an "Allow upload" `Switch` (the folder sent as typed, the switch only as
+  `true` and only with a folder; path and views optional together, as the
+  server's `check_entry` reads them). For `builtin:ariba` it edits the event
+  type and status pins (1 to 10 each, 60 characters, the server's rules
+  mirrored, none added); every text is in the i18n bundle.
+  `model/bitbucketEntry.ts` mirrors
   `agents/bitbucket_config.py` for `builtin:bitbucket` and adds no rule:
   `clean` builds the block from nothing (its own keys, pins AND the
   destination as typed, never trimmed; a switch only as the boolean that is
@@ -4494,6 +4880,19 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     record of the systems it was agreed for (`confirmedAll`,
     `hanaEntry.selectAllNewlyAllowed`): an answer to one question never
     counts for the other. `hanaEntry.qunit.ts`, `AgentHanaJourney.ts`
+  - Cost under the token counts (`model/formatter.ts` `costText` / `hasCost`: the
+    answer's `cost` read by positive recognition, `≈ € 0.04`, `< € 0.01` below a cent,
+    `(partly priced)` when `complete` is false, `no price for this model` in place of an
+    amount when `complete` is false and the amount 0 (`runCostUnpriced`; the same rule in
+    the AI Core cost panel's estimate column), nothing for `null` or a malformed value):
+    a muted line in the Tokens column of the Runs and Workflow runs lists, a form row
+    "Estimated cost" under Tokens on both detail pages and a line on each workflow step
+    row (i18n `runCost*`, `colCost`). Two panels of the Settings page, "Model prices"
+    (the table of `GET`/`PUT /admin/api/model-prices`) and "AI Core cost" (the estimate
+    against the billed cost per month of `GET /admin/api/cost/months`; `< € 0.01` for an
+    amount that two decimals would show as zero, and no difference against a partly
+    priced estimate, which is a floor: `model/costMonths.ts`), are fed by those routes
+    (`agents/cost_routes.py`); see the cost entry above
   - Karma runs in a fixed desktop window (`karma.conf.js`, launcher
     `ChromeHeadlessDesktop`, 1440x900): at headless Chrome's default 800x600
     what fits in an `OverflowToolbar` depends on the machine's fonts, and on
@@ -4772,7 +5171,69 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   change is active (the classic admin's toasts; the UI5 admin's box for a failed reload). No
   new resource, environment variable, role, table or column (HANA schema generation
   unchanged, still 12); `scripts/import_bundle.py` still needs a Reload or restart after it;
-  2.48.0 adds the MCP server for SAP Joule Work (`agents/joule_mcp.py`, `agents/joule_mcp_ask.py`)
+  2.48.0 lets an application client call the invoke API without a user: `xs-security.json`
+  grants the instance's own client `invoke` (top-level `authorities`; the deploy updates the
+  XSUAA instance, and every binding and service key of it may then call the API), and such a
+  caller's run is the agent's `run_as_principal`'s with no bearer token bound, never two
+  calls held off by the per-user 409, still under `INVOKE_MAX_CONCURRENT`; the agent must
+  also have `expose_api` and a run-as principal (both re-read when the run starts), else it is
+  404 to such a caller; XSUAA client tokens only. The admin UIs' invoke hint says so. A
+  user's call is unchanged (`expose_api` plays no role for it). No new environment variable,
+  role, role collection, table or column (HANA schema generation unchanged, still 12);
+  2.49.0 stores the token consumption of every agent run (scheduler, Run now, invoke API) on
+  its `job_runs` row and answers it as `usage` in the admin run API, and the same per agent
+  step on its `workflow_step_runs` row (a workflow run's total is summed from its step rows
+  when read, not stored): four nullable columns on each of the two tables (`input_tokens`,
+  `output_tokens`, `cache_read_tokens`, `requests`), HANA schema generation 13 (added to
+  the tables in place by the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no
+  new resource, environment variable or role;
+  2.50.0 adds the estimated cost in euros of every agent run, workflow step and run and web
+  chat conversation (from a per-model token ledger and an admin price table: rates in
+  capacity units per 1,000 tokens and the price of one capacity unit) and, optionally, the
+  billed AI Core cost per month from the Usage Data Management reporting API through a
+  destination: two new tables (`model_usage`, `model_prices`) and two nullable columns on
+  `orchestrator_config` (`capacity_unit_price`, `prices_updated_at`), HANA schema generation
+  14 (added in place by the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new
+  resource or role. `MODEL_USAGE_RETENTION_DAYS`, `USAGE_DESTINATION` and
+  `USAGE_SUBACCOUNT_ID` are not in the descriptor (set per landscape in an `.mtaext`); the
+  `uas` service instance (plan `reporting-ga-admin`) and the destination to its reporting API
+  are made per landscape, not by the deploy. Without them the estimate works and the billed
+  cost reads "off". Unverified: the app's own reader against the real usage API (only the
+  recorded answer, as a fixture, and unit tests) and the opt-in Postgres and HANA suites
+  (only the statement compile check ran);
+  2.51.0 lets a `builtin:sharepoint` entry write: an optional `upload_folder` with the
+  switch `allow_upload` adds the tool `upload_workbook` (one new workbook per call into
+  that folder, the folder read first and never created, one `PUT` with
+  `conflictBehavior=fail`, sent once, `upload_outcome_unknown` when it may have landed;
+  `agents/sharepoint_upload.py`), and `path` / `views` become optional together; and a
+  `builtin:ariba` entry may pin `event_types` / `event_statuses`
+  (`agents/ariba_filter.py`): `list_events` then lists only matching events (Ariba has no
+  server-side type or state filter: each event is read, at most 40 per call, with a
+  cursor), and the event tools refuse another event with `event_not_allowed`. Both admin
+  UIs edit the new keys; `scripts/probe_sharepoint.py` gains `--folder` and `--upload`.
+  No new resource, environment variable, role, table or column (HANA schema generation
+  unchanged, still 14); the stored blocks of existing entries are unchanged. An entry with
+  `allow_upload` needs the site grant `write` for the app registration (`read` is enough
+  for the views). Unverified: the upload against a real tenant (the probe's `--upload` is
+  the check), Graph's answer to `conflictBehavior=fail` on an existing name, and the
+  status text Ariba gives a completed event;
+  2.52.0 lets an agent that has both a `builtin:ariba` entry and a `builtin:sharepoint`
+  entry with `allow_upload` store the PDFs it read from Ariba in the upload folder: a
+  per-agent document shelf (`agents/document_shelf.py`) that `read_document` fills and the
+  new tool `upload_document` (`agents/sharepoint_documents.py`) reads, one `PUT` per
+  document, sent once, a second store of the same document answered `already_stored`; an
+  agent without both entries behaves exactly as on 2.51.0. Both admin UIs say so under
+  "Allow upload". No new resource, environment variable, role, table or column (HANA
+  schema generation unchanged, still 14); the stored blocks of existing entries are
+  unchanged. Ran on a landscape (2026-12-03): a chat run stored four PDFs and one
+  workbook, read back through Graph, and Graph's 409 for an existing name was seen with
+  the probe. Unverified: `already_stored` through the app and a PDF over 4 MB through the
+  single `PUT`;
+  2.53.0 adds the item cap of a workflow's fan-out step (`max_new_items` in the step's
+  config, 1 to 500; items beyond it wait for a later run, no row and no step; both admin
+  UIs edit it): no new resource, environment variable, role, table or column (HANA schema
+  generation unchanged, still 14); a workflow without the key runs as before;
+  2.54.0 adds the MCP server for SAP Joule Work (`agents/joule_mcp.py`, `agents/joule_mcp_ask.py`)
   and the per-agent switch `expose_joule` (both admin UIs): the new scope `$XSAPPNAME.joule`,
   role template `AgentJouleUser` (`joule` only) and role collection `Agent Joule User` in
   `xs-security.json` (the deploy updates `uaa-service`; the collection is assigned per
@@ -4781,7 +5242,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `JOULE_MCP_SIGNING_SECRET` and `JOULE_MCP_DCR_TTL_SECONDS` are not in the descriptor, and
   without `JOULE_MCP_REDIRECT_URIS` every client registration is refused), anonymous approuter
   routes (`/mcp/agents`, the RFC 9728 and RFC 8414 metadata, the four `/mcp/oauth` paths), and
-  `agent_configs.expose_joule`, HANA schema generation 13 (one column added in place by the
+  `agent_configs.expose_joule`, HANA schema generation 15 (one column added in place by the
   HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource and no new
   environment variable (`JOULE_MCP_TIMEOUT_SECONDS` has a code default and is not in the
   descriptor; the challenge and the metadata use the existing `PUBLIC_BASE_URL`, which is the
@@ -4799,8 +5260,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   history**: `agent_configs` (every column), `skill_configs`, the
   orchestrator row, `workflows` with branches and steps, `odata_services`
   (with their `kind`), `ina_queries` (by name, with the stored description and
-  its stamp), `ide_conventions`, `mcp_oauth_clients`, `mcp_oauth_tokens`; not
-  job or workflow runs, the audit logs, IDE sessions and their children, OAuth
+  its stamp), `model_prices` (by model; the CU price and its stamp travel with the
+  orchestrator row), `ide_conventions`, `mcp_oauth_clients`, `mcp_oauth_tokens`; not
+  job or workflow runs, the model usage ledger (`model_usage`: history), the audit logs, IDE sessions and their children, OAuth
   flow states, the notification read markers (`admin_notification_state`),
   the web chat's tables and the data catalogue (`data_catalog_*`: the app
   rebuilds the graph from the registrations at start, so an admin's hints and
@@ -4859,13 +5321,21 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   accepts; prints names, statuses and the SAP user header, never a credential
   or a body; a user run takes a one-time passcode from the terminal
 - `scripts/probe_sharepoint.py` — standalone go/no-go probe for
-  `builtin:sharepoint` (nothing imported from the app, reads only), run
-  inside an app container that has the destination binding: does the
-  destination hand out a Graph token, does it resolve the site, is the
-  library there under that name, is the file there with its download
-  location on the site's host, does the download answer with a workbook.
-  Prints names, sizes, statuses and host names, never a token, the download
-  URL or a byte of the file (`tests/test_probe_sharepoint.py`)
+  `builtin:sharepoint` (nothing imported from the app, reads only unless
+  `--upload` is given), run inside an app container that has the destination
+  binding: does the destination hand out a Graph token (and which names its
+  `roles` claim holds, `none` when it holds none or cannot be read), does it
+  resolve the site, is the library there under that name; with `--path`, is
+  the file there with its download location on the site's host, does the
+  download answer with a workbook; with `--folder`, is the upload folder there
+  and a folder, and how many children it holds (`--path`, `--folder` or both).
+  `--upload` (only with `--folder`) PUTs ONE one-cell workbook
+  `agent-probe_<UTC stamp>.xlsx` into the folder with `conflictBehavior=fail`,
+  built with the standard library's `zipfile`, sent once (a transport error is
+  "outcome unknown", not repeated), and prints status, file name and size; it
+  never deletes: the probe file is removed by hand. Prints names, sizes,
+  statuses, role names and host names, never a token, the download URL or a
+  byte of a file (`tests/test_probe_sharepoint.py`)
 - `scripts/probe_bitbucket.py` — standalone go/no-go probe for
   `builtin:bitbucket` (nothing imported from the app, GET requests only),
   run inside an app container that has the destination binding: does the
@@ -4989,7 +5459,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (scope reference `joule` ONLY, like `AgentInvoker`), role collection `Agent Joule User`,
   assigned per landscape to the people who use the agents from Joule Work),
   plus the `JOBSCHEDULER` scope granted as authority to the
-  `agent-jobscheduler` instance (no role). Its `redirect-uris` are
+  `agent-jobscheduler` instance (no role), and (2.48.0) the top-level
+  `authorities: ["$XSAPPNAME.invoke"]`: a client-credentials token of any
+  binding or service key of this instance carries `invoke` and may call the
+  invoke API as a technical caller (`tests/test_xs_security_invoke.py`). Its `redirect-uris` are
   landscape-wide wildcards (`https://*.cfapps.<region>.hana.ondemand.com/**`);
   a landscape should pin them to its approuter route(s) in the `.mtaext`
 - `approuter/xs-app.json` — `/admin` requires admin scope, `/a2a`
@@ -5058,7 +5531,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    `BinaryContent` and `submit_result` as the run's output tool -> the outcome is
    written -> `GET /api/invoke/runs/{run_id}` answers result, the OData
    writes of the run (audit rows by `run_id`), text, activity and error to
-   that caller only
+   that caller only. An application client without a user (client
+   credentials) needs the agent's `expose_api` and `run_as_principal` too,
+   takes a slot of its own per call and runs under that `run_as_principal`
+   with no bearer token bound
 9. `POST /chat/api/conversations/{id}/messages` (the web chat, as the
    signed-in user): the conversation is locked idle→running -> uploads are
    read, sniffed and stored -> user and assistant rows -> the orchestrator

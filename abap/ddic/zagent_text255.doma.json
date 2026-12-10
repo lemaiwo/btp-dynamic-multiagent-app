@@ -1,0 +1,13 @@
+{
+  "name": "ZAGENT_TEXT255",
+  "description": "Agent data: text, lower case allowed",
+  "dataType": "CHAR",
+  "length": 255,
+  "decimals": 0,
+  "outputLength": 255,
+  "conversionExit": "",
+  "signExists": false,
+  "lowercase": true,
+  "valueTable": "",
+  "fixedValues": []
+}

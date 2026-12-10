@@ -27,6 +27,7 @@ from typing import Any
 from urllib.parse import SplitResult, urlsplit
 
 from sqlalchemy import (
+    BigInteger,
     DateTime,
     ForeignKey,
     Index,
@@ -665,7 +666,9 @@ class AgentConfig(Base):
     # and ephemeral sub-agents, all opt-in. Null means the defaults (off).
     deep_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     # --- invoke API (agents/invoke.py) --- independent of expose_chat and
-    # expose_api: POST /api/invoke/{api_slug} runs the agent as the caller.
+    # expose_api: POST /api/invoke/{api_slug} runs the agent as the calling
+    # user. An application client without a user may call it only when
+    # expose_api is on and run_as_principal is set too (it then runs as that).
     expose_invoke: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
@@ -872,6 +875,12 @@ class OrchestratorConfig(Base):
         Integer, nullable=False, default=1, server_default="1"
     )
     embedding_model: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # EUR per capacity unit in units of 10^-9, and the stamp of the price
+    # table as a whole (the CU price and every rate; agents/model_prices.py).
+    # Nullable, appended last: HDI alters the table in place (generation 14).
+    capacity_unit_price: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    prices_updated_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True)
 
 
 class SkillConfig(Base):
@@ -1464,6 +1473,115 @@ class WorkflowStep(Base):
         }
 
 
+def usage_answer(
+    input_tokens: int | None,
+    output_tokens: int | None,
+    cache_read_tokens: int | None,
+    requests: int | None,
+) -> dict[str, int] | None:
+    """The ``usage`` the admin run APIs answer, one shape for every run kind
+    (``job_runs``, ``workflow_step_runs`` and a workflow run's summed total):
+    ``None`` while nothing is recorded (``input_tokens`` NULL), else exactly
+    the five counts, ``total_tokens`` being input plus output."""
+    if input_tokens is None:
+        return None
+    inp = int(input_tokens)
+    out = int(output_tokens or 0)
+    return {
+        "input_tokens": inp,
+        "output_tokens": out,
+        "cache_read_tokens": int(cache_read_tokens or 0),
+        "total_tokens": inp + out,
+        "requests": int(requests or 0),
+    }
+
+
+def _write_usage(row: Any, usage: dict[str, int] | None) -> None:
+    """Set a run row's four usage columns from ``usage``; ``None`` leaves
+    them as they are (NULL on a new row)."""
+    if usage is None:
+        return
+    row.input_tokens = int(usage.get("input_tokens") or 0)
+    row.output_tokens = int(usage.get("output_tokens") or 0)
+    row.cache_read_tokens = int(usage.get("cache_read_tokens") or 0)
+    row.requests = int(usage.get("requests") or 0)
+
+
+LEDGER_SOURCES = ("job", "workflow_step", "chat")
+
+
+async def replace_model_usage(
+    session: AsyncSession,
+    *,
+    source: str,
+    ref_id: str,
+    parent_id: str | None,
+    rows: list[dict[str, Any]] | None,
+    at: datetime | None = None,
+) -> None:
+    """Stage the ledger rows of one run in the caller's transaction (no commit).
+
+    ``None`` leaves what is stored; a list replaces the rows of
+    ``(source, ref_id)``, because ``_finalize`` retries and a workflow step
+    can be finished twice: one set of rows per run, never a sum of attempts.
+    A model with no answered request is not stored."""
+    if rows is None:
+        return
+    await session.execute(
+        delete(ModelUsage)
+        .where(ModelUsage.source == source, ModelUsage.ref_id == ref_id)
+        .execution_options(synchronize_session=False)
+    )
+    stamp = at or datetime.now(timezone.utc)
+    for r in rows:
+        if int(r.get("requests") or 0) <= 0:
+            continue
+        session.add(ModelUsage(
+            source=source, ref_id=ref_id, parent_id=parent_id,
+            model=str(r["model"])[:128],
+            input_tokens=int(r.get("input_tokens") or 0),
+            output_tokens=int(r.get("output_tokens") or 0),
+            cache_read_tokens=int(r.get("cache_read_tokens") or 0),
+            requests=int(r["requests"]), created_at=stamp,
+        ))
+
+
+async def write_model_usage_separately(
+    session: AsyncSession,
+    *,
+    source: str,
+    ref_id: str,
+    parent_id: str | None,
+    rows: list[dict[str, Any]] | None,
+    at: datetime | None = None,
+) -> bool:
+    """Write the ledger rows of one run in a transaction of their own; never raises.
+
+    Called AFTER the run's outcome was committed, so a failing DELETE or
+    INSERT here can neither roll back nor lose that outcome: the ledger is a
+    side record. A failure is rolled back and logged by exception class only.
+    Answers whether the rows were written (``None`` rows: nothing to do, True).
+
+    A ``CancelledError`` during the write is not caught (it is no
+    ``Exception``) and passes through to the caller: the run's outcome is
+    already committed, and only that run's ledger rows are lost."""
+    if rows is None:
+        return True
+    try:
+        await replace_model_usage(session, source=source, ref_id=ref_id,
+                                  parent_id=parent_id, rows=rows, at=at)
+        await session.commit()
+        return True
+    except Exception as exc:  # noqa: BLE001 - the ledger never fails its caller
+        logger.warning("model usage ledger not written for %s (%s)", source,
+                       type(exc).__name__)
+        try:
+            await session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
 class WorkflowRun(Base):
     """One execution of a workflow.
 
@@ -1588,6 +1706,20 @@ class WorkflowStepRun(Base):
     finished_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # What an agent step's run spent (its own RunUsage, delegations and deep
+    # sub-agents included). NULL for a deterministic step kind, a skipped or
+    # blocked step, one that never reached the model, and older rows. The
+    # workflow run's total is summed from these when read
+    # (``workflow_runs_usage``), never stored. HANA schema generation 13.
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cache_read_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    requests: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    @property
+    def usage(self) -> dict[str, int] | None:
+        return usage_answer(self.input_tokens, self.output_tokens,
+                            self.cache_read_tokens, self.requests)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -1602,6 +1734,7 @@ class WorkflowStepRun(Base):
             "error": self.error,
             "started_at": self.started_at.isoformat() if self.started_at else None,
             "finished_at": self.finished_at.isoformat() if self.finished_at else None,
+            "usage": self.usage,
         }
 
 
@@ -1645,6 +1778,21 @@ class JobRun(Base):
     scheduler_schedule_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scheduler_run_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     scheduler_host: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # The run's token consumption (the whole run tree: delegated peers and
+    # deep sub-agents share the run's RunUsage), written once when the run
+    # ends. NULL: an older row, a run still in flight, or one that never
+    # reached the model. Nullable, so HANA adds them to a table with rows
+    # without a server_default (schema generation 13).
+    input_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    output_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    cache_read_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    requests: Mapped[int | None] = mapped_column(Integer, nullable=True)
+
+    @property
+    def usage(self) -> dict[str, int] | None:
+        """The admin run API's ``usage`` (see ``usage_answer``)."""
+        return usage_answer(self.input_tokens, self.output_tokens,
+                            self.cache_read_tokens, self.requests)
 
     @property
     def report(self) -> dict[str, Any] | None:
@@ -1679,6 +1827,7 @@ class JobRun(Base):
             "error": self.error,
             "notified": bool(self.notified),
             "created_by": self.created_by,
+            "usage": self.usage,
         }
 
 
@@ -1701,6 +1850,50 @@ class ModelProvider(Base):
     base_url: Mapped[str | None] = mapped_column(String(500), nullable=True)
     models_json: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class ModelUsage(Base):
+    """Append-only token ledger per model (cost in euros, part 1): one row per
+    model a job run, workflow step or chat turn used. No principal, no text;
+    survives the purge of runs and conversations (MODEL_USAGE_RETENTION_DAYS).
+    String and integer columns only (grouped on HANA). Generation 14."""
+
+    __tablename__ = "model_usage"
+    __table_args__ = (
+        Index("ix_model_usage_ref", "source", "ref_id"),
+        Index("ix_model_usage_parent", "source", "parent_id"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    source: Mapped[str] = mapped_column(String(16), nullable=False)  # LEDGER_SOURCES
+    ref_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    parent_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    input_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    output_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    cache_read_tokens: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    requests: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), index=True
+    )
+
+
+class ModelPrice(Base):
+    """An admin's rate of one model in capacity units per 1,000 tokens, stored
+    as an integer in units of 10^-9 (``agents/model_prices.py``): ``Numeric``
+    would be a float on SQLite, so the tests would not run the exact maths
+    HANA and Postgres do. ``cache_read_rate`` NULL: cached input is priced as
+    input. Generation 14."""
+
+    __tablename__ = "model_prices"
+
+    model: Mapped[str] = mapped_column(String(128), primary_key=True)
+    input_rate: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    output_rate: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    cache_read_rate: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -2201,6 +2394,18 @@ async def _create_and_migrate() -> None:
             conn, "orchestrator_config", "embeddings_enabled", "INTEGER NOT NULL DEFAULT 1"
         )
         await _ensure_column(conn, "orchestrator_config", "embedding_model", "VARCHAR(128)")
+        # A run's token consumption (2.49.0).
+        await _ensure_column(conn, "job_runs", "input_tokens", "INTEGER")
+        await _ensure_column(conn, "job_runs", "output_tokens", "INTEGER")
+        await _ensure_column(conn, "job_runs", "cache_read_tokens", "INTEGER")
+        await _ensure_column(conn, "job_runs", "requests", "INTEGER")
+        await _ensure_column(conn, "workflow_step_runs", "input_tokens", "INTEGER")
+        await _ensure_column(conn, "workflow_step_runs", "output_tokens", "INTEGER")
+        await _ensure_column(conn, "workflow_step_runs", "cache_read_tokens", "INTEGER")
+        await _ensure_column(conn, "workflow_step_runs", "requests", "INTEGER")
+        # Cost in euros (2.50.0).
+        await _ensure_column(conn, "orchestrator_config", "capacity_unit_price", "BIGINT")
+        await _ensure_column(conn, "orchestrator_config", "prices_updated_at", tstz)
         await _backfill_ide_revisions(conn)
         await _resync_ide_revisions(conn)
         # create_all only creates indexes together with a new table; an
@@ -2760,11 +2965,14 @@ def _clean_destination(oauth: Any, url: str | None = None) -> dict[str, Any]:
 _MAIL_THEME_URLS = frozenset({"builtin:smtp", "builtin:outlook"})
 
 
-# builtin:sharepoint: the one workbook (`site`, `library`, `path`) and the
-# `views` of it an agent may name, next to the destination name or the client
-# credentials. Nothing else is stored for it, whatever the block carried.
+# builtin:sharepoint: the site and library, the one workbook (`path`) and the
+# `views` of it an agent may name, and an `upload_folder` with `allow_upload`,
+# next to the destination name or the client credentials. Nothing else is
+# stored for it, whatever the block carried.
 _SHAREPOINT_URL = "builtin:sharepoint"
-_SHAREPOINT_PIN_KEYS = ("site", "library", "path")
+# Of these, those present: the workbook (`path` and `views`, together or not
+# at all) and the upload folder with its switch (`allow_upload` only as true).
+_SHAREPOINT_OPTIONAL_KEYS = ("path", "views", "upload_folder", "allow_upload")
 _SHAREPOINT_CREDENTIAL_KEYS = ("client_id", "client_secret", "uaa_url", "token_url", "scope")
 
 
@@ -2786,10 +2994,12 @@ def _clean_sharepoint_entry(
     and ``str()`` every value): ``check_pins`` refuses a pin that is not in
     its exact form and returns nothing, so a pin repaired here would be
     stored in a form no gate has seen, and a number or a list would become
-    its ``str()``. The check runs on the very dict that is returned. The
-    views are stored as ``clean_views`` returns them, never the posted ones.
+    its ``str()``. The check (``check_entry``: pins, workbook, upload
+    folder) runs on the very dict that is returned. The views are stored in
+    their checked form (``views_config``), never the posted ones; a false
+    ``allow_upload`` is not stored.
     """
-    from agents.sharepoint_views import check_pins, clean_views
+    from agents.sharepoint_views import check_entry, views_config
 
     src = oauth if isinstance(oauth, dict) else {}
     if mode not in (AUTH_MODE_DESTINATION, AUTH_MODE_APP_ONLY):
@@ -2821,9 +3031,18 @@ def _clean_sharepoint_entry(
         cleaned.update(
             (k, credential[k]) for k in _SHAREPOINT_CREDENTIAL_KEYS if k in credential
         )
-    cleaned.update((k, src.get(k)) for k in _SHAREPOINT_PIN_KEYS)
-    check_pins(cleaned)
-    cleaned["views"] = clean_views(src.get("views"))
+    cleaned.update((k, src.get(k)) for k in ("site", "library"))
+    # The optional keys are kept only when they are there: an entry of
+    # today (a workbook, no upload folder) is stored exactly as before.
+    cleaned.update(
+        (k, src.get(k)) for k in _SHAREPOINT_OPTIONAL_KEYS if src.get(k) is not None
+    )
+    views = check_entry(cleaned)
+    if views is not None:
+        cleaned["views"] = views_config(views)
+    # A JSON boolean (`check_entry` refused anything else), stored only as true.
+    if cleaned.get("allow_upload") is not True:
+        cleaned.pop("allow_upload", None)
     return cleaned
 
 
@@ -2931,6 +3150,13 @@ def _clean_oauth(
         # stored only as checked, and there is no top-level destination.
         return _clean_hana_entry(oauth, mode)
     cleaned = _clean_oauth_block(oauth, mode, fallback, url=url)
+    if cleaned is not None and builtin == _ARIBA_URL:
+        # The destination as for every destination built-in, plus the event
+        # type / status pins, stored exactly as checked (`agents.ariba_filter`,
+        # the reading of the gate and the build; a bad pin is a ValueError).
+        from agents.ariba_filter import pins_of as ariba_pins_of
+
+        cleaned.update(ariba_pins_of(oauth).stored())
     if cleaned is not None and builtin in _MAIL_THEME_URLS and isinstance(oauth, dict):
         from agents.mail_render import MailTheme
 
@@ -4067,6 +4293,13 @@ def _next_odata_stamp(previous: datetime | None) -> datetime:
     return stored + timedelta(microseconds=1)
 
 
+# Public names of the two stamp helpers for modules outside this one (the
+# price table of agents/model_prices.py); the private names stay for the
+# OData and InA code that has always used them.
+next_stamp = _next_odata_stamp
+as_utc = _odata_utc
+
+
 def _warn_generic_kind(name: str) -> None:
     """One WARNING when a write sets a service's kind to ``generic``.
 
@@ -4682,6 +4915,15 @@ def validate_workflow_parts(
                     f"Step {s.get('position')} names agent {agent!r}, which does not "
                     "exist or is disabled."
                 )
+            if s.get("fan_out"):
+                # The fan-out step's item cap (FanOutConfig); the config of
+                # any other agent step is ignored, as before.
+                try:
+                    validate_step_config(kind, s.get("config"), fan_out=True)
+                except ValueError as e:
+                    raise ValueError(
+                        f"Step {s.get('position')} (fan-out) has an invalid config: {e}"
+                    ) from None
         else:
             if s.get("fan_out"):
                 raise ValueError(
@@ -4871,7 +5113,8 @@ async def upsert_workflow(
             fan_out=1 if s.get("fan_out") else 0,
             step_timeout_seconds=int(s.get("step_timeout_seconds") or 600),
             kind=kind,
-            config_json=config_to_json(kind, s.get("config")),
+            config_json=config_to_json(kind, s.get("config"),
+                                       fan_out=bool(s.get("fan_out"))),
         ))
     if commit:
         await session.commit()
@@ -5036,15 +5279,66 @@ async def finish_step_run(
     status: str,
     output: str | None = None,
     error: str | None = None,
+    usage: dict[str, int] | None = None,
+    model_usage: list[dict[str, Any]] | None = None,
 ) -> None:
+    """Write a step's outcome. ``usage``: its token counts, or ``None`` to
+    leave the columns NULL (a deterministic step, nothing spent).
+    ``model_usage``: the step's per-model ledger rows, written after the
+    outcome's commit in a transaction of their own (a ledger failure is
+    logged, the outcome stays); ``None`` leaves the ledger alone."""
     row = await session.get(WorkflowStepRun, step_run_id)
     if row is None:
         return
     row.status = status
     row.output = output
     row.error = error
-    row.finished_at = datetime.now(timezone.utc)
+    _write_usage(row, usage)
+    finished_at = datetime.now(timezone.utc)
+    row.finished_at = finished_at
+    parent_id = row.workflow_run_id
     await session.commit()
+    await write_model_usage_separately(
+        session, source="workflow_step", ref_id=step_run_id, parent_id=parent_id,
+        rows=model_usage, at=finished_at,
+    )
+
+
+# IN lists are sent in chunks of at most this many ids (HANA and Postgres
+# both take far more; this keeps one statement's bind list modest).
+_USAGE_ID_BATCH = 500
+
+
+async def workflow_runs_usage(
+    session: AsyncSession, run_ids: list[str]
+) -> dict[str, dict[str, int] | None]:
+    """The token total of each workflow run, summed from its step rows: one
+    grouped statement per ``_USAGE_ID_BATCH`` ids, never one per run.
+
+    Only steps with recorded usage count (``input_tokens IS NOT NULL``); a
+    run none of whose steps has any answers ``None``, as does an id that is
+    not a run. A live run answers what its finished steps used so far.
+    Integer columns only: no Text compare (HANA).
+    """
+    totals: dict[str, dict[str, int] | None] = dict.fromkeys(run_ids)
+    ids = list(dict.fromkeys(run_ids))
+    for start in range(0, len(ids), _USAGE_ID_BATCH):
+        chunk = ids[start:start + _USAGE_ID_BATCH]
+        rows = await session.execute(
+            select(
+                WorkflowStepRun.workflow_run_id,
+                func.sum(WorkflowStepRun.input_tokens),
+                func.sum(WorkflowStepRun.output_tokens),
+                func.sum(WorkflowStepRun.cache_read_tokens),
+                func.sum(WorkflowStepRun.requests),
+            )
+            .where(WorkflowStepRun.workflow_run_id.in_(chunk),
+                   WorkflowStepRun.input_tokens.is_not(None))
+            .group_by(WorkflowStepRun.workflow_run_id)
+        )
+        for run_id, inp, out, cache, requests in rows.all():
+            totals[run_id] = usage_answer(inp, out, cache, requests)
+    return totals
 
 
 async def get_workflow_run(session: AsyncSession, run_id: str) -> WorkflowRun | None:
@@ -5485,7 +5779,16 @@ async def finish_job_run(
     report: dict[str, Any] | None = None,
     error: str | None = None,
     activity: dict[str, Any] | None = None,
+    usage: dict[str, int] | None = None,
+    model_usage: list[dict[str, Any]] | None = None,
 ) -> None:
+    """Write a run's outcome. ``usage``: the run's token counts
+    (``input_tokens``, ``output_tokens``, ``cache_read_tokens``,
+    ``requests``), or ``None`` to leave the columns NULL. ``model_usage``:
+    the same split per model (``agents.model_usage``), written to the ledger
+    after the outcome's commit in a transaction of its own (a ledger failure
+    is logged, the outcome stays), replacing the run's rows; ``None`` leaves
+    them."""
     row = await session.get(JobRun, run_id)
     if row is None:
         return
@@ -5495,8 +5798,16 @@ async def finish_job_run(
     row.error = error
     if activity is not None:
         row.activity_json = json.dumps(activity)
-    row.finished_at = datetime.now(timezone.utc)
+    _write_usage(row, usage)
+    finished_at = datetime.now(timezone.utc)
+    row.finished_at = finished_at
     await session.commit()
+    # After the outcome's commit, in a transaction of its own: a ledger
+    # failure is logged and never undoes (or retries) the outcome.
+    await write_model_usage_separately(
+        session, source="job", ref_id=run_id, parent_id=None,
+        rows=model_usage, at=finished_at,
+    )
 
 
 async def get_job_run(session: AsyncSession, run_id: str) -> JobRun | None:
@@ -5587,7 +5898,9 @@ _SMTP_DEST_KEYS = ("destination", "recipients", "from")
 # destination's technical user. `spaces` may arrive as a list (a bundle);
 # the generic cleaner stores it comma-separated.
 _CONFLUENCE_DEST_KEYS = ("destination", "spaces", "api_base")
-# builtin:ariba: the destination name alone. URL, API key, realm and the
+# builtin:ariba: the destination name here; `_clean_oauth` adds the optional
+# `event_types` / `event_statuses` pins (agents/ariba_filter.py), which this
+# generic cleaner would trim and stringify. URL, API key, realm and the
 # technical user are the destination's (`URL.headers.*`, `URL.queries.*`);
 # no user_context, as for builtin:confluence.
 _ARIBA_DEST_KEYS = ("destination",)
