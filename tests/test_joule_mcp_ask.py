@@ -23,6 +23,7 @@ import asyncio
 import json
 import logging
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -163,7 +164,9 @@ async def test_ask_runs_the_specialist_as_the_caller(validator, build):
     result = await _ask("basic", "ask_alpha_one", {"question": "hello"})
     body = _payload(result)
     assert body["answer"] == "answer to hello after 0"
-    assert result.structuredContent == body
+    # One answer form: the text content only (no output schema is declared,
+    # so the SDK does not require structuredContent).
+    assert result.structuredContent is None
     seen = build.specialists["Alpha"].seen
     assert len(seen) == 1
     s = seen[0]
@@ -345,3 +348,196 @@ async def test_hidden_tier_agent_is_unknown_tool(validator, build):
     assert result.isError
     assert result.content[0].text == joule_mcp.UNKNOWN_TOOL
     assert build.specialists["Beta"].seen == []
+
+
+# --------------------------------------------------------------------------
+# What the client receives stays within the cap
+# --------------------------------------------------------------------------
+def _received_chars(result) -> int:
+    total = sum(len(c.text) for c in result.content if c.type == "text")
+    if result.structuredContent is not None:
+        total += len(json.dumps(result.structuredContent, ensure_ascii=False))
+    return total
+
+
+async def test_an_answer_near_the_cap_is_received_once(validator, build):
+    build.specialists["Alpha"].answer = lambda q, h: "x" * 59_000
+    result = await _ask("basic", "ask_alpha_one", {"question": "q"})
+    assert not result.isError
+    assert _received_chars(result) <= joule_mcp_ask.MAX_RESULT_CHARS
+
+
+async def test_non_ascii_answer_is_measured_as_sent(validator, build):
+    # 40,000 characters that json.dumps would escape six-fold: the text the
+    # client receives must stay within the cap (here: sent unescaped).
+    build.specialists["Alpha"].answer = lambda q, h: "é" * 40_000
+    result = await _ask("basic", "ask_alpha_one", {"question": "q"})
+    assert not result.isError
+    assert _received_chars(result) <= joule_mcp_ask.MAX_RESULT_CHARS
+    assert _payload(result)["answer"] == "é" * 40_000
+
+
+async def test_escaped_answer_over_the_cap_is_refused(validator, build):
+    # 40,000 quotes are 80,000 characters once escaped in the JSON text.
+    build.specialists["Alpha"].answer = lambda q, h: '"' * 40_000
+    result = await _ask("basic", "ask_alpha_one", {"question": "q"})
+    assert result.isError
+    assert result.content[0].text == joule_mcp_ask.RESULT_TOO_LARGE
+
+
+# --------------------------------------------------------------------------
+# The stored history is capped
+# --------------------------------------------------------------------------
+from pydantic_ai.messages import (  # noqa: E402
+    ModelRequest,
+    ModelResponse,
+    TextPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
+
+
+def _turn(n: int) -> list[Any]:
+    """One turn of four messages: prompt, tool call, tool return, answer."""
+    return [
+        ModelRequest(parts=[UserPromptPart(content=f"q{n}")]),
+        ModelResponse(parts=[ToolCallPart(tool_name="t", args={}, tool_call_id=f"c{n}")]),
+        ModelRequest(parts=[ToolReturnPart(tool_name="t", content="r", tool_call_id=f"c{n}")]),
+        ModelResponse(parts=[TextPart(content=f"a{n}")]),
+    ]
+
+
+def _is_turn_start(message: Any) -> bool:
+    return isinstance(message, ModelRequest) and any(
+        isinstance(p, UserPromptPart) for p in message.parts)
+
+
+def test_trim_history_keeps_whole_turns_within_the_cap():
+    history = [m for n in range(15) for m in _turn(n)]  # 60 messages
+    kept = joule_mcp_ask.trim_history(history)
+    assert len(kept) <= joule_mcp_ask.MAX_HISTORY_MESSAGES
+    assert _is_turn_start(kept[0])
+    assert kept == history[-40:]  # 10 whole turns of 4
+
+
+def test_trim_history_never_splits_a_tool_call():
+    history = [m for n in range(14) for m in _turn(n)]  # 56: the cut falls mid-turn
+    history = [history[0]] + history  # 57, so the last 40 start mid-turn
+    kept = joule_mcp_ask.trim_history(history)
+    assert len(kept) <= 40
+    assert _is_turn_start(kept[0])
+
+
+def test_trim_history_short_history_unchanged():
+    history = [m for n in range(3) for m in _turn(n)]
+    assert joule_mcp_ask.trim_history(history) == history
+
+
+def test_trim_history_one_long_turn_keeps_that_turn():
+    # A single turn longer than the cap: kept from its prompt (the run's
+    # own request limit bounds it), never cut inside it.
+    turn = [ModelRequest(parts=[UserPromptPart(content="q")])]
+    for n in range(30):
+        turn += _turn(n)[1:3]
+    turn.append(ModelResponse(parts=[TextPart(content="a")]))
+    history = _turn(99) + turn
+    kept = joule_mcp_ask.trim_history(history)
+    assert kept == turn
+
+
+async def test_stored_history_is_capped(validator, build):
+    agent = build.specialists["Alpha"]
+
+    async def run(prompt, *, message_history=None, usage_limits=None, **kw):
+        history = list(message_history or [])
+        return _Result("ok", history + _turn(len(history)))
+
+    agent.run = run
+    cid = None
+    for i in range(15):
+        args = {"question": f"q{i}"} | ({"conversation_id": cid} if cid else {})
+        cid = _payload(await _ask("basic", "ask_alpha_one", args))["conversation_id"]
+    principal = auth._principal_claim(TOKENS["basic"])
+    stored = await joule_mcp_ask.store.get_history(principal, f"alpha-one/{cid}")
+    assert 0 < len(stored) <= joule_mcp_ask.MAX_HISTORY_MESSAGES
+    assert _is_turn_start(stored[0])
+
+
+# --------------------------------------------------------------------------
+# The private A2A store this module borrows is pinned
+# --------------------------------------------------------------------------
+def test_conversation_store_import_is_pinned():
+    import inspect
+
+    from agents import a2a
+
+    # A rename in agents/a2a.py must fail here, not at the app's import.
+    assert joule_mcp_ask._ConversationStore is a2a._ConversationStore
+    assert isinstance(joule_mcp_ask.store, a2a._ConversationStore)
+    pinned = {
+        "get_history": ["self", "principal", "context_id"],
+        "set_history": ["self", "principal", "context_id", "history"],
+    }
+    for name, params in pinned.items():
+        method = getattr(a2a._ConversationStore, name)
+        assert inspect.iscoroutinefunction(method), name
+        assert list(inspect.signature(method).parameters) == params, name
+    # The module uses no other method of the store.
+    src = inspect.getsource(joule_mcp_ask)
+    used = set(re.findall(r"\bstore\.([A-Za-z_]+)\(", src))
+    assert used <= set(pinned), used
+
+
+# --------------------------------------------------------------------------
+# The run's own deadline
+# --------------------------------------------------------------------------
+@pytest.mark.parametrize("raw,expected", [
+    (None, 300.0), ("", 300.0), ("120", 120.0), ("5", 10.0), ("0", 10.0),
+    ("-3", 10.0), ("99999", 3600.0), ("3600", 3600.0),
+])
+def test_run_timeout_from_the_environment(monkeypatch, raw, expected):
+    if raw is None:
+        monkeypatch.delenv("JOULE_MCP_TIMEOUT_SECONDS", raising=False)
+    else:
+        monkeypatch.setenv("JOULE_MCP_TIMEOUT_SECONDS", raw)
+    assert joule_mcp_ask.run_timeout_seconds() == expected
+
+
+def test_run_timeout_not_an_integer_warns_without_the_value(monkeypatch, caplog):
+    caplog.set_level(logging.DEBUG)
+    monkeypatch.setenv("JOULE_MCP_TIMEOUT_SECONDS", "abc-secret-xyz")
+    assert joule_mcp_ask.run_timeout_seconds() == 300.0
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "JOULE_MCP_TIMEOUT_SECONDS" in warnings[0].getMessage()
+    assert "abc-secret-xyz" not in caplog.text
+
+
+async def test_run_over_the_deadline_is_a_timeout(validator, build, monkeypatch):
+    monkeypatch.setattr(joule_mcp_ask, "run_timeout_seconds", lambda: 0.05)
+    agent = build.specialists["Alpha"]
+    agent.gate = asyncio.Event()
+    agent.expect = 99  # never set: the run hangs until our deadline
+    offer = joule_mcp.offered(build, access.BASIC)[0]
+    caller = joule_mcp.Caller(claims=TOKENS["basic"], principal="u-1",
+                              jwt="basic", tier="basic")
+    before = (auth.current_jwt.get(), auth.current_principal.get(),
+              auth.current_claims.get(), access.current_access.get())
+    result = await joule_mcp_ask.ask(build, offer, caller, {"question": "q"})
+    assert result.root.isError
+    assert result.root.content[0].text == joule_mcp_ask.RUN_TIMEOUT
+    assert result.root.content[0].text.startswith("timeout:")
+    assert (auth.current_jwt.get(), auth.current_principal.get(),
+            auth.current_claims.get(), access.current_access.get()) == before
+    assert build.in_flight.value == 0
+    # Nothing stored for a turn the caller never saw.
+    assert joule_mcp_ask.store._contexts == {}
+
+
+async def test_a_tools_own_timeout_is_not_ours(validator, build, monkeypatch):
+    monkeypatch.setattr(joule_mcp_ask, "run_timeout_seconds", lambda: 30)
+    build.specialists["Alpha"].fail = TimeoutError()
+    result = await _ask("basic", "ask_alpha_one", {"question": "q"})
+    assert result.isError
+    assert result.content[0].text == joule_mcp_ask.run_failed("TimeoutError")
