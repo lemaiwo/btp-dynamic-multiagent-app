@@ -75,8 +75,8 @@
     },
     {
       "name": "AgentJouleUser",
-      "description": "Ask the agents made available to SAP Joule as the signed-in user",
-      "scope-references": ["$XSAPPNAME.user", "$XSAPPNAME.joule"]
+      "description": "Ask the agents made available to SAP Joule as the signed-in user (joule only; the chat needs Agent User)",
+      "scope-references": ["$XSAPPNAME.joule"]
     }
   ],
   "role-collections": [
