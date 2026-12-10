@@ -22,13 +22,13 @@ BASELINE = {
         # The Joule Work MCP server, its anonymous RFC 9728 metadata and its
         # OAuth facade (agents/joule_oauth.py; the approval form has its own
         # cookie and signature binding).
-        "^/mcp/agents(/)?$": False,
-        "^/\\.well-known/oauth-protected-resource/mcp/agents$": False,
-        "^/\\.well-known/oauth-authorization-server$": False,
-        "^/mcp/oauth/register$": False,
-        "^/mcp/oauth/authorize$": False,
-        "^/mcp/oauth/token$": False,
-        "^/mcp/oauth/callback$": False,
+        "^/mcp/agents(/)?(\\?.*)?$": False,
+        "^/\\.well-known/oauth-protected-resource/mcp/agents(\\?.*)?$": False,
+        "^/\\.well-known/oauth-authorization-server(\\?.*)?$": False,
+        "^/mcp/oauth/register(\\?.*)?$": False,
+        "^/mcp/oauth/authorize(\\?.*)?$": False,
+        "^/mcp/oauth/token(\\?.*)?$": False,
+        "^/mcp/oauth/callback(\\?.*)?$": False,
         "^/ui5admin/resources/(.*)$": False,
         "^/ui5admin/backend/(.*)$": False,
         "^/ui5admin/?$": False,

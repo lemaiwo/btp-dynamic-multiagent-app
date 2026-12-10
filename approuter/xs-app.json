@@ -40,50 +40,43 @@
       "scope": "$XSAPPNAME.invoke"
     },
     {
-      "source": "^/mcp/agents(/)?$",
-      "target": "/mcp/agents$1",
+      "source": "^/mcp/agents(/)?(\\?.*)?$",
       "destination": "pydantic-agent-backend",
       "authenticationType": "none",
       "csrfProtection": false
     },
     {
-      "source": "^/\\.well-known/oauth-protected-resource/mcp/agents$",
-      "target": "/.well-known/oauth-protected-resource/mcp/agents",
+      "source": "^/\\.well-known/oauth-protected-resource/mcp/agents(\\?.*)?$",
       "destination": "pydantic-agent-backend",
       "authenticationType": "none",
       "csrfProtection": false
     },
     {
-      "source": "^/\\.well-known/oauth-authorization-server$",
-      "target": "/.well-known/oauth-authorization-server",
+      "source": "^/\\.well-known/oauth-authorization-server(\\?.*)?$",
       "destination": "pydantic-agent-backend",
       "authenticationType": "none",
       "csrfProtection": false
     },
     {
-      "source": "^/mcp/oauth/register$",
-      "target": "/mcp/oauth/register",
+      "source": "^/mcp/oauth/register(\\?.*)?$",
       "destination": "pydantic-agent-backend",
       "authenticationType": "none",
       "csrfProtection": false
     },
     {
-      "source": "^/mcp/oauth/authorize$",
-      "target": "/mcp/oauth/authorize",
+      "source": "^/mcp/oauth/authorize(\\?.*)?$",
       "destination": "pydantic-agent-backend",
       "authenticationType": "none",
       "csrfProtection": false
     },
     {
-      "source": "^/mcp/oauth/token$",
-      "target": "/mcp/oauth/token",
+      "source": "^/mcp/oauth/token(\\?.*)?$",
       "destination": "pydantic-agent-backend",
       "authenticationType": "none",
       "csrfProtection": false
     },
     {
-      "source": "^/mcp/oauth/callback$",
-      "target": "/mcp/oauth/callback",
+      "source": "^/mcp/oauth/callback(\\?.*)?$",
       "destination": "pydantic-agent-backend",
       "authenticationType": "none",
       "csrfProtection": false

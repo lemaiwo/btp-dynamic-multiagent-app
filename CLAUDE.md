@@ -4996,7 +4996,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   requires `a2a` scope, `/ui5ide` and `/ide/api` require `developer`,
   `/api/invoke/...` requires `invoke` (server-to-server, `csrfProtection`
   off, placed before the catch-all; `tests/test_ide_csrf_config.py` pins
-  every route's flag), `/mcp/agents` (`^/mcp/agents(/)?$`, the Joule Work MCP
+  every route's flag), `/mcp/agents` (`^/mcp/agents(/)?(\\?.*)?$`, the Joule Work MCP
   server) is `authenticationType` none, no scope, csrf off (the backend validates
   the bearer token, the `joule` scope and the user itself, and answers the RFC 9728
   challenge; it never accepts a cookie session), and so are the exact routes (dots
@@ -5004,7 +5004,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `/.well-known/oauth-authorization-server` and `/mcp/oauth/register`, `authorize`
   (GET page and POST decision: the form has its own cookie and signature binding),
   `token` and `callback` (`agents/joule_oauth.py`); `/.well-known/agent-card.json`
-  is anonymous. The two IDE backend routes
+  is anonymous. The approuter matches `source` against the URL WITH its query
+  string, so a route that takes query parameters needs `(\\?.*)?` before `$` (and
+  no `target`, which would drop the query; seen on a landscape 2026-12-10). The two IDE backend routes
   (`/ui5ide/backend/...` and `/ide/api/...`, also in `ui5-ide/xs-app.json`)
   have `csrfProtection: true`; every other route has it off
 - `JOULE_A2A.md` — configuration guide for BTP + Joule Agent Hub

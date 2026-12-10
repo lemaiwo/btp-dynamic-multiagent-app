@@ -202,9 +202,9 @@ def test_approuter_mcp_route_is_anonymous_before_catch_all():
     import re
 
     routes = _approuter_routes()
-    idx = next(i for i, r in enumerate(routes) if r["source"] == "^/mcp/agents(/)?$")
+    idx = next(i for i, r in enumerate(routes) if r["source"] == "^/mcp/agents(/)?(\\?.*)?$")
     r = routes[idx]
-    assert r["target"] == "/mcp/agents$1"
+    assert "target" not in r  # the original URL, query string included
     assert r["destination"] == "pydantic-agent-backend"
     assert r["authenticationType"] == "none"
     assert r["csrfProtection"] is False
@@ -212,6 +212,7 @@ def test_approuter_mcp_route_is_anonymous_before_catch_all():
     assert idx < next(i for i, x in enumerate(routes) if x["source"] == "^(.*)$")
     # Exactly the two paths the app serves; nothing deeper.
     assert re.match(r["source"], "/mcp/agents") and re.match(r["source"], "/mcp/agents/")
+    assert re.match(r["source"], "/mcp/agents?a=b") and re.match(r["source"], "/mcp/agents/?a=b")
     assert not re.match(r["source"], "/mcp/agents/x")
     assert not re.match(r["source"], "/mcp/agentsx")
 
@@ -220,12 +221,12 @@ def _anonymous_exact_routes():
     from agents import joule_mcp, joule_oauth
 
     return {
-        r"^/\.well-known/oauth-protected-resource/mcp/agents$": joule_mcp.METADATA_PATH,
-        r"^/\.well-known/oauth-authorization-server$": joule_oauth.AS_METADATA_PATH,
-        "^/mcp/oauth/register$": joule_oauth.REGISTER_PATH,
-        "^/mcp/oauth/authorize$": joule_oauth.AUTHORIZE_PATH,
-        "^/mcp/oauth/token$": joule_oauth.TOKEN_PATH,
-        "^/mcp/oauth/callback$": joule_oauth.CALLBACK_PATH,
+        r"^/\.well-known/oauth-protected-resource/mcp/agents(\?.*)?$": joule_mcp.METADATA_PATH,
+        r"^/\.well-known/oauth-authorization-server(\?.*)?$": joule_oauth.AS_METADATA_PATH,
+        r"^/mcp/oauth/register(\?.*)?$": joule_oauth.REGISTER_PATH,
+        r"^/mcp/oauth/authorize(\?.*)?$": joule_oauth.AUTHORIZE_PATH,
+        r"^/mcp/oauth/token(\?.*)?$": joule_oauth.TOKEN_PATH,
+        r"^/mcp/oauth/callback(\?.*)?$": joule_oauth.CALLBACK_PATH,
     }
 
 
@@ -240,12 +241,29 @@ def test_approuter_oauth_routes_are_anonymous_and_exact():
         assert r["authenticationType"] == "none", source
         assert r["csrfProtection"] is False, source
         assert "scope" not in r, source
-        assert r["target"] == path, source
+        assert "target" not in r, source  # forwarded as sent, query included
         assert r["destination"] == "pydantic-agent-backend", source
         assert idx < catch_all, source
         assert re.match(source, path)
+        assert re.match(source, path + "?a=b&c=d")
         assert not re.match(source, path + "x")
         assert not re.match(source, path + "/x")
+        assert not re.match(source, path + "x?a=b")
     # The dots are escaped: no look-alike path is routed anonymously.
     assert not any(re.match(s, "/Xwell-known/oauth-authorization-server")
                    for s in _anonymous_exact_routes())
+
+
+def test_approuter_first_match_for_query_urls_is_the_anonymous_route():
+    """@sap/approuter matches `source` against the URL WITH its query string
+    (seen on a landscape): a route without `(\\?.*)?` sends the OAuth redirect
+    to the catch-all, i.e. the approuter login page."""
+    import re
+
+    routes = _approuter_routes()
+    for url in ("/mcp/oauth/authorize?response_type=code&client_id=c",
+                "/mcp/oauth/callback?code=c&state=s",
+                "/mcp/agents?x=1"):
+        first = next(r for r in routes if re.search(r["source"], url))
+        assert first["authenticationType"] == "none", url
+        assert first["source"] != "^(.*)$", url
