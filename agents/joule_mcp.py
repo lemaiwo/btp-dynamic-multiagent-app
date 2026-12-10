@@ -50,6 +50,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 from fastapi import APIRouter, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse
@@ -221,10 +222,6 @@ def _caller() -> Caller | None:
     return caller if isinstance(caller, Caller) else None
 
 
-def _offers_for_caller() -> list[Offer]:
-    return _caller_and_offers()[2]
-
-
 def _caller_and_offers() -> tuple[Caller | None, Any, list[Offer]]:
     """The caller, the build and what it may ask, read once per request so
     a call runs on the build its offer was taken from."""
@@ -254,7 +251,7 @@ def _error(text: str) -> types.ServerResult:
 
 async def _list_tools(_req: types.ListToolsRequest) -> types.ServerResult:
     try:
-        offers = _offers_for_caller()
+        offers = _caller_and_offers()[2]
     except Exception as exc:  # noqa: BLE001 - never an error text to the client
         logger.warning("Joule Work MCP: listing the agents failed (%s)",
                        type(exc).__name__)
@@ -318,8 +315,36 @@ def is_mcp_path(path: str) -> bool:
     return path in (MOUNT_PATH, MOUNT_PATH + "/")
 
 
-def _base_url() -> str:
-    return auth.public_base_url() or auth.current_base_url.get() or ""
+def _valid_base(value: Any) -> str | None:
+    """``value`` when it is a plain ``http(s)://host[:port][/path]`` URL in
+    ASCII without control characters, quotes, userinfo, query or fragment;
+    else ``None``. It goes into a quoted header value (encoded latin-1) and
+    into the metadata, so anything else is left out, never a 500."""
+    if not isinstance(value, str) or not value or not value.isascii():
+        return None
+    if any(ord(c) < 0x21 or c in '"\\\x7f' for c in value):
+        return None
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return None
+    if (parts.scheme not in ("http", "https") or not parts.hostname
+            or "@" in parts.netloc or parts.query or parts.fragment):
+        return None
+    return value.rstrip("/")
+
+
+def _base_url() -> str | None:
+    """The public base the challenge and the metadata name.
+
+    Where tokens are enforced only the configured base
+    (``auth.public_base_url()``) counts: ``current_base_url`` may come from
+    forwarded Host headers, which the caller controls. Locally that fallback
+    stays. Either way the value is checked (:func:`_valid_base`).
+    """
+    if auth.auth_enforced():
+        return _valid_base(auth.public_base_url())
+    return _valid_base(auth.public_base_url() or auth.current_base_url.get())
 
 
 def challenge() -> str:
@@ -372,6 +397,10 @@ class JouleMcpApp:
             await send_refusal(send, 503, _UNAVAILABLE)
             return
         tier = access.ADVANCED if access.is_developer(claims) else access.BASIC
+        # Principal and JWT are read from THIS wrapper's context: the
+        # JWTBindingMiddleware (app.py) bound them for this request from the
+        # token require_joule_user just validated. The handlers cannot read
+        # them (they run in the lifespan's task group), hence the scope key.
         caller = Caller(
             claims=claims,
             principal=auth.current_principal.get(),
@@ -389,8 +418,9 @@ router = APIRouter()
 @router.get(METADATA_PATH, include_in_schema=False)
 async def protected_resource_metadata() -> JSONResponse:
     """RFC 9728 metadata of this resource; anonymous (the client reads it
-    before it signs in). 404 when no public base or no authorization server
-    is known (local development without XSUAA)."""
+    before it signs in). 404 with a fixed text when no usable public base
+    (:func:`_base_url`: where tokens are enforced, only a configured one) or
+    no authorization server is known."""
     base = _base_url()
     try:
         validator = auth.get_validator()

@@ -345,3 +345,88 @@ def test_stateless_json_manager():
     manager = joule_mcp.new_session_manager()
     assert manager.stateless is True
     assert manager.json_response is True
+
+
+# --------------------------------------------------------------------------
+# The public base of the challenge and the metadata
+# --------------------------------------------------------------------------
+def _no_public_base(monkeypatch) -> None:
+    for var in auth.PUBLIC_BASE_URL_VARS:
+        monkeypatch.delenv(var, raising=False)
+
+
+async def test_enforced_without_public_base_never_uses_a_header(validator, build,
+                                                                monkeypatch):
+    # Where tokens are enforced only the configured base is used: a
+    # forwarded host is caller-controlled and must not name the resource.
+    _no_public_base(monkeypatch)
+    monkeypatch.setattr(auth, "auth_enforced", lambda: True)
+    headers = {**_MCP_HEADERS, "X-Forwarded-Host": "evil.example", "Host": "evil.example"}
+    async with joule_mcp.running():
+        async with _http() as http:
+            r = await http.post("/mcp/agents/", json=_INIT, headers=headers)
+            meta = await http.get(METADATA_PATH, headers={"X-Forwarded-Host": "evil.example"})
+    assert r.status_code == 401
+    assert r.headers["www-authenticate"] == "Bearer"
+    assert meta.status_code == 404
+    assert meta.json() == {"detail": "Not found"}
+    assert "evil" not in meta.text
+
+
+async def test_enforced_with_public_base_uses_it(validator, build, monkeypatch):
+    monkeypatch.setattr(auth, "auth_enforced", lambda: True)
+    async with joule_mcp.running():
+        async with _http() as http:
+            r = await http.post("/mcp/agents/", json=_INIT,
+                                headers={**_MCP_HEADERS, "X-Forwarded-Host": "evil.example"})
+    assert r.headers["www-authenticate"] == EXPECTED_CHALLENGE
+
+
+@pytest.mark.parametrize("bad", [
+    "https://exémple.test",          # not latin-1 safe / not ASCII
+    "https://exāmple.test",          # not latin-1 at all
+    "https://a.test\r\nX-Evil: 1",        # control characters
+    "https://a.test\"x",                  # would break the quoted value
+    "ftp://a.test",                       # not http(s)
+    "javascript:alert(1)",
+    "https://",                           # no host
+    "https://user:pw@a.test",             # userinfo
+    "https://a.test/?q=1",                # query
+], ids=["latin1", "non-latin1", "crlf", "quote", "ftp", "js", "no-host", "userinfo",
+        "query"])
+async def test_bad_base_is_left_out_never_a_500(monkeypatch, bad):
+    _no_public_base(monkeypatch)
+    monkeypatch.setattr(auth, "auth_enforced", lambda: False)
+    sent: list[dict] = []
+
+    async def send(message):
+        sent.append(message)
+
+    token = auth.current_base_url.set(bad)
+    try:
+        assert joule_mcp.challenge() == "Bearer"
+        await joule_mcp.send_refusal(send, 401, "Authentication required")
+    finally:
+        auth.current_base_url.reset(token)
+    headers = dict(sent[0]["headers"])
+    assert sent[0]["status"] == 401
+    assert headers[b"www-authenticate"] == b"Bearer"
+
+
+async def test_bad_configured_base_is_left_out_too(monkeypatch):
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://exāmple.test")
+    monkeypatch.setattr(auth, "auth_enforced", lambda: True)
+    assert joule_mcp.challenge() == "Bearer"
+
+
+async def test_local_fallback_to_a_valid_forwarded_base(monkeypatch):
+    _no_public_base(monkeypatch)
+    monkeypatch.setattr(auth, "auth_enforced", lambda: False)
+    token = auth.current_base_url.set("http://localhost:7932")
+    try:
+        assert joule_mcp.challenge() == (
+            'Bearer resource_metadata="http://localhost:7932'
+            '/.well-known/oauth-protected-resource/mcp/agents"'
+        )
+    finally:
+        auth.current_base_url.reset(token)
