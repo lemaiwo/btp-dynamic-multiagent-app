@@ -293,6 +293,24 @@
                                 visible="{= !${agent>/data/api_slug} }" />
                         </VBox>
 
+                        <Label text="{i18n>exposeJoule}" labelFor="agentExposeJoule" />
+                        <VBox>
+                            <Switch
+                                id="agentExposeJoule"
+                                state="{agent>/data/expose_joule}"
+                                enabled="{ parts: ['agent>/data/api_slug', 'agent>/data/expose_joule'], formatter: '.invokeSwitchEnabled' }"
+                                tooltip="{= ${agent>/data/expose_joule} || !!${agent>/data/api_slug} ? ${i18n>exposeJoule} : ${i18n>exposeJouleNoSlug} }"
+                                ariaDescribedBy="agentExposeJouleHint" />
+                            <Text id="agentExposeJouleHint" text="{i18n>exposeJouleHint}" class="sapUiTinyMarginTop" />
+                            <MessageStrip
+                                id="agentExposeJouleError"
+                                type="Error"
+                                showIcon="true"
+                                text="{agent>/errors/expose_joule}"
+                                visible="{= !!${agent>/errors/expose_joule} }"
+                                class="sapUiTinyMarginTop" />
+                        </VBox>
+
                         <Label text="{i18n>resultSchema}" labelFor="agentResultSchema" />
                         <VBox>
                             <TextArea

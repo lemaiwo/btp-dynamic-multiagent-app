@@ -692,6 +692,13 @@ class AgentConfig(Base):
     share_tools: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # --- SAP Joule (design 2026-11-24) --- offered by the MCP server for
+    # Joule Work (agents/joule_mcp.py; a per-agent A2A route is deferred);
+    # needs an api_slug (the tool name is made from it). Stored 1 only for
+    # the JSON boolean true, like expose_invoke.
+    expose_joule: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     @property
     def mcp_servers(self) -> list[dict[str, Any]]:
@@ -788,6 +795,7 @@ class AgentConfig(Base):
             "deep": self.deep.model_dump(),
             "tier": self.tier or "basic",
             "share_tools": bool(self.share_tools),
+            "expose_joule": bool(self.expose_joule),
             **self._invoke_dict(),
         }
 
@@ -818,6 +826,7 @@ class AgentConfig(Base):
             "deep": self.deep.model_dump(),
             "tier": self.tier or "basic",
             "share_tools": bool(self.share_tools),
+            "expose_joule": bool(self.expose_joule),
             **self._invoke_dict(),
         }
 
@@ -2321,6 +2330,10 @@ async def _create_and_migrate() -> None:
         await _ensure_column(
             conn, "agent_configs", "expose_invoke", "INTEGER NOT NULL DEFAULT 0"
         )
+        # --- SAP Joule (design 2026-11-24) ---
+        await _ensure_column(
+            conn, "agent_configs", "expose_joule", "INTEGER NOT NULL DEFAULT 0"
+        )
         await _ensure_column(conn, "agent_configs", "result_schema_json", "TEXT")
         await _ensure_column(conn, "agent_configs", "invoke_limits_json", "TEXT")
         await _ensure_column(conn, "job_runs", "activity_json", "TEXT")
@@ -3550,6 +3563,9 @@ async def upsert_agent(
     # --- tools usable by personal agents --- KEEP (not sent) preserves what
     # is stored; for a new row it means off. Stored 1 only for ``True``.
     share_tools: bool | _Keep = KEEP,
+    # --- SAP Joule --- KEEP (not sent) preserves what is stored; for a new
+    # row it means off. Stored 1 only for ``True``; needs an api_slug.
+    expose_joule: bool | _Keep = KEEP,
 ) -> AgentConfig:
     """Create or update the agent named ``name``.
 
@@ -3604,6 +3620,10 @@ async def upsert_agent(
         bool(existing is not None and existing.expose_invoke)
         if isinstance(expose_invoke, _Keep) else expose_invoke is True
     )
+    joule_on = (
+        bool(existing is not None and existing.expose_joule)
+        if isinstance(expose_joule, _Keep) else expose_joule is True
+    )
     # Same rule: only the boolean True shares.
     share_on = (
         bool(existing is not None and existing.share_tools)
@@ -3621,6 +3641,7 @@ async def upsert_agent(
         servers=prepared,
         expose_chat=bool(expose_chat),
         expose_invoke=invoke_on,
+        expose_joule=joule_on,
         share_tools=share_on,
         peers=peers_after,
         ignore_names=ignore_peer_lists_of,
@@ -3638,6 +3659,7 @@ async def upsert_agent(
             if isinstance(tier, _Keep) else tier
         ),
         expose_invoke=invoke_on,
+        expose_joule=joule_on,
         share_tools=share_on,
         peers=peers_after,
         ignore_names=ignore_peer_lists_of,
@@ -3652,6 +3674,8 @@ async def upsert_agent(
         raise ValueError("expose_api requires an api_slug")
     if invoke_on and not slug:
         raise ValueError("expose_invoke requires an api_slug")
+    if joule_on and not slug:
+        raise ValueError("expose_joule requires an api_slug")
     if enabled:
         await check_delegation_name_collision(
             session, name,
@@ -3695,6 +3719,7 @@ async def upsert_agent(
         row.invoke_limits_json = None if isinstance(limits_json, _Keep) else limits_json
         row.tier = "basic" if isinstance(tier, _Keep) else tier
         row.share_tools = 1 if share_on else 0
+        row.expose_joule = 1 if joule_on else 0
     else:
         existing.description = description
         existing.instructions = instructions
@@ -3732,6 +3757,7 @@ async def upsert_agent(
         if not isinstance(tier, _Keep):
             existing.tier = tier
         existing.share_tools = 1 if share_on else 0
+        existing.expose_joule = 1 if joule_on else 0
         row = existing
     if commit:
         await session.commit()
@@ -5939,6 +5965,12 @@ BITBUCKET_APPROVER_INVOKE_MESSAGE = (
     "has allow_approve; an approving agent runs only from the scheduler run "
     "endpoint or an admin's Run now, never from the invoke API"
 )
+# SAP Joule's user chooses the prompt as a chat user does.
+BITBUCKET_APPROVER_JOULE_MESSAGE = (
+    "expose_joule: must be false for an agent whose builtin:bitbucket entry "
+    "has allow_approve; an approving agent runs only from the scheduler run "
+    "endpoint or an admin's Run now, never from SAP Joule"
+)
 # A personal agent that got the approving agent's tools would approve with a
 # chat user's prompt (web chat addendum (g)).
 BITBUCKET_APPROVER_SHARE_MESSAGE = (
@@ -5969,13 +6001,15 @@ async def check_bitbucket_approver_reach(
     ignore_names: set[str] | None = None,
     expose_invoke: Any = False,
     share_tools: Any = False,
+    expose_joule: Any = False,
 ) -> None:
     """Refuse an agent write that would make an approving agent reachable.
 
     ``ValueError`` with a fixed text when, as the row is about to be stored:
-    the agent approves (`bitbucket_approves`) and is exposed to chat or to
+    the agent approves (`bitbucket_approves`) and is exposed to chat, to
     the invoke API (``expose_invoke``: the caller chooses the prompt there
-    as in chat) or shares its tools with personal agents (``share_tools``);
+    as in chat) or to SAP Joule (``expose_joule``: so does the Joule user),
+    or shares its tools with personal agents (``share_tools``);
     it approves and another agent lists it as a peer (any other row, enabled or
     not: enabling that one later would touch neither); or one of its own
     ``peers`` is an agent that approves. Called by every write of an agent
@@ -5998,6 +6032,8 @@ async def check_bitbucket_approver_reach(
             raise ValueError(BITBUCKET_APPROVER_CHAT_MESSAGE)
         if expose_invoke:
             raise ValueError(BITBUCKET_APPROVER_INVOKE_MESSAGE)
+        if expose_joule:
+            raise ValueError(BITBUCKET_APPROVER_JOULE_MESSAGE)
         if share_tools:
             raise ValueError(BITBUCKET_APPROVER_SHARE_MESSAGE)
         listers = [
@@ -6058,6 +6094,12 @@ HANA_INVOKE_MESSAGE = (
     "such an agent runs only from advanced chat, the scheduler run endpoint "
     "or an admin's Run now, never from the invoke API"
 )
+# Joule keeps the conversation on its side: what the agent read from the
+# database would leave the app.
+HANA_JOULE_MESSAGE = (
+    "expose_joule: must be false for an agent with a builtin:hana entry; "
+    "its answers would leave the app to SAP Joule"
+)
 HANA_CHAT_MESSAGE = (
     "tier: must be advanced for a chat-exposed agent with a builtin:hana "
     "entry; set tier to advanced, or expose_chat to false"
@@ -6080,14 +6122,16 @@ async def check_hana_reach(
     ignore_names: set[str] | None = None,
     expose_invoke: Any = False,
     share_tools: Any = False,
+    expose_joule: Any = False,
 ) -> None:
     """Refuse an agent write that would make a ``builtin:hana`` agent
     reachable beyond what the customer allowed (rules R1, R2a-c).
 
     ``ValueError`` with a fixed text when, as the row is about to be stored,
     it has a hana entry (`has_hana_entry`, with or without ``allow_select``)
-    and: shares its tools (R1); is exposed to the invoke API (R2a), or to
-    chat at a tier other than ``advanced`` (R2b); or another agent lists it
+    and: shares its tools (R1); is exposed to the invoke API (R2a), to SAP
+    Joule (``expose_joule``: its answers would leave the app), or to chat at
+    a tier other than ``advanced`` (R2b); or another agent lists it
     as a peer (R2c, any other row, enabled or not); or when one of its own
     ``peers`` has a hana entry (R2c). Called next to
     `check_bitbucket_approver_reach` by every write of an agent, with the
@@ -6103,6 +6147,8 @@ async def check_hana_reach(
             raise ValueError(HANA_SHARE_MESSAGE)
         if expose_invoke:
             raise ValueError(HANA_INVOKE_MESSAGE)
+        if expose_joule:
+            raise ValueError(HANA_JOULE_MESSAGE)
         if expose_chat and tier != "advanced":
             raise ValueError(HANA_CHAT_MESSAGE)
         listers = [

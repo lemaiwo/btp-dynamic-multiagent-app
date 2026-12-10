@@ -1672,3 +1672,136 @@ opaTest("the server's refusal of share_tools for an approving agent is shown und
 
     Then.iStopTheApp();
 });
+
+// --- Available to Joule ------------------------------------------------------------
+// The switch follows the invoke switch: it needs an API slug (enabled while on),
+// is always sent as a boolean, and the server's refusal shows under it.
+
+opaTest("without an API slug the Joule switch is disabled and says why; a typed slug enables it", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents/101");
+
+    Then.waitFor({
+        id: "agentExposeJoule",
+        viewName: "AgentDetail",
+        enabled: false,
+        success: function (element: UI5Element) {
+            const toggle = element as Switch;
+            Opa5.assert.strictEqual(toggle.getEnabled(), false, "the switch is disabled");
+            Opa5.assert.strictEqual(toggle.getTooltip_AsString(),
+                "Set an API slug first: Joule calls the agent by its slug", "its tooltip says why");
+        }
+    });
+
+    When.waitFor({ id: "agentApiSlug", viewName: "AgentDetail", actions: new EnterText({ text: "gmail-agent" }) });
+
+    Then.waitFor({
+        id: "agentExposeJoule",
+        viewName: "AgentDetail",
+        matchers: function (element: UI5Element) {
+            return (element as Switch).getEnabled();
+        },
+        success: function () {
+            Opa5.assert.ok(true, "enabled once the agent has a slug");
+        },
+        errorMessage: "The Joule switch stayed disabled after a slug was typed"
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("switched on and saved, the PUT carries expose_joule true; the list tags the agent", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents/100");
+
+    When.waitFor({
+        id: "agentExposeJoule",
+        viewName: "AgentDetail",
+        actions: function (element: UI5Element | null) {
+            const toggle = element as Switch;
+            Opa5.assert.strictEqual(toggle.getState(), false, "off when the agent has no expose_joule");
+            toggle.setState(true);
+            toggle.fireChange({ state: true });
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+
+    Then.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).expose_joule, true, "expose_joule is sent");
+        }
+    });
+    Then.waitFor({
+        controlType: "sap.m.ObjectStatus",
+        viewName: "Agents",
+        matchers: function (element: UI5Element) {
+            return (element as ObjectStatus).getText() === "Joule";
+        },
+        visible: false,
+        success: function (tags: UI5Element[]) {
+            const shown = tags.filter((tag) => (tag as ObjectStatus).getVisible())
+                .map((tag) => ((tag.getBindingContext("agents")?.getObject() ?? {}) as { name?: string }).name);
+            Opa5.assert.deepEqual(shown, ["btp-agent"], "only btp-agent carries the tag");
+        },
+        errorMessage: "The Joule tag was not shown"
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("an untouched save sends expose_joule as a real boolean", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents/101");
+
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+
+    Then.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/101"] ?? {}).expose_joule, false, "sent as false, not left out");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("the server's refusal of expose_joule for a hana agent is shown under the switch", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents");
+    When.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            const agent = backend.agents.find((a) => a.id === 100)!;
+            agent.mcp_servers = agent.mcp_servers.concat([{
+                url: "builtin:hana", auth_mode: "destination",
+                oauth: { systems: [{ name: "sys", destination: "HANA_DEST" }] }
+            }]);
+            agent.expose_chat = false;
+            HashChanger.getInstance().setHash("agents/100");
+        }
+    });
+    When.waitFor({
+        id: "agentExposeJoule",
+        viewName: "AgentDetail",
+        actions: function (element: UI5Element | null) {
+            (element as Switch).setState(true);
+            (element as Switch).fireChange({ state: true });
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+
+    Then.waitFor({
+        id: "agentExposeJouleError",
+        viewName: "AgentDetail",
+        matchers: function (element: UI5Element) {
+            return (element as MessageStrip).getVisible();
+        },
+        success: function (element: UI5Element) {
+            Opa5.assert.ok((element as MessageStrip).getText().indexOf("builtin:hana") !== -1, "the server's rule is shown at the field");
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).expose_joule, true, "expose_joule was sent");
+        },
+        errorMessage: "The refusal of expose_joule was not shown"
+    });
+
+    Then.iStopTheApp();
+});

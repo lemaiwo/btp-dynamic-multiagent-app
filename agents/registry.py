@@ -767,6 +767,12 @@ class BuildResult:
     # A personal agent attaches it per turn; a `PerRunMCPServer` opens its own
     # MCP session per run, so one object serves several agents.
     shared_toolsets: dict[str, list] = field(default_factory=dict)
+    # The agents offered to SAP Joule, api_slug -> agent name: enabled,
+    # built, ``expose_joule`` with a slug, and within the reach rules. The
+    # Joule MCP server (the only reader; a per-agent A2A route is deferred)
+    # reads ONLY this, so a row no gate has seen (written by hand) is closed
+    # here as well.
+    joule_agents: dict[str, str] = field(default_factory=dict)
 
 
 def _model_for(row: AgentConfig, *, default_model, default_name: str, cache: dict):
@@ -1034,6 +1040,7 @@ async def build_orchestrator() -> BuildResult:
     orchestrator = Agent(model, instructions=instructions, retries=_TOOL_RETRIES)
 
     shared_toolsets: dict[str, list] = {}
+    joule_agents: dict[str, str] = {}
     # Build each specialist and register a delegation tool on the orchestrator
     for row in enabled_rows:
         servers = []
@@ -1346,6 +1353,7 @@ async def build_orchestrator() -> BuildResult:
         if attached_skills:
             _attach_skills_tool(specialist, row.name, attached_skills)
         specialists[row.name] = specialist
+        _offer_to_joule(row, specs, joule_agents)
 
         # Run-only agents are built (the runner needs them) but must not be
         # reachable from chat.
@@ -1406,7 +1414,38 @@ async def build_orchestrator() -> BuildResult:
         odata_services=frozenset(odata_by_name),
         ina_queries=frozenset(ina_by_name),
         shared_toolsets=shared_toolsets,
+        joule_agents=joule_agents,
     )
+
+
+def _offer_to_joule(row: Any, specs: list, joule_agents: dict[str, str]) -> None:
+    """Add a built, enabled row to the Joule list when it may be offered.
+
+    Joule hands the agent a user's prompt, as chat does: an approving
+    ``builtin:bitbucket`` entry or a ``builtin:hana`` entry is refused at the
+    save gate and by storage, and so is ``expose_joule`` without a slug. A
+    row written by hand passes neither; it still loads, but is not offered,
+    with one WARNING naming the agent and the rule (never a system,
+    destination or workspace).
+    """
+    if not getattr(row, "expose_joule", 0) or not row.enabled:
+        return
+    slug = (row.api_slug or "").strip()
+    if not slug:
+        logger.warning(
+            "Agent '%s' is exposed to SAP Joule but has no api_slug; it is not "
+            "offered to Joule",
+            row.name,
+        )
+        return
+    if _approves(specs) or _has_hana(specs):
+        logger.warning(
+            "Agent '%s' is exposed to SAP Joule but its builtin:bitbucket entry "
+            "approves or it has a builtin:hana entry; it is not offered to Joule",
+            row.name,
+        )
+        return
+    joule_agents[slug] = row.name
 
 
 DELEGATION_PREVIEW_CHARS = 400

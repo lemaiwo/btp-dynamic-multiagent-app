@@ -471,7 +471,7 @@ export default class FakeBackend {
             api_slug: "", run_as_principal: "", run_prompt: "",
             run_timeout_seconds: 1800, peers: [], model_name: "",
             deep: { ...DEEP_DEFAULTS },
-            expose_invoke: false, result_schema: null, invoke_limits: null,
+            expose_invoke: false, expose_joule: false, result_schema: null, invoke_limits: null,
             created_at: null, updated_at: null,
             mcp_url: "", auth_mode: "jwt"
         };
@@ -1975,6 +1975,18 @@ export default class FakeBackend {
                 return this.json({ detail: [{ loc: ["body", "mcp_servers"],
                     msg: "Value error, mcp_servers: an agent may have at most one builtin:git entry",
                     type: "value_error" }] }, 422);
+            }
+            // `AgentPayload.expose_joule`: refused for an agent with a
+            // builtin:hana entry (the server's text names the rule, no value).
+            if (body && body.expose_joule === true) {
+                const stored = /^agents\/\d+$/.test(path)
+                    ? this.agents.find((a) => a.id === Number(path.split("/")[1]))?.mcp_servers : undefined;
+                const servers = (body.mcp_servers ?? stored ?? []) as { url: string }[];
+                if (servers.some((server) => String(server.url).trim().replace(/\/+$/, "").toLowerCase() === "builtin:hana")) {
+                    return this.json({ detail: [{ loc: ["body", "expose_joule"],
+                        msg: "Value error, expose_joule: an agent with a builtin:hana entry cannot be offered to Joule",
+                        type: "value_error" }] }, 422);
+                }
             }
             const pinRefusal = this.checkSharePointAribaEntries(body);
             if (pinRefusal) {
