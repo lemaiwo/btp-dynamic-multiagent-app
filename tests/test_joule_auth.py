@@ -47,10 +47,10 @@ def test_joule_scope_is_declared():
 
 def test_joule_role_template():
     templates = {t["name"]: t for t in _xs()["role-templates"]}
-    assert templates["AgentJouleUser"]["scope-references"] == [
-        "$XSAPPNAME.user",
-        "$XSAPPNAME.joule",
-    ]
+    # joule ONLY, like AgentInvoker grants invoke only: the chat needs the
+    # Agent User collection of its own.
+    assert templates["AgentJouleUser"]["scope-references"] == ["$XSAPPNAME.joule"]
+    assert "chat" in templates["AgentJouleUser"]["description"]
     assert "A2A" not in templates["AgentJouleUser"]["description"]
 
 
