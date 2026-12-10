@@ -740,8 +740,9 @@ class BuildResult:
     shared_toolsets: dict[str, list] = field(default_factory=dict)
     # The agents offered to SAP Joule, api_slug -> agent name: enabled,
     # built, ``expose_joule`` with a slug, and within the reach rules. The
-    # per-agent A2A route and the Joule MCP server read ONLY this, so a row
-    # no gate has seen (written by hand) is closed here as well.
+    # Joule MCP server (the only reader; a per-agent A2A route is deferred)
+    # reads ONLY this, so a row no gate has seen (written by hand) is closed
+    # here as well.
     joule_agents: dict[str, str] = field(default_factory=dict)
 
 

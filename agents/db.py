@@ -689,9 +689,10 @@ class AgentConfig(Base):
     share_tools: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
-    # --- SAP Joule (design 2026-11-24) --- A2A per agent and the MCP server
-    # for Joule Work; needs an api_slug (the Joule routes address the agent
-    # by it). Stored 1 only for the JSON boolean true, like expose_invoke.
+    # --- SAP Joule (design 2026-11-24) --- offered by the MCP server for
+    # Joule Work (agents/joule_mcp.py; a per-agent A2A route is deferred);
+    # needs an api_slug (the tool name is made from it). Stored 1 only for
+    # the JSON boolean true, like expose_invoke.
     expose_joule: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
