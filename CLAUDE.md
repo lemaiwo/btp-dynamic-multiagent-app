@@ -73,7 +73,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `builtin:bitbucket` entry (`BITBUCKET_APPROVER_JOULE_MESSAGE`, in
   `check_bitbucket_approver_reach`) and any `builtin:hana` entry
   (`HANA_JOULE_MESSAGE`, in `check_hana_reach`: its answers would leave the app
-  to SAP Joule), at the `AgentPayload` gate and in storage. Six more
+  to SAP Joule), at the `AgentPayload` gate and in storage. A landscape lifts
+  the hana rule alone with `JOULE_ALLOW_HANA` exactly `true`
+  (`agents.hana.config.joule_allowed`, the one reading of gate, storage and
+  registry build; default off, not in `mta.yaml`, set in an `.mtaext`; one
+  WARNING per offered agent per build). Joule callers are tier `basic`, so such
+  an agent must be `basic` and therefore not chat-exposed. Six more
   tables back the workflow engine: `Workflow`, `WorkflowBranch`,
   `WorkflowStep` (the definition), and `WorkflowRun`, `WorkflowItemRun`,
   `WorkflowStepRun` (what happened on a run). `validate_workflow_parts` is
@@ -4253,7 +4258,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Joule" (`expose_joule`, above); the server offers exactly
   `registry.build.joule_agents` (`api_slug -> agent name`, filled by
   `registry._offer_to_joule`: enabled, built, `expose_joule` with a slug, no
-  approving `builtin:bitbucket` entry and no `builtin:hana` entry; a hand-written
+  approving `builtin:bitbucket` entry and, unless `JOULE_ALLOW_HANA=true`, no
+  `builtin:hana` entry; a hand-written
   row that breaks that is built but not offered, one WARNING naming the agent and
   the rule), read on EVERY request, so a reload that switches an agent off
   removes its tool at once. **Tools:** `list_agents()` (`[{name, slug,
@@ -5250,7 +5256,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Unit-tested only: never run against XSUAA, a real MCP client, Joule Work or a landscape;
   unverified are whether XSUAA accepts the narrowed `scope` parameter, the approuter passing
   cookies and `Origin` on the `none` routes, the OIDC stack (refused today) and a run cancelled
-  by a client disconnect (it is not; the deadline ends it)
+  by a client disconnect (it is not; the deadline ends it);
+  2.55.0 adds `JOULE_ALLOW_HANA` (optional, not in the descriptor, set per landscape in an
+  `.mtaext`): exactly `true` lets a `builtin:hana` agent be offered to SAP Joule; every other
+  reach rule is unchanged. No new resource, role, table or column (HANA schema generation
+  unchanged, still 15)
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets

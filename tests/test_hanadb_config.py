@@ -283,7 +283,7 @@ def test_standard_library_only():
             # The package itself holds only BUILTIN_HANA_URL.
             roots.add(node.module if node.module == "agents.hana"
                       else node.module.split(".")[0])
-    assert roots <= {"__future__", "re", "dataclasses", "typing", "agents.hana"}, roots
+    assert roots <= {"__future__", "os", "re", "dataclasses", "typing", "agents.hana"}, roots
 
 
 def test_the_package_init_imports_nothing():
