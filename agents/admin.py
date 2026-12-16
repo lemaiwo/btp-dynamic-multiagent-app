@@ -159,6 +159,7 @@ from agents.git_config import clean_entry as clean_git_entry
 from agents.hana import BUILTIN_HANA_URL
 from agents.hana.config import HANA_SINGLE_ENTRY_MESSAGE
 from agents.hana.config import check_entry as check_hana_entry
+from agents.hana.config import joule_allowed as hana_joule_allowed
 from agents.hana.config import pins_of as hana_pins_of
 from agents.ina import BUILTIN_INA_URL
 from agents.ina.models import QUERY_NAME_RE, check_query_names, validate_ina_query
@@ -1443,7 +1444,7 @@ class AgentPayload(BaseModel):
             return self
         if self.expose_invoke is True:
             raise ValueError(HANA_INVOKE_MESSAGE)
-        if self.expose_joule is True:
+        if self.expose_joule is True and not hana_joule_allowed():
             raise ValueError(HANA_JOULE_MESSAGE)
         if self.expose_chat is not False and self.tier != "advanced":
             raise ValueError(HANA_CHAT_MESSAGE)

@@ -62,6 +62,7 @@ from agents import hana_hdi, pg_schema
 from agents.db_errors import DatabaseConfigError
 from agents.hana import BUILTIN_HANA_URL
 from agents.hana.config import HANA_SINGLE_ENTRY_MESSAGE  # public here, as GIT_SINGLE_...
+from agents.hana.config import joule_allowed as hana_joule_allowed
 from agents.ina import BUILTIN_INA_URL
 from agents.ina.models import MAX_ENTRY_QUERIES as _INA_MAX_ENTRY_QUERIES
 from agents.ina.models import InaQueryPayload, check_query_names, validate_ina_query
@@ -6130,7 +6131,8 @@ async def check_hana_reach(
     ``ValueError`` with a fixed text when, as the row is about to be stored,
     it has a hana entry (`has_hana_entry`, with or without ``allow_select``)
     and: shares its tools (R1); is exposed to the invoke API (R2a), to SAP
-    Joule (``expose_joule``: its answers would leave the app), or to chat at
+    Joule (``expose_joule``: its answers would leave the app; allowed only
+    where the landscape sets ``JOULE_ALLOW_HANA=true``), or to chat at
     a tier other than ``advanced`` (R2b); or another agent lists it
     as a peer (R2c, any other row, enabled or not); or when one of its own
     ``peers`` has a hana entry (R2c). Called next to
@@ -6147,7 +6149,7 @@ async def check_hana_reach(
             raise ValueError(HANA_SHARE_MESSAGE)
         if expose_invoke:
             raise ValueError(HANA_INVOKE_MESSAGE)
-        if expose_joule:
+        if expose_joule and not hana_joule_allowed():
             raise ValueError(HANA_JOULE_MESSAGE)
         if expose_chat and tier != "advanced":
             raise ValueError(HANA_CHAT_MESSAGE)

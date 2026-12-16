@@ -28,6 +28,7 @@ exactly what it had.
 
 from __future__ import annotations
 
+import os
 import re
 from dataclasses import dataclass
 from typing import Any
@@ -37,6 +38,7 @@ from agents.hana import BUILTIN_HANA_URL
 ENTRY_KEYS = ("systems", "allow_select", "allow_select_all")
 SYSTEM_KEYS = ("name", "destination")
 MAX_SYSTEMS = 10
+JOULE_ALLOW_ENV = "JOULE_ALLOW_HANA"
 
 SYSTEM_NAME_RE = re.compile(r"[a-z][a-z0-9_]{0,31}")
 # The OData gate's DESTINATION_NAME_RE (agents/odata/models.py) without its
@@ -156,6 +158,15 @@ def clean_entry(cfg: Any) -> dict[str, Any]:
     if cfg.get("allow_select_all") is True:
         cleaned["allow_select_all"] = True
     return cleaned
+
+
+def joule_allowed() -> bool:
+    """Whether this landscape lets a ``builtin:hana`` agent be offered to SAP
+    Joule: ``JOULE_ALLOW_HANA`` is exactly ``true``. Its answers (names,
+    statement texts, object source, with Allow SELECT on all schemas business
+    data) then leave the app to SAP Joule. Read per call; the one reading of
+    the save gate, storage and the registry build."""
+    return os.environ.get(JOULE_ALLOW_ENV) == "true"
 
 
 def pins_of(cfg: Any) -> Pins:
