@@ -48,6 +48,7 @@ from agents.errors import describe_exception, mask_text
 from agents.git_config import BUILTIN_GIT_URL
 from agents.git_tools import activity_summary as git_activity_summary
 from agents.hana import BUILTIN_HANA_URL
+from agents.hana.config import joule_allowed as hana_joule_allowed
 from agents.hana.connection import soft_reset_login_state as soft_reset_hana_logins
 from agents.hana.tools import activity_summary as hana_activity_summary
 from agents.ide.readonly import ReadOnlyGuard
@@ -1423,7 +1424,8 @@ def _offer_to_joule(row: Any, specs: list, joule_agents: dict[str, str]) -> None
 
     Joule hands the agent a user's prompt, as chat does: an approving
     ``builtin:bitbucket`` entry or a ``builtin:hana`` entry is refused at the
-    save gate and by storage, and so is ``expose_joule`` without a slug. A
+    save gate and by storage (the hana rule unless the landscape sets
+    ``JOULE_ALLOW_HANA=true``), and so is ``expose_joule`` without a slug. A
     row written by hand passes neither; it still loads, but is not offered,
     with one WARNING naming the agent and the rule (never a system,
     destination or workspace).
@@ -1438,13 +1440,19 @@ def _offer_to_joule(row: Any, specs: list, joule_agents: dict[str, str]) -> None
             row.name,
         )
         return
-    if _approves(specs) or _has_hana(specs):
+    has_hana = _has_hana(specs)
+    if _approves(specs) or (has_hana and not hana_joule_allowed()):
         logger.warning(
             "Agent '%s' is exposed to SAP Joule but its builtin:bitbucket entry "
             "approves or it has a builtin:hana entry; it is not offered to Joule",
             row.name,
         )
         return
+    if has_hana:
+        logger.warning(
+            "Agent '%s' has a builtin:hana entry and is offered to SAP Joule "
+            "(JOULE_ALLOW_HANA)", row.name,
+        )
     joule_agents[slug] = row.name
 
 
