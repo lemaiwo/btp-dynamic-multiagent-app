@@ -101,8 +101,8 @@ from pydantic_ai import BinaryContent, RunContext, ToolReturn
 from pydantic_ai.toolsets import FunctionToolset
 
 from agents import ariba_pdf
-from agents.ariba_filter import LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
-from agents.ariba_listing import list_window
+from agents.ariba_filter import GET_EVENT_PINNED_DOC, LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
+from agents.ariba_listing import closed_utc, list_window
 from agents.bitbucket_tools import BitbucketAuth, _install_once, _sending, _shown_text
 from agents.confluence_tools import _TIMESTAMP_RE
 from agents.destination import DestinationError
@@ -574,13 +574,16 @@ class AribaClient:
              "submitted": _timestamp(row.get("submissionDate"))}
             for row in await self._invitations(eid)
         ]
-        return {
+        answer = {
             "event_id": eid,
             "title": _text(found.get("title"), MAX_TITLE_CHARS),
             "state": _text(found.get("eventStateName"), MAX_WORD_CHARS),
             "type": _text(found.get("eventTypeName"), MAX_WORD_CHARS),
             "suppliers": suppliers,
         }
+        if self.event_filter is not None:  # pinned only: the unpinned answer is unchanged
+            answer["closed_utc"] = closed_utc(found.get("closeDate"))
+        return answer
 
     async def _check_supplier(self, event_id: str, supplier: str) -> None:
         cached = self._invited.get(event_id)
@@ -886,7 +889,7 @@ def ariba_toolset(
         Read one with `get_event`."""
         return await _run(client.list_events(days, ctx.run_id), server_key)
 
-    @toolset.tool_plain
+    @toolset.tool_plain(description=GET_EVENT_PINNED_DOC if pins.active else None)
     async def get_event(event_id: str) -> dict[str, Any]:
         """Read one sourcing event by its id (such as `Doc123456789`): `title`, `state`,
         `type` and the invited `suppliers`, each with `supplier` (the id to pass to

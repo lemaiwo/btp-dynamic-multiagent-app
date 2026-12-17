@@ -31,6 +31,7 @@ from agents import ariba_listing  # noqa: E402
 from agents.ariba_listing import (  # noqa: E402
     MAX_IDENTIFIER_PAGES,
     MAX_LISTED_EVENTS,
+    closed_utc,
     review_key,
 )
 from agents.ariba_tools import AribaError, ariba_toolset  # noqa: E402
@@ -229,6 +230,21 @@ def test_the_review_key_is_the_close_date_in_utc(close_date):
 ])
 def test_the_review_key_without_a_readable_close_date(close_date):
     assert review_key("Doc123", close_date) == "Doc123@none"
+
+
+@pytest.mark.parametrize("close_date", [
+    "2026-12-14T15:01:53.999+0000", "2026-12-14T23:59:59.5-0500", "2026-12-14T15:01:53",
+    1_797_260_513_704, None, "soon",
+])
+def test_closed_utc_and_the_review_key_name_the_same_second(close_date):
+    shown = closed_utc(close_date)
+    key = review_key("Doc1", close_date)
+    if shown is None:
+        assert key == "Doc1@none"
+    else:
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC", shown)
+        assert key == "Doc1@" + shown[:-4].replace("-", "").replace(":", "").replace(
+            " ", "T") + "Z"
 
 
 def test_a_review_key_holds_only_safe_characters():
