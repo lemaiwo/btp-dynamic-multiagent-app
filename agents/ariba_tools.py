@@ -78,7 +78,8 @@ Recorded against a real realm on 2026-11-12 (``scripts/probe_ariba.py``):
 the paths, the ``$filter`` of ``/events/identifiers``, the 403 of
 ``supplierBids`` while an event is open, and the shapes read here. Not seen:
 the date key of an identifiers row (``createDate`` is read, as on the event)
-and how that listing pages beyond 100 rows.
+and how that listing pages beyond 100 rows (a full page halves the period
+instead: ``agents/ariba_listing.py``).
 """
 
 from __future__ import annotations
@@ -101,6 +102,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from agents import ariba_pdf
 from agents.ariba_filter import LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
+from agents.ariba_listing import EventListing
 from agents.bitbucket_tools import BitbucketAuth, _install_once, _sending, _shown_text
 from agents.confluence_tools import _TIMESTAMP_RE
 from agents.destination import DestinationError
@@ -429,6 +431,7 @@ class AribaClient:
         # event id -> {invitation id: supplier name}, read with the
         # invitations, for the shelf only (bounded like `_invited`).
         self._supplier_names: OrderedDict[str, dict[str, str]] = OrderedDict()
+        self.listing = EventListing(self)  # agents/ariba_listing.py
 
     # -- HTTP ------------------------------------------------------------------
 
@@ -525,23 +528,9 @@ class AribaClient:
         return {"events": events, "more": full}
 
     async def identifiers(self, window: int) -> tuple[list[dict[str, Any]], bool]:
-        """The events created in the last ``window`` days (checked by the
-        caller) and whether the page was full."""
-        now = int(self._wall() * 1000)
-        since = now - window * 86_400_000
-        body = await self.get_json("/events/identifiers", params={
-            "$filter": f"(createDateFrom gt {since} and createDateTo lt {now})",
-            "$top": str(MAX_EVENTS),
-        }, step="events")
-        rows = _rows(_payload(body))
-        events = [
-            {"event_id": row["internalId"],
-             "project_id": row.get("parentProjectId") if is_id(row.get("parentProjectId"))
-             else None,
-             "created": _timestamp(row.get("createDate"))}
-            for row in rows[:MAX_EVENTS] if is_id(row.get("internalId"))
-        ]
-        return events, len(rows) >= MAX_EVENTS
+        """The events created in the last ``window`` days (checked by the caller)
+        and whether some may be missing: the complete listing of ariba_listing."""
+        return await self.listing.identifiers(window)
 
     async def read_event(self, eid: str) -> dict[str, Any]:
         """``GET /events/{eid}`` (``eid`` already checked) as an object."""
@@ -892,7 +881,7 @@ def ariba_toolset(
     async def list_events(days: int = DEFAULT_DAYS) -> dict[str, Any]:
         """List the Ariba sourcing events (RFPs, RFIs, auctions) created in the last
         `days` days (1 to 365, default 30): `event_id`, `project_id` and `created` for
-        each, at most 100; `more` true means there are more, so ask for fewer days.
+        each, at most 1,000; `more` true means there are more, so ask for fewer days.
         Read one with `get_event`."""
         return await _run(client.list_events(days), server_key)
 
