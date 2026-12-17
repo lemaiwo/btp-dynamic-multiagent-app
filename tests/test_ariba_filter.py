@@ -464,13 +464,86 @@ async def test_a_throttled_call_goes_on_where_the_last_answer_ended():
     assert len(listed) == 150 and sorted(listed) == sorted(dates)
 
 
-async def test_calls_of_one_cycle_at_the_same_time_take_turns():
+@pytest.fixture
+def yielding_sleep(monkeypatch):
+    """The pacing sleep gives the loop a turn, as a real one does: without it a
+    call never suspends on the fake transport and "at the same time" would run
+    the calls one after the other."""
+    import asyncio
+
+    from tests.ariba_helpers import FakeTime
+
+    plain = FakeTime.sleep
+
+    async def sleep(self, seconds: float) -> None:
+        await plain(self, seconds)
+        await asyncio.sleep(0)
+    monkeypatch.setattr(FakeTime, "sleep", sleep)
+
+
+async def test_calls_of_one_cycle_at_the_same_time_take_turns(yielding_sleep):
     import asyncio
 
     dates, _, toolset, _ = _fleet_over_period(150)
     answers = await asyncio.gather(*[call(toolset, "list_events", 30) for _ in range(4)])
     listed = _listed(list(answers))
     assert len(listed) == 150 and sorted(listed) == sorted(dates)
+
+
+async def test_a_call_that_waited_on_a_finished_pass_says_it_is_complete(yielding_sleep):
+    import asyncio
+
+    dates, fake, toolset, _ = _fleet_over_period(150)
+    # Four parts hold the 150 events; the fifth and sixth calls waited on the
+    # lock while the pass was finished by the fourth.
+    answers = await asyncio.gather(*[call(toolset, "list_events", 30) for _ in range(6)])
+    listed = _listed(list(answers))
+    # Within the pass nothing is listed twice and nothing is left out.
+    assert len(listed) == 150 and sorted(listed) == sorted(dates)
+    late = [a for a in answers if a["checked"] == 0]
+    assert len(late) == 2
+    for answer in late:
+        assert answer["events"] == [] and answer["more"] is False
+        assert answer["note"] == ariba_filter.PASS_COMPLETE_NOTE
+    assert all("note" not in a for a in answers if a["checked"])
+    # No new pass was started by the late calls: one listing, each event read once.
+    assert sorted(event_reads(fake)) == sorted(f"/events/{i}" for i in dates)
+    assert "`note`" in ariba_filter.LIST_EVENTS_PINNED_DOC
+    # The next call after the pass starts a new one from the beginning.
+    again = await call(toolset, "list_events", 30)
+    assert "note" not in again and again["checked"] > 0
+
+
+def test_the_cycle_table_is_small_and_never_evicts_a_cycle_in_use(monkeypatch):
+    assert ariba_filter.MAX_CYCLES == 32
+    monkeypatch.setattr(ariba_filter, "MAX_CYCLES", 2)
+    toolset, clock = build(fleet(1), PINNED)
+    flt = toolset.ariba_client.event_filter
+    held = flt._cycle("held", 30)  # a call that has not ended (waiting or judging)
+    for n in range(5):
+        flt._leave(flt._cycle(f"run-{n}", 30))
+    assert flt._cycles[("held", 30)] is held
+    assert len(flt._cycles) == 2 and ("run-4", 30) in flt._cycles
+    # Nor is it dropped as idle while in use; once left, it is.
+    clock.now += ariba_filter.CYCLE_IDLE_SECONDS + 1
+    flt._leave(flt._cycle("run-9", 30))
+    assert flt._cycles[("held", 30)] is held
+    flt._leave(held)
+    clock.now += ariba_filter.CYCLE_IDLE_SECONDS + 1
+    flt._leave(flt._cycle("run-10", 30))
+    assert ("held", 30) not in flt._cycles
+
+
+def test_a_full_table_of_cycles_in_use_grows_past_the_cap(monkeypatch):
+    monkeypatch.setattr(ariba_filter, "MAX_CYCLES", 2)
+    toolset, _ = build(fleet(1), PINNED)
+    flt = toolset.ariba_client.event_filter
+    busy = [flt._cycle(f"run-{n}", 30) for n in range(3)]
+    assert [flt._cycles[(f"run-{n}", 30)] for n in range(3)] == busy
+    for cycle in busy:
+        flt._leave(cycle)
+    flt._leave(flt._cycle("run-3", 30))
+    assert len(flt._cycles) == 2
 
 
 # -- the guard ------------------------------------------------------------------
