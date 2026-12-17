@@ -573,6 +573,34 @@ async def test_list_documents_and_read_document_are_refused_before_any_bid_read(
     assert fake.paths() == [f"/events/{EVENT}"]
 
 
+@pytest.mark.parametrize("close_date, shown", [
+    ("2026-12-14T15:01:53.704+0000", "2026-12-14 15:01:53 UTC"),
+    ("2026-12-14T16:01:53+01:00", "2026-12-14 15:01:53 UTC"),
+    (None, None),
+    ("next week", None),
+])
+async def test_a_pinned_get_event_says_the_closing_date_in_utc(close_date, shown):
+    fake = standard()
+    over = {} if close_date is None else {"closeDate": close_date}
+    fake.on(f"/events/{EVENT}", J(200, event(status="Pending Selection", **over)))
+    toolset, _ = build(fake, PINNED)
+    got = await call(toolset, "get_event", EVENT)
+    assert got["closed_utc"] == shown
+    # No extra Ariba call: the event and its invitations, as before.
+    assert fake.paths() == [f"/events/{EVENT}", f"/events/{EVENT}/supplierInvitations"]
+    assert toolset.tools["get_event"].tool_def.description == ariba_filter.GET_EVENT_PINNED_DOC
+    assert "`closed_utc`" in ariba_filter.GET_EVENT_PINNED_DOC
+
+
+async def test_an_unpinned_get_event_has_no_closing_date():
+    fake = standard()
+    fake.on(f"/events/{EVENT}", J(200, event(closeDate="2026-12-14T15:01:53Z")))
+    toolset, _ = build(fake)
+    got = await call(toolset, "get_event", EVENT)
+    assert "closed_utc" not in got
+    assert "closed_utc" not in toolset.tools["get_event"].tool_def.description
+
+
 async def test_a_matching_event_passes_the_guard_and_the_cache_saves_reads():
     fake = standard()
     fake.on(f"/events/{EVENT}", J(200, event(status="Pending Selection")))

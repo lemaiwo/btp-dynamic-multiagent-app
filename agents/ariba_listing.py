@@ -86,6 +86,23 @@ def epoch_ms(value: Any) -> int | None:
     return (moment - epoch) // timedelta(milliseconds=1)
 
 
+def _close_second(close_date: Any) -> datetime | None:
+    """The closing date in UTC cut to the second: the one reading behind both
+    :func:`review_key` and :func:`closed_utc`, so they never name different
+    moments. A date without a zone is read as UTC."""
+    moment = _moment(close_date, naive_is_utc=True)
+    if moment is None:
+        return None
+    return moment.astimezone(timezone.utc).replace(microsecond=0)
+
+
+def closed_utc(close_date: Any) -> str | None:
+    """``YYYY-MM-DD HH:MM:SS UTC`` (the second of :func:`review_key`), or
+    ``None`` when the date is absent or cannot be read; never Ariba's text."""
+    moment = _close_second(close_date)
+    return None if moment is None else moment.strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
 def review_key(event_id: str, close_date: Any) -> str:
     """``<event id>@YYYYMMDDTHHMMSSZ`` (the closing date in UTC), or
     ``<event id>@none`` when it is absent or cannot be read. A date without a
@@ -93,9 +110,8 @@ def review_key(event_id: str, close_date: Any) -> str:
     date counts to the second (fractions are dropped), so two closing dates
     within the same second give the same key. ``ValueError`` for an id that
     would put another character in the key."""
-    moment = _moment(close_date, naive_is_utc=True)
-    stamp = "none" if moment is None else moment.astimezone(timezone.utc).strftime(
-        "%Y%m%dT%H%M%SZ")
+    moment = _close_second(close_date)
+    stamp = "none" if moment is None else moment.strftime("%Y%m%dT%H%M%SZ")
     key = f"{event_id}@{stamp}"
     if not isinstance(event_id, str) or "@" in event_id or not _REVIEW_KEY_RE.fullmatch(key):
         raise ValueError("an event id of letters, digits, '_', '.' and '-'")
