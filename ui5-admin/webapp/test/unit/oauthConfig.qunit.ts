@@ -555,6 +555,62 @@ QUnit.test("no other toolset keeps the folder or the switch", function (assert) 
     assert.notOk("upload_folder" in ariba || "allow_upload" in ariba);
 });
 
+// --- sharepoint: documents folder and register ---
+QUnit.module("oauthConfig — sharepoint documents folder and register");
+
+const SP_REGISTER = {
+    path: "General/Register.xlsx", sheet: "Suppliers", key: ["Event id", "Supplier"],
+    columns: ["Event id", "Supplier", "Status"], manual_columns: ["Comment"]
+};
+
+QUnit.test("the documents folder is sent as typed and the register as the object, nothing when blank", function (assert) {
+    const out = oauthConfig.cleanOAuth(
+        fullForm({ destination: "GRAPH", ...SP_SITE, upload_folder: "Out", allow_upload: true,
+            documents_folder: " Docs ", register: SP_REGISTER }),
+        "destination", "builtin:sharepoint") as Record<string, unknown>;
+    assert.strictEqual(out.documents_folder, " Docs ", "never trimmed");
+    assert.deepEqual(out.register, SP_REGISTER);
+    const blank = oauthConfig.cleanOAuth(
+        fullForm({ destination: "GRAPH", ...SP_SITE, upload_folder: "Out", documents_folder: "" }),
+        "destination", "builtin:sharepoint") as Record<string, unknown>;
+    assert.notOk("documents_folder" in blank || "register" in blank, "blank sends neither key");
+});
+
+QUnit.test("a stored entry with both keys round-trips unchanged, key order inside the register included", function (assert) {
+    const register = { sheet: "Suppliers", columns: ["B", "A"], key: ["A"], path: "R.xlsx" };
+    const stored = { destination: "GRAPH", ...SP_SITE, upload_folder: "Out", allow_upload: true,
+        documents_folder: "Docs", register };
+    const text = oauthConfig.formatRegister(register);
+    const parsed = oauthConfig.parseRegister(text);
+    assert.strictEqual(parsed.error, "");
+    const out = oauthConfig.cleanOAuth({ ...stored, register: parsed.register }, "destination",
+        "builtin:sharepoint") as Record<string, unknown>;
+    assert.deepEqual(out, stored);
+    assert.deepEqual(Object.keys(out.register as object), ["sheet", "columns", "key", "path"],
+        "the stored key order is kept");
+    assert.strictEqual(JSON.stringify(out.register), JSON.stringify(register));
+});
+
+QUnit.test("a register text that is no JSON object is refused with a fixed text, never the typed text", function (assert) {
+    assert.deepEqual(oauthConfig.parseRegister("   "), { error: "" }, "blank: no register");
+    const refused = oauthConfig.parseRegister("{ path: SECRETVALUE }");
+    assert.strictEqual(refused.error, "Register is not valid JSON.");
+    assert.notOk("register" in refused);
+    ["[1]", "\"SECRETVALUE\"", "null", "3"].forEach((text) => {
+        const msg = oauthConfig.parseRegister(text).error;
+        assert.ok(msg.indexOf("Register must be a JSON object") === 0, text);
+        assert.strictEqual(msg.indexOf("SECRETVALUE"), -1, "the typed text is not echoed");
+    });
+    assert.strictEqual(oauthConfig.formatRegister(undefined), "");
+    assert.strictEqual(oauthConfig.formatRegister([1]), "");
+});
+
+QUnit.test("no other toolset keeps the documents folder or the register", function (assert) {
+    const teams = oauthConfig.cleanOAuth(fullForm({ documents_folder: "Docs", register: SP_REGISTER }),
+        "destination", "builtin:teams") as Record<string, unknown>;
+    assert.notOk("documents_folder" in teams || "register" in teams);
+});
+
 // --- ariba: event pins ---
 QUnit.module("oauthConfig — ariba event pins");
 

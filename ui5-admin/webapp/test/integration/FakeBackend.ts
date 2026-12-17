@@ -1785,6 +1785,27 @@ export default class FakeBackend {
                 if (!hasPath && (folder === undefined || folder === null)) {
                     return refuse(i, "oauth: needs a workbook (path and views) or an upload_folder");
                 }
+                // `documents_folder_of` and `register_config`: both need the
+                // switch; the register is an object (its fields are the server's).
+                const documents = cfg.documents_folder;
+                if (documents !== undefined && documents !== null) {
+                    if (typeof documents !== "string" || !documents || /\.xlsx$/i.test(documents)) {
+                        return refuse(i, "oauth.documents_folder: must be the path of a folder below the "
+                            + "library root, without \\ % ? # : * \" < > |, not ending in .xlsx");
+                    }
+                    if (cfg.allow_upload !== true) {
+                        return refuse(i, "oauth.documents_folder: requires oauth.allow_upload");
+                    }
+                }
+                const register = cfg.register;
+                if (register !== undefined && register !== null) {
+                    if (typeof register !== "object" || Array.isArray(register)) {
+                        return refuse(i, "oauth.register: must be an object");
+                    }
+                    if (cfg.allow_upload !== true) {
+                        return refuse(i, "oauth.register: requires oauth.allow_upload");
+                    }
+                }
             }
             if (key(servers[i].url) === "builtin:ariba") {
                 for (const field of ["event_types", "event_statuses"]) {
