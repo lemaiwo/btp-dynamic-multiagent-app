@@ -89,8 +89,10 @@ def epoch_ms(value: Any) -> int | None:
 def review_key(event_id: str, close_date: Any) -> str:
     """``<event id>@YYYYMMDDTHHMMSSZ`` (the closing date in UTC), or
     ``<event id>@none`` when it is absent or cannot be read. A date without a
-    zone is read as UTC: the key only has to change when the date does.
-    ``ValueError`` for an id that would put another character in the key."""
+    zone is read as UTC: the key only has to change when the date does. The
+    date counts to the second (fractions are dropped), so two closing dates
+    within the same second give the same key. ``ValueError`` for an id that
+    would put another character in the key."""
     moment = _moment(close_date, naive_is_utc=True)
     stamp = "none" if moment is None else moment.astimezone(timezone.utc).strftime(
         "%Y%m%dT%H%M%SZ")
