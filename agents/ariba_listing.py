@@ -1,6 +1,8 @@
 """The event listing of ``builtin:ariba`` and the review key of an event.
 
-**The listing** (:class:`EventListing`, :func:`read_period`).
+**The listing** (:func:`list_window`, :func:`read_period`), complete only for
+a pinned entry: without pins ``list_events`` stays the one read of at most 100
+events it always was.
 ``GET /events/identifiers`` filters on the creation date only
 (``createDateFrom gt <ms> and createDateTo lt <ms>``), answers at most
 ``MAX_EVENTS`` (100) rows and has no paging that is known. So a full page
@@ -14,11 +16,8 @@ millisecond that holds more than a page, or a server that does not honour the
 filter (a row dated outside the window it was asked for: the split would
 never end, so it ends there). One listing reads the wall clock once: every
 read of it has the same "now". A refusal of any read ends the listing with
-its code (``AribaClient.fetch``). A listing of a single page is exactly the one
-request and answer it was before; a listing of several pages is kept for
-``LISTING_CACHE_SECONDS`` per ``days`` (the period is listed again on every
-``list_events`` call, and a pinned listing is judged 40 events per call), so a
-new event shows up when that ends.
+its code (``AribaClient.fetch``). Nothing is cached here: the pinned listing
+keeps its snapshot per agent run (``agents/ariba_filter.py``).
 
 **The review key** (:func:`review_key`): ``<event id>@YYYYMMDDTHHMMSSZ``, the
 closing date in UTC to the second, or ``<event id>@none`` when the event has
@@ -32,14 +31,11 @@ imported inside the functions that need them (that module imports this one).
 from __future__ import annotations
 
 import re
-from collections import OrderedDict
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
 MAX_LISTED_EVENTS = 1_000
 MAX_IDENTIFIER_PAGES = 32
-LISTING_CACHE_SECONDS = 120.0
-MAX_CACHED_LISTINGS = 8
 DAY_MS = 86_400_000
 
 _REVIEW_KEY_RE = re.compile(r"[A-Za-z0-9_.@-]{1,96}")
@@ -114,7 +110,8 @@ def _honoured(rows: list[dict[str, Any]], lo: int, hi: int) -> bool:
     return True
 
 
-async def read_period(client: Any, lo: int, hi: int
+async def read_period(client: Any, lo: int, hi: int, *,
+                      max_pages: int = MAX_IDENTIFIER_PAGES
                       ) -> tuple[list[dict[str, Any]], bool, int]:
     """The events created in ``(lo, hi)`` (epoch ms, exclusive), whether some
     may be missing, and the number of reads (see the module docstring)."""
@@ -125,7 +122,7 @@ async def read_period(client: Any, lo: int, hi: int
     more = False
     pages = 0
     while pending:
-        if pages >= MAX_IDENTIFIER_PAGES or len(seen) >= MAX_LISTED_EVENTS:
+        if pages >= max_pages or len(seen) >= MAX_LISTED_EVENTS:
             more = True
             break
         low, high = pending.pop()
@@ -161,28 +158,14 @@ async def read_period(client: Any, lo: int, hi: int
     return events, more, pages
 
 
-class EventListing:
-    """The listing of one toolset's client, with its short cache.
-
-    ``client`` gives ``get_json``, ``_wall`` (epoch seconds) and ``_clock``
-    (monotonic seconds)."""
-
-    def __init__(self, client: Any) -> None:
-        self._client = client
-        # days -> (monotonic time read, events, more); listings of several pages
-        self._kept: OrderedDict[int, tuple[float, list[dict[str, Any]], bool]] = OrderedDict()
-
-    async def identifiers(self, window: int) -> tuple[list[dict[str, Any]], bool]:
-        """The events created in the last ``window`` days (checked by the
-        caller) and whether some may be missing."""
-        kept = self._kept.get(window)
-        if kept is not None and self._client._clock() - kept[0] < LISTING_CACHE_SECONDS:
-            return [dict(event) for event in kept[1]], kept[2]
-        self._kept.pop(window, None)
-        now = int(self._client._wall() * 1000)
-        events, more, pages = await read_period(self._client, now - window * DAY_MS, now)
-        if pages > 1:
-            self._kept[window] = (self._client._clock(), [dict(e) for e in events], more)
-            while len(self._kept) > MAX_CACHED_LISTINGS:
-                self._kept.popitem(last=False)
-        return events, more
+async def list_window(client: Any, window: int, *, complete: bool = False
+                      ) -> tuple[list[dict[str, Any]], bool]:
+    """The events created in the last ``window`` days (checked by the caller)
+    and whether some may be missing. ``complete`` halves full pages (the
+    pinned listing); without it this is the one read it always was: at most
+    ``MAX_EVENTS`` events, ``more`` when the page was full. ``client`` gives
+    ``get_json`` and ``_wall`` (epoch seconds, read once)."""
+    now = int(client._wall() * 1000)
+    events, more, _ = await read_period(client, now - window * DAY_MS, now,
+                                        max_pages=MAX_IDENTIFIER_PAGES if complete else 1)
+    return events, more
