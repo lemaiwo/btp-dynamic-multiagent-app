@@ -258,7 +258,9 @@ def _header_ok(cells: tuple, header: tuple[str, ...]) -> bool:
     if len(cells) < len(header):
         return False
     for cell, name in zip(cells, header):
-        if getattr(cell, "data_type", "n") == "f" or cell.value != name:
+        # Exact strings only: a cell holding the number 123 is not the name "123".
+        if getattr(cell, "data_type", "n") != "s" or not isinstance(cell.value, str) \
+                or cell.value != name:
             return False
     return all(_empty(c.value) and getattr(c, "data_type", "n") not in ("f", "e")
                for c in cells[len(header):])
