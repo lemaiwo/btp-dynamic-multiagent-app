@@ -1763,6 +1763,10 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
               'class="dest-upload_folder"' in html and 'class="dest-allow_upload"' in html)
         check("sharepoint documents folder and register fields exist",
               'class="dest-documents_folder"' in html and 'class="dest-register"' in html)
+        register_hint = " ".join(html.split())
+        check("the register hint says where comments go and what stops the updates",
+              "People add comments only in the manual columns. An Excel note or comment, an extra "
+              "sheet or a changed header stops the updates until it is removed." in register_hint)
         check("sharepoint views field exists", 'class="dest-views"' in html)
         check("the hint list names builtin:sharepoint", "builtin:smtp, builtin:sharepoint," in html)
         # The server refuses a pin with edge whitespace instead of repairing

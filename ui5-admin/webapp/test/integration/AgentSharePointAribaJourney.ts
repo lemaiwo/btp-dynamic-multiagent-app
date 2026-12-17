@@ -12,6 +12,7 @@ import type Input from "sap/m/Input";
 import type Select from "sap/m/Select";
 import type Switch from "sap/m/Switch";
 import type Table from "sap/m/Table";
+import type Text from "sap/m/Text";
 import type TextArea from "sap/m/TextArea";
 import type UI5Element from "sap/ui/core/Element";
 import type { McpServer } from "../../service/types";
@@ -236,6 +237,10 @@ opaTest("a stored SharePoint entry with a documents folder and a register round-
             const register = sibling<TextArea>(element, "oauthSharePointDocumentsFolder", "oauthSharePointRegister");
             Opa5.assert.deepEqual(JSON.parse(register.getValue()), REGISTER, "the register is shown as JSON");
             Opa5.assert.ok(register.getEnabled(), "and can be edited while Allow upload is on");
+            const hint = sibling<Text>(element, "oauthSharePointDocumentsFolder", "oauthSharePointRegisterHint").getText(false);
+            Opa5.assert.ok(hint.indexOf("People add comments only in the manual columns. An Excel note or comment, "
+                + "an extra sheet or a changed header stops the updates until it is removed.") > -1,
+            "the hint says where comments go and what stops the updates");
         }
     });
     iPressOkAndSave(When);
