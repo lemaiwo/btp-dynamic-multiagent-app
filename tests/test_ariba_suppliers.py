@@ -42,8 +42,12 @@ from agents.ariba_tools import activity_summary, ariba_toolset, is_id  # noqa: E
 from agents.document_shelf import DocumentShelf  # noqa: E402
 from tests.ariba_helpers import (  # noqa: E402
     ATT_ALPHA,
+    ATT_BETA,
+    ATT_BUYER,
+    BUYER_FILE,
     EVENT,
     FILE_A,
+    FILE_B,
     PREFIX,
     SUPPLIER_A,
     SUPPLIER_NAME_A,
@@ -215,6 +219,58 @@ async def test_list_and_read_documents_by_our_id(caplog):
     assert kept is not None and kept.supplier == ours and kept.supplier_name == NAME_1
     no_address(caplog.text)
     assert "@" not in repr(kept)
+
+
+async def test_a_mixed_event_with_documents_on_both_kinds_of_supplier():
+    """Normal and e-mail ids in one event, all three tools: each supplier gets
+    exactly its own rows of the event-wide supplierBids answer (the filter
+    compares the RESOLVED real id, exactly as Ariba sends it), and the buyer's
+    document repeated in both rows is recognised across the two kinds."""
+    fake = mixed()
+    fake.on(f"/events/{EVENT}/supplierBids", J(200, {"payload": [
+        bid_row(SUPPLIER_A, "1000000001", [attachment_term(ATT_BETA, FILE_B)]),
+        bid_row(SUPPLIER_A, "1000000002", [attachment_term(
+            ATT_BUYER, BUYER_FILE, field_id="BUYERDOC")]),
+        bid_row(MAIL_1, "1000000001", [attachment_term(ATT_ALPHA, FILE_A)]),
+        bid_row(MAIL_1, "1000000002", [attachment_term(
+            ATT_BUYER, BUYER_FILE, field_id="BUYERDOC")]),
+    ]}))
+    pdf = lambda request: httpx.Response(  # noqa: E731
+        200, content=signed_pdf(), headers={"content-type": "application/pdf"})
+    fake.on(f"/events/{EVENT}/supplierBids/{SUPPLIER_A}/attachments/Bt4Yw+Kn8Hd3Fs0/content",
+            pdf)
+    toolset = build(fake, PINNED)
+    suppliers = (await call(toolset, "get_event", EVENT))["suppliers"]
+    ours = suppliers[1]["supplier"]
+    normal = await call(toolset, "list_documents", EVENT, SUPPLIER_A)
+    odd = await call(toolset, "list_documents", EVENT, ours)
+    assert [(d["file_name"], d["buyer_document"]) for d in normal["documents"]] == [
+        (FILE_B, False), (BUYER_FILE, True)]
+    assert [(d["file_name"], d["buyer_document"]) for d in odd["documents"]] == [
+        (FILE_A, False), (BUYER_FILE, True)]
+    no_address(odd)
+    # A supplier without bid rows lists nothing (not another supplier's files).
+    other = await call(toolset, "list_documents", EVENT, suppliers[2]["supplier"])
+    assert other == {"documents": []}
+    read_normal = await call(toolset, "read_document", EVENT, SUPPLIER_A,
+                             normal["documents"][0]["document_id"])
+    read_odd = await call(toolset, "read_document", EVENT, ours,
+                          odd["documents"][0]["document_id"])
+    assert read_normal.return_value["format"] == read_odd.return_value["format"] == "pdf"
+    paths = [r.url.raw_path for r in fake.requests if r.url.path.endswith("/content")]
+    assert paths[0].startswith(f"{PREFIX}/events/{EVENT}/supplierBids/{SUPPLIER_A}/".encode())
+    assert paths[1].startswith(f"{PREFIX}/events/{EVENT}/supplierBids/{MAIL_1}/".encode())
+
+
+async def test_ids_are_compared_exactly_as_ariba_sends_them():
+    # The same address in another case is another id: its rows are not MAIL_1's.
+    fake = mixed()
+    fake.on(f"/events/{EVENT}/supplierBids", J(200, {"payload": [
+        bid_row(MAIL_1.upper(), "1000000001", [attachment_term(ATT_ALPHA, FILE_A)]),
+    ]}))
+    toolset = build(fake, PINNED)
+    ours = (await call(toolset, "get_event", EVENT))["suppliers"][1]["supplier"]
+    assert await call(toolset, "list_documents", EVENT, ours) == {"documents": []}
 
 
 async def test_after_a_restart_our_id_is_resolved_by_reading_the_invitations_again():
