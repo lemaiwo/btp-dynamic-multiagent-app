@@ -640,3 +640,27 @@ def test_a_documents_folder_needs_allow_upload(cfg):
         with pytest.raises(ViewConfigError) as refused:
             call(cfg)
         assert str(refused.value) == "oauth.documents_folder: requires oauth.allow_upload"
+
+
+@pytest.mark.parametrize("workbook", [REGISTER["path"], REGISTER["path"].upper(),
+                                      "reports/rfp SUPPLIER register.XLSX"])
+def test_the_register_is_never_the_entrys_own_workbook(workbook):
+    cfg = {**PINS, "path": workbook, "views": VIEWS, "upload_folder": FOLDER,
+           "allow_upload": True, "register": REGISTER}
+    for call in (register_config, check_entry):
+        with pytest.raises(ViewConfigError) as refused:
+            call(cfg)
+        assert str(refused.value) == \
+            "oauth.register.path: must not be the workbook in oauth.path"
+    # Another workbook next to it is fine.
+    assert register_config({**cfg, "path": PINS["path"]}).path == REGISTER["path"]
+
+
+def test_either_key_needs_the_upload_folder_through_allow_upload():
+    # allow_upload asks for upload_folder: without it the entry is refused
+    # whatever else it holds.
+    for extra in ({"register": REGISTER}, {"documents_folder": DOCS}):
+        cfg = {**PINS, "views": VIEWS, "allow_upload": True, **extra}
+        with pytest.raises(ViewConfigError) as refused:
+            check_entry(cfg)
+        assert str(refused.value) == "oauth.allow_upload: requires oauth.upload_folder"
