@@ -241,6 +241,37 @@ export default {
             : "";
     },
 
+    /**
+     * The "Register (JSON)" textarea as an object. As for the views, only
+     * the JSON shape is refused here; the register's rules are
+     * `validators.validateSharePoint` and the server's `register_config`.
+     * The object keeps the key order of the text, so a stored register that
+     * nobody edits goes back in the order it was stored.
+     */
+    parseRegister(text: string): { register?: Record<string, unknown>; error: string } {
+        const source = (text || "").trim();
+        if (!source) {
+            return { error: "" };
+        }
+        let parsed: unknown;
+        try {
+            parsed = JSON.parse(source);
+        } catch {
+            // A fixed text: the parser's message can quote what was typed.
+            return { error: "Register is not valid JSON." };
+        }
+        if (!isPlainObject(parsed)) {
+            return { error: "Register must be a JSON object, e.g. {\"path\": \"Folder/Register.xlsx\", "
+                + "\"sheet\": \"Suppliers\", \"key\": [...], \"columns\": [...]}." };
+        }
+        return { register: parsed, error: "" };
+    },
+
+    /** A stored register as the textarea shows it; blank when there is none. */
+    formatRegister(register: unknown): string {
+        return isPlainObject(register) ? JSON.stringify(register, null, 2) : "";
+    },
+
     /** Exactly what `_clean_sharepoint_entry` stores for this mode. */
     cleanSharePoint(raw: Record<string, unknown>, authMode: AuthMode): Record<string, unknown> {
         const out: Record<string, unknown> = {};
@@ -268,6 +299,14 @@ export default {
         }
         if (raw.allow_upload === true) {
             out.allow_upload = true;
+        }
+        // The documents folder as typed, like the upload folder; the register
+        // as the object the textarea held, in its own key order.
+        if (typeof raw.documents_folder === "string" && raw.documents_folder) {
+            out.documents_folder = raw.documents_folder;
+        }
+        if (isPlainObject(raw.register)) {
+            out.register = raw.register;
         }
         return out;
     },

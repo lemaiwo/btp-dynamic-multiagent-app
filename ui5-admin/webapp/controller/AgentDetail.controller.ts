@@ -360,7 +360,7 @@ export default class AgentDetail extends BaseController {
         // --- git --- Likewise: its own state, its canonical spelling.
         const isGit = gitEntry.isGitUrl(server.url);
         const git = ((isGit ? server.oauth : undefined) ?? {}) as Record<string, unknown>;
-        const blankOAuth = { dcr: false, client_id: "", client_secret: "", uaa_url: "", authorize_url: "", token_url: "", scope: "", mailbox: "", allow_send: false, lookback: "", destination: "", project: "", status: "", api_base: "", labels: "", spaces: "", allow_comment: false, min_score: "", recipients: "", from: "", team: "", channels: "", user_context: false, upload_folder: "", allow_upload: false, arc1_server: "", target: "", batch_size: "", mismatch_cap: "" };
+        const blankOAuth = { dcr: false, client_id: "", client_secret: "", uaa_url: "", authorize_url: "", token_url: "", scope: "", mailbox: "", allow_send: false, lookback: "", destination: "", project: "", status: "", api_base: "", labels: "", spaces: "", allow_comment: false, min_score: "", recipients: "", from: "", team: "", channels: "", user_context: false, upload_folder: "", allow_upload: false, documents_folder: "", arc1_server: "", target: "", batch_size: "", mismatch_cap: "" };
         const opening = ++this.odataOpening;
         this.odataCatalogue = null;
         this.odataDefinitions = {};
@@ -432,6 +432,7 @@ export default class AgentDetail extends BaseController {
             themeJson: oauthConfig.formatMailTheme((server.oauth as { theme?: unknown } | undefined)?.theme),
             // --- sharepoint --- The views are edited as JSON text; cleanOAuth gets the parsed object.
             viewsJson: oauthConfig.formatViews((server.oauth as { views?: unknown } | undefined)?.views),
+            registerJson: oauthConfig.formatRegister((server.oauth as { register?: unknown } | undefined)?.register),
             scopeHint: "",
             errors: {}
         });
@@ -891,6 +892,7 @@ export default class AgentDetail extends BaseController {
         delete oauthRaw.theme;
         // --- sharepoint --- As the theme: only what the text area holds now counts.
         delete oauthRaw.views;
+        delete oauthRaw.register;
         // --- bitbucket --- These three keys are refused by the server on
         // every other toolset, so they never ride along from a stored block.
         delete oauthRaw.repositories;
@@ -992,6 +994,14 @@ export default class AgentDetail extends BaseController {
             }
             if (parsedViews.views) {
                 oauthRaw.views = parsedViews.views;
+            }
+            const parsedRegister = oauthConfig.parseRegister(serverModel.getProperty("/registerJson") as string);
+            if (parsedRegister.error) {
+                serverModel.setProperty("/errors", { register: parsedRegister.error });
+                return;
+            }
+            if (parsedRegister.register) {
+                oauthRaw.register = parsedRegister.register;
             }
         }
 
