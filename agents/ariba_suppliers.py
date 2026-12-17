@@ -22,7 +22,13 @@ accepted form is shown as it is (byte for byte what it always was).
 (``pchar``), and ``@`` is a reserved character, so ``%40`` is not guaranteed
 to mean the same to a server: the segment keeps ``@`` literal and
 percent-encodes every other character outside the unreserved set (``/`` as
-``%2F``). To send ``%40`` instead, set ``SEGMENT_SAFE = ""``. The client's
+``%2F``). To send ``%40`` instead, set ``SEGMENT_SAFE = ""``. Measured on a
+real realm (2026-12-17, 5 suppliers, 3 events): Ariba answers 200 to both
+forms, on ``supplierBids/{supplier}`` and on the attachment download.
+``list_documents`` reads the event-wide ``supplierBids`` and keeps the rows
+whose ``invitationId`` equals the resolved real id exactly, as Ariba sends it
+(no case folding: the same address in another case is another id; no
+difference between the two answers has been seen). The client's
 auth (``BitbucketAuth``) moves the request by its raw path, so neither the
 auth nor httpx decodes or splits it. The address never reaches the model, an
 answer, an error, a log line, stored activity, a file name or the shelf: all
