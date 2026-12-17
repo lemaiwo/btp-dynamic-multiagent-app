@@ -46,6 +46,8 @@ from tests.ariba_helpers import (  # noqa: E402
     J,
     event,
     identifiers,
+    invitation,
+    invitations,
     standard,
 )
 from tests.ariba_pdf_helpers import signed_pdf  # noqa: E402
@@ -592,13 +594,50 @@ async def test_a_pinned_get_event_says_the_closing_date_in_utc(close_date, shown
     assert "`closed_utc`" in ariba_filter.GET_EVENT_PINNED_DOC
 
 
+def _rows_of(count: int) -> list[dict[str, Any]]:
+    return [invitation(f"SR{100200 + n}", f"Supplier {n}", bid=False) for n in range(count)]
+
+
+@pytest.mark.parametrize("body, counted", [
+    (invitations(), 3),
+    ({"payload": []}, 0),
+    ([*invitations()["payload"]], 3),
+    ({**invitations(), "count": 3}, 3),
+    ({**invitations(), "totalCount": 3}, 3),
+    ({**invitations(), "meta": {"x": 1}}, 3),
+    ({**invitations(), "count": 5}, None),
+    ({**invitations(), "count": "3"}, None),
+    ({**invitations(), "nextLink": "/next"}, None),
+    ({**invitations(), "pageToken": "abc"}, None),
+    ({**invitations(), "hasMore": False}, None),
+    ({"payload": _rows_of(99)}, 99),
+    ({"payload": _rows_of(100)}, None),
+    ({"payload": [*invitations()["payload"], {"invitationId": "../x"}]}, None),
+    ({"items": invitations()["payload"]}, None),
+    ({"payload": {"x": 1}}, None),
+])
+async def test_a_pinned_get_event_counts_the_invited_suppliers_only_when_complete(
+        body, counted):
+    fake = standard()
+    fake.on(f"/events/{EVENT}", J(200, event(status="Pending Selection")))
+    fake.on(f"/events/{EVENT}/supplierInvitations", J(200, body))
+    toolset, _ = build(fake, PINNED)
+    got = await call(toolset, "get_event", EVENT)
+    assert got["suppliers_invited"] == counted
+    if counted is not None:
+        assert counted == len(got["suppliers"])
+    assert fake.paths() == [f"/events/{EVENT}", f"/events/{EVENT}/supplierInvitations"]
+    assert "`suppliers_invited`" in ariba_filter.GET_EVENT_PINNED_DOC
+
+
 async def test_an_unpinned_get_event_has_no_closing_date():
     fake = standard()
     fake.on(f"/events/{EVENT}", J(200, event(closeDate="2026-12-14T15:01:53Z")))
     toolset, _ = build(fake)
     got = await call(toolset, "get_event", EVENT)
-    assert "closed_utc" not in got
+    assert "closed_utc" not in got and "suppliers_invited" not in got
     assert "closed_utc" not in toolset.tools["get_event"].tool_def.description
+    assert "suppliers_invited" not in toolset.tools["get_event"].tool_def.description
 
 
 async def test_a_matching_event_passes_the_guard_and_the_cache_saves_reads():

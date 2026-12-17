@@ -3271,7 +3271,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `get_event(event_id)` (title, state, type and the invited suppliers with
   `supplier` id, name, `responded`, `bid_status`, `submitted`; no contact,
   address or e-mail; with pins also `closed_utc`, the closing date as
-  `YYYY-MM-DD HH:MM:SS UTC` read like `review_key`, or null: `ariba_listing.closed_utc`),
+  `YYYY-MM-DD HH:MM:SS UTC` read like `review_key`, or null: `ariba_listing.closed_utc`,
+  and `suppliers_invited`, the number of suppliers answered, null unless the one-page
+  invitations answer shows it is complete: rows bare or under `payload`, every row
+  kept, under 100, no paging key except a count equal to the rows:
+  `ariba_listing.invited_count`),
   `list_documents(event_id, supplier)` (the supplier's
   uploads from `supplierBids`: `document_id`, `readable`, `question`,
   `file_name`, `content_type`, `size`, `buyer_document` for a buyer file Ariba

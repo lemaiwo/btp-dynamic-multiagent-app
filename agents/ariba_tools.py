@@ -102,7 +102,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from agents import ariba_pdf
 from agents.ariba_filter import GET_EVENT_PINNED_DOC, LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
-from agents.ariba_listing import closed_utc, list_window
+from agents.ariba_listing import closed_utc, invited_count, list_window
 from agents.bitbucket_tools import BitbucketAuth, _install_once, _sending, _shown_text
 from agents.confluence_tools import _TIMESTAMP_RE
 from agents.destination import DestinationError
@@ -544,7 +544,10 @@ class AribaClient:
         if self.event_filter is not None:
             await self.event_filter.ensure_allowed(self, eid)
 
-    async def _invitations(self, event_id: str) -> list[dict[str, Any]]:
+    async def _invitations(self, event_id: str
+                           ) -> tuple[list[dict[str, Any]], int | None]:
+        """The usable invitation rows and their count when the answer is
+        complete (``ariba_listing.invited_count``), else ``None``."""
         body = await self.get_json(f"/events/{event_id}/supplierInvitations",
                                    step="supplierInvitations")
         rows = [row for row in _rows(_payload(body)) if is_id(row.get("invitationId"))]
@@ -559,20 +562,21 @@ class AribaClient:
         self._supplier_names.move_to_end(event_id)
         while len(self._supplier_names) > MAX_CACHED_EVENTS:
             self._supplier_names.popitem(last=False)
-        return rows
+        return rows, invited_count(body, len(rows))
 
     async def get_event(self, event_id: Any) -> dict[str, Any]:
         eid = confine_id(event_id, "event id")
         found = await self.read_event(eid)
         if self.event_filter is not None and not self.event_filter.allows(eid, found):
             raise self.event_filter.refusal()
+        rows, invited = await self._invitations(eid)
         suppliers = [
             {"supplier": row["invitationId"],
              "name": _text(_obj(row.get("organization")).get("name"), MAX_NAME_CHARS),
              "responded": row.get("hasBid") is True,
              "bid_status": _text(row.get("supplierBidStatus"), MAX_WORD_CHARS),
              "submitted": _timestamp(row.get("submissionDate"))}
-            for row in await self._invitations(eid)
+            for row in rows
         ]
         answer = {
             "event_id": eid,
@@ -583,6 +587,7 @@ class AribaClient:
         }
         if self.event_filter is not None:  # pinned only: the unpinned answer is unchanged
             answer["closed_utc"] = closed_utc(found.get("closeDate"))
+            answer["suppliers_invited"] = invited
         return answer
 
     async def _check_supplier(self, event_id: str, supplier: str) -> None:

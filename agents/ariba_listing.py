@@ -118,6 +118,40 @@ def review_key(event_id: str, close_date: Any) -> str:
     return key
 
 
+# A key of the invitations answer that may say "there is more" (paging).
+_PAGING_KEY_RE = re.compile(r"next|page|skip|token|more|link|cursor|count|total", re.I)
+_COUNT_KEY_RE = re.compile(r"(total)?_?count|total", re.I)
+
+
+def invited_count(body: Any, kept: int) -> int | None:
+    """The number of invited suppliers when the invitations answer shows it
+    holds the whole list, else ``None`` (never a number that looks complete).
+
+    ``GET /events/{id}/supplierInvitations`` is read as one page and its paging,
+    if any, is not known. Complete only when: the rows are a list, bare or under
+    ``payload``; every row was kept (``kept``: a row without a usable invitation
+    id is left out of the answer, so the number would not be Ariba's); fewer than
+    ``MAX_EVENTS`` (100) rows, the largest page Ariba answers elsewhere; and no
+    top-level key that may page (a next link, page, token, skip, cursor or
+    "more" key), except a count or total that is an integer equal to the rows."""
+    from agents.ariba_tools import MAX_EVENTS
+
+    extra: dict[str, Any] = {}
+    if isinstance(body, dict):
+        raw = body.get("payload")
+        extra = {k: v for k, v in body.items() if k != "payload"}
+    else:
+        raw = body
+    if not isinstance(raw, list) or len(raw) != kept or len(raw) >= MAX_EVENTS:
+        return None
+    for key, value in extra.items():
+        if not _PAGING_KEY_RE.search(str(key)):
+            continue
+        if not (_COUNT_KEY_RE.fullmatch(str(key)) and type(value) is int and value == kept):
+            return None
+    return kept
+
+
 def _honoured(rows: list[dict[str, Any]], lo: int, hi: int) -> bool:
     """Whether every row with a readable date lies in the window asked for
     (bounds included: a millisecond of rounding is not a refusal)."""
