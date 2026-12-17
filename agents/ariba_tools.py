@@ -91,7 +91,7 @@ import logging
 import re
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Awaitable, Callable
 from urllib.parse import quote
@@ -100,7 +100,7 @@ import httpx
 from pydantic_ai import BinaryContent, RunContext, ToolReturn
 from pydantic_ai.toolsets import FunctionToolset
 
-from agents import ariba_pdf
+from agents import ariba_pdf, ariba_suppliers
 from agents.ariba_filter import GET_EVENT_PINNED_DOC, LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
 from agents.ariba_listing import closed_utc, invited_count, list_window
 from agents.ariba_suppliers import supplier_answer, supplier_segment, usable_invitation_id
@@ -206,7 +206,7 @@ class DocumentRef:
 
     event_id: str
     supplier: str  # the id the model holds (agents/ariba_suppliers.py)
-    invitation_id: str  # Ariba's, for the path only: never shown or logged
+    invitation_id: str = field(repr=False)  # Ariba's, for the path only: never shown
     document_id: str
     attachment_id: str
     item_id: str
@@ -339,7 +339,7 @@ class _Upload:
     is missing or not of its form (an upload without usable ids is still
     listed, unreadable: never dropped without a word)."""
 
-    supplier: str
+    supplier: str = field(repr=False)  # Ariba's invitation id: may be an address
     attachment_id: str | None
     item_id: str | None
     field_id: str | None
@@ -418,8 +418,8 @@ class AribaClient:
         self._sleep, self._clock, self._wall = sleep, clock, wall
         self._turn = asyncio.Lock()
         self._next_at = 0.0
-        # event id -> (invitation ids, monotonic time read)
-        self._invited: OrderedDict[str, tuple[dict[str, str], float]] = OrderedDict()
+        # event id -> (its SupplierIds, monotonic time read)
+        self._invited: OrderedDict[str, tuple[ariba_suppliers.SupplierIds, float]] = OrderedDict()
         self._documents: OrderedDict[tuple[str, str, str], DocumentRef] = OrderedDict()
         # run id ("" = no run id) -> [documents, pages, bytes, monotonic time used]
         self._budgets: OrderedDict[str, list[float]] = OrderedDict()
@@ -430,7 +430,7 @@ class AribaClient:
         # read_document handed to the model is kept there for another tool of
         # the agent. None for an agent without one: nothing is kept.
         self.shelf: DocumentShelf | None = None
-        # event id -> {invitation id: supplier name}, read with the
+        # event id -> {shown supplier id: supplier name}, read with the
         # invitations, for the shelf only (bounded like `_invited`).
         self._supplier_names: OrderedDict[str, dict[str, str]] = OrderedDict()
 
@@ -552,9 +552,9 @@ class AribaClient:
         and their count when the answer is complete (``ariba_listing.invited_count``)."""
         body = await self.get_json(f"/events/{event_id}/supplierInvitations",
                                    step="supplierInvitations")
-        suppliers, real_of = supplier_answer(event_id, _rows(_payload(body)))
+        suppliers, ids = supplier_answer(event_id, _rows(_payload(body)))
         # shown id -> real invitation id: resolved here, never shown.
-        self._invited[event_id] = (real_of, self._clock())
+        self._invited[event_id] = (ids, self._clock())
         self._invited.move_to_end(event_id)
         while len(self._invited) > MAX_CACHED_EVENTS:
             self._invited.popitem(last=False)
@@ -583,29 +583,33 @@ class AribaClient:
             answer["suppliers_invited"] = invited
         return answer
 
-    async def _check_supplier(self, event_id: str, supplier: str) -> str:
-        """The real invitation id of a supplier id ``get_event`` showed; the
-        invitations are read again when not in memory (or older than the cache)."""
+    async def _check_supplier(self, event_id: str, supplier: str) -> ariba_suppliers.SupplierIds:
+        """The event's invitations, holding the supplier id ``get_event`` showed;
+        read again when not in memory, older than the cache, or (for an id they
+        do not hold) older than ``ariba_suppliers.UNKNOWN_REREAD_SECONDS``."""
         cached = self._invited.get(event_id)
-        if (cached is None or supplier not in cached[0]
-                or self._clock() - cached[1] >= INVITATION_CACHE_SECONDS):
+        age = None if cached is None else self._clock() - cached[1]
+        if (age is None or age >= INVITATION_CACHE_SECONDS
+                or (supplier not in cached[0] and age >= ariba_suppliers.UNKNOWN_REREAD_SECONDS)):
             await self._invitations(event_id)
             cached = self._invited[event_id]
         if supplier not in cached[0]:
             raise AribaError("unknown_supplier", "this supplier is not invited to the event",
                              hint="use a supplier get_event answered for this event")
-        return cached[0][supplier]
+        return cached[0]
 
     async def list_documents(self, event_id: Any, supplier: Any) -> dict[str, Any]:
         eid = confine_id(event_id, "event id")
         sid = confine_id(supplier, "supplier")
         await self._guard(eid)
-        real = await self._check_supplier(eid, sid)
+        ids = await self._check_supplier(eid, sid)
         body = await self.get_json(f"/events/{eid}/supplierBids", step="supplierBids",
                                    sealed=True)
         rows = [row for row in _rows(_payload(body))
                 if usable_invitation_id(row.get("invitationId"))]
         responding = {row["invitationId"] for row in rows}
+        # The id the bid rows use for this supplier (ariba_suppliers.bid_id_for).
+        bid = ariba_suppliers.bid_id_for(ids[sid], responding, ids.invitation_ids())
         uploads = [upload for row in rows for upload in _uploads(row)]
         # Ariba's own ids, compared across suppliers (an unaddressable upload too).
         owners: dict[str, set[str]] = {}
@@ -616,13 +620,13 @@ class AribaClient:
         taken: dict[str, tuple[str, str, str]] = {}
         documents = []
         for upload in uploads:
-            if upload.supplier != real:
+            if bid is None or upload.supplier != bid:
                 continue
             if upload.attachment_id is not None:
                 if upload.attachment_id in seen:
                     continue  # the same file on a second row: listed once
                 seen.add(upload.attachment_id)
-            ref = self._addressed(eid, sid, upload, taken, real)
+            ref = self._addressed(eid, sid, upload, taken, bid)
             if ref is not None:
                 self._remember(ref)
             documents.append({
@@ -638,6 +642,8 @@ class AribaClient:
                 and upload.attachment_id is not None
                 and owners[upload.attachment_id] >= responding,
             })
+        if bid is None and sid in ids.responded:
+            return {"documents": documents, "note": ariba_suppliers.NO_BID_ROWS_NOTE}
         return {"documents": documents}
 
     @staticmethod
