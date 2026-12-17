@@ -34,8 +34,8 @@ with a fixed text:
 * a text longer than Excel allows (:data:`MAX_EXCEL_TEXT`), or holding a
   character openpyxl refuses to write (a control character such as a
   vertical tab, which a file can carry as ``_x000B_``);
-* a key that is new by its text but would match a row whose key cell is a
-  NUMBER once leading zeros are ignored (below).
+* a key that is new by its text but would match a row once leading zeros
+  are ignored in a key part that is a NUMBER on either side (below).
 
 A sheet with nothing in it at all is an empty register. Blank rows (every
 cell empty or whitespace only) are dropped. The worksheet's stored dimension
@@ -48,9 +48,12 @@ replaced in place and keeps its manual cells; a new key is appended. The key
 text stored is the one given. **Leading zeros**: a key cell that holds the
 number 123 may be shown as ``00123`` (a number format, or Excel's "convert to
 number"); an incoming ``"00123"`` is then the same thing to a person but not
-to the comparison. Appending would leave the manual cells on the old row, so
-that case is ``register_layout`` and nothing is produced. Two TEXT keys that
-differ only in leading zeros stay two keys.
+to the comparison. The same holds the other way round: an incoming NUMBER 123
+against a text cell ``"00123"``. Appending would leave the manual cells on the
+old row, so a key part that matches only once leading zeros are ignored, and
+is a number in the file or in the given row, is ``register_layout`` and
+nothing is produced (rows appended earlier in the same call count too). Two
+TEXT keys that differ only in leading zeros stay two keys.
 
 **Rows given** (:data:`MAX_ROWS_PER_CALL` at most) hold exactly
 ``cfg.columns``: text (at most :data:`MAX_TEXT_CHARS`, no control character
@@ -79,6 +82,7 @@ most :data:`MAX_SCANNED_ROWS` rows looked at, blank ones included, and
 from __future__ import annotations
 
 import io
+import logging
 import math
 import unicodedata
 from dataclasses import dataclass
@@ -99,6 +103,8 @@ from agents.sharepoint_workbook import (
     _rels,
     check_archive,
 )
+
+logger = logging.getLogger(__name__)
 
 __all__ = [
     "MAX_EXCEL_TEXT", "MAX_OUTPUT_BYTES", "MAX_REGISTER_ROWS", "MAX_ROWS_PER_CALL",
@@ -125,8 +131,9 @@ _CONTENT = ("the register file holds something the app cannot carry over unchang
             "(another sheet, a formula, an error value, a cell note, a control "
             "character, a value outside the columns, a row without a key or a key twice)")
 _ZEROS = ("a given key matches a register row only when leading zeros are ignored: "
-          "that key cell holds a number in the file")
-_ZEROS_HINT = ("ask someone to store the key cells of the register file as text, with "
+          "that key part is a number in the file or in the given row")
+_ZEROS_HINT = ("send key values as text exactly as the source gives them; if the file "
+               "holds them as numbers, ask someone to store its key cells as text, with "
                "their leading zeros; nothing was written")
 _CONTENT_HINT = "ask someone to correct the register file; nothing was written"
 _TOO_LARGE = "the register would exceed what the app reads or writes"
@@ -194,6 +201,26 @@ def _is_number(value: Any) -> bool:
 
 def _zeros_off(text: str) -> str:
     return text.lstrip("0") or "0"
+
+
+class _LooseKeys:
+    """The register's keys with every part's leading zeros ignored, each with
+    which of its parts are numbers. A key that is not found exactly is a
+    leading-zero clash when it equals one of them part by part, where a part
+    may differ in leading zeros only if it is a number on either side."""
+
+    def __init__(self) -> None:
+        self._by: dict[tuple[str, ...], list[tuple[tuple[str, ...], tuple[bool, ...]]]] = {}
+
+    def add(self, parts: tuple[str, ...], numeric: tuple[bool, ...]) -> None:
+        loose = tuple(_zeros_off(p) for p in parts)
+        self._by.setdefault(loose, []).append((parts, numeric))
+
+    def clash(self, parts: tuple[str, ...], numeric: tuple[bool, ...]) -> bool:
+        loose = tuple(_zeros_off(p) for p in parts)
+        return any(all(a == b or n or m
+                       for a, b, n, m in zip(parts, known, numeric, known_numeric))
+                   for known, known_numeric in self._by.get(loose, ()))
 
 
 def _empty(value: Any) -> bool:
@@ -449,24 +476,20 @@ def merge(data: bytes | None, cfg: RegisterConfig, rows: list[dict], now: dateti
     ncols = len(cfg.columns)
     key_at = [cfg.columns.index(k) for k in cfg.key]
     at = {tuple(_key_text(r[i].value) for i in key_at): n for n, r in enumerate(register)}
-    # The file's keys with leading zeros ignored in their NUMERIC parts, by
-    # which parts are numbers (at most 2**3 patterns).
-    loose: dict[tuple[bool, ...], set[tuple[str, ...]]] = {}
+    loose = _LooseKeys()
     for r in register:
-        mask = tuple(_is_number(r[i].value) for i in key_at)
-        if any(mask):
-            loose.setdefault(mask, set()).add(tuple(
-                _zeros_off(_key_text(r[i].value)) if m else _key_text(r[i].value)
-                for i, m in zip(key_at, mask)))
+        loose.add(tuple(_key_text(r[i].value) for i in key_at),
+                  tuple(_is_number(r[i].value) for i in key_at))
     added = updated = 0
     changed = False
     for key, values in given:
         new = [_Cell(_stored(v)) for v in values] + [_Cell(stamp, TIMESTAMP_FORMAT)]
         pos = at.get(key)
         if pos is None:
-            for mask, known in loose.items():
-                if tuple(_zeros_off(p) if m else p for p, m in zip(key, mask)) in known:
-                    raise _layout(_ZEROS, _ZEROS_HINT)
+            numeric = tuple(_is_number(values[i]) for i in key_at)
+            if loose.clash(key, numeric):
+                raise _layout(_ZEROS, _ZEROS_HINT)
+            loose.add(key, numeric)
             register.append(new + [_Cell(None) for _ in cfg.manual_columns])
             at[key] = len(register) - 1
             added += 1
@@ -486,9 +509,12 @@ def merge(data: bytes | None, cfg: RegisterConfig, rows: list[dict], now: dateti
         return Merged(data, added, updated, len(register), False)
     try:
         out = _write(cfg, register)
-    except Exception:  # noqa: BLE001 - only Refused leaves merge()
+    except Exception as exc:  # noqa: BLE001 - only Refused leaves merge()
         # The given values are checked; what openpyxl can still refuse came
-        # from the file.
+        # from the file. A programming error would end here too: the class
+        # goes to the log (never the text, which may quote a cell).
+        logger.warning("sharepoint register: writing the merged workbook failed (%s)",
+                       type(exc).__name__)
         raise _layout(_CONTENT, _CONTENT_HINT) from None
     if len(out) > MAX_OUTPUT_BYTES:
         raise _too_large()

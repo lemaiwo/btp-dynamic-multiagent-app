@@ -5,6 +5,7 @@ most of these tests are about what must survive or be refused."""
 from __future__ import annotations
 
 import io
+import logging
 import math
 import re
 import zipfile
@@ -651,6 +652,31 @@ def test_text_keys_differing_only_in_leading_zeros_stay_two_keys():
     assert (out.added, out.updated, out.total) == (1, 0, 2)
 
 
+@pytest.mark.parametrize("number", [123, 123.0])
+def test_numeric_incoming_key_against_zero_padded_text_in_the_file_is_register_layout(number):
+    data = _with_data(["00123", "T", "S", "r", None, "keep me", None])
+    err = refused("register_layout", data, CFG, [row(number, "S")], T1)
+    assert "00123" not in err.message and "123" not in err.message
+    # The same key part sent as text "123" is another key, as before.
+    out = merge(data, CFG, [row("123", "S")], T1)
+    assert (out.added, out.updated, out.total) == (1, 0, 2)
+    # And text "00123" is that row.
+    out = merge(data, CFG, [row("00123", "S", remarks="new")], T1)
+    assert (out.added, out.updated) == (0, 1)
+
+
+def test_numeric_incoming_supplier_part_against_zero_padded_text():
+    data = _with_data(["Doc1", "T", "007", "r", None, "c", None])
+    refused("register_layout", data, CFG, [row("Doc1", 7)], T1)
+    # The other part differs: a new key, appended.
+    out = merge(data, CFG, [row("Doc2", 7)], T1)
+    assert (out.added, out.total) == (1, 2)
+
+
+def test_a_number_and_zero_padded_text_in_one_call_are_refused():
+    refused("register_layout", None, CFG, [row("00123", "S"), row(123, "S")], T1)
+
+
 def test_composite_key_with_one_numeric_part():
     data = _numeric_key(supplier="Supplier A")
     refused("register_layout", data, CFG, [row("00123", "supplier a")], T1)
@@ -708,13 +734,18 @@ def test_a_cell_openpyxl_cannot_write_is_register_layout(value):
     assert info.value.code == "register_layout"
 
 
-def test_only_refused_leaves_merge_when_the_writer_fails(monkeypatch):
+def test_only_refused_leaves_merge_when_the_writer_fails(monkeypatch, caplog):
     first = merge(None, CFG, [row()], T1)
 
     def boom(*a, **k):
         raise RuntimeError("anything")
     monkeypatch.setattr(book, "_write", boom)
-    refused("register_layout", first.data, CFG, [row(remarks="other")], T1)
+    with caplog.at_level(logging.WARNING, logger=book.__name__):
+        refused("register_layout", first.data, CFG, [row(remarks="other")], T1)
+    # One WARNING naming the exception class only: a programming error is
+    # not hidden behind the layout code.
+    lines = [r.getMessage() for r in caplog.records if r.name == book.__name__]
+    assert len(lines) == 1 and "RuntimeError" in lines[0] and "anything" not in lines[0]
 
 
 # --------------------------------------------------------------------------
