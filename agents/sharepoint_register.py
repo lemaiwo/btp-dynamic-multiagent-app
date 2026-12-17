@@ -30,9 +30,13 @@ never created). Nothing changed (every row as in the file): no PUT, the answer
 says ``unchanged: true``.
 
 **The answers of the write**, by HTTP status only, never Graph's text or
-error code: 412 (changed meanwhile), 409 (a create somebody else beat) and
-404 (the item went away) mean nothing was written: read, merge and write
-again, at most :data:`MAX_WRITES` writes in all, then ``register_changed``.
+error code: 412 (changed meanwhile) and 409 (a create somebody else beat)
+mean nothing was written: read, merge and write again, at most
+:data:`MAX_WRITES` writes in all, then ``register_changed``. Only a register
+missing at the FIRST read of a call is created: once the call has seen it (an
+item read, or a create answered 409), a 404 on the write or on a later read
+is ``register_gone`` (renamed, moved or deleted meanwhile; a new file would
+fork the register), nothing written, nothing created, not repeated.
 423 is ``register_locked`` (open and locked, in Excel), not retried. Other
 4xx are the upload's refusals. Any 5xx, redirect, other 2xx, an answer that is
 no drive item, a timeout or a lost connection once the request left is
@@ -102,7 +106,7 @@ UNKNOWN_HINT = ("calling again with the same rows is safe, because rows are merg
                 "do it once, or tell the user to check the register")
 
 ERROR_CODES = (_UPLOAD_CODES - {"invalid_name", "invalid_sheets", "name_taken"}) | {
-    "invalid_rows", "register_layout", "register_locked", "register_changed",
+    "invalid_rows", "register_layout", "register_locked", "register_changed", "register_gone",
     "not_a_workbook", "read_failed", "not_a_file", "download_failed",
     "download_redirect", "download_refused"}
 
@@ -112,6 +116,14 @@ def _changed() -> Refused:
                    "the register was changed by someone else while it was being updated; "
                    "nothing of this call was written",
                    "try again later with the same rows")
+
+
+def _gone() -> Refused:
+    return Refused("register_gone",
+                   "the register was there when this call started and is gone now; "
+                   "nothing was written and no new file was created",
+                   "check whether the register file was renamed, moved or deleted, "
+                   "then try again")
 
 
 class _Writes:
@@ -177,8 +189,15 @@ class RegisterUpdate(FolderUpload):
         fresh = await _parse(merge, None, cfg, rows, now)
         async with self._lock:
             drive = await self._library.drive_id()
+            # Once this call has seen the register (an item read, or a create
+            # answered 409), it never creates one: a file gone afterwards was
+            # renamed, moved or deleted, and a new one would fork its history.
+            seen = False
             for _ in range(MAX_WRITES):
                 item = await self._item(drive)
+                if item is None and seen:
+                    logger.warning("builtin:sharepoint: register gone during the update")
+                    raise _gone()
                 if item is None:
                     folder_id = await self._folder_id(drive)
                     send = writes.start(self._http.auth)
@@ -192,8 +211,10 @@ class RegisterUpdate(FolderUpload):
                         logger.info("builtin:sharepoint: register created by someone else "
                                     "meanwhile; reading it")
                         writes.refused()
+                        seen = True
                         continue
                     return self._answer(fresh, answer)
+                seen = True
                 item_id, etag = self._version(item)
                 data = await self._reader.download(item.get("@microsoft.graph.downloadUrl"))
                 merged = await _parse(merge, data, cfg, rows, now)
@@ -253,7 +274,12 @@ class RegisterUpdate(FolderUpload):
     def _update_refusal(self, status: int) -> Refused:
         """The answer to the If-Match PUT other than 200 / 201. Status only:
         Graph answers an old eTag 412 with the code ``notAllowed``."""
-        if status in (404, 409, 412):
+        if status == 404:
+            # The item read in this call is gone (renamed, moved or deleted):
+            # nothing written, and nothing is created in its place.
+            logger.warning("builtin:sharepoint: register gone before the write (HTTP 404)")
+            return _gone()
+        if status in (409, 412):
             logger.info("builtin:sharepoint: register changed meanwhile (HTTP %d); reading "
                         "it again", status)
             return _changed()
@@ -290,7 +316,13 @@ def describe(register: RegisterConfig) -> str:
         "configured; other people edit it too.\n\n"
         f"Each row is an object with exactly these keys: {columns}. A row is identified "
         f"by {key}: a row whose key is already in the register replaces that row, a new "
-        "key adds one; every other row stays as it is. "
+        "key adds one; every other row stays as it is. Keys are compared as text, "
+        "ignoring upper/lower case and blanks around them; leading zeros count "
+        "(\"00123\" and \"123\" are different keys; where the file holds such a key as a "
+        "number, the call is refused as `register_layout`). Send key values such as ids as TEXT, "
+        "exactly as the source gives them, never as numbers. A row replaces every column "
+        "you send: null or an empty text empties a cell that had content, so send the "
+        "full current value of every column. "
         f"{manual}Never send {stamp}: the app writes the time itself. "
         f"Send all rows of one RFP in one call (at most {MAX_ROWS_PER_CALL} rows).\n\n"
         "Answers `rows_written`, `added`, `updated`, `total_rows`, `unchanged` (true: "
@@ -298,7 +330,8 @@ def describe(register: RegisterConfig) -> str:
         "unknown). An `error` object means the register was not written, EXCEPT the code "
         "`upload_outcome_unknown`: then it may have been; calling again with the same rows "
         "is safe, because rows are merged by key. `register_locked`: someone has the file "
-        "open; `register_changed`: others kept changing it; `register_layout` or "
+        "open; `register_changed`: others kept changing it; `register_gone`: the file was "
+        "renamed, moved or deleted while this call ran; `register_layout` or "
         "`invalid_rows`: report it, do not guess. One run updates the register at most "
         f"{MAX_RUN_UPDATES} times (`upload_budget` beyond that).\n\n"
         "Args:\n"

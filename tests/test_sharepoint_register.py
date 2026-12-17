@@ -248,7 +248,9 @@ def test_the_description_names_the_columns_the_key_and_what_not_to_send():
         assert f'"{name}"' in text
     assert "Comment" in text and "Reviewed at (UTC)" in text
     assert "one call" in text
-    assert "upload_outcome_unknown" in text
+    assert "upload_outcome_unknown" in text and "register_gone" in text
+    assert "as TEXT" in text and "leading zeros count" in text
+    assert "null or an empty text empties a cell" in text
     assert set(tool.function_schema.json_schema["properties"]) == {"rows"}
 
 
@@ -461,17 +463,90 @@ async def test_other_refusals_of_the_write_are_sent_once(status, code):
     assert len(lib.puts) == 1
 
 
-async def test_a_register_deleted_meanwhile_goes_round_and_is_created():
+def _gone_out(out, lib) -> None:
+    """``register_gone``: a certain refusal, nothing created."""
+    assert out["error"]["code"] == "register_gone"
+    assert "renamed" in out["error"]["hint"]
+    assert lib.file is None and all(p.url.path != CREATE_PATH for p in lib.puts[1:])
+
+
+async def test_a_register_gone_between_read_and_write_is_never_recreated(caplog):
+    _loud(caplog)
     lib = FakeLibrary(_book(SAMPLE))
 
     def gone(lib_, request):
-        if request.url.path == UPDATE_PATH:
-            lib_.file = None
+        lib_.file = None  # renamed or moved: 404 on the item's PUT
 
     lib.on_put = gone
+    toolset = _toolset(lib)
+    out = await _update(toolset, run_id="gone1")
+    _gone_out(out, lib)
+    assert [p.url.path for p in lib.puts] == [UPDATE_PATH]
+    _quiet(caplog, out)
+    # A certain refusal, not an unknown outcome: no call of the budget used.
+    lib.on_put = None
+    lib.file = _book(SAMPLE)
+    for status in ("a", "b", "c"):
+        assert "error" not in await _update(toolset, [{**SAMPLE, "Status": status}],
+                                            run_id="gone1")
+
+
+async def test_a_register_gone_after_a_412_is_never_recreated():
+    lib = FakeLibrary(_book(SAMPLE))
+
+    def changed_then_gone(lib_, request):
+        lib_.file = None  # the write meets an old eTag, the next read finds nothing
+
+    calls = []
+
+    def put(request):
+        calls.append(request)
+        return httpx.Response(412)
+
+    lib.on_put = changed_then_gone
+    lib.put = put
+    out = await _update(_toolset(lib))
+    _gone_out(out, lib)
+    assert len(calls) == 1 and len(lib.item_gets) == 2
+
+
+async def test_a_create_beaten_and_then_gone_is_never_recreated():
+    lib = FakeLibrary()
+    lib.put = lambda request: httpx.Response(409)  # somebody created it meanwhile ...
+    out = await _update(_toolset(lib))  # ... and it is gone again at the next read
+    _gone_out(out, lib)
+    assert [p.url.path for p in lib.puts] == [CREATE_PATH]
+    assert len(lib.item_gets) == 2
+
+
+async def test_only_a_register_missing_at_the_first_read_is_created():
+    lib = FakeLibrary()
     out = await _update(_toolset(lib))
     assert out["added"] == 2
-    assert [p.url.path for p in lib.puts] == [UPDATE_PATH, CREATE_PATH]
+    assert [p.url.path for p in lib.puts] == [CREATE_PATH]
+    assert len(lib.item_gets) == 1
+
+
+async def test_a_merge_over_the_output_cap_is_refused_before_any_write(monkeypatch):
+    import agents.sharepoint_register_book as book
+
+    assert book.MAX_OUTPUT_BYTES == 4 * 1024 * 1024
+    many = [{"Event id": f"Doc{i}", "Supplier": f"Supplier {i}", "Status": "complete " * 20}
+            for i in range(150)]
+    lib = FakeLibrary(_book(*many))
+    rows = [{**SAMPLE, "Status": "new"}]
+    alone = len(merge(None, CFG, rows, NOW).data)
+    assert len(merge(lib.file, CFG, rows, NOW).data) > alone
+    # The rows alone pass (the check before Graph is asked); the merged file does not.
+    monkeypatch.setattr(book, "MAX_OUTPUT_BYTES", alone)
+    toolset = _toolset(lib)
+    for _ in range(4):
+        out = await _update(toolset, rows, run_id="cap")
+        assert out["error"]["code"] == "too_large"
+    assert lib.puts == [] and len(lib.downloads) == 4
+    monkeypatch.undo()
+    # No call of the budget was used.
+    assert "error" not in await _update(toolset, rows, run_id="cap")
 
 
 # --- refused before anything is written -----------------------------------------
@@ -674,4 +749,5 @@ def test_the_abap_assistant_denies_the_update():
 
 def test_every_code_is_listed():
     assert {"register_changed", "register_locked", "register_layout", "invalid_rows",
+            "register_gone",
             "upload_outcome_unknown", "upload_budget"} <= register.ERROR_CODES
