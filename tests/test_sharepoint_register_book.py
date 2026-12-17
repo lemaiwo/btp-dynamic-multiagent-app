@@ -1,0 +1,535 @@
+"""The register merge (``agents/sharepoint_register_book.py``): bytes in,
+bytes out. Losing a row or a hand-written comment is the worst failure, so
+most of these tests are about what must survive or be refused."""
+
+from __future__ import annotations
+
+import io
+import math
+import re
+import zipfile
+from datetime import date, datetime, time, timedelta, timezone
+
+import pytest
+from openpyxl import Workbook, load_workbook
+from openpyxl.comments import Comment
+
+from agents import sharepoint_register_book as book
+from agents.sharepoint_register_book import Merged, merge
+from agents.sharepoint_views import REVIEWED_AT_COLUMN, RegisterConfig
+from agents.sharepoint_workbook import Refused
+
+CFG = RegisterConfig(
+    path="General/Register.xlsx",
+    sheet="Suppliers",
+    key=("Event id", "Supplier"),
+    columns=("Event id", "Title", "Supplier", "Remarks"),
+    manual_columns=("Comment", "Owner"),
+)
+HEADER = ["Event id", "Title", "Supplier", "Remarks", REVIEWED_AT_COLUMN, "Comment", "Owner"]
+T1 = datetime(2026, 12, 1, 9, 0, 0, tzinfo=timezone.utc)
+T2 = datetime(2026, 12, 8, 9, 30, 15, tzinfo=timezone.utc)
+T3 = datetime(2026, 12, 15, 10, 45, 0, tzinfo=timezone.utc)
+
+
+def row(event="Doc1", supplier="Supplier A", title="Tender", remarks="ok"):
+    return {"Event id": event, "Title": title, "Supplier": supplier, "Remarks": remarks}
+
+
+def sheet_rows(data: bytes, sheet: str = "Suppliers") -> list[list]:
+    wb = load_workbook(io.BytesIO(data))
+    ws = wb[sheet]
+    return [list(r) for r in ws.iter_rows(values_only=True)]
+
+
+def ws_of(data: bytes, sheet: str = "Suppliers"):
+    return load_workbook(io.BytesIO(data))[sheet]
+
+
+def resave(data: bytes, edit) -> bytes:
+    """Open with plain openpyxl, as another program would, edit, save."""
+    wb = load_workbook(io.BytesIO(data))
+    edit(wb["Suppliers"])
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def workbook(rows: list[list], sheet: str = "Suppliers", edit=None) -> bytes:
+    wb = Workbook()
+    ws = wb.active
+    ws.title = sheet
+    for r in rows:
+        ws.append(r)
+    if edit:
+        edit(wb)
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def refused(code: str, *args) -> Refused:
+    with pytest.raises(Refused) as info:
+        merge(*args)
+    assert info.value.code == code, info.value.message
+    return info.value
+
+
+# --------------------------------------------------------------------------
+# A new register
+# --------------------------------------------------------------------------
+def test_no_file_writes_header_rows_and_timestamp():
+    out = merge(None, CFG, [row(), row(supplier="Supplier B")], T1)
+    assert isinstance(out, Merged)
+    assert (out.added, out.updated, out.total, out.changed) == (2, 0, 2, True)
+    rows = sheet_rows(out.data)
+    assert rows[0] == HEADER
+    assert rows[1] == ["Doc1", "Tender", "Supplier A", "ok",
+                       datetime(2026, 12, 1, 9, 0, 0), None, None]
+    assert rows[2][2] == "Supplier B"
+    ws = ws_of(out.data)
+    assert ws.freeze_panes == "A2"
+    assert ws.auto_filter.ref == "A1:G3"
+    assert ws["E2"].is_date
+
+
+def test_header_order_is_columns_then_timestamp_then_manual_columns():
+    assert book.header_of(CFG) == tuple(HEADER)
+
+
+def test_new_file_has_only_the_register_sheet():
+    out = merge(None, CFG, [row()], T1)
+    assert load_workbook(io.BytesIO(out.data)).sheetnames == ["Suppliers"]
+
+
+# --------------------------------------------------------------------------
+# Merging
+# --------------------------------------------------------------------------
+def test_known_key_replaced_in_place_other_rows_unchanged():
+    first = merge(None, CFG, [row("Doc1"), row("Doc2"), row("Doc3")], T1)
+    second = merge(first.data, CFG, [row("Doc2", remarks="changed")], T2)
+    assert (second.added, second.updated, second.total, second.changed) == (0, 1, 3, True)
+    rows = sheet_rows(second.data)
+    assert [r[0] for r in rows[1:]] == ["Doc1", "Doc2", "Doc3"]
+    assert rows[2][3] == "changed"
+    assert rows[2][4] == datetime(2026, 12, 8, 9, 30, 15)
+    # the other rows keep their old timestamp
+    assert rows[1][4] == rows[3][4] == datetime(2026, 12, 1, 9, 0, 0)
+    assert rows[1] == sheet_rows(first.data)[1]
+    assert rows[3] == sheet_rows(first.data)[3]
+
+
+def test_new_key_is_appended_after_existing_rows():
+    first = merge(None, CFG, [row("Doc1")], T1)
+    second = merge(first.data, CFG, [row("Doc0"), row("Doc1", remarks="x")], T2)
+    assert (second.added, second.updated, second.total) == (1, 1, 2)
+    assert [r[0] for r in sheet_rows(second.data)[1:]] == ["Doc1", "Doc0"]
+
+
+def test_key_matches_after_strip_and_casefold_and_incoming_text_is_stored():
+    first = merge(None, CFG, [row("doc1", "supplier a")], T1)
+    second = merge(first.data, CFG, [row(" DOC1 ", "Supplier A", remarks="new")], T2)
+    assert (second.added, second.updated, second.total) == (0, 1, 1)
+    rows = sheet_rows(second.data)
+    assert rows[1][0] == " DOC1 " and rows[1][2] == "Supplier A"
+
+
+def test_number_and_text_of_the_same_writing_are_one_key():
+    first = merge(None, CFG, [row(123, "S")], T1)
+    second = merge(first.data, CFG, [row("123", "S", remarks="r")], T2)
+    assert (second.added, second.updated, second.total) == (0, 1, 1)
+    third = merge(second.data, CFG, [row(123.0, "S", remarks="r2")], T3)
+    assert (third.added, third.updated, third.total) == (0, 1, 1)
+
+
+def test_values_of_every_allowed_type_round_trip():
+    given = {"Event id": "E", "Title": 7, "Supplier": "S", "Remarks": 2.5}
+    out = merge(None, CFG, [given], T1)
+    assert sheet_rows(out.data)[1][:4] == ["E", 7, "S", 2.5]
+    out = merge(out.data, CFG, [{**given, "Title": True, "Remarks": None}], T2)
+    assert sheet_rows(out.data)[1][:4] == ["E", True, "S", None]
+
+
+def test_text_starting_with_equals_or_looking_like_an_error_stays_text():
+    out = merge(None, CFG, [row(remarks="=SUM(A1:A2)"), row("Doc2", title="#N/A")], T1)
+    ws = ws_of(out.data)
+    assert ws["D2"].value == "=SUM(A1:A2)" and ws["D2"].data_type == "s"
+    assert ws["B3"].value == "#N/A" and ws["B3"].data_type == "s"
+
+
+def test_line_breaks_and_tabs_in_text_are_kept():
+    out = merge(None, CFG, [row(remarks="a\nb\tc")], T1)
+    assert sheet_rows(out.data)[1][3] == "a\nb\tc"
+
+
+# --------------------------------------------------------------------------
+# Manual columns
+# --------------------------------------------------------------------------
+def _comment_edits(ws):
+    ws["F2"] = "=SUM(A1)"
+    ws["F2"].data_type = "s"
+    ws["G2"] = datetime(2026, 12, 2)
+    ws["G2"].number_format = "dd/mm/yyyy"
+    ws["F3"] = "line one\nline two " + "x" * 5000
+    ws["G3"] = 42.5
+    ws["F4"] = "#REF!"
+    ws["F4"].data_type = "s"
+    ws["G4"] = False
+
+
+def test_manual_cells_survive_an_update_with_value_and_type():
+    first = merge(None, CFG, [row("Doc1"), row("Doc2"), row("Doc3")], T1)
+    edited = resave(first.data, _comment_edits)
+    second = merge(edited, CFG, [row("Doc1", remarks="u"), row("Doc2", remarks="u"),
+                                 row("Doc3", remarks="u")], T2)
+    ws = ws_of(second.data)
+    assert ws["F2"].value == "=SUM(A1)" and ws["F2"].data_type == "s"
+    assert ws["G2"].value == datetime(2026, 12, 2) and ws["G2"].number_format == "dd/mm/yyyy"
+    assert ws["F3"].value == "line one\nline two " + "x" * 5000
+    assert ws["G3"].value == 42.5
+    assert ws["F4"].value == "#REF!" and ws["F4"].data_type == "s"
+    assert ws["G4"].value is False
+    assert [ws[f"D{i}"].value for i in (2, 3, 4)] == ["u", "u", "u"]
+
+
+def test_rows_never_set_manual_columns():
+    with pytest.raises(Refused) as info:
+        merge(None, CFG, [{**row(), "Comment": "x"}], T1)
+    assert info.value.code == "invalid_rows"
+
+
+def test_untouched_rows_keep_every_cell_and_its_format():
+    first = merge(None, CFG, [row("Doc1"), row("Doc2")], T1)
+
+    def edit(ws):
+        ws["B2"] = date(2026, 1, 5)
+        ws["B2"].number_format = "d mmm yyyy"
+        ws["D2"] = 0.125
+        ws["D2"].number_format = "0.0%"
+    edited = resave(first.data, edit)
+    second = merge(edited, CFG, [row("Doc2", remarks="new")], T2)
+    ws = ws_of(second.data)
+    assert ws["B2"].value == datetime(2026, 1, 5) and ws["B2"].number_format == "d mmm yyyy"
+    assert ws["D2"].value == 0.125 and ws["D2"].number_format == "0.0%"
+
+
+def test_round_trip_of_three_merges_with_comments_in_between():
+    one = merge(None, CFG, [row("Doc1", "A"), row("Doc1", "B")], T1)
+
+    def comment_a(ws):
+        ws["F2"] = "call back\nnext week"
+        ws["G2"] = "Ann"
+    two_in = resave(one.data, comment_a)
+    two = merge(two_in, CFG, [row("Doc1", "A", remarks="second"), row("Doc2", "C")], T2)
+
+    def comment_c(ws):
+        ws["F4"] = "new supplier"
+        ws["F2"] = ws["F2"].value + "\ndone"
+    three_in = resave(two.data, comment_c)
+    three = merge(three_in, CFG, [row("Doc1", "B", remarks="third"),
+                                  row("Doc2", "C", remarks="third")], T3)
+    rows = sheet_rows(three.data)
+    assert rows[0] == HEADER
+    assert [(r[0], r[2], r[3], r[5], r[6]) for r in rows[1:]] == [
+        ("Doc1", "A", "second", "call back\nnext week\ndone", "Ann"),
+        ("Doc1", "B", "third", None, None),
+        ("Doc2", "C", "third", "new supplier", None),
+    ]
+    assert [r[4] for r in rows[1:]] == [
+        datetime(2026, 12, 8, 9, 30, 15),
+        datetime(2026, 12, 15, 10, 45),
+        datetime(2026, 12, 15, 10, 45),
+    ]
+    assert (three.added, three.updated, three.total) == (0, 2, 3)
+
+
+def test_file_resaved_by_plain_openpyxl_is_merged():
+    first = merge(None, CFG, [row("Doc1")], T1)
+    plain = resave(first.data, lambda ws: None)
+    assert plain != first.data
+    second = merge(plain, CFG, [row("Doc1"), row("Doc2")], T2)
+    assert (second.added, second.updated, second.total) == (1, 1, 2)
+
+
+def test_empty_existing_sheet_is_an_empty_register():
+    out = merge(workbook([]), CFG, [row()], T1)
+    assert sheet_rows(out.data)[0] == HEADER
+    assert out.total == 1
+
+
+# --------------------------------------------------------------------------
+# changed / timestamp
+# --------------------------------------------------------------------------
+def test_same_rows_again_are_not_a_change_and_keep_their_timestamp():
+    first = merge(None, CFG, [row("Doc1"), row("Doc2")], T1)
+    again = merge(first.data, CFG, [row("Doc2"), row("Doc1")], T2)
+    assert again.changed is False
+    assert (again.added, again.updated, again.total) == (0, 2, 2)
+    assert again.data == first.data
+
+
+def test_a_change_of_key_case_is_a_change():
+    first = merge(None, CFG, [row("doc1")], T1)
+    assert merge(first.data, CFG, [row("DOC1")], T2).changed is True
+
+
+def test_empty_text_and_none_are_equal():
+    first = merge(None, CFG, [row(remarks="")], T1)
+    assert sheet_rows(first.data)[1][3] is None
+    assert merge(first.data, CFG, [row(remarks=None)], T2).changed is False
+
+
+def test_bool_and_number_are_not_equal():
+    first = merge(None, CFG, [row(remarks=1)], T1)
+    assert merge(first.data, CFG, [row(remarks=True)], T2).changed is True
+
+
+def test_one_changed_row_marks_the_merge_changed_but_not_the_others():
+    first = merge(None, CFG, [row("Doc1"), row("Doc2")], T1)
+    second = merge(first.data, CFG, [row("Doc1"), row("Doc2", remarks="x")], T2)
+    assert second.changed is True
+    rows = sheet_rows(second.data)
+    assert rows[1][4] == datetime(2026, 12, 1, 9) and rows[2][4] == datetime(2026, 12, 8, 9, 30, 15)
+
+
+def test_now_is_the_only_source_of_the_timestamp():
+    out = merge(None, CFG, [row()], datetime(2020, 2, 3, 4, 5, 6, 789000, tzinfo=timezone.utc))
+    assert sheet_rows(out.data)[1][4] == datetime(2020, 2, 3, 4, 5, 6)
+    plus_two = timezone(timedelta(hours=2))
+    out = merge(None, CFG, [row()], datetime(2020, 2, 3, 6, 5, 6, tzinfo=plus_two))
+    assert sheet_rows(out.data)[1][4] == datetime(2020, 2, 3, 4, 5, 6)
+
+
+def test_naive_now_is_a_programming_error():
+    with pytest.raises(ValueError):
+        merge(None, CFG, [row()], datetime(2026, 1, 1))
+
+
+# --------------------------------------------------------------------------
+# invalid_rows
+# --------------------------------------------------------------------------
+SECRET = "S3cr3t-value"
+
+
+@pytest.mark.parametrize("rows", [
+    [],
+    [row(str(i)) for i in range(201)],
+    "not a list",
+    [["Doc1"]],
+    [row(), row()],
+    [row("Doc1", "a"), row(" doc1", "A ")],
+    [row(123, "S"), row("123", "S")],
+    [{**row(), SECRET: "x"}],
+    [{k: v for k, v in row().items() if k != "Remarks"}],
+    [row(event=None)],
+    [row(event="")],
+    [row(supplier="   ")],
+    [row(remarks=[SECRET])],
+    [row(remarks=math.nan)],
+    [row(remarks=math.inf)],
+    [row(remarks=datetime(2026, 1, 1))],
+    [row(remarks="x" * 1001)],
+    [row(remarks=SECRET + "\x07")],
+    [row(remarks=SECRET + "\r\n")],
+    [row(remarks="\ud800")],
+    [row(remarks=2 ** 53 + 1)],
+])
+def test_invalid_rows_are_refused_without_echoing_a_value(rows):
+    err = refused("invalid_rows", None, CFG, rows, T1)
+    assert SECRET not in err.message and "Doc1" not in err.message
+
+
+def test_invalid_rows_name_the_row_position():
+    err = refused("invalid_rows", None, CFG, [row(), row(remarks="x" * 1001)], T1)
+    assert "rows[1]" in err.message
+
+
+def test_invalid_rows_are_checked_before_the_file_is_read():
+    refused("invalid_rows", b"not a workbook", CFG, [row(event="")], T1)
+
+
+def test_exactly_200_rows_and_1000_characters_are_allowed():
+    rows = [row(str(i), remarks="x" * 1000) for i in range(200)]
+    assert merge(None, CFG, rows, T1).total == 200
+
+
+# --------------------------------------------------------------------------
+# register_layout
+# --------------------------------------------------------------------------
+def _with_data(*data_rows):
+    return workbook([HEADER, *data_rows])
+
+
+DATA = ["Doc9", "T", "S", "r", datetime(2026, 1, 1), "keep me", None]
+
+
+@pytest.mark.parametrize("header", [
+    HEADER[:-1],
+    [*HEADER, "Extra"],
+    [HEADER[1], HEADER[0], *HEADER[2:]],
+    [h.upper() for h in HEADER],
+    ["Event id", "Title", "Supplier", "Remarks", "Comment", REVIEWED_AT_COLUMN, "Owner"],
+])
+def test_other_header_is_register_layout(header):
+    refused("register_layout", workbook([header, DATA]), CFG, [row()], T1)
+
+
+def test_missing_sheet_is_register_layout():
+    refused("register_layout", workbook([HEADER], sheet="Other"), CFG, [row()], T1)
+
+
+def test_same_key_twice_in_the_file_is_register_layout():
+    data = _with_data(DATA, ["DOC9 ", "T", "s", "r", None, None, None])
+    refused("register_layout", data, CFG, [row()], T1)
+
+
+def _formula_in(cell):
+    def edit(wb):
+        wb.active[cell] = "=1+1"
+    return edit
+
+
+@pytest.mark.parametrize("cell", ["F2", "A2", "C2", "D2", "E2"])
+def test_formula_in_a_data_row_is_register_layout(cell):
+    refused("register_layout", workbook([HEADER, DATA], edit=_formula_in(cell)),
+            CFG, [row()], T1)
+
+
+def test_error_value_in_a_manual_cell_is_register_layout():
+    def edit(wb):
+        wb.active["F2"] = "#N/A"  # openpyxl stores this as an error value
+        assert wb.active["F2"].data_type == "e"
+    refused("register_layout", workbook([HEADER, DATA], edit=edit), CFG, [row()], T1)
+
+
+def test_value_right_of_the_header_is_register_layout():
+    refused("register_layout", _with_data([*DATA, "lost?"]), CFG, [row()], T1)
+
+
+def test_row_with_empty_key_but_other_content_is_register_layout():
+    refused("register_layout", _with_data([None, None, "S", None, None, "note", None]),
+            CFG, [row()], T1)
+    refused("register_layout", _with_data(["Doc9", None, None, None, None, None, None]),
+            CFG, [row()], T1)
+
+
+def test_cell_note_is_register_layout():
+    def edit(wb):
+        wb.active["F2"].comment = Comment("a note", "someone")
+    refused("register_layout", workbook([HEADER, DATA], edit=edit), CFG, [row()], T1)
+
+
+def test_layout_messages_hold_nothing_of_the_file():
+    secret_header = [*HEADER[:-1], SECRET]
+    err = refused("register_layout", workbook([secret_header]), CFG, [row()], T1)
+    assert SECRET not in err.message
+    err = refused("register_layout", _with_data([SECRET, "T", "S", "r", None, None, None],
+                                                [SECRET, "T", "S", "r", None, None, None]),
+                  CFG, [row()], T1)
+    assert SECRET not in err.message
+
+
+# --------------------------------------------------------------------------
+# Blank rows, dimensions, other sheets
+# --------------------------------------------------------------------------
+def test_blank_rows_between_and_after_data_rows_are_dropped():
+    data = _with_data(DATA, [None] * 7, ["   ", None, None, None, None, None, None],
+                      ["Doc8", "T", "S", "r", None, "c8", None], [None] * 7)
+    out = merge(data, CFG, [row("Doc1")], T1)
+    rows = sheet_rows(out.data)
+    assert [r[0] for r in rows[1:]] == ["Doc9", "Doc8", "Doc1"]
+    assert rows[1][5] == "keep me" and rows[2][5] == "c8"
+    assert out.total == 3
+
+
+def _shrink_dimension(data: bytes) -> bytes:
+    src = zipfile.ZipFile(io.BytesIO(data))
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
+        for info in src.infolist():
+            body = src.read(info.filename)
+            if info.filename.startswith("xl/worksheets/sheet"):
+                body, n = re.subn(rb'<dimension ref="[^"]*"\s*/>', b'<dimension ref="A1"/>', body)
+                assert n == 1
+            dst.writestr(info, body)
+    return out.getvalue()
+
+
+def test_a_wrong_dimension_in_the_file_loses_no_row_or_cell():
+    data = _shrink_dimension(_with_data(DATA, ["Doc8", "T", "S", "r", None, "c8", "o8"]))
+    out = merge(data, CFG, [row("Doc1")], T1)
+    rows = sheet_rows(out.data)
+    assert [(r[0], r[5], r[6]) for r in rows[1:]] == [
+        ("Doc9", "keep me", None), ("Doc8", "c8", "o8"), ("Doc1", None, None)]
+
+
+def test_other_sheets_do_not_survive_as_designed():
+    def edit(wb):
+        wb.create_sheet("Notes")["A1"] = "x"
+    out = merge(workbook([HEADER, DATA], edit=edit), CFG, [row()], T1)
+    assert load_workbook(io.BytesIO(out.data)).sheetnames == ["Suppliers"]
+
+
+# --------------------------------------------------------------------------
+# Limits
+# --------------------------------------------------------------------------
+def test_limits_are_stated():
+    assert book.MAX_ROWS_PER_CALL == 200
+    assert book.MAX_REGISTER_ROWS == 10_000
+    assert book.MAX_OUTPUT_BYTES == 4 * 1024 * 1024
+    assert book.MAX_TEXT_CHARS == 1000
+
+
+def _many(n: int) -> bytes:
+    return workbook([HEADER] + [[f"E{i}", None, "S", None, None, None, None] for i in range(n)])
+
+
+def test_register_of_10000_rows_is_read_and_one_more_is_too_large():
+    full = _many(10_000)
+    assert merge(full, CFG, [row("E5", "S")], T1).total == 10_000
+    refused("too_large", full, CFG, [row("New", "S")], T1)
+
+
+def test_a_file_over_10000_rows_is_too_large_on_reading():
+    refused("too_large", _many(10_001), CFG, [row("E5", "S")], T1)
+
+
+def test_output_over_the_byte_limit_is_too_large(monkeypatch):
+    monkeypatch.setattr(book, "MAX_OUTPUT_BYTES", 6000)
+    first = merge(None, CFG, [row(str(i)) for i in range(5)], T1)
+    refused("too_large", first.data, CFG,
+            [row(f"{i}-{j}", remarks=f"{i * j:x}" * 100) for i in range(10) for j in range(20)],
+            T2)
+
+
+def test_the_guarded_readers_caps_apply():
+    refused("too_large", b"x" * (20 * 1024 * 1024 + 1), CFG, [row()], T1)
+    refused("not_a_workbook", b"not a workbook", CFG, [row()], T1)
+
+
+def test_too_many_scanned_rows_is_too_large(monkeypatch):
+    monkeypatch.setattr(book, "MAX_SCANNED_ROWS", 50)
+    # Row 60 is far below the data: every row up to it is read (none is
+    # assumed to be the end), and that reading is bounded.
+    data = workbook([HEADER, DATA],
+                    edit=lambda wb: wb.active.cell(row=60, column=1, value="Doc7"))
+    refused("too_large", data, CFG, [row()], T1)
+
+
+def test_edge_whitespace_and_times_survive():
+    first = merge(None, CFG, [row(remarks="  padded  ")], T1)
+
+    def edit(ws):
+        ws["F2"] = "  indented note "
+        ws["G2"] = time(14, 30)
+    edited = resave(first.data, edit)
+    second = merge(edited, CFG, [row(remarks="  padded  ")], T2)
+    assert second.changed is False
+    third = merge(edited, CFG, [row(remarks="other")], T2)
+    ws = ws_of(third.data)
+    assert ws["F2"].value == "  indented note "
+    assert ws["G2"].value == time(14, 30)
+
+
+def test_data_without_a_header_row_is_register_layout():
+    refused("register_layout", workbook([[None] * 7, DATA]), CFG, [row()], T1)
