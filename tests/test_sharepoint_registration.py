@@ -1086,3 +1086,149 @@ def test_an_agent_save_that_changes_the_upload_keys_is_a_change():
     # Not a data catalogue source: the graph is not rebuilt for it.
     from agents.admin import _catalogue_part
     assert _catalogue_part(sig({**DEST, "upload_folder": FOLDER, "allow_upload": True})) == []
+
+
+# --- the register and the documents folder ------------------------------------
+
+DOCS = "Reports/RFP/Supplier documents"
+REGISTER = {
+    "path": "Reports/RFP supplier register.xlsx",
+    "sheet": "Suppliers",
+    "key": ["Event id", "Supplier"],
+    "columns": ["Event id", "Title", "Supplier", "Remarks"],
+    "manual_columns": ["Comment"],
+}
+GENERAL = {**UPLOAD, "documents_folder": DOCS, "register": REGISTER}
+
+
+def test_storage_keeps_the_register_and_documents_folder_in_their_checked_form():
+    from agents.db import _clean_oauth, prepare_servers
+
+    stored = _clean_oauth(copy.deepcopy(GENERAL), "destination", None, url=URL)
+    assert stored == GENERAL
+    assert list(stored) == ["destination", "site", "library", "upload_folder",
+                            "allow_upload", "documents_folder", "register"]
+    assert list(stored["register"]) == ["path", "sheet", "key", "columns", "manual_columns"]
+    # Stored again, unchanged.
+    assert _clean_oauth(copy.deepcopy(stored), "destination", None, url=URL) == stored
+    # Plain JSON, the key order of the checked form, whatever order was posted.
+    shuffled = {**UPLOAD, "register": dict(reversed(list(REGISTER.items())))}
+    _, _, oauth_json = prepare_servers(
+        [{"url": URL, "auth_mode": "destination", "oauth": shuffled}], None)
+    assert json.loads(oauth_json)["register"] == REGISTER
+    assert list(json.loads(oauth_json)["register"]) == list(REGISTER)
+    # manual_columns absent or empty is not stored.
+    bare = {k: v for k, v in REGISTER.items() if k != "manual_columns"}
+    for manual in ({}, {"manual_columns": []}):
+        out = _clean_oauth({**UPLOAD, "register": {**bare, **manual}}, "destination",
+                           None, url=URL)
+        assert out["register"] == bare
+    # Each key alone, on app_only too.
+    app = {**UPLOAD_APP, "allow_upload": True, "documents_folder": DOCS}
+    assert _clean_oauth(app, "app_only", None, url=URL) == app
+
+
+def test_storage_of_an_entry_without_the_new_keys_is_byte_for_byte_as_before():
+    from agents.db import prepare_servers
+
+    _, _, upload_json = prepare_servers(
+        [{"url": URL, "auth_mode": "destination", "oauth": copy.deepcopy(UPLOAD)}], None)
+    assert upload_json == json.dumps(UPLOAD)
+    # A null key is "not set" and leaves no trace.
+    _, _, null_json = prepare_servers(
+        [{"url": URL, "auth_mode": "destination",
+          "oauth": {**UPLOAD, "register": None, "documents_folder": None}}], None)
+    assert null_json == json.dumps(UPLOAD)
+
+
+@pytest.mark.parametrize("block, field", [
+    ({**UPLOAD, "allow_upload": False, "register": REGISTER},
+     "oauth.register: requires oauth.allow_upload"),
+    ({**UPLOAD, "allow_upload": False, "documents_folder": DOCS},
+     "oauth.documents_folder: requires oauth.allow_upload"),
+    ({**GENERAL, "register": {**REGISTER, "extra": SECRET}}, "oauth.register: unknown key"),
+    ({**GENERAL, "register": {**REGISTER, "key": [SECRET]}}, "oauth.register.key[0]:"),
+    ({**GENERAL, "register": {**REGISTER, "columns": [SECRET + " "]}},
+     "oauth.register.columns[0]:"),
+    ({**GENERAL, "register": {**REGISTER, "sheet": SECRET + "/"}}, "oauth.register.sheet:"),
+    ({**GENERAL, "documents_folder": " " + SECRET}, "oauth.documents_folder:"),
+    ({**GENERAL, "register": [SECRET]}, "oauth.register: must be an object"),
+])
+def test_storage_refuses_a_bad_register_or_folder_by_field(block, field):
+    from agents.db import _clean_oauth
+
+    with pytest.raises(ValueError) as refused:
+        _clean_oauth(block, "destination", None, url=URL)
+    assert str(refused.value).startswith(field), str(refused.value)
+    assert SECRET not in str(refused.value)
+
+
+def test_admin_hands_the_register_and_folder_on_as_typed():
+    from agents.db import prepare_servers
+
+    seen = _payload(**copy.deepcopy(GENERAL)).oauth.to_config()
+    assert seen == GENERAL
+    _, _, oauth_json = prepare_servers(
+        [{"url": URL, "auth_mode": "destination", "oauth": seen}], None)
+    assert json.loads(oauth_json) == GENERAL
+    # Unset: nothing is handed on.
+    plain = _payload(**{**UPLOAD, "register": None, "documents_folder": None})
+    assert plain.oauth.to_config() == UPLOAD
+    # A stored block round-trips through the payload unchanged (edit, export,
+    # bundle import).
+    assert _payload(**json.loads(oauth_json)).oauth.to_config() == GENERAL
+
+
+@pytest.mark.parametrize("block, message", [
+    ({**UPLOAD, "allow_upload": False, "register": REGISTER},
+     "oauth.register: requires oauth.allow_upload"),
+    ({**UPLOAD, "allow_upload": None, "documents_folder": DOCS},
+     "oauth.documents_folder: requires oauth.allow_upload"),
+    ({**GENERAL, "register": {**REGISTER, "extra": SECRET}}, "oauth.register: unknown key"),
+    ({**GENERAL, "register": {**REGISTER, "key": [SECRET]}}, "oauth.register.key[0]"),
+    ({**GENERAL, "register": {}}, "oauth.register.path"),
+    ({**GENERAL, "documents_folder": SECRET + " "}, "oauth.documents_folder"),
+    ({**GENERAL, "documents_folder": 7}, "documents_folder"),
+])
+def test_admin_refuses_a_bad_register_or_folder_by_field(block, message):
+    assert message in _refusal("destination", block)
+
+
+def test_the_register_and_folder_belong_to_this_entry_only():
+    for key, value in (("documents_folder", DOCS), ("register", REGISTER)):
+        text = _refusal("destination", {"destination": "D", "team": "t", key: value},
+                        url="builtin:teams")
+        assert "belong to a builtin:sharepoint entry only" in text
+    _payload(url="builtin:teams", destination="D", team="t", documents_folder=None,
+             register=None)
+
+
+def test_an_agent_save_that_changes_the_register_is_a_change():
+    from agents.admin import _entry_signature
+
+    def sig(oauth: dict[str, Any]) -> Any:
+        return _entry_signature([{"url": URL, "auth_mode": "destination", "oauth": oauth}])
+
+    base = sig(UPLOAD)
+    assert sig({**UPLOAD, "documents_folder": DOCS}) != base
+    assert sig({**UPLOAD, "register": REGISTER}) != base
+    assert sig({**UPLOAD, "register": {**REGISTER, "sheet": "Other"}}) \
+        != sig({**UPLOAD, "register": REGISTER})
+
+
+async def test_export_and_reimport_keep_the_register_and_folder(client):
+    await _wipe()
+    r = await client.post("/admin/api/import",
+                          json={"agents": [_agent("sp-general", "destination", GENERAL)]})
+    assert r.status_code == 200, r.text
+    stored = {"sp-general": [{"url": URL, "auth_mode": "destination", "oauth": GENERAL}]}
+    assert await _rows() == stored
+    exported = await client.get("/admin/api/export")
+    assert exported.status_code == 200
+    (agent,) = [a for a in exported.json()["agents"] if a["name"] == "sp-general"]
+    assert agent["mcp_servers"][0]["oauth"] == {**GENERAL, "has_client_secret": False}
+    for replace in (False, True):
+        r = await client.post("/admin/api/import",
+                              json={"agents": [agent], "replace": replace})
+        assert r.status_code == 200, r.text
+        assert await _rows() == stored
