@@ -3290,9 +3290,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   address or e-mail; with pins also `closed_utc`, the closing date as
   `YYYY-MM-DD HH:MM:SS UTC` read like `review_key`, or null: `ariba_listing.closed_utc`,
   and `suppliers_invited`, the number of suppliers answered, null unless the one-page
-  invitations answer shows it is complete: rows bare or under `payload`, every row
-  kept, under 100, no paging key except a count equal to the rows:
-  `ariba_listing.invited_count`),
+  invitations answer shows it is complete: rows bare or under `payload`, every entry
+  an object, under 100, no paging key except a count equal to the rows:
+  `ariba_listing.invited_count`; every invitation row is answered: an id not of the
+  accepted form (seen: e-mail addresses) is shown as `s` + 12 hex of SHA-256(event,
+  id), lengthened on a clash, and resolved server-side (invitations read again when not
+  in memory), the real id only ever in the download path as one segment with a literal
+  `@`; an unusable id is `supplier: null` with `not_checked: true`:
+  `agents/ariba_suppliers.py`),
   `list_documents(event_id, supplier)` (the supplier's
   uploads from `supplierBids`: `document_id`, `readable`, `question`,
   `file_name`, `content_type`, `size`, `buyer_document` for a buyer file Ariba

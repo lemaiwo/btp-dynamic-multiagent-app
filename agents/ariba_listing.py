@@ -129,8 +129,10 @@ def invited_count(body: Any, kept: int) -> int | None:
 
     ``GET /events/{id}/supplierInvitations`` is read as one page and its paging,
     if any, is not known. Complete only when: the rows are a list, bare or under
-    ``payload``; every row was kept (``kept``: a row without a usable invitation
-    id is left out of the answer, so the number would not be Ariba's); fewer than
+    ``payload``; every entry is a row of the answer (``kept``: every object is
+    answered, an id that cannot be used included, see agents/ariba_suppliers.py;
+    an entry that is not an object is not, so the number would not be Ariba's);
+    fewer than
     ``MAX_EVENTS`` (100) rows, the largest page Ariba answers elsewhere; and no
     top-level key that may page (a next link, page, token, skip, cursor or
     "more" key), except a count or total that is an integer equal to the rows."""
