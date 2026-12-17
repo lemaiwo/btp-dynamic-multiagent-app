@@ -974,6 +974,34 @@ QUnit.test("the register's shape is checked as the server checks it, by field an
         "a value is never quoted");
 });
 
+QUnit.test("register lengths are counted in code points, as the server counts them", function (assert) {
+    const astral = "\u{1F4C4}";  // one code point, two UTF-16 units
+    const reg = (change: Cfg): string => sp({ register: { ...REGISTER, ...change } });
+    const column = astral.repeat(60);
+    assert.strictEqual(reg({ columns: ["Event id", "Supplier", column] }), "", "a column name of 60 code points passes");
+    assert.ok(reg({ columns: ["Event id", "Supplier", column + astral] }).indexOf("Register columns[2] must be 1 to 60") === 0,
+        "one more is refused");
+    assert.strictEqual(reg({ sheet: astral.repeat(31) }), "", "a sheet name of 31 code points passes");
+    assert.ok(reg({ sheet: astral.repeat(32) }).indexOf("Register sheet must be an Excel sheet name") === 0);
+    assert.strictEqual(sp({ documents_folder: astral.repeat(400) }), "", "a folder of 400 code points passes");
+    assert.ok(sp({ documents_folder: astral.repeat(401) }).indexOf("Documents folder must be at most 400") === 0);
+});
+
+QUnit.test("the register is not the entry's own workbook, whatever the case", function (assert) {
+    const own = "Register must not be the workbook";
+    const withBook = (path: string, registerPath: string): string => validators.validateSharePoint(
+        { ...SP_ENTRY, upload_folder: "Out", allow_upload: true, path,
+            register: { ...REGISTER, path: registerPath } } as Cfg, "destination");
+    assert.ok(withBook("General/Register.xlsx", "General/Register.xlsx").indexOf("Register path must not be the workbook in the file path") === 0);
+    assert.ok(withBook("General/register.XLSX", "General/Register.xlsx").indexOf("Register path must not be the workbook") === 0,
+        "a case variant is the same file");
+    assert.strictEqual(withBook("Team/Planning.xlsx", "General/Register.xlsx"), "", "another workbook passes");
+    assert.strictEqual(sp({ register: REGISTER }).indexOf(own), -1, "an entry without a workbook has none to clash with");
+    assert.strictEqual(sp({ register: REGISTER }), "");
+    assert.ok(sp({ register: { ...REGISTER, path: 5 } }).indexOf("Register path must be the path of an .xlsx file") === 0,
+        "a path that is not a string");
+});
+
 // --- ariba: event pins ---
 QUnit.module("validators — ariba event pins");
 

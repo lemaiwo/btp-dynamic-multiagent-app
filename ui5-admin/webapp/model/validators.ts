@@ -88,6 +88,12 @@ function configuredName(value: unknown, limit: number): string | undefined {
  * already is the checked form. `label` starts the message; the value is
  * never part of it.
  */
+/** The length the server counts (`len` of a Python str): code points, not
+ * UTF-16 units, so an astral character counts once. */
+function codePoints(value: string): number {
+    return [...value].length;
+}
+
 /**
  * A text the server stores as it was given (`_exact`): a string of 1 to
  * `limit` characters on one line, already trimmed and composed. `label`
@@ -98,7 +104,7 @@ function exactTextError(value: unknown, label: string, limit: number): string {
         return `${label} must be a string.`;
     }
     const text = value.normalize("NFC").trim();
-    if (!text || text.length > limit) {
+    if (!text || codePoints(text) > limit) {
         return `${label} must be 1 to ${limit} characters.`;
     }
     return exactPinError(value, label);
@@ -116,7 +122,7 @@ function belowRootError(value: unknown, label: string, rule: string): string {
     if (exactError) {
         return exactError;
     }
-    if (value.length > SHAREPOINT_MAX_PATH_CHARS) {
+    if (codePoints(value) > SHAREPOINT_MAX_PATH_CHARS) {
         return `${label} must be at most ${SHAREPOINT_MAX_PATH_CHARS} characters.`;
     }
     if (SHAREPOINT_PATH_FORBIDDEN_RE.test(value)
@@ -378,10 +384,19 @@ export default {
         if (Object.keys(register).some((key) => SHAREPOINT_REGISTER_KEYS.indexOf(key) === -1)) {
             return `Register: unknown key (allowed: ${SHAREPOINT_REGISTER_KEYS.join(", ")}).`;
         }
-        const pathError = belowRootError(register.path, "Register path", SHAREPOINT_REGISTER_PATH_RULE)
-            || (/\.xlsx$/i.test(register.path as string) ? "" : SHAREPOINT_REGISTER_PATH_RULE);
+        const registerPath = register.path;
+        if (typeof registerPath !== "string") {
+            return SHAREPOINT_REGISTER_PATH_RULE;
+        }
+        const pathError = belowRootError(registerPath, "Register path", SHAREPOINT_REGISTER_PATH_RULE)
+            || (/\.xlsx$/i.test(registerPath) ? "" : SHAREPOINT_REGISTER_PATH_RULE);
         if (pathError) {
             return pathError;
+        }
+        // The register is written by the app: it must not be the workbook the
+        // agent reads (`register_config`, compared without case).
+        if (typeof cfg.path === "string" && cfg.path.toLowerCase() === registerPath.toLowerCase()) {
+            return "Register path must not be the workbook in the file path.";
         }
         const sheet = register.sheet;
         if (exactTextError(sheet, "Register sheet", SHAREPOINT_MAX_SHEET_CHARS)
