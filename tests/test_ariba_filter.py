@@ -612,7 +612,11 @@ def _rows_of(count: int) -> list[dict[str, Any]]:
     ({**invitations(), "hasMore": False}, None),
     ({"payload": _rows_of(99)}, 99),
     ({"payload": _rows_of(100)}, None),
-    ({"payload": [*invitations()["payload"], {"invitationId": "../x"}]}, None),
+    # Every row is answered (an odd id gets one of ours, an unusable one none):
+    # counted. Only an entry that is not a row makes the list possibly incomplete.
+    ({"payload": [*invitations()["payload"], {"invitationId": "../x"}]}, 4),
+    ({"payload": [*invitations()["payload"], {"invitationId": 7}]}, 4),
+    ({"payload": [*invitations()["payload"], "not a row"]}, None),
     ({"items": invitations()["payload"]}, None),
     ({"payload": {"x": 1}}, None),
 ])

@@ -103,6 +103,7 @@ from pydantic_ai.toolsets import FunctionToolset
 from agents import ariba_pdf
 from agents.ariba_filter import GET_EVENT_PINNED_DOC, LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
 from agents.ariba_listing import closed_utc, invited_count, list_window
+from agents.ariba_suppliers import supplier_answer, supplier_segment, usable_invitation_id
 from agents.bitbucket_tools import BitbucketAuth, _install_once, _sending, _shown_text
 from agents.confluence_tools import _TIMESTAMP_RE
 from agents.destination import DestinationError
@@ -204,7 +205,8 @@ class DocumentRef:
     what Ariba declared, not checked."""
 
     event_id: str
-    supplier: str
+    supplier: str  # the id the model holds (agents/ariba_suppliers.py)
+    invitation_id: str  # Ariba's, for the path only: never shown or logged
     document_id: str
     attachment_id: str
     item_id: str
@@ -417,7 +419,7 @@ class AribaClient:
         self._turn = asyncio.Lock()
         self._next_at = 0.0
         # event id -> (invitation ids, monotonic time read)
-        self._invited: OrderedDict[str, tuple[frozenset[str], float]] = OrderedDict()
+        self._invited: OrderedDict[str, tuple[dict[str, str], float]] = OrderedDict()
         self._documents: OrderedDict[tuple[str, str, str], DocumentRef] = OrderedDict()
         # run id ("" = no run id) -> [documents, pages, bytes, monotonic time used]
         self._budgets: OrderedDict[str, list[float]] = OrderedDict()
@@ -546,38 +548,29 @@ class AribaClient:
 
     async def _invitations(self, event_id: str
                            ) -> tuple[list[dict[str, Any]], int | None]:
-        """The usable invitation rows and their count when the answer is
-        complete (``ariba_listing.invited_count``), else ``None``."""
+        """The ``suppliers`` answer of every invitation row (agents/ariba_suppliers.py)
+        and their count when the answer is complete (``ariba_listing.invited_count``)."""
         body = await self.get_json(f"/events/{event_id}/supplierInvitations",
                                    step="supplierInvitations")
-        rows = [row for row in _rows(_payload(body)) if is_id(row.get("invitationId"))]
-        self._invited[event_id] = (frozenset(r["invitationId"] for r in rows), self._clock())
+        suppliers, real_of = supplier_answer(event_id, _rows(_payload(body)))
+        # shown id -> real invitation id: resolved here, never shown.
+        self._invited[event_id] = (real_of, self._clock())
         self._invited.move_to_end(event_id)
         while len(self._invited) > MAX_CACHED_EVENTS:
             self._invited.popitem(last=False)
         self._supplier_names[event_id] = {
-            r["invitationId"]: _text(_obj(r.get("organization")).get("name"),
-                                     MAX_NAME_CHARS) or ""
-            for r in rows}
+            s["supplier"]: s["name"] or "" for s in suppliers if s["supplier"]}
         self._supplier_names.move_to_end(event_id)
         while len(self._supplier_names) > MAX_CACHED_EVENTS:
             self._supplier_names.popitem(last=False)
-        return rows, invited_count(body, len(rows))
+        return suppliers, invited_count(body, len(suppliers))
 
     async def get_event(self, event_id: Any) -> dict[str, Any]:
         eid = confine_id(event_id, "event id")
         found = await self.read_event(eid)
         if self.event_filter is not None and not self.event_filter.allows(eid, found):
             raise self.event_filter.refusal()
-        rows, invited = await self._invitations(eid)
-        suppliers = [
-            {"supplier": row["invitationId"],
-             "name": _text(_obj(row.get("organization")).get("name"), MAX_NAME_CHARS),
-             "responded": row.get("hasBid") is True,
-             "bid_status": _text(row.get("supplierBidStatus"), MAX_WORD_CHARS),
-             "submitted": _timestamp(row.get("submissionDate"))}
-            for row in rows
-        ]
+        suppliers, invited = await self._invitations(eid)
         answer = {
             "event_id": eid,
             "title": _text(found.get("title"), MAX_TITLE_CHARS),
@@ -590,23 +583,28 @@ class AribaClient:
             answer["suppliers_invited"] = invited
         return answer
 
-    async def _check_supplier(self, event_id: str, supplier: str) -> None:
+    async def _check_supplier(self, event_id: str, supplier: str) -> str:
+        """The real invitation id of a supplier id ``get_event`` showed; the
+        invitations are read again when not in memory (or older than the cache)."""
         cached = self._invited.get(event_id)
-        if cached is None or self._clock() - cached[1] >= INVITATION_CACHE_SECONDS:
+        if (cached is None or supplier not in cached[0]
+                or self._clock() - cached[1] >= INVITATION_CACHE_SECONDS):
             await self._invitations(event_id)
             cached = self._invited[event_id]
         if supplier not in cached[0]:
             raise AribaError("unknown_supplier", "this supplier is not invited to the event",
                              hint="use a supplier get_event answered for this event")
+        return cached[0][supplier]
 
     async def list_documents(self, event_id: Any, supplier: Any) -> dict[str, Any]:
         eid = confine_id(event_id, "event id")
         sid = confine_id(supplier, "supplier")
         await self._guard(eid)
-        await self._check_supplier(eid, sid)
+        real = await self._check_supplier(eid, sid)
         body = await self.get_json(f"/events/{eid}/supplierBids", step="supplierBids",
                                    sealed=True)
-        rows = [row for row in _rows(_payload(body)) if is_id(row.get("invitationId"))]
+        rows = [row for row in _rows(_payload(body))
+                if usable_invitation_id(row.get("invitationId"))]
         responding = {row["invitationId"] for row in rows}
         uploads = [upload for row in rows for upload in _uploads(row)]
         # Ariba's own ids, compared across suppliers (an unaddressable upload too).
@@ -618,13 +616,13 @@ class AribaClient:
         taken: dict[str, tuple[str, str, str]] = {}
         documents = []
         for upload in uploads:
-            if upload.supplier != sid:
+            if upload.supplier != real:
                 continue
             if upload.attachment_id is not None:
                 if upload.attachment_id in seen:
                     continue  # the same file on a second row: listed once
                 seen.add(upload.attachment_id)
-            ref = self._addressed(eid, sid, upload, taken)
+            ref = self._addressed(eid, sid, upload, taken, real)
             if ref is not None:
                 self._remember(ref)
             documents.append({
@@ -644,7 +642,8 @@ class AribaClient:
 
     @staticmethod
     def _addressed(event_id: str, supplier: str, upload: _Upload,
-                   taken: dict[str, tuple[str, str, str]]) -> DocumentRef | None:
+                   taken: dict[str, tuple[str, str, str]], invitation_id: str
+                   ) -> DocumentRef | None:
         """The upload's ``DocumentRef`` under an id no other upload of this list
         has, or ``None`` when Ariba's ids cannot address its download."""
         if (not is_attachment_id(upload.attachment_id) or upload.item_id is None
@@ -658,8 +657,8 @@ class AribaClient:
         else:  # pragma: no cover - 64 hex digits of SHA-256 do not collide
             return None
         return DocumentRef(
-            event_id=event_id, supplier=supplier, document_id=document_id,
-            attachment_id=upload.attachment_id, item_id=upload.item_id,
+            event_id=event_id, supplier=supplier, invitation_id=invitation_id,
+            document_id=document_id, attachment_id=upload.attachment_id, item_id=upload.item_id,
             field_id=upload.field_id, alternative_id=upload.alternative_id,
             content_type=upload.content_type, size=upload.size,
             file_name=upload.file_name)
@@ -745,7 +744,8 @@ class AribaClient:
         if ref.alternative_id:
             params["alternativeId"] = ref.alternative_id
         _, body = await self.fetch(
-            f"/events/{ref.event_id}/supplierBids/{ref.supplier}/attachments/"
+            f"/events/{ref.event_id}/supplierBids/{supplier_segment(ref.invitation_id)}/"
+            "attachments/"
             f"{attachment_segment(ref.attachment_id)}/content",
             params=params, accept="*/*", cap=MAX_DOCUMENT_BYTES, step="attachment")
         shown = {"file_name": ref.file_name or None, "content_type": ref.content_type}
