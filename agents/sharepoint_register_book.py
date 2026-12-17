@@ -1,0 +1,417 @@
+"""The register of a ``builtin:sharepoint`` entry: merge rows into one shared
+workbook. Pure: bytes in, bytes out, no HTTP (the caller reads and writes the
+file). CPU work on a file people edit: call it through ``asyncio.to_thread``.
+
+People write in the register's manual columns, so **losing a row or a manual
+cell is the worst failure**, and the rule throughout is to refuse rather than
+to guess. :func:`merge` either produces a workbook that holds every row of the
+old one (blank rows aside) with every manual cell unchanged, or raises
+:class:`~agents.sharepoint_workbook.Refused` and produces nothing.
+
+**The layout** (:func:`header_of`): one sheet, ``cfg.sheet``; row 1 is the
+header, exactly ``cfg.columns``, then :data:`REVIEWED_AT_COLUMN`, then
+``cfg.manual_columns``, nothing else; the data rows follow. The app owns the
+file: other sheets, colours, widths and other formatting are not kept (the
+number format of a carried cell is). A file that holds something this module
+cannot carry over faithfully is ``register_layout``, with a fixed text:
+
+* another header, or no sheet of that name;
+* a value to the right of the header;
+* a formula or an Excel error value in any data cell (a formula's meaning
+  depends on where it stands, and writing its text back would change it);
+* a non-blank row with an empty key part, or a key twice (compared like the
+  rows' keys, below);
+* a cell note or threaded comment anywhere in the workbook (it would be
+  dropped silently);
+* a text longer than Excel allows (:data:`MAX_EXCEL_TEXT`).
+
+A sheet with nothing in it at all is an empty register. Blank rows (every
+cell empty or whitespace only) are dropped. The worksheet's stored dimension
+is ignored: a wrong one (a program may write ``A1``) would otherwise make the
+reader stop early and the rows below it would be lost.
+
+**Keys** compare as text, NFC, stripped and case-folded; a number compares by
+its writing (``123``, ``123.0`` and ``"123"`` are one key). A matched row is
+replaced in place and keeps its manual cells; a new key is appended. The key
+text stored is the one given.
+
+**Rows given** (:data:`MAX_ROWS_PER_CALL` at most) hold exactly
+``cfg.columns``: text (at most :data:`MAX_TEXT_CHARS`, no control character
+but line feed and tab), a whole number within Excel's precision, a finite
+float, a boolean or ``None``. A refusal is ``invalid_rows`` naming the row's
+position and the rule, never a value. They are checked before the file is
+read. Text is always written as text: ``=SUM(...)`` or ``#N/A`` from the model
+or from a manual cell stays text.
+
+**Changed.** A matched row whose columns equal the given values (empty text
+and ``None`` alike, a boolean never equal to a number) is left exactly as it
+is, timestamp included. When no given row changes anything,
+:attr:`Merged.changed` is false and :attr:`Merged.data` is the input itself:
+the caller skips the write. ``now`` (timezone-aware) is the only source of
+the timestamp, written as UTC to the second.
+
+**Limits.** Reading: the guarded reader's caps
+(:func:`agents.sharepoint_workbook.check_archive`: 20 MB file, 5,000 archive
+members, 64 MB uncompressed, 16 MB per part read whole; ``too_large``), at
+most :data:`MAX_SCANNED_ROWS` rows looked at, blank ones included, and
+:data:`MAX_REGISTER_ROWS` data rows (``too_large``); not a workbook is
+``not_a_workbook``. Writing: at most :data:`MAX_REGISTER_ROWS` data rows and
+:data:`MAX_OUTPUT_BYTES` (Graph's simple upload; ``too_large``).
+"""
+
+from __future__ import annotations
+
+import io
+import math
+import unicodedata
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Any
+
+from agents.sharepoint_views import REVIEWED_AT_COLUMN, RegisterConfig
+from agents.sharepoint_workbook import Refused, _open, check_archive
+
+__all__ = [
+    "MAX_EXCEL_TEXT", "MAX_OUTPUT_BYTES", "MAX_REGISTER_ROWS", "MAX_ROWS_PER_CALL",
+    "MAX_SCANNED_ROWS", "MAX_TEXT_CHARS", "Merged", "header_of", "merge",
+]
+
+MAX_ROWS_PER_CALL = 200
+MAX_REGISTER_ROWS = 10_000
+MAX_OUTPUT_BYTES = 4 * 1024 * 1024
+# Rows looked at while reading, blank ones included. Every row is read (a
+# gap is never taken for the end of the data), so this bounds the time.
+MAX_SCANNED_ROWS = 100_000
+MAX_TEXT_CHARS = 1000
+MAX_EXCEL_TEXT = 32_767
+# Excel stores a number as a double: a whole number beyond this changes.
+MAX_EXACT_INT = 2 ** 53
+TIMESTAMP_FORMAT = "yyyy-mm-dd hh:mm:ss"
+_MAX_WIDTH = 60
+
+_LAYOUT = "the register file does not have the layout this agent is configured for"
+_LAYOUT_HINT = ("check the sheet name and the header row in the file against the "
+                "configuration; nothing was written")
+_CONTENT = ("the register file holds something the app cannot carry over unchanged "
+            "(a formula, an error value, a cell note, a value outside the columns, a "
+            "row without a key or a key twice)")
+_CONTENT_HINT = "ask someone to correct the register file; nothing was written"
+_TOO_LARGE = "the register would exceed what the app reads or writes"
+_TOO_LARGE_HINT = "archive older rows into another file"
+_GENERAL = "General"
+
+
+@dataclass(frozen=True)
+class Merged:
+    """The result of :func:`merge`. ``added`` + ``updated`` is the number of
+    rows given: ``updated`` counts every given row whose key was there,
+    changed or not; ``total`` is the data rows of the register."""
+    data: bytes
+    added: int
+    updated: int
+    total: int
+    changed: bool
+
+
+@dataclass
+class _Cell:
+    value: Any
+    number_format: str | None = None
+
+
+def header_of(cfg: RegisterConfig) -> tuple[str, ...]:
+    """The register's header row, in order."""
+    return (*cfg.columns, REVIEWED_AT_COLUMN, *cfg.manual_columns)
+
+
+def _layout(message: str = _LAYOUT, hint: str = _LAYOUT_HINT) -> Refused:
+    return Refused("register_layout", message, hint)
+
+
+def _too_large() -> Refused:
+    return Refused("too_large", _TOO_LARGE, _TOO_LARGE_HINT)
+
+
+def _invalid(where: str, rule: str) -> Refused:
+    return Refused("invalid_rows", f"{where}: {rule}",
+                   "send each row once, with exactly the register's columns")
+
+
+# --------------------------------------------------------------------------
+# Values and keys
+# --------------------------------------------------------------------------
+def _key_text(value: Any) -> str:
+    """A key part as it is compared: its writing, NFC, stripped, case-folded."""
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        text = "TRUE" if value else "FALSE"
+    elif isinstance(value, float) and math.isfinite(value) and value.is_integer():
+        text = str(int(value))
+    elif isinstance(value, datetime):
+        text = value.isoformat()
+    else:
+        text = str(value)
+    return unicodedata.normalize("NFC", text).strip().casefold()
+
+
+def _empty(value: Any) -> bool:
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def _text_ok(text: str) -> bool:
+    for ch in text:
+        if ch in "\n\t":
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cs") or ch in "￾￿":
+            return False
+    return True
+
+
+def _value_rule(value: Any) -> str | None:
+    """Why a given value cannot be stored, or ``None``."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return None if abs(value) <= MAX_EXACT_INT else \
+            "a whole number must be within Excel's precision"
+    if isinstance(value, float):
+        return None if math.isfinite(value) else "a number must be finite"
+    if isinstance(value, str):
+        if len(value) > MAX_TEXT_CHARS:
+            return f"text may be at most {MAX_TEXT_CHARS} characters"
+        if not _text_ok(value):
+            return "text may hold no control characters but line feed and tab"
+        return None
+    return "must be text, a number, true, false or empty"
+
+
+def _stored(value: Any) -> Any:
+    return None if value == "" and isinstance(value, str) else value
+
+
+def _same(old: Any, new: Any) -> bool:
+    old, new = _stored(old), _stored(new)
+    if old is None or new is None:
+        return old is None and new is None
+    if isinstance(old, bool) or isinstance(new, bool):
+        return isinstance(old, bool) and isinstance(new, bool) and old == new
+    numbers = (int, float)
+    if isinstance(old, numbers) and isinstance(new, numbers):
+        return old == new
+    return type(old) is type(new) and old == new
+
+
+def _check_rows(cfg: RegisterConfig, rows: Any) -> list[tuple[tuple[str, ...], list[Any]]]:
+    if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_ROWS_PER_CALL:
+        raise _invalid("rows", f"must be a list of 1 to {MAX_ROWS_PER_CALL} rows")
+    expected = set(cfg.columns)
+    seen: dict[tuple[str, ...], int] = {}
+    out = []
+    for i, given in enumerate(rows):
+        at = f"rows[{i}]"
+        if not isinstance(given, dict):
+            raise _invalid(at, "must be an object")
+        if set(given) != expected:
+            raise _invalid(at, "must have exactly the register's columns, no other key")
+        values = [given[c] for c in cfg.columns]
+        for column, value in zip(cfg.columns, values):
+            rule = _value_rule(value)
+            if rule:
+                raise _invalid(f'{at} column "{column}"', rule)
+        key = tuple(_key_text(given[c]) for c in cfg.key)
+        for column, part in zip(cfg.key, key):
+            if not part:
+                raise _invalid(f'{at} column "{column}"', "a key column may not be empty")
+        if key in seen:
+            raise _invalid(at, f"repeats the key of rows[{seen[key]}]")
+        seen[key] = i
+        out.append((key, values))
+    return out
+
+
+# --------------------------------------------------------------------------
+# Reading
+# --------------------------------------------------------------------------
+def _refuse_notes(data: bytes) -> None:
+    # openpyxl's read-only mode does not read cell notes: they would vanish.
+    with zipfile.ZipFile(io.BytesIO(data)) as zf:
+        for name in zf.namelist():
+            low = name.lower()
+            if low.startswith("xl/comments") or low.startswith("xl/threadedcomments"):
+                raise _layout(_CONTENT, _CONTENT_HINT)
+
+
+def _carried(cell: Any) -> _Cell:
+    """A data cell of the file as it will be written back, or a refusal."""
+    if getattr(cell, "data_type", "n") in ("f", "e"):
+        raise _layout(_CONTENT, _CONTENT_HINT)
+    value = cell.value
+    if isinstance(value, str) and len(value) > MAX_EXCEL_TEXT:
+        raise _layout(_CONTENT, _CONTENT_HINT)
+    fmt = getattr(cell, "number_format", None)
+    return _Cell(value, fmt if fmt and fmt != _GENERAL and value is not None else None)
+
+
+def _header_ok(cells: tuple, header: tuple[str, ...]) -> bool:
+    if len(cells) < len(header):
+        return False
+    for cell, name in zip(cells, header):
+        if getattr(cell, "data_type", "n") == "f" or cell.value != name:
+            return False
+    return all(_empty(c.value) and getattr(c, "data_type", "n") not in ("f", "e")
+               for c in cells[len(header):])
+
+
+def _read(data: bytes, cfg: RegisterConfig) -> list[list[_Cell]]:
+    check_archive(data)
+    _refuse_notes(data)
+    header = header_of(cfg)
+    width = len(header)
+    key_at = [cfg.columns.index(k) for k in cfg.key]
+    book = _open(data, data_only=False)
+    try:
+        if cfg.sheet not in book.sheetnames:
+            raise _layout()
+        ws = book[cfg.sheet]
+        ws.reset_dimensions()
+        rows: list[list[_Cell]] = []
+        keys: set[tuple[str, ...]] = set()
+        has_header = False
+        try:
+            for index, cells in enumerate(ws.iter_rows(), start=1):
+                if index > MAX_SCANNED_ROWS:
+                    raise _too_large()
+                cells = tuple(cells)
+                blank = all(_empty(c.value) and getattr(c, "data_type", "n") != "e"
+                            for c in cells)
+                if index == 1:
+                    if not blank:
+                        if not _header_ok(cells, header):
+                            raise _layout()
+                        has_header = True
+                    continue
+                if blank:
+                    continue
+                if not has_header:
+                    raise _layout()
+                if any(not _empty(c.value) or getattr(c, "data_type", "n") in ("f", "e")
+                       for c in cells[width:]):
+                    raise _layout(_CONTENT, _CONTENT_HINT)
+                padded = list(cells[:width])
+                row = [_carried(c) for c in padded] + [_Cell(None)] * (width - len(padded))
+                key = tuple(_key_text(row[i].value) for i in key_at)
+                if not all(key) or key in keys:
+                    raise _layout(_CONTENT, _CONTENT_HINT)
+                keys.add(key)
+                rows.append(row)
+                if len(rows) > MAX_REGISTER_ROWS:
+                    raise _too_large()
+        except Refused:
+            raise
+        except Exception:  # noqa: BLE001 - a broken sheet part is one code
+            raise Refused("not_a_workbook", "the file is not an Excel workbook") from None
+        return rows
+    finally:
+        try:
+            book.close()
+        except Exception:  # noqa: BLE001 - closing a read-only book
+            pass
+
+
+# --------------------------------------------------------------------------
+# Writing
+# --------------------------------------------------------------------------
+def _width(value: Any) -> int:
+    if value is None:
+        return 0
+    text = value if isinstance(value, str) else str(value)
+    return max((len(line) for line in text.split("\n")), default=0)
+
+
+def _write(cfg: RegisterConfig, rows: list[list[_Cell]]) -> bytes:
+    from openpyxl import Workbook
+    from openpyxl.cell import WriteOnlyCell
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+
+    header = header_of(cfg)
+    book = Workbook(write_only=True)
+    ws = book.create_sheet(title=cfg.sheet)
+    for col, name in enumerate(header):
+        widest = max([len(name)] + [_width(r[col].value) for r in rows[:500]])
+        ws.column_dimensions[get_column_letter(col + 1)].width = min(_MAX_WIDTH, widest + 2)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = f"A1:{get_column_letter(len(header))}{len(rows) + 1}"
+    bold = Font(bold=True)
+    head = []
+    for name in header:
+        cell = WriteOnlyCell(ws, value=name)
+        cell.data_type = "s"
+        cell.font = bold
+        head.append(cell)
+    ws.append(head)
+    for row in rows:
+        out: list[Any] = []
+        for item in row:
+            if item.value is None:
+                out.append(None)
+                continue
+            cell = WriteOnlyCell(ws, value=item.value)
+            if isinstance(item.value, str):
+                # openpyxl would write "=..." as a formula and "#N/A" as an error.
+                cell.data_type = "s"
+            if item.number_format:
+                cell.number_format = item.number_format
+            out.append(cell)
+        ws.append(out)
+    buffer = io.BytesIO()
+    book.save(buffer)
+    return buffer.getvalue()
+
+
+# --------------------------------------------------------------------------
+# The merge
+# --------------------------------------------------------------------------
+def merge(data: bytes | None, cfg: RegisterConfig, rows: list[dict], now: datetime) -> Merged:
+    """Merge ``rows`` into the register ``data`` (``None``: no file yet).
+
+    Raises :class:`Refused` (``invalid_rows``, ``register_layout``,
+    ``too_large``, ``not_a_workbook``, ``read_failed``) and ``ValueError``
+    for a naive ``now``. See the module docstring for the rules."""
+    if now.tzinfo is None or now.utcoffset() is None:
+        raise ValueError("now must be timezone-aware")
+    stamp = now.astimezone(timezone.utc).replace(tzinfo=None, microsecond=0)
+    given = _check_rows(cfg, rows)
+    register = _read(data, cfg) if data is not None else []
+    ncols = len(cfg.columns)
+    at = {tuple(_key_text(r[cfg.columns.index(k)].value) for k in cfg.key): i
+          for i, r in enumerate(register)}
+    added = updated = 0
+    changed = False
+    for key, values in given:
+        new = [_Cell(_stored(v)) for v in values] + [_Cell(stamp, TIMESTAMP_FORMAT)]
+        pos = at.get(key)
+        if pos is None:
+            register.append(new + [_Cell(None) for _ in cfg.manual_columns])
+            at[key] = len(register) - 1
+            added += 1
+            changed = True
+            continue
+        updated += 1
+        old = register[pos]
+        if all(_same(old[i].value, v) for i, v in enumerate(values)):
+            continue
+        # The manual cells are the old row's own objects: value and format.
+        register[pos] = new + old[ncols + 1:]
+        changed = True
+    if len(register) > MAX_REGISTER_ROWS:
+        raise _too_large()
+    if not changed:
+        assert data is not None  # without a file every given row is added
+        return Merged(data, added, updated, len(register), False)
+    out = _write(cfg, register)
+    if len(out) > MAX_OUTPUT_BYTES:
+        raise _too_large()
+    return Merged(out, added, updated, len(register), True)
