@@ -57,11 +57,8 @@ PINNED = {"destination": "ARIBA", "event_types": ["RFP"],
           "event_statuses": ["Pending Selection"]}
 # The sha-256 of today's answers of the four tools, their requests and their
 # descriptions for an entry without pins (recorded against the code before
-# the pins existed: see `_unpinned_run`). Re-recorded once when the complete
-# listing came (agents/ariba_listing.py): the only change was "at most 100" ->
-# "at most 1,000" in the description of `list_events`; requests and answers
-# hashed the same with the old text put back.
-UNPINNED_SHA256 = "7b3730c294d237664e1f73e1755af8ea909ef4815edf3a151a81a2904d1e9ffc"
+# the pins existed: see `_unpinned_run`).
+UNPINNED_SHA256 = "c22e8137dbd1e4b3807cbbb98e9d97d2ee26a5bafac24d49484f879c422c9828"
 
 
 def build(fake: FakeAriba, oauth: dict[str, Any] | None = None):
@@ -73,10 +70,10 @@ def build(fake: FakeAriba, oauth: dict[str, Any] | None = None):
     return toolset, clock
 
 
-async def call(toolset, name: str, *args) -> Any:
+async def call(toolset, name: str, *args, run: str | None = "run-1") -> Any:
     tool = toolset.tools[name]
     if tool.takes_ctx:
-        args = (SimpleNamespace(run_id="run-1"), *args)
+        args = (SimpleNamespace(run_id=run), *args)
     return await tool.function(*args)
 
 
@@ -250,7 +247,7 @@ async def test_the_listing_reads_each_event_and_keeps_the_matching_ones():
                     "review_key": f"{eid(0)}@none"}],
         "checked": 4, "filtered_out": 2,
         "filtered_out_by_status": {"Pending Selection": 1, "Draft": 1},
-        "unreadable": 1, "more": False,
+        "unreadable": 1, "more": False, "truncated": False,
     }
     assert event_reads(fake) == [f"/events/{eid(n)}" for n in range(4)]
     # Paced like every other call: at least a second apart.
@@ -277,7 +274,7 @@ async def test_a_throttled_read_ends_the_call_with_its_code():
     assert (await call(toolset, "list_events", 30))["error"]["code"] == "throttled"
 
 
-async def test_at_most_forty_reads_then_the_cursor_continues_and_wraps():
+async def test_at_most_forty_reads_then_the_next_part_then_a_new_cycle():
     fake = fleet(45, {n: {"eventTypeName": "RFI"} for n in range(45) if n % 2})
     toolset, clock = build(fake, {"destination": "ARIBA", "event_types": ["RFP"]})
     first = await call(toolset, "list_events", 30)
@@ -285,42 +282,48 @@ async def test_at_most_forty_reads_then_the_cursor_continues_and_wraps():
     assert first["checked"] == 40 and first["more"] is True
     fake.requests.clear()
     second = await call(toolset, "list_events", 30)
-    # The five left are read; the first forty come from the cache (fresh titles).
-    assert event_reads(fake) == [f"/events/{eid(n)}" for n in range(40, 45)]
-    assert second["checked"] == 45 and second["more"] is False
-    assert len(second["events"]) == 23
-    # The end was reached: the next call starts at the beginning again.
+    # Only the five left are read and answered; the listing is not read again.
+    assert fake.paths() == [f"/events/{eid(n)}" for n in range(40, 45)]
+    assert second["checked"] == 5 and second["more"] is False
+    assert second["truncated"] is False
+    listed = [e["event_id"] for e in first["events"] + second["events"]]
+    assert listed == [eid(n) for n in range(0, 45, 2)]
+    # The cycle ended: the next call starts a new one at the beginning.
     clock.now += 301
     fake.requests.clear()
     third = await call(toolset, "list_events", 30)
     reads = event_reads(fake)
+    assert fake.paths()[0] == "/events/identifiers" and reads[0] == f"/events/{eid(0)}"
     # Only matching types are read again (their status and title went stale);
     # a non-matching type is cached for good and costs no read.
-    assert reads[0] == f"/events/{eid(0)}"
     assert all(int(p[-2:]) % 2 == 0 for p in reads) and len(reads) == 23
-    assert third["filtered_out"] == 22
+    assert third["filtered_out"] == 22 and third["more"] is False
 
 
-async def test_a_full_identifiers_page_says_more():
+async def test_a_truncated_listing_ends_its_cycle_and_says_so():
+    # A server that ignores the date filter: the listing stops at one full page.
     fake = fleet(100, {n: {"eventTypeName": "RFI"} for n in range(100)})
     toolset, _ = build(fake, {"destination": "ARIBA", "event_types": ["RFI"]})
-    await call(toolset, "list_events", 30)
-    await call(toolset, "list_events", 30)
-    third = await call(toolset, "list_events", 30)
-    assert third["checked"] == 100 and third["more"] is True
+    answers = [await call(toolset, "list_events", 30) for _ in range(3)]
+    assert [a["more"] for a in answers] == [True, True, False]
+    assert all(a["truncated"] is True for a in answers)
+    assert sum(a["checked"] for a in answers) == 100
+    assert len({e["event_id"] for a in answers for e in a["events"]}) == 100
 
 
-async def test_the_cursor_is_per_days():
-    fake = fleet(45)
-    toolset, _ = build(fake, PINNED)
+async def test_the_cycle_is_per_days_and_per_run():
+    toolset, _ = build(fleet(100), PINNED)
+    cycles = toolset.ariba_client.event_filter._cycles
     await call(toolset, "list_events", 30)
-    fake.requests.clear()
-    await call(toolset, "list_events", 60)
-    assert event_reads(fake)[0] == f"/events/{eid(40)}"
-    toolset2, _ = build(fleet(45), PINNED)
-    client = toolset2.ariba_client
-    await call(toolset2, "list_events", 30)
-    assert client.event_filter._cursor == {30: eid(39)}
+    second = await call(toolset, "list_events", 60)
+    # Its own cycle from the start (the first forty come from the cache).
+    assert second["events"][0]["event_id"] == eid(0) and second["checked"] == 80
+    assert {key: c.position for key, c in cycles.items()} == {
+        ("run-1", 30): 40, ("run-1", 60): 80}
+    # Calls without a run id share one bucket of their own.
+    third = await call(toolset, "list_events", 30, run=None)
+    assert third["events"][0]["event_id"] == eid(0)
+    assert cycles[("run-1", 30)].position == 40
 
 
 async def test_status_keys_are_bounded_and_filtered_text():
@@ -375,19 +378,99 @@ def _period(count: int):
     return dates, answer
 
 
-async def test_more_than_100_events_are_all_judged_then_more_is_false():
-    dates, answer = _period(150)
+def _fleet_over_period(count: int, *, read_seconds: float = 0.0):
+    """``count`` matching events behind a date-honouring identifiers route; each
+    request moves ``clock`` on by ``read_seconds`` on top of the pacing."""
+    dates, answer = _period(count)
     fake = FakeAriba().on("/events/identifiers", answer)
-    for n in range(150):
+    for n in range(count):
         fake.on(f"/events/{eid(n)}", J(200, event(internalId=eid(n), status="Pending Selection",
                                                   title=f"Synthetic event {n}")))
-    toolset, _ = build(fake, PINNED)
-    answers = [await call(toolset, "list_events", 30) for _ in range(4)]
+    toolset, clock = build(fake, PINNED)
+    inner = fake.handler
+
+    def slow(request):
+        clock.now += read_seconds
+        return inner(request)
+    fake.handler = slow
+    return dates, fake, toolset, clock
+
+
+async def _whole_cycle(toolset, run: str | None = "run-1", limit: int = 40
+                       ) -> list[dict[str, Any]]:
+    answers = []
+    for _ in range(limit):
+        answers.append(await call(toolset, "list_events", 30, run=run))
+        if not answers[-1]["more"]:
+            return answers
+    raise AssertionError("the cycle did not end")
+
+
+def _listed(answers: list[dict[str, Any]]) -> list[str]:
+    return [e["event_id"] for a in answers for e in a["events"]]
+
+
+async def test_more_than_100_events_are_all_judged_then_more_is_false():
+    dates, fake, toolset, _ = _fleet_over_period(150)
+    answers = await _whole_cycle(toolset)
     assert [a["more"] for a in answers] == [True, True, True, False]
-    assert answers[-1]["checked"] == 150
-    assert sorted(e["event_id"] for e in answers[-1]["events"]) == sorted(dates)
+    assert sorted(_listed(answers)) == sorted(dates)
     # Every event read exactly once over the four calls.
     assert sorted(event_reads(fake)) == sorted(f"/events/{i}" for i in dates)
+
+
+async def test_400_events_on_a_moving_clock_are_each_listed_once():
+    dates, fake, toolset, clock = _fleet_over_period(400, read_seconds=0.2)
+    answers = await _whole_cycle(toolset)
+    assert answers[-1]["more"] is False and answers[-1]["truncated"] is False
+    listed = _listed(answers)
+    assert len(listed) == 400 and sorted(listed) == sorted(dates)
+    # Long past the 300 s a detail stays fresh: earlier parts were not lost.
+    assert clock.now - 1000 > 400
+    assert fake.paths().count("/events/identifiers") <= 32
+
+
+async def test_two_interleaved_runs_each_get_the_whole_list():
+    dates, _, toolset, _ = _fleet_over_period(150)
+    a, b = [], []
+    while not (a and not a[-1]["more"] and b and not b[-1]["more"]):
+        if not a or a[-1]["more"]:
+            a.append(await call(toolset, "list_events", 30, run="run-a"))
+        if not b or b[-1]["more"]:
+            b.append(await call(toolset, "list_events", 30, run="run-b"))
+    assert sorted(_listed(a)) == sorted(dates) == sorted(_listed(b))
+
+
+async def test_an_abandoned_run_does_not_shorten_the_next_one():
+    dates, _, toolset, _ = _fleet_over_period(150)
+    first = await call(toolset, "list_events", 30, run="run-a")
+    assert first["more"] is True
+    answers = await _whole_cycle(toolset, run="run-b")
+    assert sorted(_listed(answers)) == sorted(dates)
+
+
+async def test_a_throttled_call_goes_on_where_the_last_answer_ended():
+    dates, fake, toolset, _ = _fleet_over_period(150)
+    first = await call(toolset, "list_events", 30)
+    # An event the second call judges after twenty others.
+    snapshot = toolset.ariba_client.event_filter._cycles[("run-1", 30)].rows
+    target = f"/events/{snapshot[60]['event_id']}"
+    good = fake.routes[target][0]
+    fake.on(target, J(429), J(429), J(429), J(429), good)
+    failed = await call(toolset, "list_events", 30)
+    assert failed["error"]["code"] == "throttled"
+    rest = await _whole_cycle(toolset)
+    listed = _listed([first, *rest])
+    assert len(listed) == 150 and sorted(listed) == sorted(dates)
+
+
+async def test_calls_of_one_cycle_at_the_same_time_take_turns():
+    import asyncio
+
+    dates, _, toolset, _ = _fleet_over_period(150)
+    answers = await asyncio.gather(*[call(toolset, "list_events", 30) for _ in range(4)])
+    listed = _listed(list(answers))
+    assert len(listed) == 150 and sorted(listed) == sorted(dates)
 
 
 # -- the guard ------------------------------------------------------------------

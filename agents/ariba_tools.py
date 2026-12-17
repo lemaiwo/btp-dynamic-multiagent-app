@@ -78,8 +78,8 @@ Recorded against a real realm on 2026-11-12 (``scripts/probe_ariba.py``):
 the paths, the ``$filter`` of ``/events/identifiers``, the 403 of
 ``supplierBids`` while an event is open, and the shapes read here. Not seen:
 the date key of an identifiers row (``createDate`` is read, as on the event)
-and how that listing pages beyond 100 rows (a full page halves the period
-instead: ``agents/ariba_listing.py``).
+and how that listing pages beyond 100 rows (for a pinned entry a full page
+halves the period instead: ``agents/ariba_listing.py``).
 """
 
 from __future__ import annotations
@@ -102,7 +102,7 @@ from pydantic_ai.toolsets import FunctionToolset
 
 from agents import ariba_pdf
 from agents.ariba_filter import LIST_EVENTS_PINNED_DOC, EventFilter, pins_of
-from agents.ariba_listing import EventListing
+from agents.ariba_listing import list_window
 from agents.bitbucket_tools import BitbucketAuth, _install_once, _sending, _shown_text
 from agents.confluence_tools import _TIMESTAMP_RE
 from agents.destination import DestinationError
@@ -431,7 +431,6 @@ class AribaClient:
         # event id -> {invitation id: supplier name}, read with the
         # invitations, for the shelf only (bounded like `_invited`).
         self._supplier_names: OrderedDict[str, dict[str, str]] = OrderedDict()
-        self.listing = EventListing(self)  # agents/ariba_listing.py
 
     # -- HTTP ------------------------------------------------------------------
 
@@ -520,17 +519,19 @@ class AribaClient:
 
     # -- the reads -------------------------------------------------------------
 
-    async def list_events(self, days: Any = DEFAULT_DAYS) -> dict[str, Any]:
+    async def list_events(self, days: Any = DEFAULT_DAYS,
+                          run_id: str | None = None) -> dict[str, Any]:
         window = confine_days(days)
         if self.event_filter is not None:
-            return await self.event_filter.list_events(self, window)
+            return await self.event_filter.list_events(self, window, run_id)
         events, full = await self.identifiers(window)
         return {"events": events, "more": full}
 
-    async def identifiers(self, window: int) -> tuple[list[dict[str, Any]], bool]:
+    async def identifiers(self, window: int, *, complete: bool = False
+                          ) -> tuple[list[dict[str, Any]], bool]:
         """The events created in the last ``window`` days (checked by the caller)
-        and whether some may be missing: the complete listing of ariba_listing."""
-        return await self.listing.identifiers(window)
+        and whether some may be missing (``agents/ariba_listing.py``)."""
+        return await list_window(self, window, complete=complete)
 
     async def read_event(self, eid: str) -> dict[str, Any]:
         """``GET /events/{eid}`` (``eid`` already checked) as an object."""
@@ -877,13 +878,13 @@ def ariba_toolset(
     toolset.http_client = http  # type: ignore[attr-defined]
     toolset.ariba_client = client  # type: ignore[attr-defined]
 
-    @toolset.tool_plain(description=LIST_EVENTS_PINNED_DOC if pins.active else None)
-    async def list_events(days: int = DEFAULT_DAYS) -> dict[str, Any]:
+    @toolset.tool(description=LIST_EVENTS_PINNED_DOC if pins.active else None)
+    async def list_events(ctx: RunContext[Any], days: int = DEFAULT_DAYS) -> dict[str, Any]:
         """List the Ariba sourcing events (RFPs, RFIs, auctions) created in the last
         `days` days (1 to 365, default 30): `event_id`, `project_id` and `created` for
-        each, at most 1,000; `more` true means there are more, so ask for fewer days.
+        each, at most 100; `more` true means there are more, so ask for fewer days.
         Read one with `get_event`."""
-        return await _run(client.list_events(days), server_key)
+        return await _run(client.list_events(days, ctx.run_id), server_key)
 
     @toolset.tool_plain
     async def get_event(event_id: str) -> dict[str, Any]:

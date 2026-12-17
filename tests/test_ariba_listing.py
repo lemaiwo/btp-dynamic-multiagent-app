@@ -2,7 +2,8 @@
 
 ``/events/identifiers`` answers at most 100 rows and has no known paging: a
 full page halves the period (the halves overlap by 1 ms, the filter being
-``gt`` / ``lt``) up to ``MAX_LISTED_EVENTS``. And the review key of an event.
+``gt`` / ``lt``) up to ``MAX_LISTED_EVENTS``: the listing of a pinned entry
+(without pins ``list_events`` stays one read). And the review key of an event.
 Synthetic data only: a fake Ariba that honours the date filter.
 """
 
@@ -12,6 +13,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -27,12 +29,11 @@ import pytest  # noqa: E402
 
 from agents import ariba_listing  # noqa: E402
 from agents.ariba_listing import (  # noqa: E402
-    LISTING_CACHE_SECONDS,
     MAX_IDENTIFIER_PAGES,
     MAX_LISTED_EVENTS,
     review_key,
 )
-from agents.ariba_tools import ariba_toolset  # noqa: E402
+from agents.ariba_tools import AribaError, ariba_toolset  # noqa: E402
 from tests.ariba_helpers import FakeAriba, FakeResolver, FakeTime, J  # noqa: E402
 
 NOW_MS = 1_790_000_100_000
@@ -81,7 +82,9 @@ def build(period: Period, wall=None):
 
 
 async def listing(toolset, days: int = 30) -> dict[str, Any]:
-    return await toolset.tools["list_events"].function(days)
+    """The complete listing a pinned entry uses."""
+    events, more = await toolset.ariba_client.identifiers(days, complete=True)
+    return {"events": events, "more": more}
 
 
 def ids(answer: dict[str, Any]) -> list[str]:
@@ -174,7 +177,15 @@ async def test_one_listing_has_one_now_for_all_its_reads():
     assert min(lo for lo, _ in period.windows) == SINCE
 
 
-async def test_a_refusal_of_a_later_page_ends_the_call_with_its_code():
+async def test_without_pins_list_events_stays_one_read_of_at_most_100():
+    period = Period(spread(150))
+    toolset, _, _ = build(period)
+    answer = await toolset.tools["list_events"].function(SimpleNamespace(run_id="r"), 30)
+    assert len(answer["events"]) == 100 and answer["more"] is True
+    assert period.windows == [(SINCE, NOW_MS)]
+
+
+async def test_a_refusal_of_a_later_page_ends_the_listing_with_its_code():
     period = Period(spread(150))
     answers = [period, lambda request: httpx.Response(429)]
     fake = FakeAriba().on("/events/identifiers", *answers)
@@ -183,34 +194,9 @@ async def test_a_refusal_of_a_later_page_ends_the_call_with_its_code():
         {"destination": "ARIBA"}, auth_mode="destination", resolver=FakeResolver(),
         transport=fake.transport(), sleep=clock.sleep, clock=clock.clock,
         wall=lambda: NOW_MS / 1000)
-    answer = await listing(toolset)
-    assert answer["error"]["code"] == "throttled"
-
-
-async def test_a_listing_of_several_pages_is_reused_for_a_while():
-    period = Period(spread(150))
-    toolset, _, clock = build(period)
-    first = await listing(toolset)
-    asked = len(period.windows)
-    second = await listing(toolset)
-    assert second == first and len(period.windows) == asked
-    # Another `days` is its own listing.
-    await listing(toolset, 31)
-    assert len(period.windows) > asked
-    asked = len(period.windows)
-    # Expired: read again, and a new event is there.
-    clock.now += LISTING_CACHE_SECONDS + 1
-    period.dates["DocNew"] = NOW_MS - 2
-    third = await listing(toolset)
-    assert len(period.windows) > asked and "DocNew" in ids(third)
-
-
-async def test_a_listing_of_one_page_is_not_reused():
-    period = Period(spread(20))
-    toolset, _, _ = build(period)
-    await listing(toolset)
-    await listing(toolset)
-    assert len(period.windows) == 2
+    with pytest.raises(AribaError) as info:
+        await listing(toolset)
+    assert info.value.code == "throttled"
 
 
 class _Client:
