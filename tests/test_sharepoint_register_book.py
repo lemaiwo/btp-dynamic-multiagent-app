@@ -533,3 +533,50 @@ def test_edge_whitespace_and_times_survive():
 
 def test_data_without_a_header_row_is_register_layout():
     refused("register_layout", workbook([[None] * 7, DATA]), CFG, [row()], T1)
+
+
+ODD_NAMES = ("=Total", "+Plus", "-Minus", "@At", "'Quoted", "123", "1.5", "2026-01-31",
+             "31/01/2026", "TRUE", "#N/A")
+ODD = RegisterConfig(
+    path="General/Odd.xlsx", sheet="Suppliers", key=("=Total", "123"),
+    columns=ODD_NAMES[:-2], manual_columns=ODD_NAMES[-2:],
+)
+
+
+def _odd_row(key="k1", value="v"):
+    return {name: (key if name in ODD.key else value) for name in ODD.columns}
+
+
+def test_config_accepts_the_odd_column_names():
+    from agents.sharepoint_views import register_config
+    cfg = register_config({"allow_upload": True, "register": {
+        "path": ODD.path, "sheet": ODD.sheet, "key": list(ODD.key),
+        "columns": list(ODD.columns), "manual_columns": list(ODD.manual_columns)}})
+    assert cfg == ODD
+
+
+def test_odd_column_names_are_text_and_survive_merge_resave_merge():
+    expected = list(book.header_of(ODD))
+    first = merge(None, ODD, [_odd_row()], T1)
+    ws = ws_of(first.data)
+    assert [c.value for c in ws[1]] == expected
+    assert all(c.data_type == "s" for c in ws[1])
+
+    def edit(ws):
+        ws.cell(row=2, column=len(expected) - 1, value="a comment")
+    plain = resave(first.data, edit)
+    ws = ws_of(plain)
+    assert [c.value for c in ws[1]] == expected
+    assert all(c.data_type == "s" for c in ws[1])
+    second = merge(plain, ODD, [_odd_row(value="w"), _odd_row("k2")], T2)
+    assert (second.added, second.updated, second.total) == (1, 1, 2)
+    rows = sheet_rows(second.data)
+    assert rows[0] == expected
+    assert rows[1][-2] == "a comment"
+
+
+def test_a_header_cell_stored_as_a_number_is_not_the_text_name():
+    def edit(wb):
+        wb.active.cell(row=1, column=ODD.columns.index("123") + 1, value=123)
+    data = workbook([list(book.header_of(ODD))], edit=edit)
+    refused("register_layout", data, ODD, [_odd_row()], T1)
