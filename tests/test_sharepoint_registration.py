@@ -1232,3 +1232,27 @@ async def test_export_and_reimport_keep_the_register_and_folder(client):
                               json={"agents": [agent], "replace": replace})
         assert r.status_code == 200, r.text
         assert await _rows() == stored
+
+
+@pytest.mark.parametrize("workbook", [REGISTER["path"], REGISTER["path"].upper()])
+def test_gate_and_storage_refuse_a_register_that_is_the_workbook(workbook):
+    from agents.db import _clean_oauth
+
+    block = {**DEST, "path": workbook, "upload_folder": FOLDER, "allow_upload": True,
+             "register": REGISTER}
+    message = "oauth.register.path: must not be the workbook in oauth.path"
+    with pytest.raises(ValueError) as refused:
+        _clean_oauth(block, "destination", None, url=URL)
+    assert str(refused.value) == message
+    assert message in _refusal("destination", block)
+
+
+def test_gate_and_storage_refuse_a_register_without_an_upload_folder():
+    from agents.db import _clean_oauth
+
+    block = {**DEST, "allow_upload": True, "register": REGISTER}
+    message = "oauth.allow_upload: requires oauth.upload_folder"
+    with pytest.raises(ValueError) as refused:
+        _clean_oauth(block, "destination", None, url=URL)
+    assert str(refused.value) == message
+    assert message in _refusal("destination", block)

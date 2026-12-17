@@ -474,7 +474,8 @@ def upload_config(cfg: dict[str, Any]) -> tuple[str | None, bool]:
 def check_entry(cfg: dict[str, Any]) -> dict[str, TableView | CalendarView] | None:
     """The whole ``oauth`` block of an entry: the pins, the workbook, the
     upload folder, the documents folder and the register. Returns the
-    parsed views, or ``None`` for an entry without a workbook. Raises :class:`ViewConfigError`.
+    parsed views, or ``None`` for an entry without a workbook. Raises
+    :class:`ViewConfigError`.
 
     ``path`` and ``views`` come together (a workbook) or not at all; an entry
     has a workbook, an ``upload_folder`` or both. The gate, storage and the
@@ -549,13 +550,18 @@ def register_config(cfg: dict[str, Any]) -> RegisterConfig | None:
     :class:`ViewConfigError`.
 
     ``path`` is an ``.xlsx`` below the library root, the rule of
-    ``oauth.path``; ``sheet`` a name Excel accepts; ``columns`` 1 to 30 and
+    ``oauth.path``, and never that workbook itself (compared case-folded, as
+    SharePoint compares paths): the register is rewritten whole, which would
+    break the views read from it; ``sheet`` a name Excel accepts; ``columns`` 1 to 30 and
     ``manual_columns`` (optional) at most 10 names, distinct over both lists
     whatever their case, one line, NFC, no edge whitespace, at most 60
     characters each; ``key`` 1 to 3 distinct names out of ``columns`` (a
     manual column is no key: the model never sees it). Every value is taken
     exactly as given, never repaired; unknown keys are refused. Needs
-    ``allow_upload: true``: the register is written.
+    ``allow_upload: true``: the register is written. That switch in turn
+    needs an ``upload_folder`` (:func:`upload_config`), so an entry with a
+    register always has one, and it stays where stored documents go unless
+    a ``documents_folder`` is set.
     """
     if not isinstance(cfg, dict):
         raise ViewConfigError("oauth: must be an object")
@@ -569,6 +575,9 @@ def register_config(cfg: dict[str, Any]) -> RegisterConfig | None:
     path = _below_root(raw.get("path"), "oauth.register.path", _PATH_RULE)
     if not path.lower().endswith(".xlsx"):
         raise ViewConfigError(f"oauth.register.path: {_PATH_RULE}")
+    workbook = cfg.get("path")
+    if isinstance(workbook, str) and workbook.casefold() == path.casefold():
+        raise ViewConfigError("oauth.register.path: must not be the workbook in oauth.path")
     sheet = _sheet(raw.get("sheet"), "oauth.register.sheet")
     seen: set[str] = set()
     columns = _names(raw.get("columns"), "oauth.register.columns", 1,
@@ -610,7 +619,10 @@ def documents_folder_of(cfg: dict[str, Any]) -> str | None:
     """The ``documents_folder`` of an entry exactly as given, or ``None``
     when it has none (stored documents then go to the ``upload_folder``).
     Raises :class:`ViewConfigError`. Checked like ``upload_folder`` and
-    needs ``allow_upload: true``."""
+    needs ``allow_upload: true``, which in turn needs an ``upload_folder``
+    (:func:`upload_config`): an entry with a documents folder always has an
+    upload folder too, and without a documents folder the upload folder is
+    where stored documents go."""
     if not isinstance(cfg, dict):
         raise ViewConfigError("oauth: must be an object")
     folder = cfg.get("documents_folder")
