@@ -57,8 +57,11 @@ PINNED = {"destination": "ARIBA", "event_types": ["RFP"],
           "event_statuses": ["Pending Selection"]}
 # The sha-256 of today's answers of the four tools, their requests and their
 # descriptions for an entry without pins (recorded against the code before
-# the pins existed: see `_unpinned_run`).
-UNPINNED_SHA256 = "c22e8137dbd1e4b3807cbbb98e9d97d2ee26a5bafac24d49484f879c422c9828"
+# the pins existed: see `_unpinned_run`). Re-recorded once when the complete
+# listing came (agents/ariba_listing.py): the only change was "at most 100" ->
+# "at most 1,000" in the description of `list_events`; requests and answers
+# hashed the same with the old text put back.
+UNPINNED_SHA256 = "7b3730c294d237664e1f73e1755af8ea909ef4815edf3a151a81a2904d1e9ffc"
 
 
 def build(fake: FakeAriba, oauth: dict[str, Any] | None = None):
@@ -243,7 +246,8 @@ async def test_the_listing_reads_each_event_and_keeps_the_matching_ones():
     assert answer == {
         "events": [{"event_id": eid(0), "project_id": "WS100200200",
                     "created": "2026-09-21T14:13:20Z", "title": "Synthetic event 0",
-                    "type": "RFP", "status": "Pending Selection"}],
+                    "type": "RFP", "status": "Pending Selection", "closed": None,
+                    "review_key": f"{eid(0)}@none"}],
         "checked": 4, "filtered_out": 2,
         "filtered_out_by_status": {"Pending Selection": 1, "Draft": 1},
         "unreadable": 1, "more": False,
@@ -325,6 +329,65 @@ async def test_status_keys_are_bounded_and_filtered_text():
     toolset, _ = build(fleet(13, kinds), PINNED)
     answer = await call(toolset, "list_events", 30)
     assert answer["filtered_out"] == 13 and len(answer["filtered_out_by_status"]) == 10
+
+
+async def test_a_listed_event_carries_its_close_date_and_review_key():
+    fake = fleet(3, {0: {"closeDate": "2026-12-14T15:01:53.704+0000"},
+                     1: {"closeDate": "2026-12-14T15:01:53Z"},
+                     2: {"closeDate": "not a date"}})
+    toolset, _ = build(fake, PINNED)
+    answer = await call(toolset, "list_events", 30)
+    rows = {e["event_id"]: e for e in answer["events"]}
+    assert rows[eid(0)]["closed"] == "2026-12-14T15:01:53.704+0000"
+    assert rows[eid(0)]["review_key"] == f"{eid(0)}@20261214T150153Z"
+    assert rows[eid(1)]["review_key"] == f"{eid(1)}@20261214T150153Z"
+    assert rows[eid(2)]["closed"] is None
+    assert rows[eid(2)]["review_key"] == f"{eid(2)}@none"
+    doc = ariba_filter.LIST_EVENTS_PINNED_DOC
+    assert "`closed`" in doc and "`review_key`" in doc and "exactly" in doc
+
+
+async def test_a_new_close_date_is_a_new_review_key():
+    fake = fleet(1, {0: {"closeDate": "2026-12-14T15:01:53Z"}})
+    toolset, clock = build(fake, PINNED)
+    first = (await call(toolset, "list_events", 30))["events"][0]["review_key"]
+    fake.on(f"/events/{eid(0)}", J(200, event(internalId=eid(0), status="Pending Selection",
+                                              closeDate="2026-12-21T09:00:00Z")))
+    clock.now += 301
+    second = (await call(toolset, "list_events", 30))["events"][0]["review_key"]
+    assert first == f"{eid(0)}@20261214T150153Z" and second == f"{eid(0)}@20261221T090000Z"
+
+
+def _period(count: int):
+    """``/events/identifiers`` that honours the date filter (newest first)."""
+    import re
+
+    import httpx
+
+    dates = {eid(n): NOW_MS - 30 * 86_400_000 + 1 + n * 1_000_000 for n in range(count)}
+    pattern = re.compile(r"\(createDateFrom gt (\d+) and createDateTo lt (\d+)\)")
+
+    def answer(request):
+        lo, hi = map(int, pattern.fullmatch(request.url.params["$filter"]).groups())
+        inside = sorted(((d, i) for i, d in dates.items() if lo < d < hi), reverse=True)
+        return httpx.Response(200, json={"payload": [
+            {"internalId": i, "createDate": d} for d, i in inside[:100]]})
+    return dates, answer
+
+
+async def test_more_than_100_events_are_all_judged_then_more_is_false():
+    dates, answer = _period(150)
+    fake = FakeAriba().on("/events/identifiers", answer)
+    for n in range(150):
+        fake.on(f"/events/{eid(n)}", J(200, event(internalId=eid(n), status="Pending Selection",
+                                                  title=f"Synthetic event {n}")))
+    toolset, _ = build(fake, PINNED)
+    answers = [await call(toolset, "list_events", 30) for _ in range(4)]
+    assert [a["more"] for a in answers] == [True, True, True, False]
+    assert answers[-1]["checked"] == 150
+    assert sorted(e["event_id"] for e in answers[-1]["events"]) == sorted(dates)
+    # Every event read exactly once over the four calls.
+    assert sorted(event_reads(fake)) == sorted(f"/events/{i}" for i in dates)
 
 
 # -- the guard ------------------------------------------------------------------

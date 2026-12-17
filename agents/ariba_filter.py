@@ -24,9 +24,12 @@ no match while that pin is set (fail closed).
 pins existed (``AribaClient`` holds no :class:`EventFilter`).
 
 **With a pin** (:class:`EventFilter`): ``list_events`` reads the identifiers as
-before, then judges each event, at most ``MAX_EVENTS_CHECKED`` reads per call,
-round the list from a cursor per ``days`` (in memory, per toolset); the
-answer lists the matching events with ``title``, ``type`` and ``status`` and
+before (the complete listing of ``agents/ariba_listing.py``), then judges each
+event, at most ``MAX_EVENTS_CHECKED`` reads per call, round the list from a
+cursor per ``days`` (in memory, per toolset; an event id, so a new event or a
+listing of several pages does not move it); the answer lists the matching
+events with ``title``, ``type``, ``status``, ``closed`` and ``review_key``
+(:func:`agents.ariba_listing.review_key`, from the ``closeDate`` read) and
 counts what was checked, filtered out and unreadable. ``get_event``,
 ``list_documents`` and ``read_document`` first make sure the event matches,
 else ``event_not_allowed`` (a fixed text; the id the model sent is never
@@ -70,7 +73,12 @@ _SEPARATORS = frozenset({"Zl", "Zp", "Cc", "Cf", "Cs", "Co", "Cn"})
 LIST_EVENTS_PINNED_DOC = (
     "List the Ariba sourcing events created in the last `days` days (1 to 365, default "
     "30) that are of the types and statuses this agent may read: `event_id`, "
-    "`project_id`, `created`, `title`, `type` and `status` for each. Each event is "
+    "`project_id`, `created`, `title`, `type`, `status`, `closed` and `review_key` "
+    "for each. `closed` is the event's closing date as Ariba gives it (null when it "
+    "has none); `review_key` is the event id with that date in UTC "
+    "(`<event id>@YYYYMMDDTHHMMSSZ`, or `<event id>@none`): it changes when the "
+    "closing date changes, so use it as the event's id in a register or workflow "
+    "and copy it exactly, character for character. Each event is "
     "read to learn its type and status, at most 40 per call: `checked` says how many "
     "were judged, `filtered_out` how many did not match (`filtered_out_by_status` by "
     "their status), `unreadable` how many could not be judged. `more` true means "
@@ -149,6 +157,7 @@ class _Detail:
     status: Any
     title: str | None
     at: float
+    closed: Any = None
 
 
 class EventFilter:
@@ -181,7 +190,7 @@ class EventFilter:
                 self._types.popitem(last=False)
         self._details[event_id] = _Detail(status=event.get("status"),
                                           title=_text(event.get("title"), MAX_TITLE_CHARS),
-                                          at=self._clock())
+                                          at=self._clock(), closed=event.get("closeDate"))
         self._details.move_to_end(event_id)
         while len(self._details) > MAX_CACHED_DETAILS:
             self._details.popitem(last=False)
@@ -253,7 +262,8 @@ class EventFilter:
 
     async def list_events(self, client: Any, days: int) -> dict[str, Any]:
         """The filtered listing (see the module docstring)."""
-        from agents.ariba_tools import MAX_WORD_CHARS, AribaError, _text
+        from agents.ariba_listing import review_key
+        from agents.ariba_tools import MAX_WORD_CHARS, AribaError, _text, _timestamp
 
         rows, full = await client.identifiers(days)
         ids = [row["event_id"] for row in rows]
@@ -287,10 +297,12 @@ class EventFilter:
             detail = self._fresh(event_id)
             status = _text(detail.status, MAX_WORD_CHARS) if detail is not None else None
             if outcome == "match":
+                closed = detail.closed if detail is not None else None
                 events.append({**rows[index],
                                "title": detail.title if detail is not None else None,
                                "type": _text(self._types.get(event_id), MAX_WORD_CHARS),
-                               "status": status})
+                               "status": status, "closed": _timestamp(closed),
+                               "review_key": review_key(event_id, closed)})
             elif outcome == "filtered":
                 filtered += 1
                 if status is not None and (status in by_status
