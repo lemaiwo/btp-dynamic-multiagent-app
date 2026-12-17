@@ -32,13 +32,21 @@ import httpx  # noqa: E402
 import pytest  # noqa: E402
 
 from agents.ariba_suppliers import (  # noqa: E402
+    NO_BID_ROWS_NOTE,
     SUPPLIER_ID_CHARS,
     opaque_supplier_id,
     shown_ids,
+    supplier_answer,
     supplier_segment,
     usable_invitation_id,
 )
-from agents.ariba_tools import activity_summary, ariba_toolset, is_id  # noqa: E402
+from agents.ariba_tools import (  # noqa: E402
+    DocumentRef,
+    _Upload,
+    activity_summary,
+    ariba_toolset,
+    is_id,
+)
 from agents.document_shelf import DocumentShelf  # noqa: E402
 from tests.ariba_helpers import (  # noqa: E402
     ATT_ALPHA,
@@ -262,15 +270,123 @@ async def test_a_mixed_event_with_documents_on_both_kinds_of_supplier():
     assert paths[1].startswith(f"{PREFIX}/events/{EVENT}/supplierBids/{MAIL_1}/".encode())
 
 
-async def test_ids_are_compared_exactly_as_ariba_sends_them():
-    # The same address in another case is another id: its rows are not MAIL_1's.
+async def test_a_normal_id_is_compared_exactly():
+    # SUPPLIER_A's rows in another case are another supplier's: not taken.
     fake = mixed()
+    fake.on(f"/events/{EVENT}/supplierBids", J(200, {"payload": [
+        bid_row(SUPPLIER_A.lower(), "1000000001", [attachment_term(ATT_ALPHA, FILE_A)]),
+    ]}))
+    toolset = build(fake, PINNED)
+    await call(toolset, "get_event", EVENT)
+    listed = await call(toolset, "list_documents", EVENT, SUPPLIER_A)
+    assert listed["documents"] == []
+
+
+async def test_an_address_id_in_another_case_in_the_bids_is_matched_case_folded():
+    fake = mixed()
+    upper = MAIL_1.upper()
+    fake.on(f"/events/{EVENT}/supplierBids", J(200, {"payload": [
+        bid_row(upper, "1000000001", [attachment_term(ATT_ALPHA, FILE_A)]),
+    ]}))
+    fake.on(f"/events/{EVENT}/supplierBids/{upper}/attachments/Zx7Qa+Lm2/Pq9R=/content",
+            lambda request: httpx.Response(200, content=signed_pdf(),
+                                           headers={"content-type": "application/pdf"}))
+    toolset = build(fake, PINNED)
+    ours = (await call(toolset, "get_event", EVENT))["suppliers"][1]["supplier"]
+    listed = await call(toolset, "list_documents", EVENT, ours)
+    assert [d["file_name"] for d in listed["documents"]] == [FILE_A]
+    assert "note" not in listed
+    read = await call(toolset, "read_document", EVENT, ours,
+                      listed["documents"][0]["document_id"])
+    assert "error" not in getattr(read, "return_value", read)
+    # The download is a supplierBids resource: it names the supplier as the bid rows do.
+    assert fake.requests[-1].url.raw_path.startswith(
+        f"{PREFIX}/events/{EVENT}/supplierBids/{upper}/".encode())
+
+
+async def test_case_folding_is_refused_when_it_names_two_invitations():
+    fake = mixed()
+    twins = mixed_invitations()
+    twins["payload"].append(invitation(MAIL_1.replace("a", "A", 1), "Example Twin", bid=True))
+    fake.on(f"/events/{EVENT}/supplierInvitations", J(200, twins))
     fake.on(f"/events/{EVENT}/supplierBids", J(200, {"payload": [
         bid_row(MAIL_1.upper(), "1000000001", [attachment_term(ATT_ALPHA, FILE_A)]),
     ]}))
     toolset = build(fake, PINNED)
     ours = (await call(toolset, "get_event", EVENT))["suppliers"][1]["supplier"]
-    assert await call(toolset, "list_documents", EVENT, ours) == {"documents": []}
+    listed = await call(toolset, "list_documents", EVENT, ours)
+    assert listed["documents"] == [] and listed["note"] == NO_BID_ROWS_NOTE
+
+
+async def test_a_responding_supplier_without_bid_rows_is_said_so():
+    fake = mixed()
+    fake.on(f"/events/{EVENT}/supplierBids", J(200, {"payload": [
+        bid_row(SUPPLIER_A, "1000000001", [attachment_term(ATT_ALPHA, FILE_A)])]}))
+    toolset = build(fake, PINNED)
+    suppliers = (await call(toolset, "get_event", EVENT))["suppliers"]
+    responded = await call(toolset, "list_documents", EVENT, suppliers[1]["supplier"])
+    assert responded == {"documents": [], "note": NO_BID_ROWS_NOTE}
+    no_address(responded)
+    # A supplier that did not respond: just no documents, as before.
+    silent = await call(toolset, "list_documents", EVENT, suppliers[2]["supplier"])
+    assert silent == {"documents": []}
+
+
+@pytest.mark.parametrize("name, replaced", [
+    (MAIL_2, True), (MAIL_2.upper(), True), ("other.person@example.net", True),
+    (" x@example.net ", True), ("Example Supplier", False),
+    ("Example Supplier (sales@example.net)", False), ("a@b", False),
+])
+async def test_a_name_that_is_an_address_is_replaced(name, replaced):
+    fake = mixed()
+    rows = mixed_invitations()
+    rows["payload"][2]["organization"]["name"] = name
+    fake.on(f"/events/{EVENT}/supplierInvitations", J(200, rows))
+    shelf = DocumentShelf()
+    toolset = build(fake, PINNED, shelf=shelf)
+    supplier = (await call(toolset, "get_event", EVENT))["suppliers"][2]
+    if replaced:
+        assert supplier["name"] == f"(supplier without a name, {supplier['supplier']})"
+        assert "@" not in json.dumps(supplier)
+    else:
+        assert supplier["name"] == name
+
+
+async def test_an_unknown_id_reads_the_invitations_at_most_every_30_seconds():
+    fake = mixed()
+    toolset = build(fake, PINNED)
+    clock = toolset.ariba_client._clock.__self__
+    stranger = opaque_supplier_id(EVENT, "z@example.net")
+    invitations_read = lambda: sum(  # noqa: E731
+        r.url.path.endswith("/supplierInvitations") for r in fake.requests)
+    await call(toolset, "get_event", EVENT)
+    assert invitations_read() == 1
+    for _ in range(3):
+        result = await call(toolset, "list_documents", EVENT, stranger)
+        assert result["error"]["code"] == "unknown_supplier"
+    assert invitations_read() == 1
+    clock.now += 31
+    await call(toolset, "list_documents", EVENT, stranger)
+    assert invitations_read() == 2
+
+
+def test_no_object_that_holds_a_real_id_shows_it_in_its_repr():
+    upload = _Upload(supplier=MAIL_1, attachment_id=ATT_ALPHA, item_id="1", field_id="F",
+                     alternative_id="", question=None, file_name="f.pdf",
+                     content_type=None, size=None)
+    ref = DocumentRef(event_id=EVENT, supplier="s0", invitation_id=MAIL_1, document_id="d1",
+                      attachment_id=ATT_ALPHA, item_id="1", field_id="F", alternative_id="",
+                      content_type=None, size=None, file_name="f.pdf")
+    _, ids = supplier_answer(EVENT, mixed_invitations()["payload"])
+    for value in (upload, ref, ids):
+        assert MAIL_1 not in repr(value) and "example" not in repr(value), repr(value)
+
+
+async def test_the_client_tables_do_not_show_a_real_id():
+    toolset = build(mixed(), PINNED)
+    await call(toolset, "get_event", EVENT)
+    client = toolset.ariba_client
+    assert MAIL_1 not in repr(client._invited) and MAIL_1 not in repr(client._supplier_names)
 
 
 async def test_after_a_restart_our_id_is_resolved_by_reading_the_invitations_again():

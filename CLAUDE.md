@@ -3294,10 +3294,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   an object, under 100, no paging key except a count equal to the rows:
   `ariba_listing.invited_count`; every invitation row is answered: an id not of the
   accepted form (seen: e-mail addresses) is shown as `s` + 12 hex of SHA-256(event,
-  id), lengthened on a clash, and resolved server-side (invitations read again when not
-  in memory), the real id only ever in the download path as one segment with a literal
-  `@`; an unusable id is `supplier: null` with `not_checked: true`:
-  `agents/ariba_suppliers.py`),
+  id; unsalted: a holder of the register, the event id and a candidate address can
+  confirm it), lengthened on a clash, and resolved server-side (invitations read again
+  when not in memory; for an id they do not hold at most every 30 s), the real id only
+  ever in the download path as one segment with a literal `@` and never in a `repr`; an
+  unusable id is `supplier: null` with `not_checked: true`; a supplier name that is
+  itself an address is `(supplier without a name, <our id>)`. Bid rows are matched
+  exactly, an `@` id case-folded only when one invitation folds to it; a responding
+  supplier without a bid row gets a fixed `note`: `agents/ariba_suppliers.py`),
   `list_documents(event_id, supplier)` (the supplier's
   uploads from `supplierBids`: `document_id`, `readable`, `question`,
   `file_name`, `content_type`, `size`, `buyer_document` for a buyer file Ariba
