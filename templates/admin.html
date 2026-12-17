@@ -3054,8 +3054,10 @@ function destinationFieldsHtml() {
                     <textarea class="dest-register" rows="8" disabled placeholder='{"path": "Folder/Register.xlsx", "sheet": "Suppliers", "key": ["Event id", "Supplier"], "columns": ["Event id", "Supplier", "Status"], "manual_columns": ["Comment"]}'></textarea>
                     <span style="display:block;color:var(--muted);font-size:12px;font-weight:normal">
                         The app owns this workbook and rewrites it on every update: only the manual columns
-                        keep what people type there. While a register is set, the agent cannot create separate
-                        workbooks. Needs Allow upload.
+                        keep what people type there. People add comments only in the manual columns. An Excel
+                        note or comment, an extra sheet or a changed header stops the updates until it is
+                        removed. While a register is set, the agent cannot create separate workbooks. Needs
+                        Allow upload.
                     </span>
                 </label>
                 <label class="full dest-field-views">Views (JSON)
