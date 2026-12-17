@@ -102,6 +102,8 @@ class FakeLibrary:
         self.locked = False
         self.requests: list[httpx.Request] = []
         self.downloads: list[httpx.Request] = []
+        # Item reads, downloads and writes in the order they happened.
+        self.events: list[str] = []
 
     @property
     def etag(self) -> str:
@@ -133,6 +135,7 @@ class FakeLibrary:
         if request.method == "GET" and path == "/v1.0/sites/example.sharepoint.com,g1,g2/drives":
             return httpx.Response(200, json={"value": [{"id": "b!drive1", "name": "Documents"}]})
         if request.method == "GET" and path == ITEM_PATH:
+            self.events.append("ITEM")
             if self.file is None:
                 return httpx.Response(404, json={"error": {"message": MARKER}})
             return self._item()
@@ -143,6 +146,7 @@ class FakeLibrary:
         if request.method == "GET" and path == DOCS_PATH:
             return httpx.Response(200, json={"id": "P1", "folder": {"childCount": 0}})
         if request.method == "PUT":
+            self.events.append("PUT")
             if self.on_put is not None:
                 self.on_put(self, request)
             if self.put is not None:
@@ -176,6 +180,7 @@ class FakeLibrary:
 
     def serve_download(self, request: httpx.Request) -> httpx.Response:
         self.downloads.append(request)
+        self.events.append("DOWNLOAD")
         if self.download is not None:
             return self.download(request)
         return httpx.Response(200, content=self.file or b"")
@@ -219,18 +224,18 @@ def _quiet(caplog, out) -> None:
 # --- registration ---------------------------------------------------------------
 
 def test_a_register_replaces_upload_workbook():
-    assert set(_toolset(FakeLibrary()).tools) == {"update_register"}
+    assert set(_toolset(FakeLibrary()).tools) == {"update_register", "check_register"}
 
 
 def test_a_register_with_a_workbook_keeps_the_readers():
     config = {**ENTRY, "path": "Team/Planning 2026.xlsx", "views": VIEWS}
     assert set(_toolset(FakeLibrary(), config).tools) == {
-        "read_table", "read_calendar", "update_register"}
+        "read_table", "read_calendar", "update_register", "check_register"}
 
 
 def test_a_register_with_a_shelf_also_stores_documents():
     tools = _toolset(FakeLibrary(), shelf=DocumentShelf()).tools
-    assert set(tools) == {"update_register", "upload_document"}
+    assert set(tools) == {"update_register", "check_register", "upload_document"}
 
 
 def test_an_entry_without_the_keys_is_unchanged():
@@ -535,8 +540,9 @@ async def test_a_merge_over_the_output_cap_is_refused_before_any_write(monkeypat
             for i in range(150)]
     lib = FakeLibrary(_book(*many))
     rows = [{**SAMPLE, "Status": "new"}]
-    alone = len(merge(None, CFG, rows, NOW).data)
-    assert len(merge(lib.file, CFG, rows, NOW).data) > alone
+    # Margin: the package holds its creation time, so its size moves by a byte or two.
+    alone = len(merge(None, CFG, rows, NOW).data) + 1024
+    assert len(merge(lib.file, CFG, rows, NOW).data) > alone + 1024
     # The rows alone pass (the check before Graph is asked); the merged file does not.
     monkeypatch.setattr(book, "MAX_OUTPUT_BYTES", alone)
     toolset = _toolset(lib)
@@ -751,3 +757,179 @@ def test_every_code_is_listed():
     assert {"register_changed", "register_locked", "register_layout", "invalid_rows",
             "register_gone",
             "upload_outcome_unknown", "upload_budget"} <= register.ERROR_CODES
+
+
+# --- check_register ---------------------------------------------------------------
+
+async def _check(toolset, *, run_id: str | None = ""):
+    run = f"run-{next(_RUNS)}" if run_id == "" else run_id
+    return await toolset.tools["check_register"].function(SimpleNamespace(run_id=run))
+
+
+def _note_on(data: bytes) -> bytes:
+    from openpyxl.comments import Comment
+
+    wb = load_workbook(io.BytesIO(data))
+    wb["Suppliers"]["E2"].comment = Comment(MARKER, "someone")
+    out = io.BytesIO()
+    wb.save(out)
+    return out.getvalue()
+
+
+def _with_folder(lib: FakeLibrary, path: str, answer) -> None:
+    base = lib.handler
+
+    def handler(request):
+        if request.method == "GET" and request.url.path == path:
+            lib.requests.append(request)
+            return answer(request)
+        return base(request)
+
+    lib.handler = handler
+
+
+def test_check_register_takes_no_argument():
+    tool = _toolset(FakeLibrary()).tools["check_register"]
+    assert tool.function_schema.json_schema.get("properties", {}) == {}
+    assert "register_layout" in (tool.description or "")
+
+
+async def test_an_existing_register_is_checked_without_a_write(caplog):
+    _loud(caplog)
+    lib = FakeLibrary(_book(EXAMPLE, SAMPLE))
+    out = await _check(_toolset(lib))
+    assert out == {"ok": True, "exists": True, "total_rows": 2}
+    assert lib.puts == [] and len(lib.item_gets) == 1 and len(lib.downloads) == 1
+    assert "Authorization" not in lib.downloads[0].headers
+    _quiet(caplog, out)
+
+
+async def test_a_missing_register_is_fine_when_its_folder_is_there():
+    lib = FakeLibrary()
+    out = await _check(_toolset(lib))
+    assert out == {"ok": True, "exists": False, "total_rows": 0}
+    assert [r.url.path for r in lib.requests if r.url.path == DIR_PATH] == [DIR_PATH]
+    assert lib.puts == []
+
+
+async def test_a_missing_register_in_a_missing_folder_is_folder_not_found():
+    lib = FakeLibrary()
+    _with_folder(lib, DIR_PATH, lambda r: httpx.Response(404, json={"error": MARKER}))
+    out = await _check(_toolset(lib))
+    assert out["error"]["code"] == "folder_not_found"
+    assert lib.puts == []
+
+
+@pytest.mark.parametrize("answer", [
+    lambda r: httpx.Response(404, json={"error": {"message": MARKER}}),
+    lambda r: httpx.Response(200, json={"id": "P1", "file": {}}),
+])
+@pytest.mark.parametrize("file", [None, "book"])
+async def test_a_missing_documents_folder_is_reported(answer, file, caplog):
+    _loud(caplog)
+    lib = FakeLibrary(_book(SAMPLE) if file else None)
+    _with_folder(lib, DOCS_PATH, answer)
+    out = await _check(_toolset(lib, {**ENTRY, "documents_folder": DOCS}))
+    assert out["error"]["code"] == "documents_folder_not_found"
+    assert out["error"]["hint"]
+    assert lib.puts == []
+    _quiet(caplog, out)
+
+
+async def test_a_documents_folder_that_is_there_is_fine():
+    lib = FakeLibrary(_book(SAMPLE))
+    out = await _check(_toolset(lib, {**ENTRY, "documents_folder": DOCS}))
+    assert out == {"ok": True, "exists": True, "total_rows": 1}
+    assert any(r.url.path == DOCS_PATH for r in lib.requests)
+
+
+async def test_without_a_documents_folder_none_is_read():
+    lib = FakeLibrary(_book(SAMPLE))
+    await _check(_toolset(lib))
+    assert not any(r.url.path in (DOCS_PATH, f"{DRIVE}/root:/{FOLDER}") for r in lib.requests)
+
+
+async def test_a_note_is_register_layout_with_the_same_hint_as_the_update(caplog):
+    _loud(caplog)
+    lib = FakeLibrary(_note_on(_book(SAMPLE)))
+    toolset = _toolset(lib)
+    checked = await _check(toolset)
+    updated = await _update(toolset)
+    assert checked["error"]["code"] == updated["error"]["code"] == "register_layout"
+    assert checked["error"] == updated["error"]
+    assert 'use the "Comment" column' in checked["error"]["hint"]
+    assert lib.puts == []
+    _quiet(caplog, checked)
+
+
+@pytest.mark.parametrize("item,code", [
+    ({"@microsoft.graph.downloadUrl": "https://evil.example.com/x?tempauth=t"},
+     "download_refused"),
+    ({"file": None, "folder": {}}, "not_a_file"),
+    ({"size": 50 * 1024 * 1024}, "too_large"),
+])
+async def test_check_refuses_what_the_update_refuses(item, code):
+    lib = FakeLibrary(_book(SAMPLE), item=item)
+    assert (await _check(_toolset(lib)))["error"]["code"] == code
+
+
+async def test_an_unexpected_error_is_read_failed_by_class(monkeypatch, caplog):
+    _loud(caplog)
+
+    def boom(*args):
+        raise RuntimeError(MARKER)
+
+    monkeypatch.setattr(register, "check_file", boom)
+    out = await _check(_toolset(FakeLibrary(_book(SAMPLE))))
+    assert out["error"]["code"] == "read_failed"
+    _quiet(caplog, out)
+
+
+async def test_check_uses_nothing_of_the_update_budget():
+    lib = FakeLibrary(_book(SAMPLE))
+    toolset = _toolset(lib)
+    for _ in range(5):
+        assert (await _check(toolset, run_id="chk"))["ok"] is True
+    for status in ("a", "b", "c"):
+        assert "error" not in await _update(toolset, [{**SAMPLE, "Status": status}],
+                                            run_id="chk")
+
+
+async def test_check_and_update_take_turns():
+    """A check asked for while an update holds the register waits for it."""
+    lib = FakeLibrary(_book(SAMPLE))
+    toolset = _toolset(lib)
+    started = []
+
+    def download(request):
+        if not started:  # inside the update: between its read and its write
+            started.append(asyncio.get_running_loop().create_task(_check(toolset)))
+        return httpx.Response(200, content=lib.file)
+
+    lib.download = download
+    a = await _update(toolset, [{**SAMPLE, "Status": "a"}])
+    b = await started[0]
+    assert "error" not in a and b == {"ok": True, "exists": True, "total_rows": 1}
+    assert lib.events == ["ITEM", "DOWNLOAD", "PUT", "ITEM", "DOWNLOAD"]
+
+
+@pytest.mark.parametrize("tool", ["check_register", "sharepoint_check_register",
+                                  "sharepoint_1_check_register"])
+def test_the_check_activity_line_is_counts_only(tool):
+    assert activity_summary(tool, {"ok": True, "exists": True, "total_rows": 7}) \
+        == "check_register: 7 rows"
+    assert activity_summary(tool, {"ok": True, "exists": False, "total_rows": 0}) \
+        == "check_register: no file yet"
+    err = {"error": {"code": "register_layout", "message": "m", "hint": "h"}}
+    assert activity_summary(tool, err) == "error: register_layout"
+    assert activity_summary("other_check_register", {"ok": True}) is None
+
+
+def test_the_abap_assistant_denies_the_check():
+    from agents.ide.readonly import READONLY_POLICY
+
+    assert "check_register" not in READONLY_POLICY
+
+
+def test_the_check_codes_are_listed():
+    assert "documents_folder_not_found" in register.ERROR_CODES

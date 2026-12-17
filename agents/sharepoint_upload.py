@@ -485,7 +485,8 @@ def register_upload(
         from agents.sharepoint_register import register_update
 
         register_update(toolset, http, library, register, clock,
-                        download_transport=download_transport)
+                        download_transport=download_transport,
+                        documents_folder=documents_folder)
     else:
         _register_workbook_upload(toolset, http, library, folder, clock)
     if shelf is not None:

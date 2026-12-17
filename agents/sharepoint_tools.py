@@ -172,7 +172,8 @@ _parse_turns: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semap
 # or ``sharepoint_0_`` when two entries share the slug).
 _TOOL_NAME_RE = re.compile(
     r"(?:sharepoint(?:_[0-9]+)?_)?"
-    r"(read_table|read_calendar|upload_workbook|upload_document|update_register)")
+    r"(read_table|read_calendar|upload_workbook|upload_document|update_register"
+    r"|check_register)")
 _CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 
@@ -617,6 +618,10 @@ def activity_summary(tool_name: Any, result: Any) -> str | None:
         line = f"{tool}: {_count(result.get('added'))} added, " \
                f"{_count(result.get('updated'))} updated"
         return f"{line}, unchanged" if result.get("unchanged") is True else line
+    if tool == "check_register":
+        if result.get("exists") is False:
+            return f"{tool}: no file yet"
+        return f"{tool}: {_count(result.get('total_rows'))} rows"
     skipped = _count(result.get("skipped_rows"))
     if tool == "read_table":
         rows = result.get("rows")
