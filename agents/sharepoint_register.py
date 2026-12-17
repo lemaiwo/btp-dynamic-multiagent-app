@@ -47,6 +47,13 @@ is safe, because rows are merged by key.
 (:class:`agents.sharepoint_upload.FolderUpload`): a call that ends in a
 refusal consumes nothing, a success or an unknown outcome does.
 
+**``check_register()``**, registered with it, reads and checks the file the
+same way (:func:`agents.sharepoint_register_book.check_file`, the checks of
+``merge``) under the same lock, writes nothing and uses no budget: a run can
+learn before a costly review that every update would be refused. A missing
+file is fine when its folder exists; a configured ``documents_folder`` must
+exist (``documents_folder_not_found``).
+
 No path, file name, supplier, cell value or Graph text goes into a log line
 or an error; the request lines are kept out of the log
 (:func:`agents.sharepoint_tools.quiet_request_lines`).
@@ -67,7 +74,7 @@ from pydantic_ai import RunContext
 from pydantic_ai.toolsets import FunctionToolset
 
 from agents.outlook_tools import GRAPH_V1
-from agents.sharepoint_register_book import MAX_ROWS_PER_CALL, merge
+from agents.sharepoint_register_book import MAX_ROWS_PER_CALL, check_file, merge
 from agents.sharepoint_tools import (
     _ADMIN,
     SharePointFile,
@@ -108,7 +115,7 @@ UNKNOWN_HINT = ("calling again with the same rows is safe, because rows are merg
 ERROR_CODES = (_UPLOAD_CODES - {"invalid_name", "invalid_sheets", "name_taken"}) | {
     "invalid_rows", "register_layout", "register_locked", "register_changed", "register_gone",
     "not_a_workbook", "read_failed", "not_a_file", "download_failed",
-    "download_redirect", "download_refused"}
+    "download_redirect", "download_refused", "documents_folder_not_found"}
 
 
 def _changed() -> Refused:
@@ -156,7 +163,8 @@ class RegisterUpdate(FolderUpload):
 
     def __init__(self, http: httpx.AsyncClient, library: SharePointLibrary,
                  register: RegisterConfig, clock: Callable[[], datetime] | None = None,
-                 *, download_transport: httpx.AsyncBaseTransport | None = None) -> None:
+                 *, download_transport: httpx.AsyncBaseTransport | None = None,
+                 documents_folder: str | None = None) -> None:
         parent, _, name = register.path.rpartition("/")
         super().__init__(http, library, parent)
         self._register = register
@@ -166,6 +174,8 @@ class RegisterUpdate(FolderUpload):
         # afresh each round, and nothing of it is cached.
         self._reader = SharePointFile(http, library.site, library.library, register.path,
                                       download_transport=download_transport)
+        self._documents_folder = documents_folder
+        # One update or check at a time per toolset.
         self._lock = asyncio.Lock()
 
     def _max_run_uploads(self) -> int:
@@ -177,6 +187,54 @@ class RegisterUpdate(FolderUpload):
 
     async def update_in_run(self, run_id: str | None, rows: Any) -> dict[str, Any]:
         return await self._in_budget(run_id, lambda: self.update(rows))
+
+    async def check(self) -> dict[str, Any]:
+        """Whether an update could work now: the register read and checked
+        exactly as an update reads it (:func:`check_file`, the checks of
+        ``merge``), nothing written, no budget used. A missing register is
+        fine when its folder exists; a configured documents folder must."""
+        try:
+            return await self._check()
+        except Refused as refused:
+            return refused.as_error()
+        except Exception as e:  # noqa: BLE001 - a tool answers, it does not raise
+            logger.warning("builtin:sharepoint: register check failed (%s)", type(e).__name__)
+            return Refused("read_failed", "the register could not be read").as_error()
+
+    async def _check(self) -> dict[str, Any]:
+        async with self._lock:
+            drive = await self._library.drive_id()
+            item = await self._item(drive)
+            if item is None:
+                # The first update creates it, in a folder that must exist.
+                await self._folder_id(drive)
+                total = 0
+            else:
+                data = await self._reader.download(item.get("@microsoft.graph.downloadUrl"))
+                total = await _parse(check_file, data, self._register)
+            if self._documents_folder is not None:
+                await self._documents_folder_there(drive)
+        return {"ok": True, "exists": item is not None, "total_rows": total}
+
+    async def _documents_folder_there(self, drive: str) -> None:
+        """The documents folder is read, never created: every PDF copy into a
+        missing one would fail. Its request line is kept out of the log."""
+        missing = Refused("documents_folder_not_found",
+                          "the configured documents folder was not found",
+                          "an administrator must create the folder or correct the "
+                          "documents folder of the SharePoint entry; nothing creates it")
+        path = "/".join(quote(part, safe="") for part in self._documents_folder.split("/"))
+        try:
+            with quiet_request_lines():
+                item = await self._library.get(
+                    "documents_folder", f"/drives/{quote(drive, safe='!')}/root:/{path}",
+                    **{"$select": "id,folder"})
+        except Refused as refused:
+            if refused.code == "documents_folder_not_found":
+                raise missing from None
+            raise
+        if not isinstance(item.get("folder"), dict):
+            raise missing
 
     async def update(self, rows: Any) -> dict[str, Any]:
         writes = _Writes()
@@ -344,11 +402,14 @@ def describe(register: RegisterConfig) -> str:
 def register_update(toolset: FunctionToolset, http: httpx.AsyncClient,
                     library: SharePointLibrary, register: RegisterConfig,
                     clock: Callable[[], datetime] | None = None, *,
-                    download_transport: httpx.AsyncBaseTransport | None = None) -> None:
-    """Adds ``update_register`` to ``toolset``. Call only for an entry whose
-    ``allow_upload`` is exactly ``true`` and that has a ``register``."""
+                    download_transport: httpx.AsyncBaseTransport | None = None,
+                    documents_folder: str | None = None) -> None:
+    """Adds ``update_register`` and ``check_register`` to ``toolset``. Call
+    only for an entry whose ``allow_upload`` is exactly ``true`` and that has a
+    ``register``; ``documents_folder`` is the one the check reads, if any."""
     target = RegisterUpdate(http, library, register, clock,
-                            download_transport=download_transport)
+                            download_transport=download_transport,
+                            documents_folder=documents_folder)
 
     async def update_register(ctx: RunContext[Any],
                               rows: list[dict[str, str | int | float | bool | None]]
@@ -357,3 +418,20 @@ def register_update(toolset: FunctionToolset, http: httpx.AsyncClient,
 
     update_register.__doc__ = describe(register)
     toolset.tool(update_register)
+
+    async def check_register(ctx: RunContext[Any]) -> dict[str, Any]:
+        """Check, before any review work, that the shared register can be
+        updated: it is read and checked exactly as `update_register` reads
+        it; nothing is written and no update of the run is used.
+
+        Answers `ok: true` with `exists` (false: no file yet, the first
+        update creates it) and `total_rows`. An `error` object means updates
+        would fail now, for example `register_layout` (its hint says what to
+        correct in the file), `documents_folder_not_found` or
+        `folder_not_found`: report the code and the hint to the user and do
+        not start the review. `graph_throttled` or `graph_unreachable`: try
+        again later.
+        """
+        return await target.check()
+
+    toolset.tool(check_register)

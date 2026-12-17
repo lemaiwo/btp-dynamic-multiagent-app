@@ -776,3 +776,71 @@ def test_header_as_inline_or_str_text_is_accepted(form):
     out = merge(data, CFG, [row("Doc1", remarks="u"), row("Doc2")], T2)
     assert (out.added, out.updated, out.total) == (1, 1, 2)
     assert sheet_rows(out.data)[0] == HEADER
+
+
+# --------------------------------------------------------------------------
+# The kind of layout problem, shared by check_file and merge
+# --------------------------------------------------------------------------
+def _note(wb):
+    wb.active["F2"].comment = Comment("a note", "someone")
+
+
+def _error_value(wb):
+    wb.active["F2"] = "#N/A"
+
+
+LAYOUT_CASES = {
+    "header": lambda: workbook([HEADER[:-1], DATA]),
+    "missing_sheet": lambda: workbook([HEADER], sheet="Other"),
+    "other_sheet": lambda: workbook([HEADER, DATA], edit=_other_sheet("plain")),
+    "note": lambda: workbook([HEADER, DATA], edit=_note),
+    "formula": lambda: workbook([HEADER, DATA], edit=_formula_in("A2")),
+    "error_value": lambda: workbook([HEADER, DATA], edit=_error_value),
+    "key_empty": lambda: _with_data(["Doc9", None, None, None, None, None, None]),
+    "key_twice": lambda: _with_data(DATA, ["DOC9 ", "T", "s", "r", None, None, None]),
+}
+EXPECTED_KIND = {"missing_sheet": "header", "error_value": "formula"}
+
+
+@pytest.mark.parametrize("case", sorted(LAYOUT_CASES))
+def test_check_file_and_merge_name_the_same_kind_of_layout_problem(case):
+    data = LAYOUT_CASES[case]()
+    with pytest.raises(Refused) as checked:
+        book.check_file(data, CFG)
+    merged = refused("register_layout", data, CFG, [row()], T1)
+    expected = book.layout_problem(EXPECTED_KIND.get(case, case), CFG)
+    for err in (checked.value, merged):
+        assert err.code == "register_layout"
+        assert (err.message, err.hint) == (expected.message, expected.hint)
+        assert "nothing was written" in err.hint
+
+
+def test_the_layout_problems_are_a_closed_list_of_distinct_texts():
+    assert set(book.LAYOUT_PROBLEMS) == {"header", "other_sheet", "note", "formula",
+                                         "key_empty", "key_twice", "outside", "text"}
+    texts = [(book.layout_problem(k, CFG).message, book.layout_problem(k, CFG).hint)
+             for k in book.LAYOUT_PROBLEMS]
+    assert len(set(texts)) == len(texts)
+
+
+def test_the_note_hint_names_the_first_manual_column():
+    hint = book.layout_problem("note", CFG).hint
+    assert 'use the "Comment" column, not Excel\'s own notes or comments' in hint
+    bare = RegisterConfig(path=CFG.path, sheet=CFG.sheet, key=CFG.key, columns=CFG.columns,
+                          manual_columns=())
+    hint = book.layout_problem("note", bare).hint
+    assert "not Excel's own notes or comments" in hint and "use the" not in hint
+
+
+def test_kind_hints_hold_nothing_of_the_file():
+    data = _with_data([SECRET, "T", "S", "r", None, None, None],
+                      [SECRET, "T", "S", "r", None, None, None])
+    with pytest.raises(Refused) as info:
+        book.check_file(data, CFG)
+    assert SECRET not in info.value.message + info.value.hint
+
+
+def test_check_file_counts_the_data_rows():
+    data = _with_data(DATA, [None] * 7, ["Doc8", "T", "S", "r", None, "c8", None])
+    assert book.check_file(data, CFG) == 2
+    assert book.check_file(workbook([HEADER]), CFG) == 0

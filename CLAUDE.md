@@ -847,7 +847,19 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Excel (for the web or desktop: 423 is assumed; another status ends as
   `register_changed` or `upload_outcome_unknown`), a register saved by Excel itself,
   and the tool through the app. `tests/test_sharepoint_register.py` (a fake library
-  with Graph's If-Match and conflict rules)
+  with Graph's If-Match and conflict rules). **`check_register()`**, registered exactly
+  when `update_register` is (the workflow calls it once at the start of a run, so a
+  file an update would refuse shows before a costly review): the same item read and
+  credential-free download, then `check_file` of `agents/sharepoint_register_book.py`
+  (exactly the file checks `merge` makes, one function), under the same lock; no
+  write, no argument, no update budget used. Answers `{"ok": true, "exists": true,
+  "total_rows": n}`, or `{"ok": true, "exists": false, "total_rows": 0}` when there is
+  no file yet and its parent folder exists (else `folder_not_found`); a configured
+  `documents_folder` that is missing or no folder is `documents_folder_not_found`
+  (nothing creates it); anything else the usual `{"error": {code, message, hint}}`
+  (an unexpected error `read_failed`, logged by class). Activity line
+  `check_register: n rows` / `check_register: no file yet` / `error: <code>`. Denied in
+  ABAP Assistant sessions
 - `agents/sharepoint_register_book.py` — the merge of `update_register`, no I/O:
   `merge(data | None, cfg, rows, now)` -> `Merged(data, added, updated, total,
   changed)` and `header_of(cfg)` (`columns`, `Reviewed at (UTC)`, `manual_columns`).
@@ -872,6 +884,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   formula or error value, a row without a key or a key twice, a cell note or threaded
   comment, a text over Excel's 32,767 characters or one openpyxl cannot write; a
   writer failure is the same code with one WARNING naming the exception class only.
+  Each kind of file problem has its own fixed message and hint (`LAYOUT_PROBLEMS`,
+  `layout_problem`: `header`, `other_sheet`, `note`, `formula`, `key_empty`,
+  `key_twice`, `outside`, `text`; the hint for a note says "use the "<first manual
+  column>" column, not Excel's own notes or comments"), never a cell; `check_file(data,
+  cfg)` runs exactly these checks without merging and answers the number of data rows.
   `too_large`: the reader's caps, over 100,000 rows scanned, over `MAX_REGISTER_ROWS`
   (10,000) data rows, an output over 4 MB (Graph's simple upload). **The app owns the
   file**: the output is one sheet (bold header frozen at A2, auto-filter, widths);
@@ -5424,7 +5441,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   2.56.0 lets a `builtin:sharepoint` entry with `allow_upload` pin a `documents_folder`
   (where `upload_document` stores PDFs) and a `register` (one shared Excel workbook that
   the new tool `update_register` merges rows into and writes over the version it read,
-  `If-Match`; `upload_workbook` is then not registered), and makes the pinned Ariba
+  `If-Match`; `upload_workbook` is then not registered; the read-only `check_register`
+  tells before a review whether an update would be refused, by kind of problem), and
+  makes the pinned Ariba
   `list_events` complete (period halving up to 1,000 events, a listing cycle per run,
   `closed`, `review_key`, `truncated`). Both admin UIs edit the two new keys (active only
   with Allow upload). No new resource, environment variable, role, table or column (HANA

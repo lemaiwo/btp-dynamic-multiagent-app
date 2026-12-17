@@ -20,7 +20,10 @@ filtered state, row heights and column widths, wrapping, fonts, colours,
 hyperlinks (the text stays) and merged cells. Refusing on those would stop
 the updates as soon as somebody colours a cell. A file that holds something
 whose value this module cannot carry over faithfully is ``register_layout``,
-with a fixed text:
+with a fixed message and hint per kind of problem (:data:`LAYOUT_PROBLEMS`,
+:func:`layout_problem`; the hint for a note names the first manual column).
+:func:`check_file` makes exactly these checks of a file without merging
+(``check_register`` runs it before a review):
 
 * another header, no sheet of that name, or any other sheet (hidden and
   chart sheets included: it would be dropped);
@@ -82,6 +85,7 @@ most :data:`MAX_SCANNED_ROWS` rows looked at, blank ones included, and
 from __future__ import annotations
 
 import io
+import json
 import logging
 import math
 import unicodedata
@@ -108,7 +112,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "MAX_EXCEL_TEXT", "MAX_OUTPUT_BYTES", "MAX_REGISTER_ROWS", "MAX_ROWS_PER_CALL",
-    "MAX_SCANNED_ROWS", "MAX_TEXT_CHARS", "Merged", "header_of", "merge",
+    "MAX_SCANNED_ROWS", "MAX_TEXT_CHARS", "Merged", "header_of", "merge", "check_file",
+    "LAYOUT_PROBLEMS", "layout_problem",
 ]
 
 MAX_ROWS_PER_CALL = 200
@@ -124,9 +129,6 @@ MAX_EXACT_INT = 2 ** 53
 TIMESTAMP_FORMAT = "yyyy-mm-dd hh:mm:ss"
 _MAX_WIDTH = 60
 
-_LAYOUT = "the register file does not have the layout this agent is configured for"
-_LAYOUT_HINT = ("check the sheet name and the header row in the file against the "
-                "configuration; nothing was written")
 _CONTENT = ("the register file holds something the app cannot carry over unchanged "
             "(another sheet, a formula, an error value, a cell note, a control "
             "character, a value outside the columns, a row without a key or a key twice)")
@@ -164,7 +166,45 @@ def header_of(cfg: RegisterConfig) -> tuple[str, ...]:
     return (*cfg.columns, REVIEWED_AT_COLUMN, *cfg.manual_columns)
 
 
-def _layout(message: str = _LAYOUT, hint: str = _LAYOUT_HINT) -> Refused:
+def _layout(message: str, hint: str) -> Refused:
+    return Refused("register_layout", message, hint)
+
+
+_DONE = "; nothing was written"
+# The kinds of a file that cannot be carried over, each a fixed message and a
+# fixed hint (the hint of "note" names the first manual column, which is
+# configuration): never a cell, a sheet name or anything else of the file.
+LAYOUT_PROBLEMS: dict[str, tuple[str, str]] = {
+    "header": ("the register's sheet or header row does not match the configuration",
+               "the sheet must have the configured name and row 1 exactly the configured "
+               "column names, in that order" + _DONE),
+    "other_sheet": ("the register file has another sheet besides the register",
+                    "move other sheets into a file of their own: the app keeps only the "
+                    "register's sheet" + _DONE),
+    "note": ("the register file holds an Excel note or comment", ""),
+    "formula": ("a data cell of the register holds a formula or an Excel error value",
+                "replace formulas and error values in the data rows by plain values" + _DONE),
+    "key_empty": ("a row of the register has an empty key cell",
+                  "fill in the key cells of every row, or delete the rows that have "
+                  "none" + _DONE),
+    "key_twice": ("two rows of the register have the same key",
+                  "keep one row per key: merge the rows or delete one" + _DONE),
+    "outside": ("the register holds a value outside its configured columns",
+                "remove the values right of the last configured column" + _DONE),
+    "text": ("a cell of the register holds text the app cannot write back (too long, "
+             "or a control character)", "shorten or retype that text" + _DONE),
+}
+
+
+def layout_problem(kind: str, cfg: RegisterConfig | None = None) -> Refused:
+    """The ``register_layout`` refusal of one kind of :data:`LAYOUT_PROBLEMS`
+    (``cfg`` names the manual column in the hint of ``note``)."""
+    message, hint = LAYOUT_PROBLEMS[kind]
+    if kind == "note":
+        where = (f"use the {json.dumps(cfg.manual_columns[0], ensure_ascii=False)} column, "
+                 if cfg is not None and cfg.manual_columns else "write remarks into cells, ")
+        hint = (f"{where}not Excel's own notes or comments; remove the notes and comments "
+                "from the file" + _DONE)
     return Refused("register_layout", message, hint)
 
 
@@ -301,7 +341,7 @@ def _check_rows(cfg: RegisterConfig, rows: Any) -> list[tuple[tuple[str, ...], l
 # --------------------------------------------------------------------------
 # Reading
 # --------------------------------------------------------------------------
-def _check_package(data: bytes) -> None:
+def _check_package(data: bytes, cfg: RegisterConfig) -> None:
     """Refuse what the read-only reader would not carry: cell notes (it does
     not read them) and any sheet besides the register (only one is written).
     The sheets are counted in the workbook part itself, whatever their kind,
@@ -313,7 +353,7 @@ def _check_package(data: bytes) -> None:
             for name in zf.namelist():
                 low = name.lower()
                 if low.startswith("xl/comments") or low.startswith("xl/threadedcomments"):
-                    raise _layout(_CONTENT, _CONTENT_HINT)
+                    raise layout_problem("note", cfg)
             part = next((p for t, p in _rels(zf, "").values()
                          if t.endswith("/officeDocument")), "xl/workbook.xml")
             sheets = sum(1 for _ in fromstring(zf.read(part)).iter(f"{{{_MAIN}}}sheet"))
@@ -322,18 +362,18 @@ def _check_package(data: bytes) -> None:
     except Exception:  # noqa: BLE001 - a broken package is one code
         raise Refused("not_a_workbook", "the file is not an Excel workbook") from None
     if sheets != 1:
-        raise _layout(_CONTENT, _CONTENT_HINT)
+        raise layout_problem("other_sheet", cfg)
 
 
 def _carried(cell: Any) -> _Cell:
     """A data cell of the file as it will be written back, or a refusal."""
     if getattr(cell, "data_type", "n") in ("f", "e"):
-        raise _layout(_CONTENT, _CONTENT_HINT)
+        raise layout_problem("formula")
     value = cell.value
     if isinstance(value, str) and (len(value) > MAX_EXCEL_TEXT
                                    or ILLEGAL_CHARACTERS_RE.search(value)):
         # A control character (``_x000B_`` in the part) cannot be written back.
-        raise _layout(_CONTENT, _CONTENT_HINT)
+        raise layout_problem("text")
     fmt = getattr(cell, "number_format", None)
     return _Cell(value, fmt if fmt and fmt != _GENERAL and value is not None else None)
 
@@ -352,16 +392,16 @@ def _header_ok(cells: tuple, header: tuple[str, ...]) -> bool:
 
 def _read(data: bytes, cfg: RegisterConfig) -> list[list[_Cell]]:
     check_archive(data)
-    _check_package(data)
+    _check_package(data, cfg)
     header = header_of(cfg)
     width = len(header)
     key_at = [cfg.columns.index(k) for k in cfg.key]
     book = _open(data, data_only=False)
     try:
         if cfg.sheet not in book.sheetnames:
-            raise _layout()
+            raise layout_problem("header", cfg)
         if len(book.sheetnames) != 1:
-            raise _layout(_CONTENT, _CONTENT_HINT)
+            raise layout_problem("other_sheet", cfg)
         ws = book[cfg.sheet]
         ws.reset_dimensions()
         rows: list[list[_Cell]] = []
@@ -377,21 +417,23 @@ def _read(data: bytes, cfg: RegisterConfig) -> list[list[_Cell]]:
                 if index == 1:
                     if not blank:
                         if not _header_ok(cells, header):
-                            raise _layout()
+                            raise layout_problem("header", cfg)
                         has_header = True
                     continue
                 if blank:
                     continue
                 if not has_header:
-                    raise _layout()
+                    raise layout_problem("header", cfg)
                 if any(not _empty(c.value) or getattr(c, "data_type", "n") in ("f", "e")
                        for c in cells[width:]):
-                    raise _layout(_CONTENT, _CONTENT_HINT)
+                    raise layout_problem("outside", cfg)
                 padded = list(cells[:width])
                 row = [_carried(c) for c in padded] + [_Cell(None)] * (width - len(padded))
                 key = tuple(_key_text(row[i].value) for i in key_at)
-                if not all(key) or key in keys:
-                    raise _layout(_CONTENT, _CONTENT_HINT)
+                if not all(key):
+                    raise layout_problem("key_empty", cfg)
+                if key in keys:
+                    raise layout_problem("key_twice", cfg)
                 keys.add(key)
                 rows.append(row)
                 if len(rows) > MAX_REGISTER_ROWS:
@@ -406,6 +448,13 @@ def _read(data: bytes, cfg: RegisterConfig) -> list[list[_Cell]]:
             book.close()
         except Exception:  # noqa: BLE001 - closing a read-only book
             pass
+
+
+def check_file(data: bytes, cfg: RegisterConfig) -> int:
+    """The register file's data rows, after exactly the checks :func:`merge`
+    makes of the file (both read it with :func:`_read`, so the two cannot
+    disagree). Raises :class:`Refused` like :func:`merge`."""
+    return len(_read(data, cfg))
 
 
 # --------------------------------------------------------------------------
