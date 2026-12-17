@@ -10,12 +10,20 @@ old one (blank rows aside) with every manual cell unchanged, or raises
 
 **The layout** (:func:`header_of`): one sheet, ``cfg.sheet``; row 1 is the
 header, exactly ``cfg.columns``, then :data:`REVIEWED_AT_COLUMN`, then
-``cfg.manual_columns``, nothing else; the data rows follow. The app owns the
-file: other sheets, colours, widths and other formatting are not kept (the
-number format of a carried cell is). A file that holds something this module
-cannot carry over faithfully is ``register_layout``, with a fixed text:
+``cfg.manual_columns``, nothing else, each a text cell holding exactly that
+string (shared, inline or ``t="str"`` text alike); the data rows follow.
 
-* another header, or no sheet of that name;
+**What is kept**: every row, and of every cell its value, its type and its
+number format. **What is not kept, on purpose**: dropdowns (data
+validation), conditional formatting, an Excel table object, hidden or
+filtered state, row heights and column widths, wrapping, fonts, colours,
+hyperlinks (the text stays) and merged cells. Refusing on those would stop
+the updates as soon as somebody colours a cell. A file that holds something
+whose value this module cannot carry over faithfully is ``register_layout``,
+with a fixed text:
+
+* another header, no sheet of that name, or any other sheet (hidden and
+  chart sheets included: it would be dropped);
 * a value to the right of the header;
 * a formula or an Excel error value in any data cell (a formula's meaning
   depends on where it stands, and writing its text back would change it);
@@ -23,7 +31,11 @@ cannot carry over faithfully is ``register_layout``, with a fixed text:
   rows' keys, below);
 * a cell note or threaded comment anywhere in the workbook (it would be
   dropped silently);
-* a text longer than Excel allows (:data:`MAX_EXCEL_TEXT`).
+* a text longer than Excel allows (:data:`MAX_EXCEL_TEXT`), or holding a
+  character openpyxl refuses to write (a control character such as a
+  vertical tab, which a file can carry as ``_x000B_``);
+* a key that is new by its text but would match a row whose key cell is a
+  NUMBER once leading zeros are ignored (below).
 
 A sheet with nothing in it at all is an empty register. Blank rows (every
 cell empty or whitespace only) are dropped. The worksheet's stored dimension
@@ -33,7 +45,12 @@ reader stop early and the rows below it would be lost.
 **Keys** compare as text, NFC, stripped and case-folded; a number compares by
 its writing (``123``, ``123.0`` and ``"123"`` are one key). A matched row is
 replaced in place and keeps its manual cells; a new key is appended. The key
-text stored is the one given.
+text stored is the one given. **Leading zeros**: a key cell that holds the
+number 123 may be shown as ``00123`` (a number format, or Excel's "convert to
+number"); an incoming ``"00123"`` is then the same thing to a person but not
+to the comparison. Appending would leave the manual cells on the old row, so
+that case is ``register_layout`` and nothing is produced. Two TEXT keys that
+differ only in leading zeros stay two keys.
 
 **Rows given** (:data:`MAX_ROWS_PER_CALL` at most) hold exactly
 ``cfg.columns``: text (at most :data:`MAX_TEXT_CHARS`, no control character
@@ -64,13 +81,24 @@ from __future__ import annotations
 import io
 import math
 import unicodedata
-import zipfile
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
+
 from agents.sharepoint_views import REVIEWED_AT_COLUMN, RegisterConfig
-from agents.sharepoint_workbook import Refused, _open, check_archive
+
+# The guarded archive and its part reader: private to the workbook reader,
+# shared here so that the register is read under exactly the same caps.
+from agents.sharepoint_workbook import (
+    _MAIN,
+    Refused,
+    _Archive,
+    _open,
+    _rels,
+    check_archive,
+)
 
 __all__ = [
     "MAX_EXCEL_TEXT", "MAX_OUTPUT_BYTES", "MAX_REGISTER_ROWS", "MAX_ROWS_PER_CALL",
@@ -94,8 +122,12 @@ _LAYOUT = "the register file does not have the layout this agent is configured f
 _LAYOUT_HINT = ("check the sheet name and the header row in the file against the "
                 "configuration; nothing was written")
 _CONTENT = ("the register file holds something the app cannot carry over unchanged "
-            "(a formula, an error value, a cell note, a value outside the columns, a "
-            "row without a key or a key twice)")
+            "(another sheet, a formula, an error value, a cell note, a control "
+            "character, a value outside the columns, a row without a key or a key twice)")
+_ZEROS = ("a given key matches a register row only when leading zeros are ignored: "
+          "that key cell holds a number in the file")
+_ZEROS_HINT = ("ask someone to store the key cells of the register file as text, with "
+               "their leading zeros; nothing was written")
 _CONTENT_HINT = "ask someone to correct the register file; nothing was written"
 _TOO_LARGE = "the register would exceed what the app reads or writes"
 _TOO_LARGE_HINT = "archive older rows into another file"
@@ -154,6 +186,14 @@ def _key_text(value: Any) -> str:
     else:
         text = str(value)
     return unicodedata.normalize("NFC", text).strip().casefold()
+
+
+def _is_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _zeros_off(text: str) -> str:
+    return text.lstrip("0") or "0"
 
 
 def _empty(value: Any) -> bool:
@@ -234,13 +274,28 @@ def _check_rows(cfg: RegisterConfig, rows: Any) -> list[tuple[tuple[str, ...], l
 # --------------------------------------------------------------------------
 # Reading
 # --------------------------------------------------------------------------
-def _refuse_notes(data: bytes) -> None:
-    # openpyxl's read-only mode does not read cell notes: they would vanish.
-    with zipfile.ZipFile(io.BytesIO(data)) as zf:
-        for name in zf.namelist():
-            low = name.lower()
-            if low.startswith("xl/comments") or low.startswith("xl/threadedcomments"):
-                raise _layout(_CONTENT, _CONTENT_HINT)
+def _check_package(data: bytes) -> None:
+    """Refuse what the read-only reader would not carry: cell notes (it does
+    not read them) and any sheet besides the register (only one is written).
+    The sheets are counted in the workbook part itself, whatever their kind,
+    so a sheet kind openpyxl skips is counted too."""
+    from openpyxl.xml.functions import fromstring
+
+    try:
+        with _Archive(io.BytesIO(data)) as zf:
+            for name in zf.namelist():
+                low = name.lower()
+                if low.startswith("xl/comments") or low.startswith("xl/threadedcomments"):
+                    raise _layout(_CONTENT, _CONTENT_HINT)
+            part = next((p for t, p in _rels(zf, "").values()
+                         if t.endswith("/officeDocument")), "xl/workbook.xml")
+            sheets = sum(1 for _ in fromstring(zf.read(part)).iter(f"{{{_MAIN}}}sheet"))
+    except Refused:
+        raise
+    except Exception:  # noqa: BLE001 - a broken package is one code
+        raise Refused("not_a_workbook", "the file is not an Excel workbook") from None
+    if sheets != 1:
+        raise _layout(_CONTENT, _CONTENT_HINT)
 
 
 def _carried(cell: Any) -> _Cell:
@@ -248,7 +303,9 @@ def _carried(cell: Any) -> _Cell:
     if getattr(cell, "data_type", "n") in ("f", "e"):
         raise _layout(_CONTENT, _CONTENT_HINT)
     value = cell.value
-    if isinstance(value, str) and len(value) > MAX_EXCEL_TEXT:
+    if isinstance(value, str) and (len(value) > MAX_EXCEL_TEXT
+                                   or ILLEGAL_CHARACTERS_RE.search(value)):
+        # A control character (``_x000B_`` in the part) cannot be written back.
         raise _layout(_CONTENT, _CONTENT_HINT)
     fmt = getattr(cell, "number_format", None)
     return _Cell(value, fmt if fmt and fmt != _GENERAL and value is not None else None)
@@ -268,7 +325,7 @@ def _header_ok(cells: tuple, header: tuple[str, ...]) -> bool:
 
 def _read(data: bytes, cfg: RegisterConfig) -> list[list[_Cell]]:
     check_archive(data)
-    _refuse_notes(data)
+    _check_package(data)
     header = header_of(cfg)
     width = len(header)
     key_at = [cfg.columns.index(k) for k in cfg.key]
@@ -276,6 +333,8 @@ def _read(data: bytes, cfg: RegisterConfig) -> list[list[_Cell]]:
     try:
         if cfg.sheet not in book.sheetnames:
             raise _layout()
+        if len(book.sheetnames) != 1:
+            raise _layout(_CONTENT, _CONTENT_HINT)
         ws = book[cfg.sheet]
         ws.reset_dimensions()
         rows: list[list[_Cell]] = []
@@ -388,14 +447,26 @@ def merge(data: bytes | None, cfg: RegisterConfig, rows: list[dict], now: dateti
     given = _check_rows(cfg, rows)
     register = _read(data, cfg) if data is not None else []
     ncols = len(cfg.columns)
-    at = {tuple(_key_text(r[cfg.columns.index(k)].value) for k in cfg.key): i
-          for i, r in enumerate(register)}
+    key_at = [cfg.columns.index(k) for k in cfg.key]
+    at = {tuple(_key_text(r[i].value) for i in key_at): n for n, r in enumerate(register)}
+    # The file's keys with leading zeros ignored in their NUMERIC parts, by
+    # which parts are numbers (at most 2**3 patterns).
+    loose: dict[tuple[bool, ...], set[tuple[str, ...]]] = {}
+    for r in register:
+        mask = tuple(_is_number(r[i].value) for i in key_at)
+        if any(mask):
+            loose.setdefault(mask, set()).add(tuple(
+                _zeros_off(_key_text(r[i].value)) if m else _key_text(r[i].value)
+                for i, m in zip(key_at, mask)))
     added = updated = 0
     changed = False
     for key, values in given:
         new = [_Cell(_stored(v)) for v in values] + [_Cell(stamp, TIMESTAMP_FORMAT)]
         pos = at.get(key)
         if pos is None:
+            for mask, known in loose.items():
+                if tuple(_zeros_off(p) if m else p for p, m in zip(key, mask)) in known:
+                    raise _layout(_ZEROS, _ZEROS_HINT)
             register.append(new + [_Cell(None) for _ in cfg.manual_columns])
             at[key] = len(register) - 1
             added += 1
@@ -413,7 +484,12 @@ def merge(data: bytes | None, cfg: RegisterConfig, rows: list[dict], now: dateti
     if not changed:
         assert data is not None  # without a file every given row is added
         return Merged(data, added, updated, len(register), False)
-    out = _write(cfg, register)
+    try:
+        out = _write(cfg, register)
+    except Exception:  # noqa: BLE001 - only Refused leaves merge()
+        # The given values are checked; what openpyxl can still refuse came
+        # from the file.
+        raise _layout(_CONTENT, _CONTENT_HINT) from None
     if len(out) > MAX_OUTPUT_BYTES:
         raise _too_large()
     return Merged(out, added, updated, len(register), True)

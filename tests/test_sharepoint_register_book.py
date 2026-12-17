@@ -12,6 +12,7 @@ from datetime import date, datetime, time, timedelta, timezone
 
 import pytest
 from openpyxl import Workbook, load_workbook
+from openpyxl.chart import BarChart, Reference
 from openpyxl.comments import Comment
 
 from agents import sharepoint_register_book as book
@@ -442,17 +443,23 @@ def test_blank_rows_between_and_after_data_rows_are_dropped():
     assert out.total == 3
 
 
-def _shrink_dimension(data: bytes) -> bytes:
+def _rewrite(data: bytes, change) -> bytes:
+    """The package with each part passed through ``change(name, body)``."""
     src = zipfile.ZipFile(io.BytesIO(data))
     out = io.BytesIO()
     with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as dst:
         for info in src.infolist():
-            body = src.read(info.filename)
-            if info.filename.startswith("xl/worksheets/sheet"):
-                body, n = re.subn(rb'<dimension ref="[^"]*"\s*/>', b'<dimension ref="A1"/>', body)
-                assert n == 1
-            dst.writestr(info, body)
+            dst.writestr(info, change(info.filename, src.read(info.filename)))
     return out.getvalue()
+
+
+def _shrink_dimension(data: bytes) -> bytes:
+    def change(name, body):
+        if name.startswith("xl/worksheets/sheet"):
+            body, n = re.subn(rb'<dimension ref="[^"]*"\s*/>', b'<dimension ref="A1"/>', body)
+            assert n == 1
+        return body
+    return _rewrite(data, change)
 
 
 def test_a_wrong_dimension_in_the_file_loses_no_row_or_cell():
@@ -463,11 +470,39 @@ def test_a_wrong_dimension_in_the_file_loses_no_row_or_cell():
         ("Doc9", "keep me", None), ("Doc8", "c8", "o8"), ("Doc1", None, None)]
 
 
-def test_other_sheets_do_not_survive_as_designed():
+def _other_sheet(kind):
     def edit(wb):
-        wb.create_sheet("Notes")["A1"] = "x"
-    out = merge(workbook([HEADER, DATA], edit=edit), CFG, [row()], T1)
-    assert load_workbook(io.BytesIO(out.data)).sheetnames == ["Suppliers"]
+        if kind == "plain":
+            wb.create_sheet("Notes")["A1"] = "x"
+        elif kind == "empty":
+            wb.create_sheet("Sheet2")
+        elif kind == "hidden":
+            wb.create_sheet("Hidden").sheet_state = "hidden"
+        elif kind == "very_hidden":
+            wb.create_sheet("Gone").sheet_state = "veryHidden"
+        else:
+            chart = BarChart()
+            chart.add_data(Reference(wb.active, min_col=1, max_col=3, min_row=1))
+            wb.create_chartsheet("Chart").add_chart(chart)
+    return edit
+
+
+@pytest.mark.parametrize("kind", ["plain", "empty", "hidden", "very_hidden", "chart"])
+def test_any_other_sheet_is_register_layout(kind):
+    refused("register_layout", workbook([HEADER, DATA], edit=_other_sheet(kind)),
+            CFG, [row()], T1)
+
+
+def test_a_sheet_openpyxl_does_not_list_is_still_counted():
+    data = workbook([HEADER, DATA])
+
+    def add_entry(name, body):
+        if name == "xl/workbook.xml":
+            body, n = re.subn(rb"</sheets>", b'<sheet name="Macro1" sheetId="9" '
+                              b'r:id="rIdX"/></sheets>', body)
+            assert n == 1
+        return body
+    refused("register_layout", _rewrite(data, add_entry), CFG, [row()], T1)
 
 
 # --------------------------------------------------------------------------
@@ -580,3 +615,133 @@ def test_a_header_cell_stored_as_a_number_is_not_the_text_name():
         wb.active.cell(row=1, column=ODD.columns.index("123") + 1, value=123)
     data = workbook([list(book.header_of(ODD))], edit=edit)
     refused("register_layout", data, ODD, [_odd_row()], T1)
+
+
+# --------------------------------------------------------------------------
+# Leading zeros in a numeric key cell
+# --------------------------------------------------------------------------
+def _numeric_key(fmt=None, supplier="S"):
+    def edit(wb):
+        ws = wb.active
+        ws["A2"] = 123
+        if fmt:
+            ws["A2"].number_format = fmt
+    return workbook([HEADER, ["x", "T", supplier, "r", None, "keep me", None]], edit=edit)
+
+
+@pytest.mark.parametrize("fmt", [None, "00000"])
+def test_zero_padded_key_against_a_numeric_key_cell_is_register_layout(fmt):
+    err = refused("register_layout", _numeric_key(fmt), CFG, [row("00123", "S")], T1)
+    assert "00123" not in err.message
+
+
+def test_the_numeric_key_cell_itself_still_matches():
+    out = merge(_numeric_key("00000"), CFG, [row("123", "S", remarks="new")], T1)
+    assert (out.added, out.updated, out.total) == (0, 1, 1)
+    ws = ws_of(out.data)
+    assert ws["A2"].value == "123" and ws["F2"].value == "keep me"
+
+
+def test_text_keys_differing_only_in_leading_zeros_stay_two_keys():
+    data = _with_data(["123", "T", "S", "r", None, "c", None])
+    out = merge(data, CFG, [row("00123", "S")], T1)
+    assert (out.added, out.updated, out.total) == (1, 0, 2)
+    data = _with_data(["00123", "T", "S", "r", None, "c", None])
+    out = merge(data, CFG, [row("123", "S")], T1)
+    assert (out.added, out.updated, out.total) == (1, 0, 2)
+
+
+def test_composite_key_with_one_numeric_part():
+    data = _numeric_key(supplier="Supplier A")
+    refused("register_layout", data, CFG, [row("00123", "supplier a")], T1)
+    # The text part differs: a new key, appended.
+    out = merge(data, CFG, [row("00123", "Supplier B")], T1)
+    assert (out.added, out.total) == (1, 2)
+    # A numeric SUPPLIER cell, text event id.
+    def edit(wb):
+        wb.active["C2"] = 7
+    data = workbook([HEADER, ["Doc1", "T", None, "r", None, "c", None]], edit=edit)
+    refused("register_layout", data, CFG, [row("Doc1", "007")], T1)
+    out = merge(data, CFG, [row("Doc01", "007")], T1)
+    assert out.added == 1
+
+
+# --------------------------------------------------------------------------
+# Characters openpyxl cannot write back
+# --------------------------------------------------------------------------
+def _with_comment_part(text: bytes) -> bytes:
+    first = merge(None, CFG, [row()], T1)
+    commented = resave(first.data, lambda ws: ws.__setitem__("F2", "MARKERtext"))
+    found = []
+
+    def change(name, body):
+        body, n = re.subn(rb"MARKERtext", text, body)
+        found.extend([name] * n)
+        return body
+    data = _rewrite(commented, change)
+    assert len(found) == 1
+    return data
+
+
+def test_an_escaped_control_character_is_carried_as_the_same_text():
+    # openpyxl 3.1.5 does not unescape _xHHHH_ in cell text: it reads and
+    # writes the seven characters, so Excel sees the same escape as before.
+    out = merge(_with_comment_part(b"a_x000B_b"), CFG, [row(remarks="other")], T2)
+    assert ws_of(out.data)["F2"].value == "a_x000B_b"
+
+
+@pytest.mark.parametrize("text", [b"a&#11;b", b"a\x0bb", b"a&#x1F;b"])
+def test_a_raw_control_character_in_a_part_is_refused_not_a_crash(text):
+    # Not well-formed XML 1.0: the parser refuses the part.
+    refused("not_a_workbook", _with_comment_part(text), CFG, [row(remarks="other")], T2)
+
+
+@pytest.mark.parametrize("value", ["a\x0bb", "a\x00b", "a\x1fb"])
+def test_a_cell_openpyxl_cannot_write_is_register_layout(value):
+    class Cell:
+        data_type = "s"
+        number_format = "General"
+    cell = Cell()
+    cell.value = value
+    with pytest.raises(Refused) as info:
+        book._carried(cell)
+    assert info.value.code == "register_layout"
+
+
+def test_only_refused_leaves_merge_when_the_writer_fails(monkeypatch):
+    first = merge(None, CFG, [row()], T1)
+
+    def boom(*a, **k):
+        raise RuntimeError("anything")
+    monkeypatch.setattr(book, "_write", boom)
+    refused("register_layout", first.data, CFG, [row(remarks="other")], T1)
+
+
+# --------------------------------------------------------------------------
+# Header cells stored as inline or formula-result text
+# --------------------------------------------------------------------------
+def _escape(text: str) -> str:
+    return text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+@pytest.mark.parametrize("form", ["inlineStr", "str"])
+def test_header_as_inline_or_str_text_is_accepted(form):
+    first = merge(None, CFG, [row("Doc1")], T1)
+    cols = "ABCDEFG"
+    if form == "inlineStr":
+        cells = "".join(f'<c r="{c}1" t="inlineStr"><is><t>{_escape(h)}</t></is></c>'
+                        for c, h in zip(cols, HEADER))
+    else:
+        cells = "".join(f'<c r="{c}1" t="str"><v>{_escape(h)}</v></c>'
+                        for c, h in zip(cols, HEADER))
+
+    def change(name, body):
+        if name.startswith("xl/worksheets/sheet"):
+            body, n = re.subn(rb'<row r="1"[^>]*>.*?</row>',
+                              f'<row r="1">{cells}</row>'.encode(), body, flags=re.S)
+            assert n == 1
+        return body
+    data = _rewrite(first.data, change)
+    out = merge(data, CFG, [row("Doc1", remarks="u"), row("Doc2")], T2)
+    assert (out.added, out.updated, out.total) == (1, 1, 2)
+    assert sheet_rows(out.data)[0] == HEADER
