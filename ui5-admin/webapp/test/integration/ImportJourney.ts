@@ -39,10 +39,14 @@ opaTest("importing valid JSON closes the dialog; invalid JSON leaves it open wit
         // of the view); "visible: false" tells OPA5 to include it in the
         // search instead of waiting forever for a now-invisible control.
         visible: false,
+        // The import answers asynchronously and the dialog closes after it:
+        // wait until it is closed rather than checking at once.
+        matchers: function (element: UI5Element) { return !(element as Dialog).isOpen(); },
         success: function (element: UI5Element) {
             const dialog = element as Dialog;
             Opa5.assert.notOk(dialog.isOpen(), "the import dialog closed after a valid import");
-        }
+        },
+        errorMessage: "The import dialog did not close after a valid import"
     });
 
     // Second run: reopen and submit text that is not JSON at all.

@@ -1757,15 +1757,23 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
         # and the views as JSON; the server gate is the authority.
         check("sharepoint is a known destination built-in",
               "'builtin:sharepoint':" in html
-              and "['site', 'library', 'path', 'views', 'upload_folder', 'allow_upload']" in html)
+              and "['site', 'library', 'path', 'views', 'upload_folder', 'allow_upload',\n"
+                  "                              'documents_folder', 'register']," in html)
         check("sharepoint upload fields exist",
               'class="dest-upload_folder"' in html and 'class="dest-allow_upload"' in html)
+        check("sharepoint documents folder and register fields exist",
+              'class="dest-documents_folder"' in html and 'class="dest-register"' in html)
+        register_hint = " ".join(html.split())
+        check("the register hint says where comments go and what stops the updates",
+              "People add comments only in the manual columns. An Excel note or comment, an extra "
+              "sheet or a changed header stops the updates until it is removed." in register_hint)
         check("sharepoint views field exists", 'class="dest-views"' in html)
         check("the hint list names builtin:sharepoint", "builtin:smtp, builtin:sharepoint," in html)
         # The server refuses a pin with edge whitespace instead of repairing
         # it, so the page must send the three pins as typed.
         check("the sharepoint pins are collected apart from the trimmed text keys",
-              "const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'upload_folder', 'workspace', 'branch'];"
+              "const DESTINATION_EXACT_KEYS = ['site', 'library', 'path', 'upload_folder', 'documents_folder', "
+              "'workspace', 'branch'];"
               in html)
         # builtin:bitbucket: destination mode only, as a technical user. The
         # server refuses every other key and edge whitespace in a pin.
@@ -2320,6 +2328,86 @@ syncDestinationFields(row);
 row.querySelector('.mcp-url').value = 'builtin:sharepoint';
 syncDestinationFields(row);
 assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
+
+// 7c2b. builtin:sharepoint documents folder and register: the folder as
+//       typed, the register as JSON in its stored key order; both need
+//       "Allow upload", and neither is dropped silently when it is off.
+const SP_REG = { sheet: 'Suppliers', path: 'General/Register.xlsx', columns: ['Event id', 'Supplier'],
+    key: ['Event id'], manual_columns: ['Comment'] };
+const SP_DOCS = { ...SP_UP, documents_folder: 'Reports/Documents', register: SP_REG };
+({ row, out } = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+    oauth: JSON.parse(JSON.stringify(SP_DOCS)) }));
+for (const k of ['documents_folder', 'register']) {
+    assert.strictEqual(row.querySelector('.dest-field-' + k).style.display, '', k + ' is shown');
+}
+assert.strictEqual(row.querySelector('.dest-documents_folder').value, 'Reports/Documents');
+assert.deepStrictEqual(JSON.parse(row.querySelector('.dest-register').value), SP_REG);
+assert.strictEqual(row.querySelector('.dest-register').disabled, false);
+assert.deepStrictEqual(out, { url: 'builtin:sharepoint', auth_mode: 'destination', oauth: SP_DOCS },
+    'a stored entry with both keys round-trips unchanged');
+assert.strictEqual(JSON.stringify(out.oauth.register), JSON.stringify(SP_REG), 'in its stored key order');
+console.log('SPREGISTER:' + JSON.stringify(out));
+// The folder as typed; blank sends neither key.
+row.querySelector('.dest-documents_folder').value = ' Docs ';
+assert.strictEqual(collectMcpServers()[0].oauth.documents_folder, ' Docs ');
+row.querySelector('.dest-documents_folder').value = '';
+row.querySelector('.dest-register').value = '   ';
+let spDocs = collectMcpServers()[0].oauth;
+assert.ok(!('documents_folder' in spDocs) && !('register' in spDocs), 'blank: neither key');
+// Bad register JSON: a fixed text that quotes nothing.
+row.querySelector('.dest-register').value = '{ path: SECRETVALUE';
+assert.throws(() => collectMcpServers(), e => {
+    assert.strictEqual(e.message, 'Register is not valid JSON.');
+    return true;
+});
+for (const text of ['[1]', '"SECRETVALUE"', 'null']) {
+    row.querySelector('.dest-register').value = text;
+    assert.throws(() => collectMcpServers(), e => {
+        assert.strictEqual(e.message, 'Register must be a JSON object.');
+        return true;
+    });
+}
+// Allow upload unticked with a filled field: the fields stay editable (so
+// that they can be cleared) and the save says what to do.
+row.querySelector('.dest-register').value = JSON.stringify(SP_REG);
+row.querySelector('.dest-documents_folder').value = 'Docs';
+row.querySelector('.dest-allow_upload').checked = false;
+row.querySelector('.dest-allow_upload').dispatchEvent(new window.Event('change'));
+assert.strictEqual(row.querySelector('.dest-documents_folder').disabled, false);
+assert.strictEqual(row.querySelector('.dest-register').disabled, false);
+assert.throws(() => collectMcpServers(), e => {
+    assert.strictEqual(e.message, 'Documents folder needs Allow upload: clear it, or switch Allow upload back on.');
+    return true;
+});
+row.querySelector('.dest-documents_folder').value = '';
+row.querySelector('.dest-documents_folder').dispatchEvent(new window.Event('input'));
+assert.strictEqual(row.querySelector('.dest-documents_folder').disabled, true, 'empty and switched off: disabled');
+assert.throws(() => collectMcpServers(), e => {
+    assert.strictEqual(e.message, 'Register needs Allow upload: clear it, or switch Allow upload back on.');
+    return true;
+});
+row.querySelector('.dest-register').value = '';
+row.querySelector('.dest-register').dispatchEvent(new window.Event('input'));
+assert.strictEqual(row.querySelector('.dest-register').disabled, true);
+spDocs = collectMcpServers()[0].oauth;
+assert.ok(!('documents_folder' in spDocs) && !('register' in spDocs) && !('allow_upload' in spDocs));
+// Ticked again: both editable.
+row.querySelector('.dest-allow_upload').checked = true;
+row.querySelector('.dest-allow_upload').dispatchEvent(new window.Event('change'));
+assert.strictEqual(row.querySelector('.dest-documents_folder').disabled, false);
+assert.strictEqual(row.querySelector('.dest-register').disabled, false);
+// A new sharepoint row starts with both disabled.
+document.getElementById('agent-mcp-servers').innerHTML = '';
+addMcpServerRow({ url: 'builtin:sharepoint', auth_mode: 'destination', oauth: { destination: 'G' } });
+row = document.querySelector('.mcp-server-row');
+assert.strictEqual(row.querySelector('.dest-documents_folder').disabled, true);
+assert.strictEqual(row.querySelector('.dest-register').disabled, true);
+// Another built-in's block never loads or sends them.
+({ row, out } = addAndCollect({ url: 'builtin:teams', auth_mode: 'destination',
+    oauth: { destination: 'G', team: 't', documents_folder: 'X', register: SP_REG } }));
+assert.strictEqual(row.querySelector('.dest-field-register').style.display, 'none');
+assert.strictEqual(row.querySelector('.dest-register').value, '');
+assert.ok(!('documents_folder' in out.oauth) && !('register' in out.oauth));
 
 // 7c3. builtin:ariba: event types and statuses as comma-separated pins.
 const AR_OAUTH = { destination: 'ARIBA', event_types: ['RFP', 'Request for Information'],
@@ -3855,10 +3943,12 @@ assert.ok(errText({ detail: [{ loc: ['body', 'mcp_servers', 0], type: 'value_err
                                       r.status_code == 422, f"{r.status_code} {r.text[:200]}")
                             finally:
                                 await client.delete(f"/admin/api/agents/{sp_id}")
-                    # The upload-only SharePoint entry and the Ariba entry
+                    # The upload-only SharePoint entry, the one with a
+                    # documents folder and a register, and the Ariba entry
                     # with event pins: the server accepts each collected entry
                     # and stores it unchanged.
                     for prefix, agent_name in (("SPUPLOAD:", "uisharepointupload"),
+                                               ("SPREGISTER:", "uisharepointregister"),
                                                ("ARIBA:", "uiariba")):
                         entry = next((json.loads(line[len(prefix):])
                                       for line in result.stdout.splitlines()

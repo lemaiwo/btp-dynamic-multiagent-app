@@ -617,7 +617,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   are written into (`agents/sharepoint_upload.py`, below): no longer
   read-only when the entry allows the upload. An entry has a workbook
   (`path` and `views`, together or not at all), an `upload_folder` or both;
-  an upload-only entry builds without the two reader tools.
+  an upload-only entry builds without the two reader tools. Since 2.56.0 an
+  entry with `allow_upload` may also name a `documents_folder` and a
+  `register` (`agents/sharepoint_register.py`): `SharePointFile.download(location)`
+  is the checked, credential-free download without the cache that the register
+  read uses, and `activity_summary` knows `update_register`.
   Scope is config, never a tool argument: `site`
   (`<tenant>.sharepoint.com:/sites/<site>`), `library` and `path` pin the
   file, `views` names what may be read from it; no site, path, sheet, range,
@@ -702,7 +706,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
 - `agents/sharepoint_upload.py` — `upload_workbook(name, sheets)`, the write
   side of `builtin:sharepoint`, registered only when the entry pins an
   `upload_folder` and says `allow_upload: true` (else the tool does not
-  exist). Folder, site and library are pins; the model names only the file
+  exist) and has no `register` (2.56.0: with one, `register_upload` registers
+  `update_register` of `agents/sharepoint_register.py` INSTEAD, so the agent
+  cannot go back to one file per call; the tool order of an entry without
+  the new keys is unchanged). The one sent-once `PUT` is `_put_url` (reused by
+  the register's If-Match write; `_put` is the create by name), and an empty
+  folder path is the library root. Folder, site and library are pins; the model names only the file
   (`NAME_RE` `[A-Za-z0-9][A-Za-z0-9 _.-]{0,79}`, no trailing space or dot;
   stored as `<name>_<YYYY-MM-DD_HHMMSS>.xlsx`, UTC) and its sheets (the
   `SheetSpec` of `agents/webchat/docgen.py`, written by the same
@@ -757,7 +766,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   the second write of `builtin:sharepoint` (2.52.0), registered only when the entry pins
   an `upload_folder`, says `allow_upload: true` AND the registry handed the toolset the
   agent's document shelf (else the toolset is what it was). The model sends only the
-  ids it already holds; the PDF comes from the shelf, so it never handles the bytes. Not
+  ids it already holds; the PDF comes from the shelf, so it never handles the bytes. It
+  stores into the entry's `documents_folder` when one is set (2.56.0; read first and
+  never created, like the upload folder), else into the `upload_folder`. Not
   on the shelf (never read in this build, older than 30 minutes, the build reloaded) is
   `unknown_document`. The name is the code's (`document_file_name`: `<event id>_<supplier
   name>_<file name>_<document id>.pdf`, each part reduced to safe characters and
@@ -773,9 +784,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `sharepoint_upload_document`. Denied in ABAP Assistant sessions (not in
   `READONLY_POLICY`). Unit-tested (`tests/test_sharepoint_documents.py`) and **ran on a landscape
   (2026-12-03)**: a chat run stored four PDFs, read back through Graph; Graph answers 409
-  to `conflictBehavior=fail` on an existing name (seen with the probe). Still not seen:
-  `already_stored` through the app, and a PDF over 4 MB through the single `PUT` (Graph's
-  simple upload limit)
+  to `conflictBehavior=fail` on an existing name (seen with the probe). **Ran again on a
+  landscape (2026-12-18, 2.56.0)** with a `documents_folder`: two workflow runs stored
+  five PDFs there under the code's names, read back through Graph; one of 4,579,456
+  bytes went through the single `PUT` and was accepted (so a PDF somewhat over 4 MB
+  passes Graph's simple upload; the limit is not known). Still not seen:
+  `already_stored` through the app
 - `agents/document_shelf.py` — `DocumentShelf`, the per-agent in-memory shelf of files a
   reading tool handed to the model, so a writing tool of the same agent can store them
   elsewhere by id (2.52.0). Standard library only, no `agents.*` import (pinned by a
@@ -791,6 +805,107 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   empties it, another app instance has its own. Reaches the toolsets through
   `build_builtin_toolset`'s `context["document_shelf"]` (`shelf=` of the two factories;
   every other builtin is called exactly as before)
+- `agents/sharepoint_register.py` — `update_register(rows)` (2.56.0), the first
+  OVERWRITE of `builtin:sharepoint`: rows merged into ONE shared Excel register and
+  written back over exactly the version that was read. Registered only for an entry with
+  a `register`, and then instead of `upload_workbook`; path, sheet and layout are
+  configuration, the model sends only rows (the description, `describe`, names the
+  columns and the key, says the manual columns and `Reviewed at (UTC)` are never sent,
+  all rows of one RFP in one call, key values as text). **One call, under one lock per
+  toolset**: the rows are checked (`merge` over no file) before Graph is asked; the
+  drive item is read by path afresh every round (id, `eTag`, size, download location;
+  not a file, an id or eTag of another form, over the size cap: refused, nothing
+  written); the bytes come through `SharePointFile.download` and are merged in the
+  one-parse-at-a-time worker thread; then ONE `PUT /drives/{d}/items/{id}/content` with
+  `If-Match` = the eTag of that round's read (the download may be newer than the eTag:
+  then the If-Match fails, so bytes and eTag never mismatch in a write that lands).
+  Nothing changed: no PUT, `unchanged: true` (every PUT moves the eTag, even with the
+  same bytes, and would cost other writers a 412). A register missing at the FIRST read
+  of a call is created from the rows by name in its parent folder with
+  `conflictBehavior=fail` (the folder read first, never created; the library root
+  allowed). **By HTTP status only**, never Graph's text or code: 412 and 409 (a create
+  somebody beat) = nothing written, read, merge and write again, at most `MAX_WRITES`
+  (3) writes, then `register_changed`; once the call has seen the register, a 404 on the
+  write or a later read is `register_gone` (renamed, moved or deleted meanwhile; a new
+  file would fork the register; nothing created, no budget used; the NEXT call, finding
+  nothing at its first read, creates a new one: a renamed or moved register looks like
+  a first run); 423 is `register_locked`, not retried; other 4xx the upload's refusals;
+  a 5xx, a redirect, another 2xx, no drive item, a timeout or a lost connection once
+  the request left is `upload_outcome_unknown`, never repeated (calling again with the
+  same rows is safe: rows merge by key); a failure after a 412 round and before the
+  next PUT left is not "unknown" (`_Writes` tracks the write in flight). Answers
+  `{rows_written, added, updated, total_rows, unchanged, web_url}` (`rows_written =
+  added + updated` also when unchanged; `web_url` only https on the site's host).
+  **At most `MAX_RUN_UPDATES` (3) calls per agent run**, a budget of its own (a
+  refusal consumes nothing; a success or an unknown outcome does). What is stored: the
+  activity line `update_register: n added, m updated[, unchanged]` or `error: <code>`,
+  and `run_activity.redact_args` keeps only `{"rows": <count>}`; no path, file name,
+  supplier, cell or Graph text in a log line or an error (request lines kept out by
+  `quiet_request_lines`). Codes: the closed `ERROR_CODES` (`invalid_rows`,
+  `register_layout`, `register_locked`, `register_changed`, `register_gone`, the
+  reader's and the upload's). Denied in ABAP Assistant sessions. **Verified on a real
+  library** (probe of 2026-12-17, app-only identity): `PUT .../items/{id}/content` with
+  `If-Match` of the current eTag is 200 with a new eTag; with an old eTag (or cTag) 412
+  `notAllowed`, content untouched. **Ran through the app on a landscape** (2026-12-18,
+  2.56.0, two workflow runs, read back through Graph): `check_register` and
+  `update_register`; the first call found no file and created the register by name,
+  three later calls updated it (each write a new Graph version, 1.0 to 4.0); the result
+  held 8 rows of 4 events, the key unique, the header as configured, `Reviewed at (UTC)`
+  filled and the manual column empty, and `check_file` passes it. **Not verified**: a
+  write while the file is open in Excel (for the web or desktop: 423 is assumed; another
+  status ends as `register_changed` or `upload_outcome_unknown`), a register saved by
+  Excel itself, and `register_changed` / `register_gone` on a landscape.
+  `tests/test_sharepoint_register.py` (a fake library
+  with Graph's If-Match and conflict rules). **`check_register()`**, registered exactly
+  when `update_register` is (the workflow calls it once at the start of a run, so a
+  file an update would refuse shows before a costly review): the same item read and
+  credential-free download, then `check_file` of `agents/sharepoint_register_book.py`
+  (exactly the file checks `merge` makes, one function), under the same lock; no
+  write, no argument, no update budget used. Answers `{"ok": true, "exists": true,
+  "total_rows": n}`, or `{"ok": true, "exists": false, "total_rows": 0}` when there is
+  no file yet and its parent folder exists (else `folder_not_found`); a configured
+  `documents_folder` that is missing or no folder is `documents_folder_not_found`
+  (nothing creates it); anything else the usual `{"error": {code, message, hint}}`
+  (an unexpected error `read_failed`, logged by class). Activity line
+  `check_register: n rows` / `check_register: no file yet` / `error: <code>`. Denied in
+  ABAP Assistant sessions
+- `agents/sharepoint_register_book.py` — the merge of `update_register`, no I/O:
+  `merge(data | None, cfg, rows, now)` -> `Merged(data, added, updated, total,
+  changed)` and `header_of(cfg)` (`columns`, `Reviewed at (UTC)`, `manual_columns`).
+  Read through the SharePoint reader's guarded archive with formulas visible
+  (`_open(..., data_only=False)`) and `reset_dimensions()` (a wrong stored dimension
+  made the read-only reader drop rows). **Keys** compare as text, NFC, stripped,
+  case-folded (`123`, `123.0` and `"123"` are one key); a known key replaces its row in
+  place and keeps the row's manual cells (value and number format), a new key is
+  appended, every other row stays; an unchanged row keeps its timestamp, and with no
+  change `changed` is false and the caller skips the write. The app writes `Reviewed at
+  (UTC)` (to the second). **Leading zeros**: a key that matches a row only once leading
+  zeros are ignored in a part that is a NUMBER in the file or in the given row (`"00123"`
+  against a numeric cell, or `123` against text `"00123"`; rows appended earlier in the
+  call count too) is `register_layout`; two text keys stay two keys. **Rows** (1 to
+  `MAX_ROWS_PER_CALL` = 200) hold exactly `cfg.columns`: text up to 1,000 characters
+  without control characters but line feed and tab, a whole number within 2^53, a
+  finite float, a boolean or null; an empty key part or a key twice is `invalid_rows`
+  (row position and rule, never a value). Text is always written as text (`=...` and
+  `#N/A` stay text). **Refused as `register_layout`, nothing produced**: a missing
+  sheet, any other sheet (counted in the workbook part, whatever its kind), a header
+  row other than `header_of(cfg)` (exact text cells), a value right of the header, a
+  formula or error value, a row without a key or a key twice, a cell note or threaded
+  comment, a text over Excel's 32,767 characters or one openpyxl cannot write; a
+  writer failure is the same code with one WARNING naming the exception class only.
+  Each kind of file problem has its own fixed message and hint (`LAYOUT_PROBLEMS`,
+  `layout_problem`: `header`, `other_sheet`, `note`, `formula`, `key_empty`,
+  `key_twice`, `outside`, `text`; the hint for a note says "use the "<first manual
+  column>" column, not Excel's own notes or comments"), never a cell; `check_file(data,
+  cfg)` runs exactly these checks without merging and answers the number of data rows.
+  `too_large`: the reader's caps, over 100,000 rows scanned, over `MAX_REGISTER_ROWS`
+  (10,000) data rows, an output over 4 MB (Graph's simple upload). **The app owns the
+  file**: the output is one sheet (bold header frozen at A2, auto-filter, widths);
+  NOT kept are data validation (dropdowns), conditional formatting, table objects,
+  filters and hidden state, row heights, fonts, colours, wrapping, hyperlinks and
+  merged cells (refused instead: other sheets, formulas, notes). SharePoint version
+  history, when on, keeps older states. ~7 s of pure-Python CPU per merge at 10,000
+  rows (measured locally), in the worker thread. `tests/test_sharepoint_register_book.py`
 - `agents/sharepoint_views.py` — the one reading of a `builtin:sharepoint`
   config, standard library only: the save-time gate, storage and the toolset
   all call `check_entry` (the whole block: `check_pins`, the workbook pair,
@@ -803,7 +918,27 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   the library root, the same refused characters and parts, stored exactly as
   given) and may not end in `.xlsx`; `allow_upload` is a JSON boolean, stored
   only as `true`, and `true` needs the folder (`oauth.allow_upload: requires
-  oauth.upload_folder`). Both keys on any other server are a 422. 1 to 10 views, named `[a-z][a-z0-9_]{0,31}`, of two
+  oauth.upload_folder`). Both keys on any other server are a 422. **2.56.0**:
+  two more optional keys, each requiring `allow_upload` exactly `true`
+  (`oauth.register: requires oauth.allow_upload`, the same for
+  `oauth.documents_folder`), so either implies an `upload_folder`.
+  `documents_folder_of` answers the `documents_folder` as given (the
+  `upload_folder` rule) or `None` (the caller falls back to `upload_folder`).
+  `register_config` answers a frozen `RegisterConfig` (or `None`) of a
+  `register` object with exactly `path` (the `oauth.path` rule, an `.xlsx`, and
+  not the entry's own `oauth.path`, compared case-folded), `sheet` (1 to 31
+  characters, the pin form, none of `[ ] : * ? / \`, no leading or trailing
+  `'`, not `History` in any case), `columns` (1 to 30), optional
+  `manual_columns` (0 to 10; absent, `null` or `[]` = none) and `key` (1 to 3
+  distinct names that are exactly in `columns`, so a manual column is never a
+  key); every name in the pin form, at most 60 characters, distinct across
+  both lists case-folded, `Reviewed at (UTC)` (`REVIEWED_AT_COLUMN`, written by
+  the app) refused in any case; unknown keys refused; a refusal names the
+  field and the position (`oauth.register.columns[2]:`), never a value.
+  `register_stored` is its stored form (`manual_columns` left out when empty).
+  Both keys on any other server are a 422 (`AgentPayload.documents_folder`,
+  `register`, handed on untrimmed and deep-copied); an entry without them is
+  stored byte for byte as before. 1 to 10 views, named `[a-z][a-z0-9_]{0,31}`, of two
   kinds: `table` (an Excel table by name and the `columns`, at most 50, that
   may be returned) and `calendar` (one column per day: `sheet`, which may
   hold `{year}`, `date_row`, `first_date_column`, `first_row`, `labels` with
@@ -826,8 +961,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `upsert_agent` callers), checks pins and views again, refuses
   `user_context: true`, keeps only the destination name or the client
   credential, `site`, `library`, the `path` and cleaned views when present,
-  and `upload_folder` / `allow_upload` when present, and the entry's URL is
-  stored in the canonical spelling `builtin:sharepoint`.
+  and `upload_folder` / `allow_upload` when present (2.56.0: `documents_folder`
+  and the stored `register` too, appended to the key order), and the entry's
+  URL is stored in the canonical spelling `builtin:sharepoint`. The SharePoint
+  part of `_entry_signature` carries both new keys (no secret in either).
   `tests/test_sharepoint_views.py`, `tests/test_sharepoint_registration.py`
 - `agents/sharepoint_workbook.py` — workbook bytes to view data
   (`read_table`, `read_calendar`), pure and CPU work on a file somebody else
@@ -3154,10 +3291,27 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   per agent (`ARIBA_SINGLE_ENTRY_MESSAGE` at the gate
   and in storage; a hand-written row with two gets no Ariba tools, one
   WARNING). Four tools: `list_events(days=30)` (1..365; `/events/identifiers`
-  with a `createDateFrom` / `createDateTo` filter, at most 100, `more`),
+  with a `createDateFrom` / `createDateTo` filter, at most 100, `more`; with a
+  pin, the complete listing of `agents/ariba_listing.py` in parts, see
+  `agents/ariba_filter.py`),
   `get_event(event_id)` (title, state, type and the invited suppliers with
   `supplier` id, name, `responded`, `bid_status`, `submitted`; no contact,
-  address or e-mail), `list_documents(event_id, supplier)` (the supplier's
+  address or e-mail; with pins also `closed_utc`, the closing date as
+  `YYYY-MM-DD HH:MM:SS UTC` read like `review_key`, or null: `ariba_listing.closed_utc`,
+  and `suppliers_invited`, the number of suppliers answered, null unless the one-page
+  invitations answer shows it is complete: rows bare or under `payload`, every entry
+  an object, under 100, no paging key except a count equal to the rows:
+  `ariba_listing.invited_count`; every invitation row is answered: an id not of the
+  accepted form (seen: e-mail addresses) is shown as `s` + 12 hex of SHA-256(event,
+  id; unsalted: a holder of the register, the event id and a candidate address can
+  confirm it), lengthened on a clash, and resolved server-side (invitations read again
+  when not in memory; for an id they do not hold at most every 30 s), the real id only
+  ever in the download path as one segment with a literal `@` and never in a `repr`; an
+  unusable id is `supplier: null` with `not_checked: true`; a supplier name that is
+  itself an address is `(supplier without a name, <our id>)`. Bid rows are matched
+  exactly, an `@` id case-folded only when one invitation folds to it; a responding
+  supplier without a bid row gets a fixed `note`: `agents/ariba_suppliers.py`),
+  `list_documents(event_id, supplier)` (the supplier's
   uploads from `supplierBids`: `document_id`, `readable`, `question`,
   `file_name`, `content_type`, `size`, `buyer_document` for a buyer file Ariba
   repeats for every responding supplier, compared by Ariba's attachment ids;
@@ -3233,7 +3387,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   are those the probe recorded, fixtures hand-made), and a PDF as a tool return
   on AI Core (proved for a user upload by `scripts/probe_attachments.py`, not
   for a file that follows a tool result). Not known: the date key of an
-  identifiers row (`createDate` is read) and paging beyond 100 events; the
+  identifiers row (`createDate` is read) and paging beyond 100 events (a pinned
+  entry halves the period instead; whether a page came back full on a real realm
+  is not known, so the halving is unverified there); the
   supplier invitations and bids are read as one page (paging beyond it is not
   handled).
   `tests/test_ariba_tools.py`, `tests/test_ariba_registration.py` (helpers
@@ -3257,14 +3413,31 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `eventTypeName`, `eventType`, `status` and `eventStateName` are refused
   (error 10132), and `/events` finds nothing for a date or state filter; so
   type and status are read per event (`GET /events/{id}`). **With a pin**
-  (`EventFilter`): `list_events` reads the identifiers as before, then judges
-  each event, at most 40 single-event reads per call (each paced like every
-  other call), round the list from a cursor per `days` (in memory, per
-  toolset, gone at a reload); it answers the matching events with `title`,
-  `type` and `status` plus `checked`, `filtered_out`,
-  `filtered_out_by_status` (at most 10 keys), `unreadable` (a read that
-  failed, or a field a pin needs that is not a string) and `more`; a
-  throttled, unauthorized or unreachable read ends the call with its code.
+  (`EventFilter`, 2.56.0): `list_events` works through a listing CYCLE per
+  agent run (`ctx.run_id`; calls without one share a bucket) and `days`. The
+  cycle's first call takes the complete listing of `agents/ariba_listing.py`
+  once (order and "now" fixed for the cycle); each call judges the next ids of
+  that snapshot, at most 40 single-event reads (each paced like every other
+  call), and answers only what it judged: the matching events with `title`,
+  `type`, `status`, `closed` (Ariba's `closeDate` as written, or null) and
+  `review_key` (`<event id>@YYYYMMDDTHHMMSSZ` in UTC, or `<event id>@none`:
+  it changes when the closing date changes, the item id of the RFP workflow),
+  plus `checked`, `filtered_out`, `filtered_out_by_status` (at most 10 keys),
+  `unreadable` (a read that failed, or a field a pin needs that is not a
+  string), `more` (false once the whole snapshot was judged; the next call
+  starts a new cycle) and `truncated` (the listing itself was cut: over 1,000
+  events or a period it could not split). Over the calls of one cycle no event
+  is answered twice and none is left out; another or an abandoned run never
+  shortens it. A throttled, unauthorized or unreachable read ends the call with
+  its code and leaves the cycle where that call began (repeat it). Calls of
+  one cycle at the same time take turns (a lock per cycle); one that waited
+  while another completed the pass answers no events, `more: false` and the
+  fixed `note` `PASS_COMPLETE_NOTE` (the list is complete, not empty). At most
+  `MAX_CYCLES` (32) cycles per toolset, in memory (gone at a reload); one is
+  dropped an hour after its last use or as the oldest idle one at the cap,
+  never while a call waits on or judges it. A matching event's title, status
+  and closing date come from a read made while it is judged or one at most
+  300 s old.
   Caches per toolset: an event's type for good (at most 2,000; an unreadable
   type is never cached), its status and title 300 s. **The guard**:
   `get_event`, `list_documents` and `read_document` first make sure the event
@@ -3273,7 +3446,31 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   line of a filtered listing adds `c checked, f filtered out`. The tool
   descriptions of a pinned `list_events` say what the counts mean. Not known:
   the status text Ariba gives a completed event (the pins are compared with
-  what an admin types). Unit-tested only (`tests/test_ariba_filter.py`)
+  what an admin types). `tests/test_ariba_filter.py`. **Ran on a real realm**
+  (2026-12-18, 2.56.0, two workflow runs): the listing cycle listed 80 matching
+  events for a run, the listing step taking about 210 s; with `max_new_items` 2 and
+  `skip_seen_items`, the second run skipped the 2 `review_key` items of the first and
+  took the next 2
+- `agents/ariba_listing.py` — the complete event listing of a pinned
+  `builtin:ariba` entry and the review key (2.56.0), standard library at import.
+  `/events/identifiers` filters on the creation date only (`createDateFrom gt` /
+  `createDateTo lt`, epoch ms), answers at most 100 rows and has no known paging,
+  so `read_period` halves a period whose page came back full and asks for both
+  halves (the newer first; they overlap by 1 ms because the filter is
+  exclusive), merging by event id (first seen wins). It stops at
+  `MAX_LISTED_EVENTS` (1,000) or `MAX_IDENTIFIER_PAGES` (32) reads; a full page
+  of a one-millisecond window is taken as it is, and a full page holding a row
+  dated outside its window (a server that ignores the filter) ends the split;
+  each of those makes the listing `truncated`. One wall-clock "now" per listing;
+  a refusal of any read ends it with its code; nothing is cached here.
+  `list_window(..., complete=False)` is the unpinned single read of at most 100
+  (byte for byte as before). `review_key(event_id, close_date)` reads epoch ms
+  or ISO 8601 with `Z`, `+HH:MM` or `+HHMM` (no zone = UTC, for the key only),
+  to the second; unreadable is `@none`. The listing ran on a real realm
+  (2026-12-18: 80 matching events in one run, see `agents/ariba_filter.py`).
+  **Not verified on a real realm**: the halving (whether any page came back full
+  is not known; that the two date bounds are exclusive and on the row's
+  `createDate`). `tests/test_ariba_listing.py`
 - `agents/ariba_pdf.py` — what `read_document` says about a PDF besides
   handing it over, standard library plus `cryptography` (already installed
   through `pyjwt[crypto]`): `is_pdf(data)` and `inspect(data)` -> `{pages,
@@ -4571,7 +4768,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   upload" checkbox (enabled only with a folder, sent only as `true`); path and
   views may both be blank when an upload folder is given ("SharePoint requires
   at least one view" only when a path is given or no upload folder is), and a
-  stored entry round-trips unchanged. An Ariba row has "Event types" and
+  stored entry round-trips unchanged. Since 2.56.0 a SharePoint row also has
+  "Documents folder" (sent as typed, blank = absent) and "Register (JSON)"
+  (edited as JSON like the views, the object sent as typed; the server judges
+  its fields), both editable only while "Allow upload" is ticked. An Ariba row has "Event types" and
   "Event statuses", comma-separated (each item sent as typed apart from the
   split on `,` and the blanks around it; blank = the key absent); the server
   judges the pins. Fixed hint texts, no value in an error text. A server stored on an auth mode this page does
@@ -4654,7 +4854,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   instead of repairing it); since 2.51.0 it has an "Upload folder" input and
   an "Allow upload" `Switch` (the folder sent as typed, the switch only as
   `true` and only with a folder; path and views optional together, as the
-  server's `check_entry` reads them). For `builtin:ariba` it edits the event
+  server's `check_entry` reads them); since 2.56.0 also "Documents folder" and
+  "Register (JSON)", both active only with Allow upload (the register shown and
+  sent as a JSON object, its fields left to the server). For `builtin:ariba` it edits the event
   type and status pins (1 to 10 each, 60 characters, the server's rules
   mirrored, none added); every text is in the i18n bundle.
   `model/bitbucketEntry.ts` mirrors
@@ -5260,7 +5462,30 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   2.55.0 adds `JOULE_ALLOW_HANA` (optional, not in the descriptor, set per landscape in an
   `.mtaext`): exactly `true` lets a `builtin:hana` agent be offered to SAP Joule; every other
   reach rule is unchanged. No new resource, role, table or column (HANA schema generation
-  unchanged, still 15)
+  unchanged, still 15);
+  2.56.0 lets a `builtin:sharepoint` entry with `allow_upload` pin a `documents_folder`
+  (where `upload_document` stores PDFs) and a `register` (one shared Excel workbook that
+  the new tool `update_register` merges rows into and writes over the version it read,
+  `If-Match`; `upload_workbook` is then not registered; the read-only `check_register`
+  tells before a review whether an update would be refused, by kind of problem), and
+  makes the pinned Ariba
+  `list_events` complete (period halving up to 1,000 events, a listing cycle per run,
+  `closed`, `review_key`, `truncated`). Both admin UIs edit the two new keys (active only
+  with Allow upload). No new resource, environment variable, role, table or column (HANA
+  schema generation unchanged, still 15); stored entries are unchanged. An update keeps
+  only rows and manual columns of the register (no formatting, dropdowns or filters) and
+  refuses rather than drops (another sheet, a formula, a note, another header). Verified
+  on a real library: the app-only `PUT` with `If-Match` (200 with the current eTag, 412
+  `notAllowed` with an old one, content untouched; probe 2026-12-17). Ran on a landscape
+  (2026-12-18, two workflow runs, read back through Graph): `check_register` and
+  `update_register` through the app (the register created once, then updated three
+  times, a new Graph version each), `upload_document` into a `documents_folder` (five
+  PDFs, one of 4,579,456 bytes through the single `PUT`), and the pinned Ariba listing
+  cycle on a real realm (80 matching events, about 210 s; `review_key` items skipped by
+  the second run with `max_new_items` 2 and `skip_seen_items`). Not verified: a write
+  while the file is open in Excel, a register saved by Excel itself, the Ariba period
+  halving (whether a page came back full is not known), `already_stored` through the
+  app, and `register_changed` / `register_gone` on a landscape
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
