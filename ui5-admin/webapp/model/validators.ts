@@ -43,7 +43,8 @@ const SHAREPOINT_FOLDER_RULE = sharePointFolderRule("Upload folder");
  * `MAX_REGISTER_COLUMNS`, `MAX_MANUAL_COLUMNS`, `MAX_REGISTER_KEY`,
  * `MAX_COLUMN_NAME_CHARS`, `MAX_SHEET_CHARS`, `_SHEET_FORBIDDEN` and
  * `REVIEWED_AT_COLUMN` in `agents/sharepoint_views.py`. */
-const SHAREPOINT_REGISTER_KEYS = ["path", "sheet", "key", "columns", "manual_columns"];
+// identifier_columns (2.57.0) is let through: the server judges its value.
+const SHAREPOINT_REGISTER_KEYS = ["path", "sheet", "key", "columns", "manual_columns", "identifier_columns"];
 const SHAREPOINT_MAX_REGISTER_COLUMNS = 30;
 const SHAREPOINT_MAX_MANUAL_COLUMNS = 10;
 const SHAREPOINT_MAX_REGISTER_KEY = 3;

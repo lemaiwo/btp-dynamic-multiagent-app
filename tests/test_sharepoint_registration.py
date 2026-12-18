@@ -1216,6 +1216,31 @@ def test_an_agent_save_that_changes_the_register_is_a_change():
         != sig({**UPLOAD, "register": REGISTER})
 
 
+def test_identifier_columns_pass_the_gate_storage_and_signature():
+    from agents.admin import _entry_signature
+    from agents.db import _clean_oauth
+
+    ids = {**GENERAL, "register": {**REGISTER, "identifier_columns": ["Event id"]}}
+    assert _payload(**copy.deepcopy(ids)).oauth.to_config() == ids
+    stored = _clean_oauth(copy.deepcopy(ids), "destination", None, url=URL)
+    assert stored == ids
+    assert list(stored["register"])[-1] == "identifier_columns"
+    for none in ([], None):
+        out = _clean_oauth({**GENERAL, "register": {**REGISTER, "identifier_columns": none}},
+                           "destination", None, url=URL)
+        assert out == GENERAL
+    with pytest.raises(ValueError) as refused:
+        _clean_oauth({**GENERAL, "register": {**REGISTER, "identifier_columns": [SECRET]}},
+                     "destination", None, url=URL)
+    assert str(refused.value).startswith("oauth.register.identifier_columns[0]:")
+    assert SECRET not in str(refused.value)
+
+    def sig(oauth: dict[str, Any]) -> Any:
+        return _entry_signature([{"url": URL, "auth_mode": "destination", "oauth": oauth}])
+
+    assert sig(ids) != sig(GENERAL)
+
+
 async def test_export_and_reimport_keep_the_register_and_folder(client):
     await _wipe()
     r = await client.post("/admin/api/import",

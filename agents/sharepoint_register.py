@@ -369,6 +369,12 @@ def describe(register: RegisterConfig) -> str:
     stamp = json.dumps(REVIEWED_AT_COLUMN, ensure_ascii=False)
     manual = (f"Never send {', '.join(own)}: people fill those in and the app keeps them. "
               if own else "")
+    ids = "".join(
+        f"{json.dumps(c, ensure_ascii=False)} holds a plain identifier: only letters, "
+        "digits, _ . - (1 to 64 characters), the id alone with nothing after it; for an "
+        "event that is the event id, never a review key with @ and a date. "
+        for c in register.identifier_columns
+    )
     return (
         "Write rows into the shared register, the one Excel file an administrator "
         "configured; other people edit it too.\n\n"
@@ -378,7 +384,8 @@ def describe(register: RegisterConfig) -> str:
         "ignoring upper/lower case and blanks around them; leading zeros count "
         "(\"00123\" and \"123\" are different keys; where the file or the row holds such "
         "a key as a number, the call is refused as `register_layout`). Send key values "
-        "such as ids as TEXT, exactly as the source gives them, never as numbers. A row "
+        "such as ids as TEXT, exactly as the source gives them, never as numbers. "
+        f"{ids}A row "
         "replaces every column "
         "you send: null or an empty text empties a cell that had content, so send the "
         "full current value of every column. "
