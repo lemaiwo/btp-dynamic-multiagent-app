@@ -482,6 +482,25 @@ export default class FakeBackend {
      * null is no cap, else a JSON integer 1..500 (a bool, string or float is
      * refused). The config of any other agent step is ignored and stored
      * empty, as the server does; that rewrite happens on `body` in place. */
+    /** `WorkflowPayload.run_timeout_seconds` (agents/admin.py): a whole
+     * number of 60 to 86400 seconds (24 hours); absent keeps the default. */
+    private static runTimeoutRefusal(body: Record<string, unknown> | undefined): Record<string, unknown> | null {
+        const timeout = body?.run_timeout_seconds;
+        if (timeout === undefined) {
+            return null;
+        }
+        if (typeof timeout !== "number" || !Number.isInteger(timeout)) {
+            return { loc: ["body", "run_timeout_seconds"], msg: "Input should be a valid integer", type: "int_type" };
+        }
+        if (timeout < 60) {
+            return { loc: ["body", "run_timeout_seconds"], msg: "Input should be greater than or equal to 60", type: "greater_than_equal" };
+        }
+        if (timeout > 86400) {
+            return { loc: ["body", "run_timeout_seconds"], msg: "Input should be less than or equal to 86400", type: "less_than_equal" };
+        }
+        return null;
+    }
+
     private static fanOutConfigRefusal(body: Record<string, unknown> | undefined): string | null {
         const steps = (body?.steps ?? []) as WorkflowStep[];
         for (const step of steps) {
@@ -2104,6 +2123,10 @@ export default class FakeBackend {
             const refusal = FakeBackend.fanOutConfigRefusal(body);
             if (refusal) {
                 return this.json({ detail: refusal }, 422);
+            }
+            const timeoutRefusal = FakeBackend.runTimeoutRefusal(body);
+            if (timeoutRefusal) {
+                return this.json({ detail: [timeoutRefusal] }, 422);
             }
         }
         if (path === "workflows" && method === "POST") {

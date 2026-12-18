@@ -943,10 +943,16 @@ QUnit.test("the documents folder follows the upload folder's rule, never quoted"
     assert.strictEqual(sp({ documents_folder: "SECRETDIR/../x" }).indexOf("SECRETDIR"), -1);
 });
 
+QUnit.test("identifier_columns is a register key the client lets through; its rules are the server's", function (assert) {
+    assert.strictEqual(sp({ register: { ...REGISTER, identifier_columns: ["Event id"] } }), "");
+    assert.strictEqual(sp({ register: { ...REGISTER, identifier_columns: [] } }), "");
+    assert.strictEqual(sp({ register: { ...REGISTER, identifier_columns: null } }), "");
+});
+
 QUnit.test("the register's shape is checked as the server checks it, by field and position", function (assert) {
     const reg = (change: Cfg): string => sp({ register: { ...REGISTER, ...change } });
     assert.ok(sp({ register: [] }).indexOf("Register must be a JSON object") === 0);
-    assert.ok(reg({ SECRETKEY: 1 }).indexOf("Register: unknown key (allowed: path, sheet, key, columns, manual_columns)") === 0);
+    assert.ok(reg({ SECRETKEY: 1 }).indexOf("Register: unknown key (allowed: path, sheet, key, columns, manual_columns, identifier_columns)") === 0);
     assert.ok(reg({ path: "Register.csv" }).indexOf("Register path must be the path of an .xlsx file") === 0);
     assert.ok(reg({ path: "A/../R.xlsx" }).indexOf("Register path must be the path of an .xlsx file") === 0);
     assert.ok(reg({ path: " R.xlsx" }).indexOf("Register path must have no leading") === 0);
