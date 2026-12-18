@@ -784,9 +784,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `sharepoint_upload_document`. Denied in ABAP Assistant sessions (not in
   `READONLY_POLICY`). Unit-tested (`tests/test_sharepoint_documents.py`) and **ran on a landscape
   (2026-12-03)**: a chat run stored four PDFs, read back through Graph; Graph answers 409
-  to `conflictBehavior=fail` on an existing name (seen with the probe). Still not seen:
-  `already_stored` through the app, and a PDF over 4 MB through the single `PUT` (Graph's
-  simple upload limit)
+  to `conflictBehavior=fail` on an existing name (seen with the probe). **Ran again on a
+  landscape (2026-12-18, 2.56.0)** with a `documents_folder`: two workflow runs stored
+  five PDFs there under the code's names, read back through Graph; one of 4,579,456
+  bytes went through the single `PUT` and was accepted (so a PDF somewhat over 4 MB
+  passes Graph's simple upload; the limit is not known). Still not seen:
+  `already_stored` through the app
 - `agents/document_shelf.py` — `DocumentShelf`, the per-agent in-memory shelf of files a
   reading tool handed to the model, so a writing tool of the same agent can store them
   elsewhere by id (2.52.0). Standard library only, no `agents.*` import (pinned by a
@@ -843,10 +846,16 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   reader's and the upload's). Denied in ABAP Assistant sessions. **Verified on a real
   library** (probe of 2026-12-17, app-only identity): `PUT .../items/{id}/content` with
   `If-Match` of the current eTag is 200 with a new eTag; with an old eTag (or cTag) 412
-  `notAllowed`, content untouched. **Not verified**: a write while the file is open in
-  Excel (for the web or desktop: 423 is assumed; another status ends as
-  `register_changed` or `upload_outcome_unknown`), a register saved by Excel itself,
-  and the tool through the app. `tests/test_sharepoint_register.py` (a fake library
+  `notAllowed`, content untouched. **Ran through the app on a landscape** (2026-12-18,
+  2.56.0, two workflow runs, read back through Graph): `check_register` and
+  `update_register`; the first call found no file and created the register by name,
+  three later calls updated it (each write a new Graph version, 1.0 to 4.0); the result
+  held 8 rows of 4 events, the key unique, the header as configured, `Reviewed at (UTC)`
+  filled and the manual column empty, and `check_file` passes it. **Not verified**: a
+  write while the file is open in Excel (for the web or desktop: 423 is assumed; another
+  status ends as `register_changed` or `upload_outcome_unknown`), a register saved by
+  Excel itself, and `register_changed` / `register_gone` on a landscape.
+  `tests/test_sharepoint_register.py` (a fake library
   with Graph's If-Match and conflict rules). **`check_register()`**, registered exactly
   when `update_register` is (the workflow calls it once at the start of a run, so a
   file an update would refuse shows before a costly review): the same item read and
@@ -3379,7 +3388,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   on AI Core (proved for a user upload by `scripts/probe_attachments.py`, not
   for a file that follows a tool result). Not known: the date key of an
   identifiers row (`createDate` is read) and paging beyond 100 events (a pinned
-  entry halves the period instead, unverified on a real realm); the
+  entry halves the period instead; whether a page came back full on a real realm
+  is not known, so the halving is unverified there); the
   supplier invitations and bids are read as one page (paging beyond it is not
   handled).
   `tests/test_ariba_tools.py`, `tests/test_ariba_registration.py` (helpers
@@ -3436,7 +3446,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   line of a filtered listing adds `c checked, f filtered out`. The tool
   descriptions of a pinned `list_events` say what the counts mean. Not known:
   the status text Ariba gives a completed event (the pins are compared with
-  what an admin types). Unit-tested only (`tests/test_ariba_filter.py`)
+  what an admin types). `tests/test_ariba_filter.py`. **Ran on a real realm**
+  (2026-12-18, 2.56.0, two workflow runs): the listing cycle listed 80 matching
+  events for a run, the listing step taking about 210 s; with `max_new_items` 2 and
+  `skip_seen_items`, the second run skipped the 2 `review_key` items of the first and
+  took the next 2
 - `agents/ariba_listing.py` — the complete event listing of a pinned
   `builtin:ariba` entry and the review key (2.56.0), standard library at import.
   `/events/identifiers` filters on the creation date only (`createDateFrom gt` /
@@ -3452,8 +3466,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `list_window(..., complete=False)` is the unpinned single read of at most 100
   (byte for byte as before). `review_key(event_id, close_date)` reads epoch ms
   or ISO 8601 with `Z`, `+HH:MM` or `+HHMM` (no zone = UTC, for the key only),
-  to the second; unreadable is `@none`. **Not verified on a real realm**: the
-  halving (that the two date bounds are exclusive and on the row's
+  to the second; unreadable is `@none`. The listing ran on a real realm
+  (2026-12-18: 80 matching events in one run, see `agents/ariba_filter.py`).
+  **Not verified on a real realm**: the halving (whether any page came back full
+  is not known; that the two date bounds are exclusive and on the row's
   `createDate`). `tests/test_ariba_listing.py`
 - `agents/ariba_pdf.py` — what `read_document` says about a PDF besides
   handing it over, standard library plus `cryptography` (already installed
@@ -5460,9 +5476,16 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   only rows and manual columns of the register (no formatting, dropdowns or filters) and
   refuses rather than drops (another sheet, a formula, a note, another header). Verified
   on a real library: the app-only `PUT` with `If-Match` (200 with the current eTag, 412
-  `notAllowed` with an old one, content untouched; probe 2026-12-17). Not verified: a
-  write while the file is open in Excel, a register saved by Excel itself, the Ariba
-  period halving on a real realm, and `update_register` through the app
+  `notAllowed` with an old one, content untouched; probe 2026-12-17). Ran on a landscape
+  (2026-12-18, two workflow runs, read back through Graph): `check_register` and
+  `update_register` through the app (the register created once, then updated three
+  times, a new Graph version each), `upload_document` into a `documents_folder` (five
+  PDFs, one of 4,579,456 bytes through the single `PUT`), and the pinned Ariba listing
+  cycle on a real realm (80 matching events, about 210 s; `review_key` items skipped by
+  the second run with `max_new_items` 2 and `skip_seen_items`). Not verified: a write
+  while the file is open in Excel, a register saved by Excel itself, the Ariba period
+  halving (whether a page came back full is not known), `already_stored` through the
+  app, and `register_changed` / `register_gone` on a landscape
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
