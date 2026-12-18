@@ -664,3 +664,48 @@ def test_either_key_needs_the_upload_folder_through_allow_upload():
         with pytest.raises(ViewConfigError) as refused:
             check_entry(cfg)
         assert str(refused.value) == "oauth.allow_upload: requires oauth.upload_folder"
+
+
+# --- identifier columns (2.57.0) -----------------------------------------------
+
+def test_identifier_columns_are_read_and_stored():
+    reg = register_config(_register(identifier_columns=["Event id", "Supplier"]))
+    assert reg.identifier_columns == ("Event id", "Supplier")
+    stored = register_stored(reg)
+    assert stored["identifier_columns"] == ["Event id", "Supplier"]
+    assert list(stored) == ["path", "sheet", "key", "columns", "manual_columns",
+                            "identifier_columns"]
+    # A non-key column may be one too.
+    assert register_config(_register(identifier_columns=["Title"])).identifier_columns \
+        == ("Title",)
+    assert check_entry(_register(identifier_columns=["Event id"])) is None
+
+
+def test_without_identifier_columns_nothing_changes():
+    for change in ({}, {"identifier_columns": None}, {"identifier_columns": []}):
+        reg = register_config(_register(**change))
+        assert reg.identifier_columns == ()
+        assert "identifier_columns" not in register_stored(reg)
+    # The default keeps every existing construction valid.
+    assert RegisterConfig("R.xlsx", "S", ("a",), ("a",), ()).identifier_columns == ()
+
+
+@pytest.mark.parametrize("value, field", [
+    ("Event id", "oauth.register.identifier_columns:"),
+    ({"Event id": True}, "oauth.register.identifier_columns:"),
+    ([f"C{i}" for i in range(6)], "oauth.register.identifier_columns:"),
+    ([SECRET], "oauth.register.identifier_columns[0]:"),
+    (["Event id", "event id"], "oauth.register.identifier_columns[1]:"),
+    (["Event id", "Event id"], "oauth.register.identifier_columns[1]:"),
+    (["Comment"], "oauth.register.identifier_columns[0]:"),
+    (["Reviewed at (UTC)"], "oauth.register.identifier_columns[0]:"),
+    ([7], "oauth.register.identifier_columns[0]:"),
+    ([None], "oauth.register.identifier_columns[0]:"),
+])
+def test_bad_identifier_columns_are_refused_by_field_and_position(value, field):
+    for call in (register_config, check_entry):
+        with pytest.raises(ViewConfigError) as refused:
+            call(_register(identifier_columns=value))
+        text = str(refused.value)
+        assert text.startswith(field), text
+        assert SECRET not in text and "Supplier" not in text and "Comment" not in text

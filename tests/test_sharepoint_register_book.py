@@ -350,6 +350,47 @@ def test_invalid_rows_are_checked_before_the_file_is_read():
     refused("invalid_rows", b"not a workbook", CFG, [row(event="")], T1)
 
 
+IDS = RegisterConfig(
+    path=CFG.path, sheet=CFG.sheet, key=CFG.key, columns=CFG.columns,
+    manual_columns=CFG.manual_columns, identifier_columns=("Event id",),
+)
+
+
+@pytest.mark.parametrize("event", [
+    "Doc123", "ACM_42680131", "s0123456789ab", "a", "x" * 64, "A.b-c_9",
+])
+def test_identifier_columns_accept_plain_ids(event):
+    assert merge(None, IDS, [row(event=event)], T1).added == 1
+
+
+@pytest.mark.parametrize("event", [
+    "Doc1@20261214T150153Z", 123, 1.5, True, None, "", "x" * 65, "Doc 1",
+    " Doc1", "Doc1\n", "Docé1", "Doc/1", "Doc1:", "\u0661",
+])
+def test_identifier_columns_refuse_anything_else_without_echoing_it(event):
+    err = refused("invalid_rows", None, IDS, [row(), row(event=event, supplier="B")], T1)
+    assert err.message == (
+        'rows[1] column "Event id": must be an identifier (letters, digits, _ . -)'
+    )
+    if isinstance(event, str) and event:
+        assert event.strip() not in err.message.replace("Event id", "")
+
+
+def test_identifier_columns_are_checked_before_the_file_is_read():
+    refused("invalid_rows", b"not a workbook", IDS, [row(event="Doc1@x")], T1)
+
+
+def test_without_identifier_columns_any_text_still_goes():
+    assert merge(None, CFG, [row(event="Doc1@20261214T150153Z")], T1).added == 1
+
+
+def test_a_file_value_in_an_identifier_column_is_not_rechecked():
+    # Rows already in the file are not validated again: only rows sent are.
+    first = merge(None, CFG, [row(event="Doc1@20261214T150153Z")], T1).data
+    merged = merge(first, IDS, [row(event="Doc2", supplier="B")], T2)
+    assert merged.added == 1 and merged.total == 2
+
+
 def test_exactly_200_rows_and_1000_characters_are_allowed():
     rows = [row(str(i), remarks="x" * 1000) for i in range(200)]
     assert merge(None, CFG, rows, T1).total == 200

@@ -91,6 +91,7 @@ from agents.db import (
     RECONCILE_KEYS,
     RECONCILE_MODE_MESSAGE,
     VALID_AUTH_MODES,
+    WORKFLOW_RUN_TIMEOUT_MAX,
     SessionLocal,
     agent_referrers,
     agent_where_used,
@@ -1594,12 +1595,14 @@ class WorkflowPayload(BaseModel):
     description: str = ""
     api_slug: str = ""
     run_as_principal: str = ""
-    # Bounds mirror AgentPayload.run_timeout_seconds, except for the ceiling:
-    # the BTP scheduler's async timeout defaults to 30 minutes, so a run
-    # allowed to exceed 1800s would be reported failed by the scheduler while
-    # it was still working. 0 (or any value below the floor) would make every
-    # run fail instantly at asyncio.wait_for.
-    run_timeout_seconds: int = Field(default=1800, ge=60, le=1800)
+    # Bounds mirror AgentPayload.run_timeout_seconds: one day at most (2.57.0;
+    # it was 1800 before). The BTP scheduler's async timeout defaults to 30
+    # minutes, so a scheduled run longer than that is reported failed by the
+    # scheduler while it still works unless the job's own async timeout is
+    # raised as well; a Run now is not affected. The step timeout keeps its
+    # 1800s ceiling. 0 (or any value below the floor) would make every run
+    # fail instantly at asyncio.wait_for.
+    run_timeout_seconds: int = Field(default=1800, ge=60, le=WORKFLOW_RUN_TIMEOUT_MAX)
     skip_seen_items: bool = True
     # Each parallel item invokes agents against the same target systems and
     # the same model quota; an unbounded value is a self-inflicted overload.
