@@ -633,7 +633,7 @@
                 <input type="text" id="workflow-run-as" placeholder="svc@example.com">
             </label>
             <label>Run timeout (seconds)
-                <input type="number" id="workflow-timeout" value="1800" min="60">
+                <input type="number" id="workflow-timeout" value="1800" min="60" max="86400">
             </label>
             <label>Max items in parallel <span style="color:var(--muted);font-weight:normal">(1 keeps load on the target systems predictable)</span>
                 <input type="number" id="workflow-max-parallel" value="1" min="1">

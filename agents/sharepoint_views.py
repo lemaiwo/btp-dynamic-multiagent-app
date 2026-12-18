@@ -62,6 +62,7 @@ MAX_PATH_CHARS = 400
 MAX_REGISTER_COLUMNS = 30
 MAX_MANUAL_COLUMNS = 10
 MAX_REGISTER_KEY = 3
+MAX_IDENTIFIER_COLUMNS = 5
 MAX_COLUMN_NAME_CHARS = 60
 MAX_SHEET_CHARS = 31  # Excel's own limit on a sheet name
 # The column the app itself writes into every register row; no configured
@@ -138,13 +139,15 @@ class RegisterConfig:
     """The register of an entry: one workbook the app reads, merges and
     writes back. ``key`` names the columns that identify a row (a subset of
     ``columns``); ``manual_columns`` are filled in by people and only ever
-    copied from the old row. All of it is configuration, never a tool
-    argument."""
+    copied from the old row; ``identifier_columns`` (a subset of ``columns``,
+    empty by default) hold plain ids only, checked on every row sent. All of
+    it is configuration, never a tool argument."""
     path: str
     sheet: str
     key: tuple[str, ...]
     columns: tuple[str, ...]
     manual_columns: tuple[str, ...]
+    identifier_columns: tuple[str, ...] = ()
 
 
 def column_index(letters: str) -> int:
@@ -497,7 +500,8 @@ def check_entry(cfg: dict[str, Any]) -> dict[str, TableView | CalendarView] | No
     return views
 
 
-_REGISTER_KEYS = ("path", "sheet", "key", "columns", "manual_columns")
+_REGISTER_KEYS = ("path", "sheet", "key", "columns", "manual_columns",
+                  "identifier_columns")
 # Excel refuses these in a sheet name, and a name that starts or ends with an
 # apostrophe; "History" is reserved by Excel (shared-workbook change log).
 _SHEET_RULE = (
@@ -556,7 +560,10 @@ def register_config(cfg: dict[str, Any]) -> RegisterConfig | None:
     ``manual_columns`` (optional) at most 10 names, distinct over both lists
     whatever their case, one line, NFC, no edge whitespace, at most 60
     characters each; ``key`` 1 to 3 distinct names out of ``columns`` (a
-    manual column is no key: the model never sees it). Every value is taken
+    manual column is no key: the model never sees it);
+    ``identifier_columns`` (optional; absent, ``null`` or ``[]`` = none) 1 to
+    5 distinct names out of ``columns``, whose values a row sent must hold as
+    plain ids (``sharepoint_register_book``). Every value is taken
     exactly as given, never repaired; unknown keys are refused. Needs
     ``allow_upload: true``: the register is written. That switch in turn
     needs an ``upload_folder`` (:func:`upload_config`), so an entry with a
@@ -598,12 +605,32 @@ def register_config(cfg: dict[str, Any]) -> RegisterConfig | None:
                 "once"
             )
         key.append(name)
-    return RegisterConfig(path, sheet, tuple(key), columns, manual)
+    ids = _subset(raw.get("identifier_columns"), columns,
+                  "oauth.register.identifier_columns", MAX_IDENTIFIER_COLUMNS)
+    return RegisterConfig(path, sheet, tuple(key), columns, manual, ids)
+
+
+def _subset(value: Any, columns: tuple[str, ...], where: str, high: int) -> tuple[str, ...]:
+    """An optional list of 1 to ``high`` distinct names out of ``columns``
+    (exact, so never a manual column); absent, ``null`` or ``[]`` is none. A
+    refusal names the position, never the name."""
+    if value is None or value == []:
+        return ()
+    if not isinstance(value, list) or len(value) > high:
+        raise ViewConfigError(f"{where}: must be a list of at most {high} column names")
+    out: list[str] = []
+    for i, name in enumerate(value):
+        if not isinstance(name, str) or name not in columns or name in out:
+            raise ViewConfigError(
+                f"{where}[{i}]: must name a column of oauth.register.columns, once"
+            )
+        out.append(name)
+    return tuple(out)
 
 
 def register_stored(register: RegisterConfig) -> dict[str, Any]:
     """The stored (plain JSON) form of a checked register; no
-    ``manual_columns`` when there are none."""
+    ``manual_columns`` or ``identifier_columns`` when there are none."""
     out: dict[str, Any] = {
         "path": register.path,
         "sheet": register.sheet,
@@ -612,6 +639,8 @@ def register_stored(register: RegisterConfig) -> dict[str, Any]:
     }
     if register.manual_columns:
         out["manual_columns"] = list(register.manual_columns)
+    if register.identifier_columns:
+        out["identifier_columns"] = list(register.identifier_columns)
     return out
 
 

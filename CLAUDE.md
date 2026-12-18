@@ -886,7 +886,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `MAX_ROWS_PER_CALL` = 200) hold exactly `cfg.columns`: text up to 1,000 characters
   without control characters but line feed and tab, a whole number within 2^53, a
   finite float, a boolean or null; an empty key part or a key twice is `invalid_rows`
-  (row position and rule, never a value). Text is always written as text (`=...` and
+  (row position and rule, never a value). **Identifier columns** (2.57.0,
+  `cfg.identifier_columns`): the value a row SENDS in such a column must be a string of
+  1 to 64 characters (`MAX_IDENTIFIER_CHARS`), each an ASCII letter, digit, `_`, `.` or
+  `-`, checked by set membership (no regular expression on model text); a number,
+  boolean, null or any other text is `invalid_rows` `rows[i] column "<name>": must be
+  an identifier (letters, digits, _ . -)`, before the file is read. Values already in
+  the file are not checked again, so a register that holds another value in such a
+  column is not refused. Text is always written as text (`=...` and
   `#N/A` stay text). **Refused as `register_layout`, nothing produced**: a missing
   sheet, any other sheet (counted in the workbook part, whatever its kind), a header
   row other than `header_of(cfg)` (exact text cells), a value right of the header, a
@@ -929,13 +936,19 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   not the entry's own `oauth.path`, compared case-folded), `sheet` (1 to 31
   characters, the pin form, none of `[ ] : * ? / \`, no leading or trailing
   `'`, not `History` in any case), `columns` (1 to 30), optional
-  `manual_columns` (0 to 10; absent, `null` or `[]` = none) and `key` (1 to 3
+  `manual_columns` (0 to 10; absent, `null` or `[]` = none), `key` (1 to 3
   distinct names that are exactly in `columns`, so a manual column is never a
-  key); every name in the pin form, at most 60 characters, distinct across
+  key) and, since 2.57.0, optional `identifier_columns` (absent, `null` or `[]` =
+  none; 1 to 5 distinct names exactly in `columns`, never a manual column; a
+  refusal `oauth.register.identifier_columns[i]:` names the position; the row
+  values they demand are `sharepoint_register_book`'s, and `describe` tells the
+  model each holds the plain id, never a review key with `@`); every name in the pin form, at most 60 characters, distinct across
   both lists case-folded, `Reviewed at (UTC)` (`REVIEWED_AT_COLUMN`, written by
   the app) refused in any case; unknown keys refused; a refusal names the
   field and the position (`oauth.register.columns[2]:`), never a value.
-  `register_stored` is its stored form (`manual_columns` left out when empty).
+  `register_stored` is its stored form (`manual_columns` and
+  `identifier_columns` left out when empty; `RegisterConfig.identifier_columns`
+  defaults to `()`, so a register without the key is read and stored as before).
   Both keys on any other server are a 422 (`AgentPayload.documents_folder`,
   `register`, handed on untrimmed and deep-copied); an entry without them is
   stored byte for byte as before. 1 to 10 views, named `[a-z][a-z0-9_]{0,31}`, of two
@@ -4322,7 +4335,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   fan-out step returning `WorkItem`s, and per-item branches the fan-out step
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
   every start, never-raising `_finalize` with its three attempts, shutdown
-  cancel). Steps hand plain text to each other; the join
+  cancel). A run's `run_timeout_seconds` is 60 to 86,400 s (one day,
+  `db.WORKFLOW_RUN_TIMEOUT_MAX`, the admin payload's ceiling since 2.57.0; 1800
+  before), a step's `step_timeout_seconds` still 10 to 1800; the stale sweep reads
+  each run's own timeout (a run whose workflow is gone: the ceiling). A scheduled
+  run longer than the BTP scheduler job's async timeout (30 minutes by default) is
+  reported failed there while it still runs unless that job's timeout is raised
+  too. Steps hand plain text to each other; the join
   step sees one `## From` block per branch taken. **Item cap** (2.53.0): an
   optional `max_new_items` in the fan-out step's `config` limits how many NEW
   items one run processes (`_apply_item_cap`). The items are walked in listed
@@ -5485,7 +5504,16 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   the second run with `max_new_items` 2 and `skip_seen_items`). Not verified: a write
   while the file is open in Excel, a register saved by Excel itself, the Ariba period
   halving (whether a page came back full is not known), `already_stored` through the
-  app, and `register_changed` / `register_gone` on a landscape
+  app, and `register_changed` / `register_gone` on a landscape;
+  2.57.0 adds the optional `register.identifier_columns` of a `builtin:sharepoint`
+  entry (1 to 5 columns whose values a row sent must be plain ids, 1 to 64 of
+  `A-Za-z0-9_.-`, else `invalid_rows`; values already in the file are not checked)
+  and raises the ceiling of a workflow's run timeout from 1800 to 86,400 s (the step
+  timeout stays at most 1800; the classic admin's field allows the same range): no
+  new resource, environment variable, role, table or column (HANA schema generation
+  unchanged, still 15); stored entries and workflows are unchanged. A scheduled
+  workflow run longer than 30 minutes also needs the scheduler job's async timeout
+  raised
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
