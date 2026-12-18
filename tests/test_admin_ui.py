@@ -2329,6 +2329,22 @@ row.querySelector('.mcp-url').value = 'builtin:sharepoint';
 syncDestinationFields(row);
 assert.strictEqual(row.querySelector('.dest-allow_upload').checked, false);
 
+// 7c2a. The register's keys are the server's to judge: the page has no
+//       allow-list, so identifier_columns (2.57.0) is shown and sent as typed.
+{
+    const reg = { path: 'General/Register.xlsx', sheet: 'Suppliers', key: ['Event id'],
+        columns: ['Event id', 'Supplier'], identifier_columns: ['Event id'] };
+    const sp = { ...SP_UP, register: reg };
+    const got = addAndCollect({ url: 'builtin:sharepoint', auth_mode: 'destination',
+        oauth: JSON.parse(JSON.stringify(sp)) });
+    assert.deepStrictEqual(JSON.parse(got.row.querySelector('.dest-register').value), reg);
+    assert.deepStrictEqual(got.out.oauth.register, reg, 'a stored register keeps identifier_columns');
+    got.row.querySelector('.dest-register').value =
+        JSON.stringify({ ...reg, identifier_columns: ['Event id', 'Supplier'] });
+    assert.deepStrictEqual(collectMcpServers()[0].oauth.register.identifier_columns,
+        ['Event id', 'Supplier'], 'a typed identifier_columns is sent as typed');
+}
+
 // 7c2b. builtin:sharepoint documents folder and register: the folder as
 //       typed, the register as JSON in its stored key order; both need
 //       "Allow upload", and neither is dropped silently when it is off.
