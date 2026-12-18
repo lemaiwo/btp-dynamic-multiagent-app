@@ -63,8 +63,15 @@ TEXT keys that differ only in leading zeros stay two keys.
 but line feed and tab), a whole number within Excel's precision, a finite
 float, a boolean or ``None``. A refusal is ``invalid_rows`` naming the row's
 position and the rule, never a value. They are checked before the file is
-read. Text is always written as text: ``=SUM(...)`` or ``#N/A`` from the model
-or from a manual cell stays text.
+read. A column of ``cfg.identifier_columns`` holds a plain id: a string of 1
+to :data:`MAX_IDENTIFIER_CHARS` characters, each a letter, digit, ``_``, ``.``
+or ``-`` (ASCII; checked by set membership, no regular expression runs on what
+the model sent); anything else, a number or null included, is
+``invalid_rows``. Only rows SENT are checked: a value already in the file is
+never validated again, so a file that holds another value in such a column
+(written before the column was declared, or by a person) is not refused.
+Text is always written as text: ``=SUM(...)`` or ``#N/A`` from the model or
+from a manual cell stays text.
 
 **Changed.** A matched row whose columns equal the given values (empty text
 and ``None`` alike, a boolean never equal to a number) is left exactly as it
@@ -88,6 +95,7 @@ import io
 import json
 import logging
 import math
+import string
 import unicodedata
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -112,7 +120,8 @@ logger = logging.getLogger(__name__)
 
 __all__ = [
     "MAX_EXCEL_TEXT", "MAX_OUTPUT_BYTES", "MAX_REGISTER_ROWS", "MAX_ROWS_PER_CALL",
-    "MAX_SCANNED_ROWS", "MAX_TEXT_CHARS", "Merged", "header_of", "merge", "check_file",
+    "MAX_IDENTIFIER_CHARS", "MAX_SCANNED_ROWS", "MAX_TEXT_CHARS", "Merged", "header_of",
+    "merge", "check_file",
     "LAYOUT_PROBLEMS", "layout_problem",
 ]
 
@@ -123,6 +132,9 @@ MAX_OUTPUT_BYTES = 4 * 1024 * 1024
 # gap is never taken for the end of the data), so this bounds the time.
 MAX_SCANNED_ROWS = 100_000
 MAX_TEXT_CHARS = 1000
+MAX_IDENTIFIER_CHARS = 64
+_IDENTIFIER_CHARS = frozenset(string.ascii_letters + string.digits + "_.-")
+_IDENTIFIER_RULE = "must be an identifier (letters, digits, _ . -)"
 MAX_EXCEL_TEXT = 32_767
 # Excel stores a number as a double: a whole number beyond this changes.
 MAX_EXACT_INT = 2 ** 53
@@ -294,6 +306,11 @@ def _value_rule(value: Any) -> str | None:
     return "must be text, a number, true, false or empty"
 
 
+def _is_identifier(value: Any) -> bool:
+    return (isinstance(value, str) and 1 <= len(value) <= MAX_IDENTIFIER_CHARS
+            and all(ch in _IDENTIFIER_CHARS for ch in value))
+
+
 def _stored(value: Any) -> Any:
     return None if value == "" and isinstance(value, str) else value
 
@@ -327,6 +344,9 @@ def _check_rows(cfg: RegisterConfig, rows: Any) -> list[tuple[tuple[str, ...], l
             rule = _value_rule(value)
             if rule:
                 raise _invalid(f'{at} column "{column}"', rule)
+        for column in cfg.identifier_columns:
+            if not _is_identifier(given[column]):
+                raise _invalid(f'{at} column "{column}"', _IDENTIFIER_RULE)
         key = tuple(_key_text(given[c]) for c in cfg.key)
         for column, part in zip(cfg.key, key):
             if not part:

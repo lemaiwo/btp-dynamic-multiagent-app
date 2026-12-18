@@ -259,6 +259,17 @@ def test_the_description_names_the_columns_the_key_and_what_not_to_send():
     assert set(tool.function_schema.json_schema["properties"]) == {"rows"}
 
 
+def test_the_description_names_each_identifier_column_as_a_plain_id():
+    ids = {**ENTRY, "register": {**REGISTER, "identifier_columns": ["Event id"]}}
+    text = _toolset(FakeLibrary(), ids).tools["update_register"].description or ""
+    assert '"Event id" holds a plain identifier' in text
+    assert "letters, digits, _ . -" in text
+    assert "never a review key with @" in text
+    # Without the key the description says nothing of identifiers.
+    plain = _toolset(FakeLibrary()).tools["update_register"].description or ""
+    assert "plain identifier" not in plain
+
+
 # --- create ---------------------------------------------------------------------
 
 async def test_a_missing_register_is_created_in_its_folder_never_replacing_one():
