@@ -1,5 +1,6 @@
 import {
-    NOTE_MAX, approvalStatusState, canDecide, decidedText, decisionBody, isRunLive, itemLabel, noteProblem
+    ANSWER_MAX, NOTE_MAX, answerProblem, approvalStatusState, canDecide, decidedText, decisionBody, isInput,
+    isRunLive, itemLabel, kindTextKey, noteProblem
 } from "com/agent/admin/model/workflowApprovals";
 
 QUnit.module("workflowApprovals: the decision note");
@@ -98,4 +99,48 @@ QUnit.test("who decided and when, or when it expired, or nothing while it waits"
     assert.strictEqual(
         decidedText({ status: "waiting", decided_by: null, decided_at: null, expires_at: "2026-12-26T08:00:00Z" }), null
     );
+});
+
+QUnit.module("workflowApprovals: input steps");
+
+QUnit.test("the kind: approval or input; an item without one is an approval", function (assert) {
+    assert.ok(isInput({ kind: "input" }));
+    assert.notOk(isInput({ kind: "approval" }));
+    assert.notOk(isInput({}), "an older answer without kind");
+    assert.notOk(isInput(undefined));
+    assert.strictEqual(kindTextKey("input"), "approvalKindInput");
+    assert.strictEqual(kindTextKey("approval"), "approvalKindApproval");
+    assert.strictEqual(kindTextKey(undefined), "approvalKindApproval");
+    assert.strictEqual(kindTextKey("bogus"), "approvalKindApproval");
+});
+
+QUnit.test("an answer goes as typed with the decision answer; the other decisions carry none", function (assert) {
+    assert.deepEqual(
+        decisionBody("answer", "", "4711\n\tcost centre"),
+        { decision: "answer", answer: "4711\n\tcost centre" },
+        "exactly decision and answer"
+    );
+    assert.deepEqual(
+        decisionBody("answer", "Asked finance.", "4711"),
+        { decision: "answer", note: "Asked finance.", answer: "4711" }
+    );
+    assert.deepEqual(decisionBody("reject", "", "typed but declined"), { decision: "reject" }, "a decline sends no answer");
+    assert.deepEqual(decisionBody("approve", "ok", "x"), { decision: "approve", note: "ok" });
+});
+
+QUnit.test("the answer rules are the server's check_answer", function (assert) {
+    assert.strictEqual(answerProblem("4711"), "");
+    assert.strictEqual(answerProblem("Line one\nline two\ttabbed"), "", "line feed and tab are allowed");
+    assert.strictEqual(answerProblem("x".repeat(ANSWER_MAX)), "", "exactly 20,000 is allowed");
+    assert.strictEqual(answerProblem("\u{1F600}".repeat(ANSWER_MAX)), "", "counted in code points");
+    assert.strictEqual(answerProblem(""), "inputAnswerRequired");
+    assert.strictEqual(answerProblem(undefined), "inputAnswerRequired");
+    assert.strictEqual(answerProblem(null), "inputAnswerRequired");
+    assert.strictEqual(answerProblem("x".repeat(ANSWER_MAX + 1)), "inputAnswerTooLong");
+    assert.strictEqual(answerProblem(" 4711"), "inputAnswerEdge", "a leading space is refused, never trimmed");
+    assert.strictEqual(answerProblem("4711\n"), "inputAnswerEdge", "a trailing line feed too");
+    ["a\rb", "a\u0000b", "a\u007fb", "a\ud800b", "a\u200bb", "a\u202eb", "a\u2028b", "a\u2029b"].forEach((answer) => {
+        assert.strictEqual(answerProblem(answer), "inputAnswerControl", JSON.stringify(answer));
+    });
+    assert.strictEqual(answerProblem(" ".repeat(ANSWER_MAX + 1)), "inputAnswerTooLong", "length is judged first, as the server does");
 });

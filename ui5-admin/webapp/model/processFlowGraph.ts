@@ -62,7 +62,7 @@ const RUN_STATE: Record<string, FlowNodeState> = {
     // Cancelled by a shutdown or a reload rather than by anything the step
     // did — neither a success nor a failure of the workflow.
     interrupted: "Neutral",
-    // An approval step waiting for a person: still in flight, like running.
+    // An approval or input step waiting for a person: still in flight, like running.
     waiting: "Critical",
     // An approver turned the item down at this step.
     rejected: "Negative"
@@ -203,6 +203,20 @@ export const DETERMINISTIC_STATE_TEXT = "no model";
  * for a person rather than computing anything. */
 export const APPROVAL_GLYPH = "✋";
 export const APPROVAL_STATE_TEXT = "a person decides";
+/** And for an input step, which waits for a person's answer. */
+export const INPUT_GLYPH = "✎";
+export const INPUT_STATE_TEXT = "a person answers";
+
+/** The title marker and state text of a node that runs no model. */
+function markerOf(kind: string): { glyph: string; stateText: string } {
+    if (kind === "approval") {
+        return { glyph: APPROVAL_GLYPH, stateText: APPROVAL_STATE_TEXT };
+    }
+    if (kind === "input") {
+        return { glyph: INPUT_GLYPH, stateText: INPUT_STATE_TEXT };
+    }
+    return { glyph: DETERMINISTIC_GLYPH, stateText: DETERMINISTIC_STATE_TEXT };
+}
 
 function makeNode(spec: {
     nodeId: string;
@@ -218,14 +232,15 @@ function makeNode(spec: {
 }): FlowNode {
     const kind = spec.kind || "agent";
     if (kind !== "agent") {
+        const marker = markerOf(kind);
         return {
             nodeId: spec.nodeId,
             laneId: spec.laneId,
-            title: `${kind === "approval" ? APPROVAL_GLYPH : DETERMINISTIC_GLYPH} ${kind}`,
+            title: `${marker.glyph} ${kind}`,
             texts: spec.summary ? [...spec.texts, spec.summary] : spec.texts,
             children: spec.children,
             state: "Neutral",
-            stateText: kind === "approval" ? APPROVAL_STATE_TEXT : DETERMINISTIC_STATE_TEXT,
+            stateText: marker.stateText,
             highlighted: false,
             branchKey: spec.branchKey,
             position: spec.position,

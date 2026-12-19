@@ -1,8 +1,10 @@
 import { ValueState } from "sap/ui/core/library";
 import { isLiveStatus } from "./autoRefresh";
+import { multilineProblem } from "./workflowStepRules";
 import type { WorkflowItemRun } from "../service/types";
 import type {
-    WorkflowApproval, WorkflowApprovalDecision, WorkflowApprovalDecisionBody, WorkflowApprovalStatus
+    WorkflowApproval, WorkflowApprovalDecision, WorkflowApprovalDecisionBody, WorkflowApprovalKind,
+    WorkflowApprovalStatus
 } from "../service/workflowApprovalTypes";
 
 /**
@@ -11,7 +13,8 @@ import type {
  * The note rules mirror `check_note` in agents/workflow_approvals.py and add
  * none: at most 2,000 characters (code points, as Python counts them), no
  * control character other than a line feed or a tab, no lone surrogate. An
- * empty note is no note. Pure, so it is unit-testable without a view.
+ * empty note is no note. An input step's answer follows `check_answer` of
+ * agents/step_input.py. Pure, so it is unit-testable without a view.
  */
 
 /** The longest note the server stores. */
@@ -31,11 +34,49 @@ export function noteProblem(note: string | null | undefined): NoteProblem {
     return refused ? "approvalNoteControl" : "";
 }
 
+/** The longest answer the server stores (`ANSWER_MAX`). */
+export const ANSWER_MAX = 20000;
+
+/** The i18n key of what is wrong with an input step's answer, "" when the
+ * server would take it: `check_answer` of agents/step_input.py, in its
+ * order (present, length, edges, characters). */
+export type AnswerProblem = "" | "inputAnswerRequired" | "inputAnswerTooLong" | "inputAnswerEdge" | "inputAnswerControl";
+
+export function answerProblem(answer: string | null | undefined): AnswerProblem {
+    const text = answer ?? "";
+    if (text === "") {
+        return "inputAnswerRequired";
+    }
+    if (Array.from(text).length > ANSWER_MAX) {
+        return "inputAnswerTooLong";
+    }
+    const problem = multilineProblem(text);
+    return problem === "edge" ? "inputAnswerEdge" : problem === "control" ? "inputAnswerControl" : "";
+}
+
 /** The decision route's body: exactly `decision`, plus `note` when one was
- * written. The note goes as typed: the server stores it as given. */
-export function decisionBody(decision: WorkflowApprovalDecision, note: string | null | undefined): WorkflowApprovalDecisionBody {
+ * written, plus `answer` with the decision `answer` only. Note and answer go
+ * as typed: the server stores them as given. */
+export function decisionBody(
+    decision: WorkflowApprovalDecision, note: string | null | undefined, answer?: string | null
+): WorkflowApprovalDecisionBody {
     const text = note ?? "";
-    return text === "" ? { decision } : { decision, note: text };
+    const body: WorkflowApprovalDecisionBody = text === "" ? { decision } : { decision, note: text };
+    if (decision === "answer") {
+        body.answer = answer ?? "";
+    }
+    return body;
+}
+
+/** Whether the item is an input step's (a question to answer); one without
+ * a kind is an approval. */
+export function isInput(approval: Pick<WorkflowApproval, "kind"> | null | undefined): boolean {
+    return !!approval && approval.kind === "input";
+}
+
+/** The i18n key of the item's kind, for the Kind column. */
+export function kindTextKey(kind: WorkflowApprovalKind | string | null | undefined): "approvalKindInput" | "approvalKindApproval" {
+    return kind === "input" ? "approvalKindInput" : "approvalKindApproval";
 }
 
 const APPROVAL_STATES: Record<WorkflowApprovalStatus, ValueState> = {

@@ -297,7 +297,7 @@
                                                 'workflow>cfg/extract_json', 'workflow>cfg/regex_pattern',
                                                 'workflow>cfg/template', 'workflow>cfg/truncate',
                                                 'workflow>cfg/method', 'workflow>cfg/destination', 'workflow>cfg/path',
-                                                'workflow>cfg/code', 'workflow>cfg/approval_title'
+                                                'workflow>cfg/code', 'workflow>cfg/approval_title', 'workflow>cfg/input_title'
                                             ], formatter: '.stepRowSummary' }"
                                             maxLines="1"
                                             wrapping="false" />
@@ -374,6 +374,8 @@
                                                 <core:Item key="python" text="{i18n>stepKindPython}" />
                                                 <!-- Never the fan-out step: an approval lists no items. -->
                                                 <core:Item key="approval" text="{i18n>stepKindApproval}" enabled="{= !${workflow>fan_out} }" />
+                                                <!-- Never the fan-out step either; it may open the main line. -->
+                                                <core:Item key="input" text="{i18n>stepKindInput}" enabled="{= !${workflow>fan_out} }" />
                                             </Select>
                                         </VBox>
                                         <VBox class="sapUiSmallMarginEnd sapUiTinyMarginBottom" visible="{= ${workflow>kind} === 'agent' }">
@@ -595,6 +597,34 @@
                                         </VBox>
                                         <Label text="{i18n>stepApprovalHours}" labelFor="stepApprovalHours" />
                                         <StepInput id="stepApprovalHours" value="{workflow>cfg/approval_hours}" min="1" max="720" step="24" width="8rem" />
+                                    </f:SimpleForm>
+
+                                    <!-- input: exactly a title, a question and an expiry
+                                         (InputConfig); the step names no agent. No maxLength
+                                         on the TextArea: a browser counts UTF-16 units, the
+                                         server code points (workflowStepRules.ts checks). -->
+                                    <f:SimpleForm visible="{= ${workflow>kind} === 'input' }" layout="ResponsiveGridLayout" editable="true" labelSpanXL="2" labelSpanL="2" labelSpanM="3" labelSpanS="12" columnsXL="1" columnsL="1" columnsM="1" adjustLabelSpan="false" class="sapUiSmallMarginTop">
+                                        <Label text="{i18n>stepInputTitle}" labelFor="stepInputTitle" required="true" />
+                                        <Input
+                                            id="stepInputTitle"
+                                            value="{workflow>cfg/input_title}"
+                                            valueLiveUpdate="true"
+                                            placeholder="{i18n>stepInputTitlePlaceholder}"
+                                            visible="{= ${workflow>kind} === 'input' }" />
+                                        <Label text="{i18n>stepInputQuestion}" labelFor="stepInputQuestion" required="true" />
+                                        <VBox width="100%">
+                                            <TextArea
+                                                id="stepInputQuestion"
+                                                value="{workflow>cfg/input_question}"
+                                                valueLiveUpdate="true"
+                                                rows="4"
+                                                width="100%"
+                                                placeholder="{i18n>stepInputQuestionPlaceholder}"
+                                                visible="{= ${workflow>kind} === 'input' }" />
+                                            <Text text="{i18n>stepInputHint}" class="sapUiTinyMarginTop" />
+                                        </VBox>
+                                        <Label text="{i18n>stepInputHours}" labelFor="stepInputHours" />
+                                        <StepInput id="stepInputHours" value="{workflow>cfg/input_hours}" min="1" max="720" step="24" width="8rem" />
                                     </f:SimpleForm>
                                 </content>
                             </Panel>

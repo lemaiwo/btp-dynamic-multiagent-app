@@ -78,8 +78,9 @@
                     showIcon="true"
                     class="sapUiSmallMarginTop" />
 
-                <!-- The run's approval steps. A row opens the approval: its
-                     text as plain text, and Approve / Reject while it waits
+                <!-- The run's approval and input steps. A row opens it: its
+                     text as plain text, and Approve / Reject (an input: Send
+                     answer / Decline) while it waits
                      (controller/workflow/ApprovalDialog.ts). -->
                 <Panel
                     id="approvalsPanel"
@@ -91,6 +92,7 @@
                     <Table id="approvalsTable" items="{run>/approvals}" noDataText="{i18n>approvalsNone}">
                         <columns>
                             <Column><Text text="{i18n>colApprovalTitle}" /></Column>
+                            <Column><Text text="{i18n>colApprovalKind}" /></Column>
                             <Column><Text text="{i18n>colApprovalItem}" /></Column>
                             <Column><Text text="{i18n>colStatus}" /></Column>
                             <Column minScreenWidth="Tablet" demandPopin="true"><Text text="{i18n>colWaitingSince}" /></Column>
@@ -101,6 +103,7 @@
                             <ColumnListItem type="Navigation" press=".onOpenApproval" tooltip="{i18n>approvalOpenTooltip}">
                                 <cells>
                                     <Text text="{run>title}" />
+                                    <Text text="{ path: 'run>kind', formatter: '.approvalKindText' }" />
                                     <Text text="{ parts: ['run>item_run_id', 'run>item_title'], formatter: '.approvalItemText' }" />
                                     <ObjectStatus
                                         text="{run>status}"
