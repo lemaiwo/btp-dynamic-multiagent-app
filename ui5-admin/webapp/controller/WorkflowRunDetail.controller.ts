@@ -5,7 +5,7 @@ import formatter from "../model/formatter";
 import { buildDefinitionGraph, decorateWithRun, FlowGraph } from "../model/processFlowGraph";
 import Poller, { clockText, isLiveStatus, statusLine } from "../model/autoRefresh";
 import type { PollOutcome } from "../model/autoRefresh";
-import { approvalStatusState, isRunLive, itemLabel } from "../model/workflowApprovals";
+import { approvalStatusState, decidedText, isRunLive, itemLabel } from "../model/workflowApprovals";
 import ApprovalDialog from "./workflow/ApprovalDialog";
 import type ColumnListItem from "sap/m/ColumnListItem";
 import type { WorkflowApproval } from "../service/workflowApprovalTypes";
@@ -263,12 +263,18 @@ export default class WorkflowRunDetail extends BaseController {
         return label === null ? this.text("stepMainLine") : label;
     }
 
-    /** Who decided and when; empty while the approval waits. */
-    public approvalDecidedText(decidedBy: string | null, decidedAt: string | null): string {
-        if (!decidedBy) {
+    /** Who decided and when, or when it expired; empty while it waits. */
+    public approvalDecidedText(
+        status: WorkflowApproval["status"], decidedBy: string | null, decidedAt: string | null, expiresAt: string | null
+    ): string {
+        const line = decidedText({ status, decided_by: decidedBy, decided_at: decidedAt, expires_at: expiresAt });
+        if (!line) {
             return "";
         }
-        return this.text("approvalDecidedBy", [decidedBy, formatter.timestamp(decidedAt)]);
+        const at = formatter.timestamp(line.at);
+        return line.key === "approvalDecidedBy"
+            ? this.text(line.key, [line.by, at])
+            : this.text(line.key, [at]);
     }
 
     /** A row of the approvals table: show it, and decide it while it waits.
@@ -285,7 +291,9 @@ export default class WorkflowRunDetail extends BaseController {
             service: this.getAdminService(),
             text: (key, args) => this.text(key, args),
             itemText: this.approvalItemText(approval.item_run_id, approval.item_title),
-            decidedText: this.approvalDecidedText(approval.decided_by, approval.decided_at),
+            decidedText: this.approvalDecidedText(
+                approval.status, approval.decided_by, approval.decided_at, approval.expires_at
+            ),
             onDone: (outcome) => {
                 if (outcome !== "closed") {
                     void this.load();

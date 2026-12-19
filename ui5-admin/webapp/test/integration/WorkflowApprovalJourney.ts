@@ -369,6 +369,13 @@ opaTest(
         Given.iStartTheApp(`workflow-runs/${APPROVAL_RUN_ID}`);
 
         iSeeTheApprovalRow(Then, 0, "waiting", "the approval waits");
+        iSeeTheApprovalRow(Then, 2, "expired", "an approval nobody decided in time", function (item) {
+            Opa5.assert.strictEqual((item.getCells()[CELL_ITEM] as Text).getText(false), "Main line", "on the main line");
+            Opa5.assert.ok(
+                (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("Expired on ") === 0,
+                "the Decided cell says when it expired"
+            );
+        });
         iOpenTheApproval(When, 0);
         iPressTheDialogButton(When, "approvalReject");
         iSeeTheApprovalRow(Then, 0, "rejected", "the rejection is shown after the reload", function () {

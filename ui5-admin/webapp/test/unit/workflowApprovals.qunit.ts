@@ -1,5 +1,5 @@
 import {
-    NOTE_MAX, approvalStatusState, canDecide, decisionBody, isRunLive, itemLabel, noteProblem
+    NOTE_MAX, approvalStatusState, canDecide, decidedText, decisionBody, isRunLive, itemLabel, noteProblem
 } from "com/agent/admin/model/workflowApprovals";
 
 QUnit.module("workflowApprovals: the decision note");
@@ -72,4 +72,30 @@ QUnit.test("a waiting run is polled only while an approved continuation runs", f
     assert.notOk(isRunLive("waiting", [{ resume_status: null }, { resume_status: "finished" }]));
     assert.ok(isRunLive("waiting", [{ resume_status: "running" }]), "the continuation is running");
     assert.notOk(isRunLive("success", undefined));
+});
+
+QUnit.module("workflowApprovals: the decided text");
+
+QUnit.test("who decided and when, or when it expired, or nothing while it waits", function (assert) {
+    assert.deepEqual(
+        decidedText({ status: "approved", decided_by: "a@example.com", decided_at: "2026-12-19T09:00:00Z", expires_at: "x" }),
+        { key: "approvalDecidedBy", by: "a@example.com", at: "2026-12-19T09:00:00Z" }
+    );
+    assert.deepEqual(
+        decidedText({ status: "rejected", decided_by: "b@example.com", decided_at: "2026-12-19T10:00:00Z", expires_at: "x" }),
+        { key: "approvalDecidedBy", by: "b@example.com", at: "2026-12-19T10:00:00Z" }
+    );
+    assert.deepEqual(
+        decidedText({ status: "expired", decided_by: null, decided_at: "2026-12-26T08:01:00Z", expires_at: "2026-12-26T08:00:00Z" }),
+        { key: "approvalExpiredOn", at: "2026-12-26T08:01:00Z" },
+        "an expired approval has a date but nobody who decided"
+    );
+    assert.deepEqual(
+        decidedText({ status: "expired", decided_by: null, decided_at: null, expires_at: "2026-12-26T08:00:00Z" }),
+        { key: "approvalExpiredOn", at: "2026-12-26T08:00:00Z" },
+        "without a decided_at the expiry date stands in"
+    );
+    assert.strictEqual(
+        decidedText({ status: "waiting", decided_by: null, decided_at: null, expires_at: "2026-12-26T08:00:00Z" }), null
+    );
 });
