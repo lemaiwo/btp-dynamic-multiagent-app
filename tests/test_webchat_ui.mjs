@@ -741,6 +741,8 @@ console.log('\n== agent from one prompt ==');
     my.validateDraft('   ') === my.TEXTS.draft_empty && my.validateDraft('x'.repeat(2001)) === my.TEXTS.draft_long
     && my.validateDraft('a\u0007') === my.TEXTS.control && my.validateDraft(`  ${'x'.repeat(2000)}\n`) === ''
     && my.validateDraft('line\n\tline') === '');
+  check('validateDraft counts code points, as the server does: 2,000 emoji pass, 2,001 do not',
+    my.validateDraft('\u{1F600}'.repeat(2000)) === '' && my.validateDraft('\u{1F600}'.repeat(2001)) === my.TEXTS.draft_long);
 
   const { createAgentEditor } = await import('../static/chat/render/agentEditor.js');
   const editor = createAgentEditor({ notify: () => {}, onSaved: () => {} });
@@ -774,6 +776,8 @@ console.log('\n== agent from one prompt ==');
     draftBox() && draftBtn() && draftBtn().textContent === 'Draft'
     && (draftBox().compareDocumentPosition(nameIn()) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0
     && dlg().querySelector(`label[for="${draftBox().id}"]`).textContent === 'Describe your agent');
+  check('the box has no maxlength (the browser would count UTF-16 units)', !draftBox().hasAttribute('maxlength'));
+  const readOnly = () => [nameIn(), descIn(), instrIn()].map((n) => n.readOnly);
 
   // an empty box is refused in the editor, nothing sent
   draftBtn().click();
@@ -788,6 +792,7 @@ console.log('\n== agent from one prompt ==');
   draftBtn().click();
   await tick();
   check('while drafting the button is disabled and reads "Drafting…"', draftBtn().disabled && draftBtn().textContent === 'Drafting…');
+  check('while drafting name, description and instructions are read-only', eq(readOnly(), [true, true, true]));
   check('the request: POST /my/agents/draft with exactly {description}, X-Requested-With',
     calls.length === 1 && calls[0].url === '/chat/api/my/agents/draft' && calls[0].init.method === 'POST'
     && eq(JSON.parse(calls[0].init.body), { description: 'An agent that checks <b>invoices</b>' })
@@ -799,6 +804,7 @@ console.log('\n== agent from one prompt ==');
     && instrIn().value === 'You check invoices.\nYou do not pay them.');
   check('the draft is text: no element was made from it', !dlg().querySelector('img') && !dlg().querySelector('b'));
   check('after the draft the button is back', !draftBtn().disabled && draftBtn().textContent === 'Draft' && formErr().hidden);
+  check('after the draft the three fields are editable again', eq(readOnly(), [false, false, false]));
   check('the instructions counter follows the draft', dlg().querySelector('.counter').textContent.startsWith('40 /'));
 
   // fields that hold text: asked first; Cancel sends nothing and keeps them
@@ -806,7 +812,7 @@ console.log('\n== agent from one prompt ==');
   draftBtn().click();
   await tick();
   check('fields with text: the user is asked first; Cancel keeps them and sends nothing',
-    asked.length === 1 && calls.length === 1 && nameIn().value === 'Invoice checker');
+    asked.length === 1 && calls.length === 1 && nameIn().value === 'Invoice checker' && eq(readOnly(), [false, false, false]));
   confirmAnswer = true;
   answer = { status: 200, body: { name: 'Second', description: 'd2', instructions: 'i2' } };
   draftBtn().click();
@@ -818,11 +824,18 @@ console.log('\n== agent from one prompt ==');
   draftBtn().click();
   await tick();
   check('a refusal shows the server text in the error line, the fields untouched',
-    !formErr().hidden && formErr().textContent === 'A draft is already being written.' && nameIn().value === 'Second' && !draftBtn().disabled);
+    !formErr().hidden && formErr().textContent === 'A draft is already being written.' && nameIn().value === 'Second' && !draftBtn().disabled
+    && eq(readOnly(), [false, false, false]));
   answer = { status: 502, body: {} };
   draftBtn().click();
   await tick();
   check('a refusal without a text shows the fixed fallback', formErr().textContent === my.TEXTS.draft_failed);
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = async () => { throw new TypeError('network'); };
+  draftBtn().click();
+  await tick();
+  check('a call that throws: the fallback text, the fields editable again', formErr().textContent === my.TEXTS.draft_failed && eq(readOnly(), [false, false, false]) && !draftBtn().disabled);
+  globalThis.fetch = realFetch;
   editor.close();
 
   // editing an agent: the box is there too, and the question is asked

@@ -225,8 +225,6 @@ async def write_draft(description: str) -> dict[str, str]:
                     prompt_of(description),
                     usage_limits=UsageLimits(request_limit=REQUEST_LIMIT),
                 )
-    except asyncio.CancelledError:
-        raise
     except TimeoutError as exc:
         if deadline is not None and deadline.expired():
             logger.warning("webchat: agent draft timed out after %ss", DRAFT_TIMEOUT_SECONDS)

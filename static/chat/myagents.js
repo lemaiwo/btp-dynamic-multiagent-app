@@ -126,7 +126,8 @@ export function validateDraft(value) {
   if (CONTROL_RE.test(v) || /\r/.test(v)) return TEXTS.control;
   const t = v.trim();
   if (!t) return TEXTS.draft_empty;
-  if (t.length > LIMITS.draft) return TEXTS.draft_long;
+  // code points, as the server counts (an emoji is one, not two UTF-16 units)
+  if ([...t].length > LIMITS.draft) return TEXTS.draft_long;
   return '';
 }
 

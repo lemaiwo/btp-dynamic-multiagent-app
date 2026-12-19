@@ -4021,10 +4021,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     to the model provider like any chat message. The editor (`render/agentEditor.js`,
     new and existing agents) has a "Describe your agent" box and a Draft button
     above the fields: the client checks the same rules (`validateDraft` in
-    `static/chat/myagents.js`, fixed texts; it counts UTF-16 units where the
-    server counts code points), asks before replacing when any of the three
-    fields holds text (`window.confirm`), shows "Drafting…" on a disabled button
-    while the call runs, fills the three fields as `.value`, and shows the
+    `static/chat/myagents.js`, fixed texts; it counts code points, as the
+    server does, and the box has no `maxlength`, which the browser would count
+    in UTF-16 units), asks before replacing when any of the three fields holds
+    text (`window.confirm`), shows "Drafting…" on a disabled button and makes
+    the three fields read-only while the call runs (restored on every outcome,
+    so nothing typed meanwhile is overwritten), fills them as `.value`, and shows the
     server's text (or a fixed fallback) in the editor's error line. Skills,
     consults, tools, deep mode and the model stay the user's choice.
     `tests/test_webchat_my_draft.py`, the "agent from one prompt" section of

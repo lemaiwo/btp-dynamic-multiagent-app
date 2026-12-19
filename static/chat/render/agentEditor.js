@@ -257,7 +257,8 @@ export function createAgentEditor({ notify, onSaved }) {
     const prompt = document.createElement('textarea');
     prompt.className = 'draft-prompt';
     prompt.rows = 3;
-    prompt.maxLength = LIMITS.draft;
+    // no maxLength: the browser counts UTF-16 units, the server code points
+    // (validateDraft checks the limit as the server does)
     prompt.placeholder = 'In a sentence or two: what should this agent do, and what not?';
     const button = el('button', 'btn draft-btn', 'Draft');
     button.type = 'button';
@@ -278,6 +279,9 @@ export function createAgentEditor({ notify, onSaved }) {
       if (filled && !window.confirm(TEXTS.draft_replace)) return;
       button.disabled = true;
       button.textContent = 'Drafting…';
+      // read-only while the call runs, so nothing typed meanwhile is overwritten
+      const locked = Object.values(targets).map((t) => t.control);
+      for (const c of locked) c.readOnly = true;
       try {
         const d = await api.draftMyAgent(prompt.value);
         targets.name.control.value = typeof d?.name === 'string' ? d.name : '';
@@ -288,6 +292,7 @@ export function createAgentEditor({ notify, onSaved }) {
       } catch (e) {
         if (e?.status !== 401) showError(e?.detail || TEXTS.draft_failed);
       } finally {
+        for (const c of locked) c.readOnly = false;
         button.disabled = false;
         button.textContent = 'Draft';
       }
