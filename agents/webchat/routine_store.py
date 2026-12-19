@@ -6,9 +6,10 @@ Two kinds of function:
   :func:`create_routine`, :func:`update_routine`, :func:`delete_routine`,
   :func:`disable_for_agent`): every read and write takes the principal, and a
   row of another principal is simply not found (``None`` / ``False``);
-* the scheduler's (:func:`list_due`, :func:`claim_due`, :func:`finish_run`,
-  :func:`sweep_running_at_startup`): system code that works across owners by
-  routine id; the routes never call them.
+* the scheduler's (:func:`list_due`, :func:`claim_due`, :func:`get_for_run`,
+  :func:`finish_run`, :func:`sweep_running_at_startup`): system code that
+  works across owners by routine id; the routes never call them;
+* :func:`claim_now`, the owner's "Run now" claim (owner-scoped, like the CRUD).
 
 No FastAPI here. Statements run on SQLite, Postgres and SAP HANA alike: no
 ``RETURNING``; ``prompt`` (``Text``) is never compared, ordered or grouped;
@@ -296,6 +297,30 @@ async def claim_due(session: AsyncSession, routine_id: str, seen_next_run_at: da
     )
     await session.commit()
     return (result.rowcount or 0) == 1
+
+
+async def claim_now(session: AsyncSession, principal: str, routine_id: str,
+                    now: datetime) -> bool:
+    """Claim the owner's routine for "Run now": ONE conditional UPDATE that
+    sets ``last_status`` ``running`` and ``last_run_at`` WHERE the row is the
+    principal's and is not running (as :func:`claim_due` judges it). Whether
+    it is switched on does not matter, and ``next_run_at`` is left alone: the
+    schedule does not move. True only for the claimer whose UPDATE reached
+    the row."""
+    result = await session.execute(
+        update(ChatRoutine)
+        .where(ChatRoutine.id == routine_id, ChatRoutine.principal == principal,
+               _not_running(session, now))
+        .values(last_status=RUNNING, last_run_at=now, updated_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return (result.rowcount or 0) == 1
+
+
+async def get_for_run(session: AsyncSession, routine_id: str) -> ChatRoutine | None:
+    """The routine a claimed run reads (system code: by id, any owner)."""
+    return await session.get(ChatRoutine, routine_id)
 
 
 async def finish_run(session: AsyncSession, routine_id: str, *, status: str,
