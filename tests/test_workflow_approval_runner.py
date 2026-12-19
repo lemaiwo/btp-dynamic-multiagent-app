@@ -56,6 +56,7 @@ from agents.db import (  # noqa: E402
     get_workflow_run,
     init_db,
     interrupt_open_parts,
+    item_succeeded_before,
     list_item_runs,
     list_step_runs,
     list_workflow_approvals,
@@ -827,3 +828,175 @@ async def test_a_decision_while_the_first_pass_still_runs(decision, summary):
     await drain()
     run = await run_row(run_id)
     assert run.status == "success" and run.summary == summary
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1
+# ---------------------------------------------------------------------------
+async def _failed_run_without_open_approvals(name):
+    """A run left `waiting` whose only approval was decided behind settle's
+    back: its next settle writes an outcome."""
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow(name, branch_flow(), branches=[BILLING])
+    (only,) = await approval_rows(run_id)
+    async with SessionLocal() as s:
+        await decide_workflow_approval(s, only.id, decision="reject",
+                                       decided_by=None, note=None)
+    return run_id
+
+
+async def test_the_settle_lock_is_kept_while_a_settle_waits_for_it(monkeypatch):
+    run_id = await _failed_run_without_open_approvals("lock")
+    gates = [asyncio.Event(), asyncio.Event()]
+    entered: list[int] = []
+    real = approvals.get_workflow_run
+
+    async def gated(session, rid):
+        index = len(entered)
+        entered.append(index)
+        if index < len(gates):
+            await gates[index].wait()
+        return await real(session, rid)
+
+    monkeypatch.setattr(approvals, "get_workflow_run", gated)
+    first = asyncio.create_task(approvals.settle_run(run_id))
+    while not entered:
+        await asyncio.sleep(0)
+    lock_in_use = approvals._settle_locks[run_id]
+    second = asyncio.create_task(approvals.settle_run(run_id))
+    for _ in range(5):
+        await asyncio.sleep(0)
+    gates[0].set()
+    assert await first == "failed"
+    # The second settle holds or waits for this very lock: a third caller
+    # must find it, not make a new one and run beside the second.
+    assert approvals._settle_locks.get(run_id) is lock_in_use
+    gates[1].set()
+    assert await second is None
+    # Nobody holds or waits for it any more, and the run is final.
+    assert run_id not in approvals._settle_locks
+
+
+async def test_a_main_line_continuation_in_flight_says_so_and_keeps_finished_at():
+    hold = asyncio.Event()
+    fakes = install(FakeAgent("first"), FakeAgent("brancher"),
+                    FakeAgent("reader", items=items(("m1", ["billing"])), hold=hold))
+    run_id = await run_workflow("continuing", main_flow(), branches=[BILLING])
+    before = await run_row(run_id)
+    assert before.status == "waiting" and before.finished_at is not None
+    await approvals.decide((await approval_rows(run_id))[0].id, "approve", "a@example.com")
+    await asyncio.wait_for(fakes["reader"].started.wait(), 5)
+
+    assert await approvals.settle_run(run_id) == "waiting"
+    during = await run_row(run_id)
+    assert during.summary == "Continuing after approval at step 2."
+    assert during.finished_at == before.finished_at
+
+    hold.set()
+    await drain()
+    after = await run_row(run_id)
+    assert after.status == "success"
+
+
+async def test_a_settle_that_keeps_waiting_does_not_move_finished_at():
+    install(FakeAgent("reader", items=items(("m1", ["billing"]), ("m2", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("still-waiting", branch_flow(), branches=[BILLING])
+    before = await run_row(run_id)
+    one, _two = await approval_rows(run_id)
+    await decide(one.id, "reject")
+    after = await run_row(run_id)
+    assert after.status == "waiting"
+    assert after.summary == ("2 item(s): 0 succeeded, 0 failed, 1 skipped, "
+                             "1 rejected, 1 waiting for approval.")
+    assert after.finished_at == before.finished_at
+
+
+async def _interrupted_with_a_waiting_item(name, specs):
+    install(FakeAgent("reader", items=items(*specs)),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow(name, branch_flow(), branches=[BILLING])
+    # What a restart during the first pass leaves: the run and its running
+    # items interrupted, the item at the approval still waiting.
+    async with SessionLocal() as s:
+        await s.execute(update(WorkflowRun).where(WorkflowRun.id == run_id)
+                        .values(status="interrupted",
+                                error="Run was still marked running at startup."))
+        await s.execute(update(WorkflowItemRun)
+                        .where(WorkflowItemRun.workflow_run_id == run_id,
+                               WorkflowItemRun.status == "success")
+                        .values(status="interrupted"))
+        await s.commit()
+    return run_id
+
+
+async def test_an_interrupted_run_is_settled_when_its_last_approval_closes():
+    run_id = await _interrupted_with_a_waiting_item(
+        "interrupted", [("m1", ["billing"]), ("m2", [])])
+    await decide((await approval_rows(run_id))[0].id)
+    assert (await item_rows(run_id))["m1"].status == "success"
+    run = await run_row(run_id)
+    assert run.status == "partial"
+    assert run.summary == "2 item(s): 1 succeeded, 1 failed, 0 skipped."
+
+
+async def test_an_interrupted_run_whose_items_all_end_well_settles_success():
+    run_id = await _interrupted_with_a_waiting_item("interrupted-ok", [("m1", ["billing"])])
+    await decide((await approval_rows(run_id))[0].id)
+    run = await run_row(run_id)
+    assert run.status == "success" and run.summary == "1 item(s): 1 succeeded, 0 failed, 0 skipped."
+
+
+async def test_an_interrupted_run_stays_interrupted_while_an_approval_is_open():
+    run_id = await _interrupted_with_a_waiting_item(
+        "interrupted-open", [("m1", ["billing"]), ("m2", ["billing"])])
+    one, _two = await approval_rows(run_id)
+    await decide(one.id)
+    assert (await run_row(run_id)).status == "interrupted"
+
+
+async def test_an_interrupted_run_without_approvals_is_never_touched():
+    install(FakeAgent("first"))
+    run_id = await run_workflow("no-approvals", [step(1, agent="first")])
+    async with SessionLocal() as s:
+        await s.execute(update(WorkflowRun).where(WorkflowRun.id == run_id)
+                        .values(status="interrupted"))
+        await s.commit()
+    assert await approvals.settle_run(run_id) is None
+    assert await approvals.settle_run(run_id, force=True) is None
+    assert (await run_row(run_id)).status == "interrupted"
+
+
+async def test_a_failed_approval_write_fails_the_step_and_the_item(monkeypatch):
+    async def broken(*args, **kwargs):
+        raise RuntimeError("database gone https://user:pw@db.example.com/x")
+
+    monkeypatch.setattr(approvals, "create_workflow_approval", broken)
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("broken", branch_flow(), branches=[BILLING])
+    (approval_step,) = [s for s in await step_rows(run_id) if s.agent_name == "approval"]
+    assert approval_step.status == "failed"
+    assert approval_step.error == "Step 2 (approval) could not record its approval (RuntimeError)."
+    assert approval_step.finished_at is not None
+    m1 = (await item_rows(run_id))["m1"]
+    assert m1.status == "failed" and m1.error == approval_step.error
+    assert await approval_rows(run_id) == []
+    assert (await run_row(run_id)).status == "failed"
+
+
+async def test_an_expired_item_counts_as_seen():
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("expired-seen", branch_flow(), branches=[BILLING],
+                                skip_seen=True)
+    assert await approvals.expire_due(datetime.now(timezone.utc) + timedelta(days=8)) == 1
+    await drain()
+    assert (await approval_rows(run_id))[0].status == "expired"
+    assert (await item_rows(run_id))["m1"].status == "rejected"
+    run = await run_row(run_id)
+    async with SessionLocal() as s:
+        assert await item_succeeded_before(s, workflow_id=run.workflow_id, item_key="m1")
+    later = await run_again("expired-seen")
+    assert (await item_rows(later))["m1"].status == "skipped"

@@ -38,12 +38,14 @@ import contextvars
 import json
 import logging
 import unicodedata
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, NoReturn
 
 from agents.db import (
     OPEN_PART_STATUSES,
+    RESUME_RUNNING,
     SessionLocal,
     create_step_run,
     create_workflow_approval,
@@ -64,6 +66,7 @@ from agents.db import (
     set_item_run_open,
     set_step_run_waiting,
 )
+from agents.errors import exception_class
 from agents.step_kinds import APPROVAL_KIND, approval_config
 
 logger = logging.getLogger(__name__)
@@ -102,10 +105,25 @@ _SETTLEABLE = ("running", "waiting")
 # Continuation tasks, kept referenced (asyncio holds weak references only).
 _tasks: set[asyncio.Task] = set()
 
+
+
+class _RunLock:
+    """The settle lock of one run, with the number of callers that hold or
+    wait for it and whether the run was last seen with an outcome."""
+
+    __slots__ = ("lock", "users", "final")
+
+    def __init__(self) -> None:
+        self.lock = asyncio.Lock()
+        self.users = 0
+        self.final = False
+
+
 # One lock per run id: a settle reads the item rows and writes the run row,
 # and two settles of one run (two continuations ending together) must not
-# interleave between the two.
-_settle_locks: dict[str, asyncio.Lock] = {}
+# interleave between the two. An entry is removed only when nobody holds or
+# waits for it AND the run has an outcome (see ``_settling``).
+_settle_locks: dict[str, _RunLock] = {}
 
 
 class ApprovalPending(Exception):
@@ -252,24 +270,38 @@ async def wait_here(
     state["position"] = step.position
     state["branch_key"] = step.branch_key
     state["sources"] = [[name, text] for name, text in pairs]
-    async with SessionLocal() as session:
-        await set_step_run_waiting(session, step_run.id, commit=False)
-        if item_run_id is not None:
-            await set_item_run_open(session, item_run_id, status="waiting", commit=False)
-        row = await create_workflow_approval(
-            session,
-            workflow_run_id=run_id,
-            workflow_id=workflow.id,
-            step_run_id=step_run.id,
-            position=step.position,
-            title=config.title,
-            text=render_text(pairs),
-            state_json=json.dumps(state, ensure_ascii=False),
-            item_run_id=item_run_id,
-            branch_key=step.branch_key,
-            expires_after_hours=config.expires_after_hours,
-        )
-        approval_id = row.id
+    try:
+        async with SessionLocal() as session:
+            await set_step_run_waiting(session, step_run.id, commit=False)
+            if item_run_id is not None:
+                await set_item_run_open(session, item_run_id, status="waiting",
+                                        commit=False)
+            row = await create_workflow_approval(
+                session,
+                workflow_run_id=run_id,
+                workflow_id=workflow.id,
+                step_run_id=step_run.id,
+                position=step.position,
+                title=config.title,
+                text=render_text(pairs),
+                state_json=json.dumps(state, ensure_ascii=False),
+                item_run_id=item_run_id,
+                branch_key=step.branch_key,
+                expires_after_hours=config.expires_after_hours,
+            )
+            approval_id = row.id
+    except Exception as e:  # noqa: BLE001
+        # Nothing of that transaction was kept (the step run is still
+        # `running`, the item as it was): close the step as failed so it does
+        # not stay `running`, and fail the item (or the run) like any step.
+        # The exception's class only: its text can hold the database URL.
+        logger.warning("Workflow run %s: approval at step %s could not be stored (%s)",
+                       run_id, step.position, exception_class(e))
+        message = (f"Step {step.position} (approval) could not record its "
+                   f"approval ({exception_class(e)}).")
+        async with SessionLocal() as session:
+            await finish_step_run(session, step_run.id, status="failed", error=message)
+        raise ApprovalStepFailed(message) from None
     logger.info("Workflow run %s waits for approval %s at step %s",
                 run_id, approval_id, step.position)
     raise ApprovalPending(approval_id)
@@ -278,12 +310,27 @@ async def wait_here(
 # ---------------------------------------------------------------------------
 # Settling
 # ---------------------------------------------------------------------------
-def _settle_lock(run_id: str) -> asyncio.Lock:
-    lock = _settle_locks.get(run_id)
-    if lock is None:
-        lock = asyncio.Lock()
-        _settle_locks[run_id] = lock
-    return lock
+@asynccontextmanager
+async def _settling(run_id: str):
+    """Hold the run's settle lock.
+
+    The entry counts its users (holding or waiting) from before the wait:
+    removing it while a caller still waits on its lock would let the next
+    caller make a second lock and settle beside that one. It goes when the
+    last user leaves and the run has an outcome, so the table does not grow
+    with finished runs.
+    """
+    entry = _settle_locks.get(run_id)
+    if entry is None:
+        entry = _settle_locks[run_id] = _RunLock()
+    entry.users += 1
+    try:
+        async with entry.lock:
+            yield entry
+    finally:
+        entry.users -= 1
+        if entry.users == 0 and entry.final and _settle_locks.get(run_id) is entry:
+            del _settle_locks[run_id]
 
 
 def _summary(total: int, succeeded: int, failed: int, skipped: int,
@@ -307,10 +354,15 @@ async def settle_run(
 ) -> str | None:
     """Write the run's status from its item rows; answers the status written.
 
-    Under the run's lock. A run whose status is an outcome (``success``,
-    ``rejected``, ``interrupted`` ...) is left alone, and so is a ``running``
-    run unless ``force``: that is the run task itself, which settles at its
-    own end (``force=True`` from ``_run_items`` and ``_run_main_line``).
+    Under the run's lock (``_settling``). A ``running`` run is left alone
+    unless ``force``: that is the run task itself, which settles at its own
+    end (``force=True`` from ``_run_items`` and ``_run_main_line``). An
+    outcome (``success``, ``rejected`` ...) is left alone, with one exception:
+    an ``interrupted`` run (a restart or shutdown during its first pass) that
+    has an approval of an item is recomputed once none of its approvals is
+    open any more, so an item approved after the restart is counted. While
+    one is open it stays ``interrupted``; without item approvals it is never
+    touched.
 
     Open approvals (one ``waiting``, or a continuation still running) ->
     ``waiting``; else the runner's rule: any failed (or interrupted) item ->
@@ -319,29 +371,39 @@ async def settle_run(
     named in the summary. ``items_total`` is the number of listed items
     (the first settle of a run passes it; later ones read the stored count),
     so the items the fan-out cap left for a later run are still named.
+    Without item rows the summary names the main-line approval: ``Waiting
+    for approval at step n.`` or, while its continuation runs, ``Continuing
+    after approval at step n.``. A run that was ``waiting`` and stays
+    ``waiting`` keeps its ``finished_at`` (the notifications would count it
+    unread again).
     """
     from agents import workflow_runner as runner
 
-    lock = _settle_lock(run_id)
-    async with lock:
+    async with _settling(run_id) as entry:
         async with SessionLocal() as session:
             run = await get_workflow_run(session, run_id)
             if run is None:
+                entry.final = True
                 return None
-            status = run.status
-            if status not in _SETTLEABLE or (status == "running" and not force):
+            status, error = run.status, run.error
+            open_now = await run_has_open_approvals(session, run_id)
+            entry.final = status not in _SETTLEABLE and not open_now
+            if status == "running" and not force:
                 return None
+            run_approvals = []
+            if status == "interrupted" or (open_now and status in _SETTLEABLE):
+                run_approvals = await list_workflow_approvals(session, run_id=run_id)
+            if status not in _SETTLEABLE:
+                recompute = (status == "interrupted" and not open_now and any(
+                    a.item_run_id is not None for a in run_approvals))
+                if not recompute:
+                    return None
+            else:
+                # Only this rule names the error of a settled run: the reason
+                # an interrupted run was interrupted stays readable.
+                error = None
             stored_total = int(run.items_total or 0)
             items = await list_item_runs(session, run_id)
-            open_now = await run_has_open_approvals(session, run_id)
-            main_waiting = None
-            if open_now and not items:
-                waiting_rows = await list_workflow_approvals(
-                    session, status="waiting", run_id=run_id
-                )
-                main_waiting = next(
-                    (a.position for a in waiting_rows if a.item_run_id is None), None
-                )
             statuses = [i.status for i in items]
 
         total = max(items_total if items_total is not None else stored_total,
@@ -354,8 +416,15 @@ async def settle_run(
         if open_now:
             failed = len(statuses) - succeeded - skipped - open_items
             new_status = "waiting"
+            main_waiting = next((a.position for a in run_approvals
+                                 if a.item_run_id is None and a.status == "waiting"), None)
+            main_running = next((a.position for a in run_approvals
+                                 if a.item_run_id is None
+                                 and a.resume_status == RESUME_RUNNING), None)
             if not statuses and main_waiting is not None:
                 summary = f"Waiting for approval at step {main_waiting}."
+            elif not statuses and main_running is not None:
+                summary = f"Continuing after approval at step {main_running}."
             else:
                 summary = _summary(total, succeeded, failed, skipped, rejected,
                                    open_items, later)
@@ -369,10 +438,11 @@ async def settle_run(
             summary = _summary(total, succeeded, failed, skipped, rejected, 0, later)
         counts = {"items_total": total, "items_succeeded": succeeded,
                   "items_failed": failed, "items_skipped": skipped}
-        await runner._finalize(run_id, status=new_status, summary=summary,
-                               counts=counts)
-    if new_status != "waiting" and not lock.locked():
-        _settle_locks.pop(run_id, None)
+        await runner._finalize(
+            run_id, status=new_status, summary=summary, error=error, counts=counts,
+            keep_finished_at=(status == "waiting" and new_status == "waiting"),
+        )
+        entry.final = new_status != "waiting"
     return new_status
 
 

@@ -5300,7 +5300,14 @@ async def finish_workflow_run(
     summary: str | None = None,
     error: str | None = None,
     counts: dict[str, int] | None = None,
+    keep_finished_at: bool = False,
 ) -> None:
+    """Write a run's outcome and stamp ``finished_at``.
+
+    ``keep_finished_at``: leave a ``finished_at`` that is already set alone
+    (a run that was ``waiting`` and stays ``waiting`` after a settle: a new
+    stamp would make the admin notifications count it unread again).
+    """
     row = await session.get(WorkflowRun, run_id)
     if row is None:
         return
@@ -5312,7 +5319,8 @@ async def finish_workflow_run(
     row.error = error
     for key, value in (counts or {}).items():
         setattr(row, key, int(value))
-    row.finished_at = datetime.now(timezone.utc)
+    if not (keep_finished_at and row.finished_at is not None):
+        row.finished_at = datetime.now(timezone.utc)
     await session.commit()
 
 
