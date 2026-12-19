@@ -28,7 +28,7 @@
                     <Label text="{i18n>colStatus}" />
                     <ObjectStatus
                         id="approvalStatus"
-                        text="{approval>/data/status}"
+                        text="{ parts: ['approval>/data/status', 'approval>/data/kind'], formatter: '.statusText' }"
                         state="{ path: 'approval>/data/status', formatter: '.statusState' }" />
                     <Label text="{i18n>colWaitingSince}" />
                     <Text text="{ path: 'approval>/data/created_at', formatter: '.timestamp' }" />

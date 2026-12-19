@@ -616,12 +616,12 @@ opaTest(
     function (Given: Common, When: Common, Then: Common) {
         Given.iStartTheApp(`workflow-runs/${INPUT_RUN_ID}`);
 
-        iSeeTheApprovalRow(Then, 0, "waiting", "the waiting input is listed", function (item) {
+        iSeeTheApprovalRow(Then, 0, "waiting", "the waiting input is listed, its status as before", function (item) {
             Opa5.assert.strictEqual((item.getCells()[0] as Text).getText(false), "Delivery date", "by its title");
             Opa5.assert.strictEqual((item.getCells()[CELL_KIND] as Text).getText(false), "Input", "of kind Input");
             Opa5.assert.strictEqual((item.getCells()[CELL_ITEM] as Text).getText(false), "Order 4711", "with its item");
         });
-        iSeeTheApprovalRow(Then, 1, "approved", "the answered input on the main line", function (item) {
+        iSeeTheApprovalRow(Then, 1, "Answered", "the answered input on the main line reads Answered", function (item) {
             Opa5.assert.strictEqual((item.getCells()[CELL_KIND] as Text).getText(false), "Input");
             Opa5.assert.strictEqual((item.getCells()[CELL_ITEM] as Text).getText(false), "Main line");
         });
@@ -674,7 +674,7 @@ opaTest(
             actions: new EnterText({ text: "2027-01-04", clearTextFirst: true })
         });
         iPressTheDialogButton(When, "inputSendAnswer");
-        iSeeTheApprovalRow(Then, 0, "approved", "the run was reloaded after the answer", function (item) {
+        iSeeTheApprovalRow(Then, 0, "Answered", "the run was reloaded after the answer", function (item) {
             Opa5.assert.ok(
                 (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("tester@example.com") === 0,
                 "answered by the signed-in admin"
@@ -709,7 +709,7 @@ opaTest(
         iSeeTheApprovalRow(Then, 0, "waiting", "the input waits");
         iOpenTheApproval(When, 0);
         iPressTheDialogButton(When, "inputDecline");
-        iSeeTheApprovalRow(Then, 0, "rejected", "the decline is shown after the reload", function () {
+        iSeeTheApprovalRow(Then, 0, "Declined", "the decline is shown after the reload as Declined", function () {
             Opa5.assert.deepEqual(backend.workflowApprovals.lastDecision, { decision: "reject" }, "a decline is reject, no answer key");
         });
 
@@ -730,8 +730,42 @@ opaTest(
                 Opa5.assert.strictEqual((elements[0] as Text).getText(false), "From finance.", "and the note");
             }
         });
+        Then.waitFor({
+            controlType: "sap.m.ObjectStatus",
+            searchOpenDialogs: true,
+            matchers: inDialog("approvalStatus"),
+            success: function (elements: UI5Element[]) {
+                Opa5.assert.strictEqual((elements[0] as ObjectStatus).getText(), "Answered", "the dialog says Answered");
+            }
+        });
         iSeeTheDialogButtons(Then, ["approvalClose"], "no decision buttons on an answered input");
         iPressTheDialogButton(When, "approvalClose");
+
+        Then.iStopTheApp();
+    }
+);
+
+opaTest(
+    "an answer that lost the race shows the server's text for an input and reloads the run",
+    function (Given: Common, When: Common, Then: Common) {
+        Given.iStartTheApp(`workflow-runs/${INPUT_RUN_ID}`);
+
+        iSeeTheApprovalRow(Then, 0, "waiting", "the input waits");
+        When.waitFor({
+            success: function () {
+                backend.workflowApprovals.conflictNext = true;
+            }
+        });
+        iOpenTheApproval(When, 0);
+        iSetTheAnswer(When, "2027-01-04");
+        iPressTheDialogButton(When, "inputSendAnswer");
+        iSeeAndCloseTheError(Then, When, "This request was already answered or declined.", "the server's 409 text for an input is shown");
+        iSeeTheApprovalRow(Then, 0, "Answered", "the run was reloaded: the other person's answer", function (item) {
+            Opa5.assert.ok(
+                (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("other-admin@example.com") === 0,
+                "answered by the other person"
+            );
+        });
 
         Then.iStopTheApp();
     }

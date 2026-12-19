@@ -153,3 +153,22 @@ export function decidedText(
     }
     return null;
 }
+
+/**
+ * The i18n key of an item's status where its kind words it differently: an
+ * input item that was answered (`approved`) reads "Answered", one that was
+ * declined (`rejected`) "Declined", as the inbox says. `null` for every
+ * other case, which shows the status as it is (waiting, expired, and every
+ * status of an approval item).
+ */
+export function statusTextKey(
+    status: string | null | undefined, kind: WorkflowApprovalKind | string | null | undefined
+): "approvalStatusAnswered" | "approvalStatusDeclined" | null {
+    if (kind !== "input") {
+        return null;
+    }
+    if (status === "approved") {
+        return "approvalStatusAnswered";
+    }
+    return status === "rejected" ? "approvalStatusDeclined" : null;
+}

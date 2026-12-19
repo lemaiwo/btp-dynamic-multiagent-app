@@ -1,6 +1,6 @@
 import {
     ANSWER_MAX, NOTE_MAX, answerProblem, approvalStatusState, canDecide, decidedText, decisionBody, isInput,
-    isRunLive, itemLabel, kindTextKey, noteProblem
+    isRunLive, itemLabel, kindTextKey, noteProblem, statusTextKey
 } from "com/agent/admin/model/workflowApprovals";
 
 QUnit.module("workflowApprovals: the decision note");
@@ -143,4 +143,14 @@ QUnit.test("the answer rules are the server's check_answer", function (assert) {
         assert.strictEqual(answerProblem(answer), "inputAnswerControl", JSON.stringify(answer));
     });
     assert.strictEqual(answerProblem(" ".repeat(ANSWER_MAX + 1)), "inputAnswerTooLong", "length is judged first, as the server does");
+});
+
+QUnit.test("an input item reads Answered / Declined; everything else keeps its status", function (assert) {
+    assert.strictEqual(statusTextKey("approved", "input"), "approvalStatusAnswered");
+    assert.strictEqual(statusTextKey("rejected", "input"), "approvalStatusDeclined");
+    assert.strictEqual(statusTextKey("waiting", "input"), null, "waiting as before");
+    assert.strictEqual(statusTextKey("expired", "input"), null, "expired as before");
+    assert.strictEqual(statusTextKey("approved", "approval"), null, "an approval reads as before");
+    assert.strictEqual(statusTextKey("rejected", "approval"), null);
+    assert.strictEqual(statusTextKey("approved", undefined), null, "no kind: an approval");
 });
