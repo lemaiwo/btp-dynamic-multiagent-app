@@ -5874,14 +5874,21 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `check_answer`'s order) and Send answer / Decline (neither Emphasized) in
     place of Approve / Reject; `decisionBody(decision, note, answer?)` sends the
     answer as typed and only with `answer`; a decided input shows its answer and
-    note read-only. In the process flow an input node reads "✎" with "a person
+    note read-only. The approvals table and the dialog word a decided input
+    item's status as Answered (`approved`) / Declined (`rejected`)
+    (`statusTextKey`, i18n `approvalStatusAnswered` / `approvalStatusDeclined`),
+    as the inbox and the classic admin do; approval items, and waiting or
+    expired input items, read as before. In the process flow an input node reads "✎" with "a person
     answers" (`INPUT_GLYPH`, `INPUT_STATE_TEXT`). The admin route answers no
     separate `question`, so the dialog shows `text` (question first). Tests:
     additions to the step kind, validator, flow graph and `workflowApprovals`
     QUnit tests, `FakeWorkflowApprovals.ts` (the server's two new texts, `kind`
     on every item, the answer and kind refusals in the server's order, a run
-    `wf-run-input`) and three journeys in `WorkflowApprovalJourney.ts`; `npm
-    test` ran 1158 of 1158. Seen on the fake backend only.
+    `wf-run-input`; for an input item the server's two 409 texts, `This request
+    was already answered or declined.` and `This request has expired.`) and
+    journeys in `WorkflowApprovalJourney.ts` (one shows the 409 text for an
+    answer that lost the race); `npm test` ran 1160 of 1160. Seen on the fake
+    backend only.
   - Karma runs in a fixed desktop window (`karma.conf.js`, launcher
     `ChromeHeadlessDesktop`, 1440x900): at headless Chrome's default 800x600
     what fits in an `OverflowToolbar` depends on the machine's fonts, and on
