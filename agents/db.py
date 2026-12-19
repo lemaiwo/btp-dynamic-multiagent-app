@@ -5777,7 +5777,11 @@ async def list_waiting_runs_to_settle(session: AsyncSession) -> list[str]:
 
 
 async def interrupt_stalled_item(
-    session: AsyncSession, item_run_id: str, *, error: str
+    session: AsyncSession,
+    item_run_id: str,
+    *,
+    error: str,
+    approval_id: str | None = None,
 ) -> bool:
     """Mark an item ``interrupted`` that an approved continuation left open.
 
@@ -5787,17 +5791,29 @@ async def interrupt_stalled_item(
     ended before it set the item ``running`` (a cancel during its preflight,
     a process that died after the decision's commit): ``waiting`` is a seen
     status, so the item would otherwise be skipped by every later run.
-    Commits; True when the row changed.
+    Nor while ANOTHER approval of the item (not ``approval_id``, the
+    caller's own) has its continuation ``running``: that continuation owns
+    the item now (the item's next approval, reached and approved at once
+    while the caller's cleanup was still to come). The startup sweep clears
+    its own flag first and may leave ``approval_id`` out. Commits; True when
+    the row changed.
     """
     own_waiting = exists().where(
         WorkflowApproval.item_run_id == item_run_id,
         WorkflowApproval.status == APPROVAL_WAITING,
     )
+    others_running = exists().where(
+        WorkflowApproval.item_run_id == item_run_id,
+        WorkflowApproval.resume_status == RESUME_RUNNING,
+    )
+    if approval_id is not None:
+        others_running = others_running.where(WorkflowApproval.id != approval_id)
     result = await session.execute(
         update(WorkflowItemRun)
         .where(WorkflowItemRun.id == item_run_id,
                WorkflowItemRun.status.in_(OPEN_PART_STATUSES),
-               ~own_waiting)
+               ~own_waiting,
+               ~others_running)
         .values(status="interrupted", error=error,
                 finished_at=datetime.now(timezone.utc))
         .execution_options(synchronize_session=False)

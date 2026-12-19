@@ -754,7 +754,8 @@ async def _close_stalled(snap, *, cancelled: bool) -> None:
         if snap.item_run_id is not None:
             text = runner._cancel_message({"timed_out": False}) if cancelled else ENDED_TEXT
             async with SessionLocal() as session:
-                await interrupt_stalled_item(session, snap.item_run_id, error=text)
+                await interrupt_stalled_item(session, snap.item_run_id, error=text,
+                                             approval_id=snap.id)
             return
         async with SessionLocal() as session:
             run = await get_workflow_run(session, snap.workflow_run_id)
