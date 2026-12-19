@@ -94,6 +94,12 @@ What it serves:
   routine whose last run is the first conversation, one weekly routine
   switched off after five failures
 
+- the inbox (``tests/e2e/inbox_fake.py``): ``GET /inbox`` and ``/inbox/api/*``
+  with scripted items of both kinds; ``GET /chat/api/me`` carries ``approver``
+  (false with ``--not-approver``, which also answers 403 on the inbox API)
+
+then open http://127.0.0.1:7935/inbox for the inbox.
+
 Three conversations are seeded (today, yesterday, older) so the sidebar
 groups show; the first one holds a stored turn with agent, tool, usage and
 file parts, and the detail answers ``usage`` summed over the usage parts.
@@ -120,6 +126,9 @@ from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import inbox_fake  # noqa: E402  -- the inbox routes, test-only like this file
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "templates" / "webchat.html"
@@ -849,6 +858,7 @@ class Store:
 
 ROUTINES = True
 STORE = Store()
+INBOX = inbox_fake.InboxStore(PRINCIPAL)
 FAST = False
 SLOW = 1.0
 
@@ -1137,6 +1147,8 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- routing ----
     def do_GET(self):
+        if inbox_fake.handle(self, INBOX, "GET"):
+            return
         url = urlsplit(self.path)
         path = url.path
         if path == "/chat":
@@ -1151,6 +1163,8 @@ class Handler(BaseHTTPRequestHandler):
             self.detail(404, "not found")
 
     def do_POST(self):
+        if inbox_fake.handle(self, INBOX, "POST"):
+            return
         url = urlsplit(self.path)
         if url.path.startswith("/chat/api/"):
             self.api("POST", url.path[len("/chat/api"):], parse_qs(url.query))
@@ -1205,7 +1219,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["me"] and method == "GET":
             return self.send_json(200, {"principal": PRINCIPAL, "models": MODELS, "app_name": APP_NAME,
                                         "developer": DEVELOPER, "access_default": "basic", "tiers": list(TIERS),
-                                        "routines": ROUTINES, "max_routines": 5,
+                                        "routines": ROUTINES, "max_routines": 5, "approver": INBOX.approver,
                                         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_files": MAX_FILES,
                                                    "media_types": MEDIA_TYPES}})
         if parts == ["catalog"] and method == "GET":
@@ -1807,7 +1821,9 @@ def main(argv=None) -> int:
     ap.add_argument("--basic-user", action="store_true", help="the signed-in user has no developer role (addendum d)")
     ap.add_argument("--admin", action="store_true", help="the signed-in user has the admin scope: instructions visible in the context drawer (addendum e)")
     ap.add_argument("--no-routines", action="store_true", help="CHAT_ROUTINES=0: /me says routines false, the routes answer 404")
+    ap.add_argument("--not-approver", action="store_true", help="no Agent Approver role: /me says approver false, the inbox API answers 403")
     args = ap.parse_args(argv)
+    INBOX.approver = not args.not_approver
     ROUTINES = not args.no_routines
     ADMIN = args.admin
     FAST = args.fast
