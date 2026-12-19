@@ -128,6 +128,7 @@ from agents.db import (
     list_odata_services,
     list_skills,
     list_step_runs,
+    list_workflow_approvals,
     list_workflow_runs,
     list_workflows,
     normalize_skills_json,
@@ -2752,10 +2753,14 @@ async def api_get_workflow_run(run_id: str) -> dict[str, Any]:
         book = await load_prices(session)
         run_cost = await costs_for(session, "workflow_step", [run_id], by="parent", book=book)
         step_costs = await costs_for(session, "workflow_step", [s.id for s in steps], book=book)
+        # The run's approval steps, newest first, without what the approver
+        # reads (text and note are behind /api/workflow-approvals/{id}).
+        approvals = await list_workflow_approvals(session, run_id=run_id)
         return {
             "run": {**row.to_dict(), "usage": usage.get(run_id), "cost": run_cost.get(run_id)},
             "items": [i.to_dict() for i in items],
             "steps": [{**s.to_dict(), "cost": step_costs.get(s.id)} for s in steps],
+            "approvals": [a.to_dict() for a in approvals],
         }
 
 
@@ -4421,6 +4426,11 @@ router.include_router(_odata_router)
 from agents.notifications import router as _notifications_router  # noqa: E402
 
 router.include_router(_notifications_router)
+
+# Workflow approvals (/admin/api/workflow-approvals), included the same way.
+from agents.workflow_approval_routes import router as _workflow_approvals_router  # noqa: E402
+
+router.include_router(_workflow_approvals_router)
 
 # The data catalogue graph (/admin/api/data-catalog), included the same way.
 from agents.data_catalog.embedding_routes import (  # noqa: E402
