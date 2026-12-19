@@ -4781,7 +4781,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     "note"?, "answer"?}` and two of those texts read `The body must hold
     decision and, optionally, note and answer, and nothing else` and `decision
     must be approve, reject or answer`; the answer's 422 comes after the
-    note's, the kind's 422 after the unknown id's 404; every item carries `kind` and the
+    note's, the kind's 422 after the unknown id's 404; an input item's two 409
+    texts are its own; every item carries `kind` and the
     one-item answer adds `answer` (the next entry). Nothing a
     caller sent is echoed, and `state_json` is in no answer. `GET
     /admin/api/workflow-runs/{id}` adds `approvals` (the run's approvals
@@ -4860,8 +4861,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     object`, 422 `The body must hold decision and, optionally, note and answer,
     and nothing else`, 422 `decision must be approve, reject or answer`, 422
     the note's rule, 422 the answer's rule, 404 unknown id, 422 the kind's
-    rule, 409 `This approval has expired.` / `This approval was already
-    decided.`. The admin route `/admin/api/workflow-approvals` takes the same
+    rule, 409 expired / already decided, worded per kind by `decide_or_refuse`
+    (from the `kind` that `ApprovalExpired` / `AlreadyDecided` carry): an
+    approval `This approval has expired.` / `This approval was already
+    decided.` (unchanged), an input `This request has expired.` /
+    `This request was already answered or declined.` (`INPUT_EXPIRED`,
+    `INPUT_ALREADY_DECIDED`); both routes. The admin route `/admin/api/workflow-approvals` takes the same
     body, so an admin answers or declines an input step there too; its list
     and run-detail items carry `kind`, its one-item answer `answer`.
   - **The `input` step.** Config (`InputConfig`, `extra="forbid"`, strict
@@ -4909,8 +4914,20 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     which expires the item instead), the step run `success` with the answer as
     its output; the continuation runs as after an approve and receives the
     sources the step received plus one more, `input#<position>`, holding the
-    answer (as data, like any step output). A declined input has the effect
-    of a rejected approval.
+    answer (as data, like any step output). What the join gets: for an input
+    that is the LAST step of a branch, what that step received (the previous
+    branch step's output) plus `input#<n>`; for the ONLY step of a branch, the
+    fan-out agent's item text plus `input#<n>`; inside the join, the next join
+    step gets the branches' sources plus `input#<n>`, and an input as the last
+    join step completes the item with the answer as its step output.
+    (`_run_item_branches` ends a branch with `sources.extend(chained)`: after a
+    step that ran, its one output; resumed after its last step, what the
+    waiting step handed on, so an approval there passes its one received source
+    through.) A declined input has the effect of a rejected approval. **The
+    three UIs differ on a typed answer**: the inbox and the classic admin TRIM
+    it before checking and sending it, the UI5 admin sends it as typed and
+    refuses edge whitespace (`answerProblem`, `inputAnswerEdge`), as the
+    server does.
   - **Summaries and texts.** Main line: `Waiting for input at step <n>.`,
     `Continuing after input at step <n>.`, `Step <n> (input) was declined.`,
     `Step <n> (input) expired before an answer.`; the step's and item's error
@@ -5470,7 +5487,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   to the server's 422. The run detail has an "Approvals" section before the
   items when the run has approvals: a table and, per waiting approval, a card
   with the text (`GET /workflow-approvals/{id}`, read once per approval and
-  cached), a note textarea (maxlength 2000) and Approve and Reject buttons.
+  cached), a note textarea (maxlength 2000; since 2.61.0 no `maxlength`, see
+  below) and Approve and Reject buttons.
   Titles, item titles, principals and the text are set with `textContent`, so
   model or SAP output is never markup; a typed note and its focus survive the
   re-render of a polled run. A decision POSTs `{decision}` plus `note` only
@@ -5501,8 +5519,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   run detail's Approvals table has a Kind column (an item without `kind` is an
   approval), and an input's status reads `answered` / `declined` for
   `approved` / `rejected`. `loadApprovalTexts` caches `{text, question,
-  answer}` per id and reads every waiting item and every answered input once
-  (the list carries no `answer`). A waiting input card shows the question,
+  answer}` per id, with `readWhile` (the status the detail answered with),
+  and reads every waiting item and every answered input (the list carries no
+  `answer`); a decided item's read is kept, and a copy read while the item
+  waited is read again once the list says it no longer waits (decided
+  elsewhere, e.g. in the inbox), then kept. The note textarea of both card
+  kinds has no `maxlength` (a browser counts UTF-16 units): the note is
+  checked in code points before anything is sent, at most 2,000, toast `Note:
+  at most 2,000 characters`. A waiting input card shows the question,
   then the rest of `text` after it (the whole text when it does not start
   with the question), an Answer textarea, the optional note and Send answer
   / Decline; the answer is trimmed and checked before anything is sent (1 to
@@ -6632,7 +6656,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    is 422 before anything is decided. An answer is stored on the row, the step
    run is `success` with the answer as its output, and the continuation runs as
    after an approve with one more source, `input#<position>`, holding the
-   answer; a decline has the effect of a reject. The route answers the item
+   answer (also when the input ended a branch: the join gets what the step
+   received plus the answer); a decline has the effect of a reject; a 409 is
+   worded for the kind. The route answers the item
    (text, question, note, answer), and the page reloads its list and shows the
    item read-only.
 
