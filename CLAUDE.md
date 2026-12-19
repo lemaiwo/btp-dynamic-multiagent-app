@@ -4537,8 +4537,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   pre-save checks) with `render/routines.js` and `render/routineEditor.js` is
   the Routines page (see Routines above). Since 2.61.0 the theme menu is
   `render/themeMenu.js` (`createThemeMenu(button, menu)`, moved out of `app.js`
-  unchanged in behaviour and shared with the inbox page: one `chat.theme`
-  choice in localStorage), `api.js` has `requestUrl(url, opts)` (the one fetch
+  unchanged in behaviour; 2.61.0's inbox page shared it until 2.62.0: one
+  `chat.theme` choice in localStorage), `api.js` has `requestUrl(url, opts)` (the one fetch
   helper for any same-origin API; `request(path)` is it under `/chat/api`) and
   `getInboxCount()`, and the sidebar has an "Inbox" link to `/inbox`
   (`a.sb-link.sb-inbox`, hidden unless `/me` says `approver: true`, a `.sb-count`
@@ -4547,43 +4547,29 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   again whenever the tab becomes visible, no timer; a 401 or 403 stops it, an
   answer that is no count reads as unknown). `tests/test_webchat_ui.mjs`, "the
   Inbox link (approvers)"
-- `templates/inbox.html` + `static/inbox/` — the **inbox page** at `GET /inbox`
-  (2.61.0; `agents/inbox_routes.py` serves it behind `require_approver`), in the
-  web chat's style: vanilla ES modules, no build step, nothing from a CDN, the
-  web chat's `static/chat/styles.css` with `inbox.css` after it (layout only, no
-  colour literal: a test checks), the theme menu of `static/chat/render/themeMenu.js`
-  and the web chat's fetch helper (`X-Requested-With` on every call). Files:
-  `api.js` (`listItems`, `getItem`, `decide`, `getCount`, `getMe` under
-  `/inbox/api`), `inbox.js` (pure: texts, labels (an answered input reads
-  Answered, a declined one Declined), times through the routines module's
-  `formatWhen`, the client checks, `decisionBody`), `page.js`
-  (`createInboxPage`), `app.js` (bootstrap: theme menu, "Session expired"
-  banner, toasts). Two tabs, Waiting (default, with the count) and Decided,
-  arrow keys between them; a list (kind, title, `workflow · item` or "Main
-  line", waiting since and expires, or for a decided item who and when) and a
-  detail pane (`GET /items/{id}`): the text in a scrollable `<pre>` set with
-  `textContent`; for an input the question, then what the workflow sent when
-  there is more than the question. A waiting item has an answer box (input),
-  an optional note and Approve / Reject or Send answer / Decline: all
-  `type=button`, none primary, no `<form>`, no autofocus, no `maxlength`. The
-  client checks mirror the server's and add none (code points: note at most
-  2,000, no control character but line feed and tab, no lone surrogate; the
-  ANSWER IS TRIMMED, then 1 to 20,000, no control character but line feed and
-  tab, no format, surrogate, line or paragraph separator); the body is exactly
-  `{decision}` plus `note` when not blank (as typed) plus `answer` only with
-  `answer`. 200: a toast, the item read-only, the list reloaded; 422: the
-  server's text in the pane; 409 / 404: the server's text, the list reloaded
-  and the item read again, read-only; 401: polling stops, the "Session
-  expired" banner; 403: the fixed "You need the Agent Approver role to use the
-  inbox.", tabs and panes hidden, polling stops. It polls `GET /items` and
-  `/count` every 15 s while the tab is not hidden (one read at once when it
-  becomes visible again), re-rendering the list only, so a typed note or
-  answer survives. At most 760 px wide: the list, then the detail with "Back
-  to the list". Tests: `node tests/test_inbox_ui.mjs` (jsdom);
-  `tests/e2e/inbox_fake.py` is the inbox part of the fake backend, hooked into
-  `tests/e2e/webchat_fake_server.py` (`--not-approver`: `/me` says `approver:
-  false` and the inbox API answers 403). Seen in a browser on the fake backend only, never against `app.py`
-  or a landscape; screen readers not tried
+- `ui5-inbox/` — the **inbox**, a freestyle SAPUI5 1.120 (TypeScript) app (2.62.0;
+  it replaces the vanilla page `templates/inbox.html` + `static/inbox/` of 2.61.0,
+  removed with its jsdom test and `tests/e2e/inbox_fake.py`: one inbox, not two),
+  built and deployed exactly like `ui5-ide/`: app id `com.agent.inbox`, HTML5
+  Application Repository path `/comagentinbox/`, served by the approuter at
+  `/ui5inbox` (SAPUI5 1.120.50 from the `ui5` destination); the `mta.yaml`
+  module `ui5-inbox` (`npm ci` + `npm run build:ui5`, build result `dist`) whose
+  `ui5-inbox-content.zip` the deployer module `ui5-admin-deployer` uploads;
+  CI job `ui5-inbox` (`npm run ts:check` + karma, as `ui5-ide`). Its backend is
+  the unchanged `/inbox/api` (`agents/inbox_routes.py`), through the approuter
+  route `/ui5inbox/backend/(.*)` -> `/inbox/api/$1` and the app's own
+  `xs-app.json` route `^/backend/(.*)$` the same way; every route but UI5's
+  `resources` requires approver OR admin (the `scope` array), csrf off on the backend route
+  (the backend's Origin check is the CSRF defence of `/inbox/api`). `/inbox`
+  stays the address people use (the web chat's Inbox link, a link in a mail):
+  `GET /inbox` and `/inbox/` (`require_approver`) answer a 307 with the relative
+  `Location` `/ui5inbox/`, and `?item=<id>` (exactly one `item`, of the API's id
+  form `ID_RE`) `/ui5inbox/#/items/<id>`; nothing else of the query is carried
+  over or echoed. The design (local, `docs/designs/2026-12-19-inbox-ui5.md`): a
+  `sap.f.FlexibleColumnLayout` opening with two columns, the detail wider than
+  the list. The web chat's fake backend (`tests/e2e/webchat_fake_server.py`)
+  keeps only the badge's `GET /inbox/api/count` (403 with `--not-approver`) and
+  a stand-in `/inbox` page. Layout and tests: see the ui5-inbox section
 - `agents/workflow_runner.py` — runs a workflow: the declared main line, a
   fan-out step returning `WorkItem`s, and per-item branches the fan-out step
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
@@ -4840,7 +4826,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `app.py` covers `/inbox/api` (a cross-site Origin on a state-changing
     request is 403), and `/static/` is public on the backend as before.
   - **Routes** (prefix `/inbox/api`; nothing a caller sent is echoed, nothing
-    is logged by the router): `GET /inbox` the page (`templates/inbox.html`);
+    is logged by the router): `GET /inbox` a 307 to the SAPUI5 app `/ui5inbox/`
+    (`?item=<id>` to `/ui5inbox/#/items/<id>`; `ui5-inbox/`);
     `GET /me` `{principal, admin}` (`admin` = the admin scope); `GET /count`
     `{waiting: n}` (both kinds; the web chat's badge); `GET /items?status=`
     `waiting` (default) | `decided` (`approved`, `rejected`, `expired`) | `all`,
@@ -4946,9 +4933,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   - **Accepted limits.** The role is broad (per-step approvers were offered and
     not chosen). One app instance, as for the approval step. The OIDC gap
     above. The Decided tab is ordered by `created_at`, so a just-decided old
-    item lands low. The approuter's `/static/...` route admits the approver
-    scope (the page loads `/static/chat/` and `/static/inbox/`; the catch-all
-    demands `user`). `agents/workflow_runner.py` (1,344 lines) and
+    item lands low. `agents/workflow_runner.py` (1,344 lines) and
     `agents/step_kinds.py` (1,224) are still over the 1,000-line maximum.
   - **Tests.** `tests/test_workflow_input_step.py` (config, placement, storage,
     the runner: the answer goes on as `input#n`), `tests/test_inbox_access.py`
@@ -6329,7 +6314,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   workflow that holds an input step (at save and at run), so remove input steps, and
   answer, decline or let expire the waiting inputs, before a rollback; it ignores the
   two columns. Unit-tested only: never run on a landscape; the opt-in Postgres and
-  HANA suites and the HDI deploy of generation 18 were not run
+  HANA suites and the HDI deploy of generation 18 were not run;
+  2.62.0 replaces the inbox page by the SAPUI5 app ui5-inbox (`ui5-inbox/`, app id
+  `com.agent.inbox`, served at `/ui5inbox`): a new `html5` module `ui5-inbox` whose
+  `ui5-inbox-content.zip` the existing `ui5-admin-deployer` uploads to the HTML5
+  Application Repository, four approuter routes `/ui5inbox/...` (approver or admin),
+  `GET /inbox` a redirect to `/ui5inbox/`, and the vanilla page (`templates/inbox.html`,
+  `static/inbox/`) and the approuter's `/static/...` route removed. No new resource,
+  scope, role, environment variable, table or column (HANA schema generation
+  unchanged, still 18); `/inbox/api` is unchanged. Not run on a landscape
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -6562,11 +6555,18 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `token` and `callback` (`agents/joule_oauth.py`); `/.well-known/agent-card.json`
   is anonymous. Since 2.61.0, before the catch-all, `xsuaa` and csrf off (the
   app's Origin check covers `/inbox/api`): `^/inbox/api/(.*)$` and
-  `^/inbox/?(\\?.*)?$` (target `/inbox$1`) require `approver` OR `admin` (the
-  `scope` array: any of), and `^/static/(.*)$` requires `user`, `approver` or
-  `admin`, so a person holding only Agent Approver can load the page's
-  `/static/chat/` and `/static/inbox/` files (the catch-all demands `user`;
-  the backend serves `/static/` without a token anyway). The approuter matches `source` against the URL WITH its query
+  `^/inbox/?(\\?.*)?$` (target `/inbox$1`, since 2.62.0 a redirect to
+  `/ui5inbox/`) require `approver` OR `admin` (the `scope` array: any of).
+  Since 2.62.0 the SAPUI5 inbox, mirroring the `/ui5ide` routes and before
+  the catch-all: `^/ui5inbox/resources/(.*)$` (the `ui5` destination, no
+  auth), `^/ui5inbox/backend/(.*)$` -> `/inbox/api/$1` (backend, csrf off),
+  `^/ui5inbox/?(\\?.*)?$` -> `/comagentinbox/index.html` and
+  `^/ui5inbox/(.*)$` -> `/comagentinbox/$1` (`html5-apps-repo-rt`,
+  `cacheControl` as `/ui5ide`), every one but `resources` approver OR admin.
+  2.62.0 removed 2.61.0's `^/static/(.*)$` route (user, approver or admin):
+  only the vanilla inbox page loaded `/static/` for an approver-only user;
+  `/static/` is the catch-all's again (`user`; the web chat and the admin,
+  whose role template includes `user`). The approuter matches `source` against the URL WITH its query
   string, so a route that takes query parameters needs `(\\?.*)?` before `$` (and
   no `target`, which would drop the query; seen on a landscape 2026-12-10). The two IDE backend routes
   (`/ui5ide/backend/...` and `/ide/api/...`, also in `ui5-ide/xs-app.json`)
@@ -6655,7 +6655,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    The daily retention pass expires approvals past `expires_at` the same way
    as a reject.
 12. `POST /inbox/api/items/{id}/decision` (a person with Agent Approver or the
-   admin scope, from the inbox page): `require_approver` checks the scope and
+   admin scope, from the inbox app `ui5-inbox`): `require_approver` checks the scope and
    that the token is a signed-in user's, the Origin check refuses a cross-site
    request, then the same body reading and the same `decide` as step 11, with
    one more verb: an approval takes `approve` or `reject`, an input step

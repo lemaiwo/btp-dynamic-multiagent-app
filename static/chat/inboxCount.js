@@ -1,6 +1,6 @@
 // The waiting count behind the sidebar's Inbox link (approvers only): read
 // once at load and again whenever the tab becomes visible, never on a timer
-// (the inbox page itself polls). A 401 or 403 ends the watching; an answer
+// (the inbox app itself, ui5-inbox, polls). A 401 or 403 ends the watching; an answer
 // that is no count reads as unknown (null).
 
 export function watchInboxCount({ getCount, onCount, doc = document }) {

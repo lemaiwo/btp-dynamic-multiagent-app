@@ -10,7 +10,8 @@ route). Every approver sees and decides every waiting item: there is no
 per-step assignment (the design's decision), so the role reads the waiting
 text of every workflow that has such a step.
 
-* ``GET  /inbox`` -- the page (``templates/inbox.html``, ``static/inbox/``).
+* ``GET  /inbox`` -- a 307 to the SAPUI5 app ``/ui5inbox/`` (``ui5-inbox/``;
+  ``?item=<id>`` to ``/ui5inbox/#/items/<id>``).
 * ``GET  /inbox/api/me`` -- ``{principal, admin}``.
 * ``GET  /inbox/api/count`` -- ``{waiting: n}`` (the web chat's badge).
 * ``GET  /inbox/api/items?status=waiting|decided|all`` -- both kinds, newest
@@ -33,12 +34,10 @@ text, never as HTML. The app's Origin check (``app.py``) covers
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse
-from fastapi.templating import Jinja2Templates
+from fastapi.responses import RedirectResponse
 
 from agents.access import is_admin
 from agents.auth import current_claims, current_principal, require_approver
@@ -65,9 +64,7 @@ router = APIRouter(prefix="/inbox/api", tags=["inbox"],
                    dependencies=[Depends(require_approver)])
 page_router = APIRouter(tags=["inbox"])
 
-TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "templates"
-templates = Jinja2Templates(directory=str(TEMPLATE_DIR))
-
+UI5_INBOX = "/ui5inbox/"
 STATUS_WAITING = "waiting"
 STATUS_DECIDED = "decided"
 STATUS_ALL = "all"
@@ -75,10 +72,23 @@ STATUS_REFUSED = "status must be waiting, decided or all"
 LOCAL_PRINCIPAL = "local-dev"
 
 
-@page_router.get("/inbox", response_class=HTMLResponse,
+@page_router.get("/inbox", include_in_schema=False,
                  dependencies=[Depends(require_approver)])
-async def inbox_page(request: Request) -> HTMLResponse:
-    return templates.TemplateResponse(request, "inbox.html")
+@page_router.get("/inbox/", include_in_schema=False,
+                 dependencies=[Depends(require_approver)])
+async def inbox_page(request: Request) -> RedirectResponse:
+    """``/inbox`` stays the address people use (the web chat's link, a link
+    in a mail); the inbox itself is the SAPUI5 app at ``/ui5inbox/``.
+
+    The Location is relative, so the browser stays on the approuter's host.
+    ``?item=<id>`` becomes the app's deep link only when it is exactly one
+    id of the API's form (``ID_RE``): nothing else of the query is carried
+    over or echoed, so the redirect cannot be pointed anywhere else.
+    """
+    items = request.query_params.getlist("item")
+    if len(items) == 1 and ID_RE.fullmatch(items[0]):
+        return RedirectResponse(f"{UI5_INBOX}#/items/{items[0]}", status_code=307)
+    return RedirectResponse(UI5_INBOX, status_code=307)
 
 
 def _not_found() -> HTTPException:

@@ -94,11 +94,11 @@ What it serves:
   routine whose last run is the first conversation, one weekly routine
   switched off after five failures
 
-- the inbox (``tests/e2e/inbox_fake.py``): ``GET /inbox`` and ``/inbox/api/*``
-  with scripted items of both kinds; ``GET /chat/api/me`` carries ``approver``
-  (false with ``--not-approver``, which also answers 403 on the inbox API)
-
-then open http://127.0.0.1:7935/inbox for the inbox.
+- the inbox badge: ``GET /inbox/api/count`` answers ``{waiting: 2}`` and
+  ``GET /chat/api/me`` carries ``approver`` (false with ``--not-approver``,
+  which also answers 403 on the count); ``GET /inbox`` is a stand-in page (the
+  inbox itself is the SAPUI5 app ``ui5-inbox/``, tested on its own
+  FakeBackend).
 
 Three conversations are seeded (today, yesterday, older) so the sidebar
 groups show; the first one holds a stored turn with agent, tool, usage and
@@ -126,9 +126,6 @@ from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
-
-sys.path.insert(0, str(Path(__file__).resolve().parent))
-import inbox_fake  # noqa: E402  -- the inbox routes, test-only like this file
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "templates" / "webchat.html"
@@ -858,7 +855,8 @@ class Store:
 
 ROUTINES = True
 STORE = Store()
-INBOX = inbox_fake.InboxStore(PRINCIPAL)
+APPROVER = True
+INBOX_WAITING = 2
 FAST = False
 SLOW = 1.0
 
@@ -1146,12 +1144,23 @@ class Handler(BaseHTTPRequestHandler):
         return False
 
     # ---- routing ----
-    def do_GET(self):
-        if inbox_fake.handle(self, INBOX, "GET"):
+    def inbox_count(self) -> None:
+        """The web chat's Inbox badge (the only inbox call the chat makes)."""
+        if not self.ajax():
             return
+        if not APPROVER:
+            self.detail(403, "Approver scope required")
+            return
+        self.send_json(200, {"waiting": INBOX_WAITING})
+
+    def do_GET(self):
         url = urlsplit(self.path)
         path = url.path
-        if path == "/chat":
+        if path == "/inbox/api/count":
+            self.inbox_count()
+        elif path == "/inbox":
+            self.send_bytes(200, b"<!doctype html><title>Inbox</title><p>Inbox stand-in: the SAPUI5 app ui5-inbox. <a href='/chat'>Back to the chat</a>", MIME[".html"])
+        elif path == "/chat":
             self.send_bytes(200, TEMPLATE.read_bytes(), MIME[".html"], {"Cache-Control": "no-store"})
         elif path == "/":
             self.send_bytes(200, b"<!doctype html><title>Classic chat</title><p>Classic chat stand-in. <a href='/chat'>New chat</a>", MIME[".html"])
@@ -1163,8 +1172,6 @@ class Handler(BaseHTTPRequestHandler):
             self.detail(404, "not found")
 
     def do_POST(self):
-        if inbox_fake.handle(self, INBOX, "POST"):
-            return
         url = urlsplit(self.path)
         if url.path.startswith("/chat/api/"):
             self.api("POST", url.path[len("/chat/api"):], parse_qs(url.query))
@@ -1219,7 +1226,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["me"] and method == "GET":
             return self.send_json(200, {"principal": PRINCIPAL, "models": MODELS, "app_name": APP_NAME,
                                         "developer": DEVELOPER, "access_default": "basic", "tiers": list(TIERS),
-                                        "routines": ROUTINES, "max_routines": 5, "approver": INBOX.approver,
+                                        "routines": ROUTINES, "max_routines": 5, "approver": APPROVER,
                                         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_files": MAX_FILES,
                                                    "media_types": MEDIA_TYPES}})
         if parts == ["catalog"] and method == "GET":
@@ -1812,7 +1819,7 @@ def finish_routine_run(rid: str) -> None:
 
 
 def main(argv=None) -> int:
-    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES
+    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=7935)
     ap.add_argument("--host", default="127.0.0.1")
@@ -1821,9 +1828,9 @@ def main(argv=None) -> int:
     ap.add_argument("--basic-user", action="store_true", help="the signed-in user has no developer role (addendum d)")
     ap.add_argument("--admin", action="store_true", help="the signed-in user has the admin scope: instructions visible in the context drawer (addendum e)")
     ap.add_argument("--no-routines", action="store_true", help="CHAT_ROUTINES=0: /me says routines false, the routes answer 404")
-    ap.add_argument("--not-approver", action="store_true", help="no Agent Approver role: /me says approver false, the inbox API answers 403")
+    ap.add_argument("--not-approver", action="store_true", help="no Agent Approver role: /me says approver false, the inbox count answers 403")
     args = ap.parse_args(argv)
-    INBOX.approver = not args.not_approver
+    APPROVER = not args.not_approver
     ROUTINES = not args.no_routines
     ADMIN = args.admin
     FAST = args.fast
