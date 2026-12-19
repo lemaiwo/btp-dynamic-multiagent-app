@@ -4871,6 +4871,22 @@ async function main() {
         assert.strictEqual(saved, null, 'title refused before the save');
         assert.strictEqual(toastEl.textContent, TITLE_REFUSAL);
     }
+    // The server counts code points: an astral character is one, not two.
+    const astral = '\u{1F600}' + 'x'.repeat(199);
+    assert.strictEqual(astral.length, 201, 'two UTF-16 units, one code point');
+    assert.strictEqual(fresh.querySelector('.wf-ap-title').hasAttribute('maxlength'), false,
+        'no maxlength: a browser counts it in UTF-16 units');
+    fresh.querySelector('.wf-ap-title').value = astral;
+    saved = null;
+    toastEl.textContent = '';
+    await saveWorkflow();
+    assert.ok(saved, 'a title of 200 code points is sent');
+    assert.strictEqual(saved.steps[2].config.title, astral);
+    fresh.querySelector('.wf-ap-title').value = '\u{1F600}' + 'x'.repeat(200);
+    saved = null;
+    await saveWorkflow();
+    assert.strictEqual(saved, null, 'a title of 201 code points is refused');
+    assert.strictEqual(toastEl.textContent, TITLE_REFUSAL);
     fresh.querySelector('.wf-ap-title').value = '  Sign off  ';
     const hours = fresh.querySelector('.wf-ap-hours');
     for (const bad of ['', '0', '721', '2.5', '-3', '1e2']) {
