@@ -3977,6 +3977,59 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     updates the user's agents, deleting an agent resets the conversations
     that pointed at it. `tests/test_webchat_my.py`,
     `tests/test_webchat_user_agents.py`
+  - **Agent from one prompt** (`my_draft.py`, the route in `my_routes.py`):
+    `POST /chat/api/my/agents/draft` (`require_user`) drafts a personal agent's
+    name, description and instructions from one description and stores nothing.
+    The body is read raw, `Content-Type: application/json` (else 415 `Send the
+    description as application/json`), at most 16 KB (else 413 `The request body
+    is larger than 16 KB`), exactly `{"description": <text>}`: anything else is
+    422 `The body must be a JSON object with exactly one key, "description"`; a
+    value that is not a string 422 `description must be text`; a control
+    character other than line feed and tab (a carriage return and a lone
+    surrogate included) 422 `description must not contain control characters
+    other than line feed and tab`; blank after trimming 422 `description must not
+    be empty`; over 2,000 characters after trimming 422 `description is longer
+    than 2,000 characters`. No refusal repeats the input. One draft at a time
+    per principal (409 `A draft is already being written.`) and at most 4 per
+    app instance (`MAX_CONCURRENT`, 429 `Too many drafts are being written right
+    now. Try again in a moment.`), in memory per process (`DraftSlots`, taken
+    after the body passed its checks). One model call: a fresh pydantic-ai
+    `Agent` on the web chat's default model (`get_model` of
+    `run.catalog.default_name()`, the model a conversation without a pick runs
+    on), with no tools and no toolsets (its only way to answer is the output
+    tool of `DraftOut {name, description, instructions}`), a fixed system prompt
+    (instructions in the second person, what the agent does and does not do, no
+    claim of tools or data it does not have, the language of the description),
+    the user's text in the USER prompt inside an `<agent-request>` block whose
+    tags are neutralised in the text (`<` of any `<agent-request` or
+    `</agent-request` spelling becomes `&lt;`), so it is data and never part of
+    the instructions; request limit 3, one `asyncio.timeout` of 60 s
+    (`DRAFT_TIMEOUT_SECONDS`, `expired()` told apart from a callee's
+    `TimeoutError`). Any failure (the model cannot be built, a model error, the
+    output refused until the request limit, the timeout, blank instructions
+    after the repair) is 502 `The draft could not be written. Try again.`, logged
+    by exception class only (or "timed out"). The answer is held to the personal
+    agent's rules (`my_models`): a name that does not match `NAME_RE` has its
+    accents folded, every other character outside the pattern dropped, leading
+    non-alphanumerics removed and is cut to 64, else `My agent`; the description
+    is one line cut to 300, the instructions without control characters cut to
+    20,000. Answers 200 `{name, description, instructions}`. The agent register
+    sees the call as agent `personal-agent` with a fresh run id `draft-<hex>`
+    (`nexus_run`, `calling_agent`), like a personal agent's turn; no usage
+    collector is bound, so the cost ledger gets no row (there is no conversation
+    to attach it to): the draft's tokens are in no estimate. The description goes
+    to the model provider like any chat message. The editor (`render/agentEditor.js`,
+    new and existing agents) has a "Describe your agent" box and a Draft button
+    above the fields: the client checks the same rules (`validateDraft` in
+    `static/chat/myagents.js`, fixed texts; it counts UTF-16 units where the
+    server counts code points), asks before replacing when any of the three
+    fields holds text (`window.confirm`), shows "Drafting…" on a disabled button
+    while the call runs, fills the three fields as `.value`, and shows the
+    server's text (or a fixed fallback) in the editor's error line. Skills,
+    consults, tools, deep mode and the model stay the user's choice.
+    `tests/test_webchat_my_draft.py`, the "agent from one prompt" section of
+    `tests/test_webchat_ui.mjs`. Unit-tested only: never run against a real
+    model
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
     (the `user` scope) and `advanced`, granted by the `developer` OR the
     `admin` scope (`is_developer`; without an XSUAA validator everyone is
@@ -5580,7 +5633,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   a rollback; an older version ignores the table. Unit-tested only: never run
   on a landscape; the opt-in Postgres and HANA suites and the HDI deploy of
   generation 16 were not run (the suite's HANA statement compile check
-  did)
+  did);
+  2.57.0 adds the web chat's agent from one prompt (`POST /chat/api/my/agents/draft`,
+  `agents/webchat/my_draft.py`, the editor's "Describe your agent" box): one model call on
+  the web chat's default model drafts a personal agent's name, description and
+  instructions, which the user checks and saves; nothing is stored by the draft. No new
+  resource, environment variable, role, table or column (HANA schema generation
+  unchanged, still 16). Unit-tested only: never run against a real model
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
