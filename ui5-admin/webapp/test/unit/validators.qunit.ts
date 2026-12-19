@@ -1040,3 +1040,52 @@ QUnit.test("each pin list is refused by field and rule, never by value", functio
     refused({ event_statuses: ["SECRET, X"] }, "Event statuses: each text");
     refused({ event_types: ["RFP", "SECRET,"] }, "without a comma");
 });
+
+QUnit.module("validators.validateWorkflowSteps: approval steps");
+
+function approvalStep(over: Partial<WorkflowStep>, config: Record<string, unknown> = {}): WorkflowStep {
+    return wfStep({
+        kind: "approval", agent_name: "", position: 2,
+        config: { title: "Send it?", expires_after_hours: 168, ...config }, ...over
+    });
+}
+
+function approvalProblem(over: Partial<WorkflowStep>, config: Record<string, unknown> = {}): string {
+    return validateWorkflowSteps([approvalStep(over, config)])[0] || "";
+}
+
+QUnit.test("an approval step with a title and an expiry, after the first main-line step, is fine", function (assert) {
+    assert.deepEqual(validateWorkflowSteps([wfStep({}), approvalStep({})]), {});
+    assert.deepEqual(validateWorkflowSteps([approvalStep({ branch_key: "billing", position: 1 })]), {},
+        "the first step of a branch may be one: the item is there to approve");
+    assert.strictEqual(approvalProblem({}, { title: "x".repeat(200) }), "", "200 characters");
+    assert.strictEqual(approvalProblem({}, { title: "😀".repeat(200) }), "", "counted in characters, not UTF-16 units");
+    assert.strictEqual(approvalProblem({}, { expires_after_hours: 1 }), "");
+    assert.strictEqual(approvalProblem({}, { expires_after_hours: 720 }), "");
+});
+
+QUnit.test("where an approval step may not stand", function (assert) {
+    assert.ok(approvalProblem({ fan_out: true }).indexOf("cannot be the fan-out step") > -1, "never the fan-out step");
+    assert.ok(approvalProblem({ position: 1 }).indexOf("cannot be the first step of the main line") > -1,
+        "never the first main-line step");
+});
+
+QUnit.test("the title: required, one line, at most 200 characters, no edge whitespace", function (assert) {
+    assert.ok(approvalProblem({}, { title: "" }).indexOf("needs a title") > -1);
+    assert.ok(approvalProblem({}, { title: undefined }).indexOf("needs a title") > -1);
+    assert.ok(approvalProblem({}, { title: "x".repeat(201) }).indexOf("at most 200") > -1);
+    assert.ok(approvalProblem({}, { title: " Send" }).indexOf("whitespace") > -1, "a leading space");
+    assert.ok(approvalProblem({}, { title: "Send\t" }).indexOf("whitespace") > -1, "a trailing tab");
+    ["Send\nit", "Send\u0007it", "Send\u200bit", "Send\u2028it", "Send\u202eit"].forEach((title) => {
+        assert.ok(approvalProblem({}, { title }).indexOf("one line") > -1, JSON.stringify(title));
+    });
+    assert.strictEqual(approvalProblem({}, { title: " Send" }).indexOf(" Send"), -1, "the value is never quoted");
+});
+
+QUnit.test("the expiry: a whole number of hours from 1 to 720", function (assert) {
+    [0, 721, 2.5, NaN, "24", null, undefined].forEach((hours) => {
+        assert.ok(
+            approvalProblem({}, { expires_after_hours: hours }).indexOf("from 1 to 720") > -1, String(hours)
+        );
+    });
+});

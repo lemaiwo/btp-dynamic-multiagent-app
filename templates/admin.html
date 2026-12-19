@@ -170,6 +170,20 @@
         .status-badge.status-running { background: #dbeafe; color: #1d4ed8; }
         .status-badge.status-success { background: #d6f5d6; color: var(--success); }
         .status-badge.status-failed, .status-badge.status-interrupted { background: #f5d6d6; color: var(--danger); }
+        .status-badge.status-waiting { background: #fdf0d5; color: var(--warn); }
+        .status-badge.status-rejected { background: #f5d6d6; color: var(--danger); }
+        .status-badge.status-approved { background: #d6f5d6; color: var(--success); }
+        .status-badge.status-expired, .status-badge.status-skipped { background: #eceff3; color: var(--muted); }
+        /* --- approval steps --- a waiting approval in the workflow run detail */
+        .wf-approval {
+            border: 1px solid var(--border); border-radius: 6px; padding: 10px 12px; margin: 8px 0;
+        }
+        .wf-approval-text {
+            max-height: 320px; overflow: auto; white-space: pre-wrap; word-break: break-word;
+            margin: 6px 0; font-size: 12px; background: #fafbfc; padding: 6px;
+        }
+        .wf-approval-note { width: 100%; box-sizing: border-box; }
+        .wf-approval-actions { display: flex; gap: 8px; margin-top: 6px; }
         #run-detail p.error { color: var(--danger); }
         #run-detail .md img { max-width: 100%; height: auto; }
         #run-detail .md pre { overflow-x: auto; }
@@ -1480,6 +1494,14 @@ async function saveWorkflow() {
         toast('Max new items per run: a whole number from 1 to 500', 'error');
         return;
     }
+    const approvalError = Array.from(document.querySelectorAll('#workflow-steps .wf-step-row'))
+        .filter(row => { const k = row.querySelector('.wf-step-kind'); return k && k.value === 'approval'; })
+        .map(row => approvalStepConfig(row).error)
+        .find(Boolean);
+    if (approvalError) {
+        toast(approvalError, 'error');
+        return;
+    }
     const body = JSON.stringify({
         name: document.getElementById('workflow-name').value.trim(),
         description: document.getElementById('workflow-description').value.trim(),
@@ -1825,8 +1847,9 @@ function collectWorkflowBranches() {
 // per-kind config shape. The server validates every config again on save.
 // {% raw %} -- this block mentions {{text}}-style placeholders that Jinja
 // must hand through untouched.
-const STEP_KINDS = ['agent', 'condition', 'transform', 'http', 'python'];
+const STEP_KINDS = ['agent', 'condition', 'transform', 'http', 'python', 'approval'];
 const STEP_KIND_HINTS = {
+    approval: 'Waits until an admin approves or rejects what the previous step handed on (Workflow runs). Not the first main-line step; never the fan-out step.',
     condition: 'Rules over the previous text (or the item / its JSON); first match wins. "stop" ends the run, the branch, or the join here.',
     transform: 'extract_json → regex → template → truncate, in that order. Placeholders: {{text}} {{item.id}} {{json.a.b}} {{source.NAME}}.',
     http: 'Calls a BTP destination with a relative path; the response body (JSON pretty-printed) becomes the text handed on.',
@@ -1934,7 +1957,42 @@ function stepConfigEditorHtml(kind, cfg) {
                     <input type="number" class="wf-py-timeout" min="1" max="60" value="${cfg.timeout_seconds || 10}"></label>
             </div>`;
     }
+    if (kind === 'approval') {
+        const hours = Number.isInteger(cfg.expires_after_hours) ? cfg.expires_after_hours : 168;
+        return `
+            <div class="wf-cfg-grid">
+                <label class="full">title <span style="font-weight:normal">(what the approver is asked; one line)</span>
+                    <input type="text" class="wf-ap-title" placeholder="e.g. Check the invoice before it is booked"
+                           value="${escapeHtml(cfg.title || '')}"></label>
+                <label>expires after (hours)
+                    <input type="number" class="wf-ap-hours" min="1" max="720" step="1"
+                           title="1 to 720 hours; an approval nobody decides by then is rejected"
+                           value="${hours}"></label>
+            </div>`;
+    }
     return '';
+}
+
+// The two fields of an approval step: {config, error} where error is the
+// fixed refusal text (never a value) or null. The title is trimmed (the server
+// refuses edge whitespace); the hours must be a whole number 1..720. Text a
+// number input cannot parse reads back "" with validity.badInput: refused.
+const APPROVAL_TITLE_REFUSAL = 'Approval step: a title of 1 to 200 characters is required';
+const APPROVAL_HOURS_REFUSAL = 'Approval step: expires after a whole number of hours from 1 to 720';
+function approvalStepConfig(row) {
+    const titleEl = row.querySelector('.wf-ap-title');
+    const hoursEl = row.querySelector('.wf-ap-hours');
+    const title = titleEl ? titleEl.value.trim() : '';
+    // Code points, as the server counts (an emoji is one, not two UTF-16
+    // units); no maxlength on the input, which a browser counts in units.
+    if (!title || Array.from(title).length > 200) return {config: null, error: APPROVAL_TITLE_REFUSAL};
+    const raw = hoursEl ? hoursEl.value.trim() : '';
+    if ((hoursEl && hoursEl.validity && hoursEl.validity.badInput) || !/^[0-9]{1,3}$/.test(raw)) {
+        return {config: null, error: APPROVAL_HOURS_REFUSAL};
+    }
+    const hours = parseInt(raw, 10);
+    if (hours < 1 || hours > 720) return {config: null, error: APPROVAL_HOURS_REFUSAL};
+    return {config: {title, expires_after_hours: hours}, error: null};
 }
 
 function parseJsonField(text, what, position) {
@@ -1999,6 +2057,10 @@ function collectStepConfig(kind, row, position) {
     }
     if (kind === 'python') {
         return {code: val('wf-py-code'), timeout_seconds: parseInt(val('wf-py-timeout'), 10) || 10};
+    }
+    if (kind === 'approval') {
+        // saveWorkflow refuses an invalid approval step before it collects.
+        return approvalStepConfig(row).config || {};
     }
     return {};
 }
@@ -2144,6 +2206,12 @@ async function showWorkflowRun(runId) {
     `;
     }).join('');
 
+    // --- approval steps --- read the waiting approvals' texts and keep what
+    // was typed in a note before the detail is replaced.
+    const approvals = Array.isArray(data.approvals) ? data.approvals : [];
+    const approvalTexts = await loadApprovalTexts(approvals);
+    const typed = typedApprovalNotes(el, runId);
+
     const scrollMark = markScroll();
     el.innerHTML = `
         <h3>${escapeHtml(run.workflow_name)} — <span class="status-badge status-${escapeHtml(run.status)}">${escapeHtml(run.status)}</span></h3>
@@ -2152,6 +2220,7 @@ async function showWorkflowRun(runId) {
         ${runCostText(run.cost) ? `<p class="hint run-cost">Estimated cost: ${escapeHtml(runCostText(run.cost))}</p>` : ''}
         ${run.summary ? `<p>${escapeHtml(run.summary)}</p>` : ''}
         ${run.error ? `<p class="error">${escapeHtml(run.error)}</p>` : ''}
+        <div class="wf-approvals-section"></div>
         <h4>Items</h4>
         <table><thead><tr><th>Item</th><th>Status</th><th>Branches taken</th><th>Error</th></tr></thead>
             <tbody>${itemRows || '<tr><td colspan="4" style="color:var(--muted)">No items.</td></tr>'}</tbody></table>
@@ -2159,9 +2228,186 @@ async function showWorkflowRun(runId) {
         <table><thead><tr><th>Item</th><th>Branch</th><th>#</th><th>Agent</th><th>Status</th><th style="text-align:right">Tokens</th><th>Output</th></tr></thead>
             <tbody>${stepRows || '<tr><td colspan="7" style="color:var(--muted)">No steps recorded.</td></tr>'}</tbody></table>
     `;
+    if (approvals.length) {
+        renderWorkflowApprovals(el.querySelector('.wf-approvals-section'), runId, approvals,
+                                itemTitleByRunId, approvalTexts, typed);
+    }
     markDetailShown(el, runId);
     restoreScroll(scrollMark);
+    // Right after an approve the run still reads `waiting` while its
+    // continuation runs (resume_status `running`) or until it is settled
+    // (nothing waits any more): report it live so the auto-refresh follows it
+    // instead of stopping on a status that is about to change.
+    if (run.status === 'waiting' && Array.isArray(data.approvals) && (approvals.some(a => a && a.resume_status === 'running')
+                                     || !approvals.some(a => a && a.status === 'waiting'))) {
+        return 'running';
+    }
     return run.status ?? '';
+}
+
+// --- approval steps ---
+// The run detail's "Approvals": every approval of the run in a table and, for
+// each waiting one, the text it asks about, a note and Approve / Reject. All of
+// it is built with textContent: titles, item titles, principals and the text
+// are model, SAP or user output, never markup. A waiting approval's text does
+// not change, so it is read once per approval (GET /workflow-approvals/{id})
+// and kept; a typed note survives the re-render of a run that is still polled.
+const _approvalTexts = new Map();  // approval id -> text of a waiting approval
+
+async function loadApprovalTexts(approvals) {
+    const waiting = approvals.filter(a => a && a.status === 'waiting' && typeof a.id === 'string');
+    await Promise.all(waiting.filter(a => !_approvalTexts.has(a.id)).map(async a => {
+        try {
+            const res = await api(`/workflow-approvals/${encodeURIComponent(a.id)}`);
+            if (!res.ok) return;
+            const full = await res.json();
+            if (full && typeof full.text === 'string') _approvalTexts.set(a.id, full.text);
+        } catch (e) { /* shown as "could not be loaded"; read again at the next render */ }
+    }));
+    const texts = {};
+    waiting.forEach(a => { if (_approvalTexts.has(a.id)) texts[a.id] = _approvalTexts.get(a.id); });
+    return texts;
+}
+
+// The notes typed in the detail that shows this run: {approval id: text}, plus
+// which note had the focus, so a re-render can put both back.
+function typedApprovalNotes(el, runId) {
+    const out = {notes: {}, focused: null};
+    if (!detailShows(el, runId)) return out;
+    el.querySelectorAll('textarea.wf-approval-note').forEach(ta => {
+        const id = ta.dataset.approvalId;
+        if (!id) return;
+        out.notes[id] = ta.value;
+        if (document.activeElement === ta) {
+            out.focused = {id, start: ta.selectionStart, end: ta.selectionEnd};
+        }
+    });
+    return out;
+}
+
+function apNode(tag, cls, text) {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined && text !== null) node.textContent = String(text);
+    return node;
+}
+
+function apWhen(iso) {
+    return iso ? new Date(iso).toLocaleString() : '';
+}
+
+function renderWorkflowApprovals(section, runId, approvals, itemTitleByRunId, texts, typed) {
+    if (!section || !approvals.length) return;
+    const itemOf = a => a.item_run_id
+        ? (itemTitleByRunId[a.item_run_id] || a.item_run_id) : 'main line';
+    section.appendChild(apNode('h4', '', 'Approvals'));
+    const table = apNode('table', 'wf-approvals');
+    const head = apNode('tr');
+    ['Approval', 'Item', 'Status', 'Waiting since', 'Expires', 'Decided']
+        .forEach(h => head.appendChild(apNode('th', '', h)));
+    table.appendChild(apNode('thead')).appendChild(head);
+    const tbody = table.appendChild(apNode('tbody'));
+    approvals.forEach(a => {
+        const tr = apNode('tr');
+        tr.appendChild(apNode('td', '', a.title || ''));
+        tr.appendChild(apNode('td', '', itemOf(a)));
+        const st = apNode('td');
+        st.appendChild(apNode('span', 'status-badge status-' + String(a.status || ''), a.status || ''));
+        tr.appendChild(st);
+        tr.appendChild(apNode('td', '', apWhen(a.created_at)));
+        tr.appendChild(apNode('td', '', apWhen(a.expires_at)));
+        const decided = a.decided_by
+            ? `${a.decided_by} · ${apWhen(a.decided_at)}`
+            : (a.decided_at ? apWhen(a.decided_at) : '—');
+        tr.appendChild(apNode('td', '', decided));
+        tbody.appendChild(tr);
+    });
+    section.appendChild(table);
+
+    let focusTarget = null;
+    approvals.filter(a => a.status === 'waiting' && typeof a.id === 'string').forEach(a => {
+        const card = apNode('div', 'wf-approval');
+        card.dataset.approvalId = a.id;
+        const title = apNode('div');
+        title.appendChild(apNode('strong', '', a.title || ''));
+        title.appendChild(apNode('span', 'hint', ' — ' + itemOf(a)));
+        card.appendChild(title);
+        if (Object.prototype.hasOwnProperty.call(texts, a.id)) {
+            card.appendChild(apNode('pre', 'wf-approval-text', texts[a.id]));
+        } else {
+            card.appendChild(apNode('p', 'hint', 'The text could not be loaded; refresh to try again.'));
+        }
+        card.appendChild(apNode('label', '', 'Note (optional)'));
+        const note = apNode('textarea', 'wf-approval-note');
+        note.rows = 3;
+        note.maxLength = 2000;
+        note.dataset.approvalId = a.id;
+        if (typed && Object.prototype.hasOwnProperty.call(typed.notes, a.id)) {
+            note.value = typed.notes[a.id];
+        }
+        card.appendChild(note);
+        const actions = apNode('div', 'wf-approval-actions');
+        const approve = apNode('button', 'small wf-approval-approve', 'Approve');
+        const reject = apNode('button', 'small danger wf-approval-reject', 'Reject');
+        approve.type = 'button';
+        reject.type = 'button';
+        approve.addEventListener('click', () => decideWorkflowApproval(runId, a.id, 'approve', card));
+        reject.addEventListener('click', () => decideWorkflowApproval(runId, a.id, 'reject', card));
+        actions.appendChild(approve);
+        actions.appendChild(reject);
+        card.appendChild(actions);
+        section.appendChild(card);
+        if (typed && typed.focused && typed.focused.id === a.id) focusTarget = note;
+    });
+    if (focusTarget) {
+        try {
+            focusTarget.focus();
+            focusTarget.setSelectionRange(typed.focused.start, typed.focused.end);
+        } catch (e) { /* headless */ }
+    }
+}
+
+// Approve or reject one waiting approval. A 409 (decided meanwhile, or
+// expired) shows the server's text and reloads the run, whose state has
+// changed; any other refusal leaves the card as it is.
+async function decideWorkflowApproval(runId, approvalId, decision, card) {
+    const buttons = Array.from(card.querySelectorAll('button'));
+    buttons.forEach(b => { b.disabled = true; });
+    const noteEl = card.querySelector('.wf-approval-note');
+    const note = noteEl ? noteEl.value : '';
+    const body = {decision};
+    if (note.trim()) body.note = note;
+    let res;
+    try {
+        res = await api(`/workflow-approvals/${encodeURIComponent(approvalId)}/decision`,
+                        {method: 'POST', body: JSON.stringify(body)});
+    } catch (e) {
+        toast('Decision failed: the server could not be reached.', 'error');
+        buttons.forEach(b => { b.disabled = false; });
+        return;
+    }
+    if (res.ok) {
+        _approvalTexts.delete(approvalId);
+        toast(decision === 'approve' ? 'Approved.' : 'Rejected.', 'success');
+        await reloadWorkflowRunDetail(runId);
+        return;
+    }
+    const err = await res.json().catch(() => ({detail: res.statusText}));
+    if (res.status === 409) {
+        _approvalTexts.delete(approvalId);
+        toast(errText(err), 'error');
+        await reloadWorkflowRunDetail(runId);
+        return;
+    }
+    toast('Decision failed: ' + errText(err), 'error');
+    buttons.forEach(b => { b.disabled = false; });
+}
+
+// After a decision the run may run again: reopen it in its view, which
+// restarts the auto-refresh for a live run.
+function reloadWorkflowRunDetail(runId) {
+    if (_runDetailShown['workflow-run'] === String(runId)) return openRunDetail('workflow-run', runId);
+    return showWorkflowRun(runId);
 }
 
 async function loadOrchestrator() {

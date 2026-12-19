@@ -41,6 +41,8 @@ sap.ui.define(function () {
             "unit/processFlowGraph": { title: "Unit: processFlowGraph" },
             "unit/workflowOrder": { title: "Unit: workflowOrder" },
             "unit/stepKinds": { title: "Unit: stepKinds" },
+            "unit/workflowSteps": { title: "Unit: workflowSteps" },
+            "unit/workflowApprovals": { title: "Unit: workflowApprovals" },
             "unit/textStats": { title: "Unit: textStats" },
             "unit/runsPanel": { title: "Unit: runsPanel" },
             "unit/autoRefresh": { title: "Unit: autoRefresh" },

@@ -17,6 +17,9 @@ import type {
     ModelProviderName, ModelProviderSave, ModelProviderTestResult, ModelProvidersSaved, ModelProvidersStatus
 } from "./modelProviderTypes";
 import type { CostMonths, ModelPrices, ModelPricesSave } from "./costTypes";
+import type {
+    WorkflowApproval, WorkflowApprovalDecisionBody, WorkflowApprovalFilter
+} from "./workflowApprovalTypes";
 
 /**
  * A non-2xx response from the admin API.
@@ -314,6 +317,27 @@ export default class AdminService {
 
     public getWorkflowRun(runId: string): Promise<WorkflowRunDetail> {
         return this.request<WorkflowRunDetail>(`workflow-runs/${encodeURIComponent(runId)}`);
+    }
+
+    // --- workflow approvals (agents/workflow_approval_routes.py) ---
+    /** The approvals of every workflow run, newest first, at most 200;
+     * `waiting` unless another status (or `all`) is asked for. */
+    public getWorkflowApprovals(status: WorkflowApprovalFilter = "waiting"): Promise<WorkflowApproval[]> {
+        return this.request<WorkflowApproval[]>(`workflow-approvals?status=${encodeURIComponent(status)}`);
+    }
+
+    /** One approval with the text the approver reads and the decider's note. */
+    public getWorkflowApproval(id: string): Promise<WorkflowApproval> {
+        return this.request<WorkflowApproval>(`workflow-approvals/${encodeURIComponent(id)}`);
+    }
+
+    /** Approves or rejects a waiting approval. The body is exactly what
+     * `model/workflowApprovals.decisionBody` builds; a 409 says it was decided
+     * or expired meanwhile, with the server's text. */
+    public decideWorkflowApproval(id: string, body: WorkflowApprovalDecisionBody): Promise<WorkflowApproval> {
+        return this.request<WorkflowApproval>(`workflow-approvals/${encodeURIComponent(id)}/decision`, {
+            method: "POST", ...AdminService.json(body)
+        });
     }
 
     // --- where used ---

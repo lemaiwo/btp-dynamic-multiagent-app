@@ -83,19 +83,24 @@ def _utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _marker_key(principal: str) -> str:
-    """The principal as the marker's key: itself, or its digest when it does
-    not fit the column (PostgreSQL and SAP HANA refuse a longer value,
-    which would be a 500). A principal that itself starts with the digest
-    prefix is hashed too, so a key of that form is always a digest and no
-    short principal can be another one's key."""
+def principal_key(principal: str) -> str:
+    """The principal as a key of a ``String(255)`` column: itself, or its
+    digest when it does not fit (PostgreSQL and SAP HANA refuse a longer
+    value, which would be a 500). A principal that itself starts with the
+    digest prefix is hashed too, so a key of that form is always a digest
+    and no short principal can be another one's key. The notification
+    marker, the web chat and the workflow approvals' ``decided_by`` use it."""
     if len(principal) <= _KEY_MAX and not principal.startswith(_DIGEST_PREFIX):
         return principal
     return _DIGEST_PREFIX + hashlib.sha256(principal.encode("utf-8", "surrogatepass")).hexdigest()
 
 
+# The name it had while it was the marker's alone.
+_marker_key = principal_key
+
+
 def _principal() -> str:
-    return _marker_key(current_principal.get() or LOCAL_PRINCIPAL)
+    return principal_key(current_principal.get() or LOCAL_PRINCIPAL)
 
 
 async def _read_marker(session: AsyncSession, principal: str) -> datetime | None:

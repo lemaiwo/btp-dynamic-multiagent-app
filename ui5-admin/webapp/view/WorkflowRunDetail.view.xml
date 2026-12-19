@@ -78,6 +78,42 @@
                     showIcon="true"
                     class="sapUiSmallMarginTop" />
 
+                <!-- The run's approval steps. A row opens the approval: its
+                     text as plain text, and Approve / Reject while it waits
+                     (controller/workflow/ApprovalDialog.ts). -->
+                <Panel
+                    id="approvalsPanel"
+                    headerText="{i18n>approvalsPanel}"
+                    expandable="true"
+                    expanded="true"
+                    visible="{= ${run>/approvals}.length > 0 }"
+                    class="sapUiSmallMarginTop">
+                    <Table id="approvalsTable" items="{run>/approvals}" noDataText="{i18n>approvalsNone}">
+                        <columns>
+                            <Column><Text text="{i18n>colApprovalTitle}" /></Column>
+                            <Column><Text text="{i18n>colApprovalItem}" /></Column>
+                            <Column><Text text="{i18n>colStatus}" /></Column>
+                            <Column minScreenWidth="Tablet" demandPopin="true"><Text text="{i18n>colWaitingSince}" /></Column>
+                            <Column minScreenWidth="Tablet" demandPopin="true"><Text text="{i18n>colExpires}" /></Column>
+                            <Column minScreenWidth="Tablet" demandPopin="true"><Text text="{i18n>colDecided}" /></Column>
+                        </columns>
+                        <items>
+                            <ColumnListItem type="Navigation" press=".onOpenApproval" tooltip="{i18n>approvalOpenTooltip}">
+                                <cells>
+                                    <Text text="{run>title}" />
+                                    <Text text="{ parts: ['run>item_run_id', 'run>item_title'], formatter: '.approvalItemText' }" />
+                                    <ObjectStatus
+                                        text="{run>status}"
+                                        state="{ path: 'run>status', formatter: '.approvalStatusState' }" />
+                                    <Text text="{ path: 'run>created_at', formatter: '.formatter.timestamp' }" />
+                                    <Text text="{ path: 'run>expires_at', formatter: '.formatter.timestamp' }" />
+                                    <Text text="{ parts: ['run>status', 'run>decided_by', 'run>decided_at', 'run>expires_at'], formatter: '.approvalDecidedText' }" />
+                                </cells>
+                            </ColumnListItem>
+                        </items>
+                    </Table>
+                </Panel>
+
                 <Panel
                     id="runFlowPanel"
                     headerText="{i18n>runFlowPanel}"

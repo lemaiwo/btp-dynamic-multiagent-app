@@ -297,7 +297,7 @@
                                                 'workflow>cfg/extract_json', 'workflow>cfg/regex_pattern',
                                                 'workflow>cfg/template', 'workflow>cfg/truncate',
                                                 'workflow>cfg/method', 'workflow>cfg/destination', 'workflow>cfg/path',
-                                                'workflow>cfg/code'
+                                                'workflow>cfg/code', 'workflow>cfg/approval_title'
                                             ], formatter: '.stepRowSummary' }"
                                             maxLines="1"
                                             wrapping="false" />
@@ -372,6 +372,8 @@
                                                 <core:Item key="transform" text="{i18n>stepKindTransform}" />
                                                 <core:Item key="http" text="{i18n>stepKindHttp}" />
                                                 <core:Item key="python" text="{i18n>stepKindPython}" />
+                                                <!-- Never the fan-out step: an approval lists no items. -->
+                                                <core:Item key="approval" text="{i18n>stepKindApproval}" enabled="{= !${workflow>fan_out} }" />
                                             </Select>
                                         </VBox>
                                         <VBox class="sapUiSmallMarginEnd sapUiTinyMarginBottom" visible="{= ${workflow>kind} === 'agent' }">
@@ -576,6 +578,23 @@
                                         </VBox>
                                         <Label text="{i18n>stepPyTimeout}" />
                                         <StepInput id="stepPyTimeout" value="{workflow>cfg/py_timeout}" min="1" max="60" step="1" width="8rem" />
+                                    </f:SimpleForm>
+
+                                    <!-- approval: exactly a title and an expiry (ApprovalConfig);
+                                         the step names no agent. -->
+                                    <f:SimpleForm visible="{= ${workflow>kind} === 'approval' }" layout="ResponsiveGridLayout" editable="true" labelSpanXL="2" labelSpanL="2" labelSpanM="3" labelSpanS="12" columnsXL="1" columnsL="1" columnsM="1" adjustLabelSpan="false" class="sapUiSmallMarginTop">
+                                        <Label text="{i18n>stepApprovalTitle}" labelFor="stepApprovalTitle" required="true" />
+                                        <VBox width="100%">
+                                            <Input
+                                                id="stepApprovalTitle"
+                                                value="{workflow>cfg/approval_title}"
+                                                valueLiveUpdate="true"
+                                                placeholder="{i18n>stepApprovalTitlePlaceholder}"
+                                                visible="{= ${workflow>kind} === 'approval' }" />
+                                            <Text text="{i18n>stepApprovalHint}" class="sapUiTinyMarginTop" />
+                                        </VBox>
+                                        <Label text="{i18n>stepApprovalHours}" labelFor="stepApprovalHours" />
+                                        <StepInput id="stepApprovalHours" value="{workflow>cfg/approval_hours}" min="1" max="720" step="24" width="8rem" />
                                     </f:SimpleForm>
                                 </content>
                             </Panel>

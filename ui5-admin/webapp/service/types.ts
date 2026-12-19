@@ -7,6 +7,8 @@
  * POSTed back and rejected.
  */
 
+import type { WorkflowApproval } from "./workflowApprovalTypes";
+
 /** MCP transport auth. Mirrors VALID_AUTH_MODES in agents/db.py. */
 export type AuthMode = "jwt" | "none" | "oauth2" | "app_only" | "destination" | "session";
 
@@ -679,7 +681,7 @@ export interface WorkflowStep {
 }
 
 // --- step kinds ---
-export type StepKind = "agent" | "condition" | "transform" | "http" | "python";
+export type StepKind = "agent" | "condition" | "transform" | "http" | "python" | "approval";
 
 /** Wire shape of a step's config. Kept loose on purpose: the server owns the
  * schema (agents/step_kinds.py) and rejects what it does not accept; the UI
@@ -726,6 +728,16 @@ export interface PythonConfig {
     timeout_seconds: number;
 }
 
+/** `ApprovalConfig` of agents/step_kinds.py: exactly these two keys. The
+ * step waits for a person; it names no agent and is never the fan-out step
+ * or the first step of the main line. */
+export interface ApprovalConfig {
+    /** One line, 1..200 characters, no edge whitespace. */
+    title: string;
+    /** A whole number 1..720; the server's default is 168 (a week). */
+    expires_after_hours: number;
+}
+
 /** Fields shared by `Workflow` and `WorkflowInput`; see each for what each
  * one adds. */
 export interface WorkflowBase {
@@ -768,7 +780,10 @@ export interface WorkflowDetail extends Workflow {
 /** Statuses `agents/workflow_runner.py` assigns to a `WorkflowRun`.
  * `"partial"` means at least one item succeeded or was skipped while at
  * least one other failed. */
-export type WorkflowRunStatus = "running" | "success" | "failed" | "interrupted" | "partial";
+export type WorkflowRunStatus = "running" | "success" | "failed" | "interrupted" | "partial"
+    /** An approval step waits for a person, or a decision is being resumed. */
+    | "waiting"
+    | "rejected";
 
 export interface WorkflowRun {
     id: string;
@@ -795,7 +810,11 @@ export interface WorkflowRun {
 /** Statuses `agents/workflow_runner.py` assigns to a `WorkflowItemRun`.
  * `"skipped"` is `skip_seen_items` refusing an item already completed by an
  * earlier run. */
-export type WorkflowItemStatus = "running" | "success" | "failed" | "interrupted" | "skipped";
+export type WorkflowItemStatus = "running" | "success" | "failed" | "interrupted" | "skipped"
+    /** Stopped at an approval step that waits for a person. */
+    | "waiting"
+    /** An approver rejected it: the rest of its branch did not run. */
+    | "rejected";
 
 /** One work item flowing through a workflow run. */
 export interface WorkflowItemRun {
@@ -811,7 +830,7 @@ export interface WorkflowItemRun {
     finished_at: string | null;
 }
 
-export type WorkflowStepStatus = "running" | "success" | "failed" | "interrupted";
+export type WorkflowStepStatus = "running" | "success" | "failed" | "interrupted" | "waiting" | "rejected" | "skipped";
 
 /** One agent invocation inside a workflow run. `item_run_id` is `null` for
  * steps that ran before the fan-out, i.e. once per run. */
@@ -840,6 +859,8 @@ export interface WorkflowRunDetail {
     run: WorkflowRun;
     items: WorkflowItemRun[];
     steps: WorkflowStepRun[];
+    /** The run's approval steps (`[]` without any); absent from an older backend. */
+    approvals?: WorkflowApproval[];
 }
 
 // --- where used ---

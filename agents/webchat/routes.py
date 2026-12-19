@@ -30,6 +30,7 @@ from agents.auth import current_claims, current_principal, require_user
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
 from agents.webchat import context, preview, run, store, uploads, user_agents
+from agents.webchat.routines import MAX_ROUTINES, routines_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ async def me() -> dict[str, Any]:
         "developer": caller_is_developer(),
         "access_default": BASIC,
         "tiers": list(TIERS),
+        "routines": routines_enabled(),
+        "max_routines": MAX_ROUTINES,
     }
 
 
@@ -268,26 +271,12 @@ async def post_message(cid: str, request: Request) -> Response:
                 raise HTTPException(status_code=422, detail=FULL)
             if picked is not None and picked != conv.model_name:
                 conv = await store.update_conversation(db, conv, model=picked)
-            rows = await store.start_turn(
-                db, conv, form.text, [(u.name, u.media_type, u.data) for u in form.uploads]
+            data, start_event = await run.prepare_turn(
+                db, conv, principal=principal, text=form.text, uploads=form.uploads,
+                model_name=model_name, access=access,
+                title=store.title_from(form.text) if conv.title == store.DEFAULT_TITLE else None,
             )
-            history = run.load_history(await store.history_json(db, conv.id))
-        data = run.TurnInput(
-            conversation_id=conv.id,
-            assistant_message_id=rows.assistant_message_id,
-            principal=principal,
-            prompt=run.build_prompt(form.text, form.uploads, [f["id"] for f in rows.files]),
-            history=history,
-            model_name=model_name,
-            agent_ref=conv.agent_ref,
-            access=access,
-            title=store.title_from(form.text) if conv.title == store.DEFAULT_TITLE else None,
-        )
-        turn, queue = run.start_turn(data, {
-            "user_message_id": rows.user_message_id,
-            "assistant_message_id": rows.assistant_message_id,
-            "files": rows.files,
-        })
+        turn, queue = run.start_turn(data, start_event)
         started = True
     except run.UnknownModel:
         # The conversation's stored model is no longer offered.

@@ -44,6 +44,7 @@ from agents import (  # noqa: E402
     joule_mcp,
     joule_oauth,
     model_usage_store,  # noqa: E402
+    workflow_approvals,
 )
 from agents.a2a import router as a2a_router  # noqa: E402
 from agents.admin import router as admin_router  # noqa: E402
@@ -99,6 +100,7 @@ from agents.odata.audit import ODATA_AUDIT_RETENTION_DAYS  # noqa: E402
 from agents.reconcile import run as reconcile_run  # noqa: E402
 from agents.reconcile import runs_store as reconcile_runs_store  # noqa: E402
 from agents.registry import registry  # noqa: E402
+from agents.webchat import routine_runner  # noqa: E402
 from agents.webchat import run as webchat_run  # noqa: E402
 from agents.webchat import store as webchat_store  # noqa: E402
 from agents.webchat.my_routes import router as webchat_my_router  # noqa: E402
@@ -255,6 +257,12 @@ async def _purge_ide_sessions() -> int:
         webchat_store.CHAT_RETENTION_DAYS >= 1,
         lambda s: webchat_store.purge_older_than(s, webchat_store.CHAT_RETENTION_DAYS),
     )
+    # Workflow approval steps past their expiry are decided `expired` (the
+    # same effect as a rejection). Always on. Not a `_pass`: expire_due opens
+    # a session per approval it decides, and never raises.
+    expired = await workflow_approvals.expire_due()
+    if expired:
+        logger.info("Retention: %d workflow approval(s) expired", expired)
     # The model usage ledger (cost in euros) outlives runs and conversations
     # on purpose (monthly sums); its own clock, 0 keeps it.
     await _pass(
@@ -402,6 +410,9 @@ async def lifespan(app: FastAPI):
         logger.info("Swept %d stale workflow run(s) at startup", swept_wf)
     if swept_rc:
         logger.info("Marked %d reconciliation run(s) as interrupted", swept_rc)
+    # Approved workflow approvals whose continuation a restart cut off: the
+    # run is `waiting`, which the workflow sweep above never touches.
+    await workflow_approvals.sweep_resuming_at_startup()
     await seed_from_file_if_empty(SEED_FILE)
     await ensure_ide_seed(IDE_SEED_FILE)
     # The admin's direct model provider settings, before the first build.
@@ -416,6 +427,15 @@ async def lifespan(app: FastAPI):
         await _nexus_lifecycle().start()
     except Exception as exc:
         logger.warning("agent register start-up failed (%s)", type(exc).__name__)
+    # Web chat routines (agents/webchat/routine_runner.py): after the
+    # registry is built; nothing starts with CHAT_ROUTINES=0. Never raises
+    # for a database error (logged); anything else must not stop the start.
+    # Awaited before the background tasks below are created, so its sweep
+    # does not run beside them.
+    try:
+        await routine_runner.start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("web chat routines did not start (%s)", type(exc).__name__)
     heartbeat: asyncio.Task | None = None
     if DB_HEARTBEAT_SECONDS > 0:
         heartbeat = asyncio.create_task(_db_heartbeat(DB_HEARTBEAT_SECONDS))
@@ -444,7 +464,10 @@ async def lifespan(app: FastAPI):
     await cancel_all_runs()
     await cancel_all_invoke_runs()
     await cancel_all_workflow_runs()
+    await workflow_approvals.cancel_all()
     await ide_runner.cancel_all()
+    # Routines first: each cancels its own turn and records `canceled`.
+    await routine_runner.stop()
     await webchat_run.cancel_all_chat_runs()
     await embedding_run.cancel_all()
     await reconcile_run.cancel_all()
