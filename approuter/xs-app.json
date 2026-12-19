@@ -156,6 +156,30 @@
       "csrfProtection": false
     },
     {
+      "source": "^/inbox/api/(.*)$",
+      "target": "/inbox/api/$1",
+      "destination": "pydantic-agent-backend",
+      "authenticationType": "xsuaa",
+      "csrfProtection": false,
+      "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"]
+    },
+    {
+      "source": "^/inbox/?(\\?.*)?$",
+      "target": "/inbox$1",
+      "destination": "pydantic-agent-backend",
+      "authenticationType": "xsuaa",
+      "csrfProtection": false,
+      "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"]
+    },
+    {
+      "source": "^/static/(.*)$",
+      "target": "/static/$1",
+      "destination": "pydantic-agent-backend",
+      "authenticationType": "xsuaa",
+      "csrfProtection": false,
+      "scope": ["$XSAPPNAME.user", "$XSAPPNAME.approver", "$XSAPPNAME.admin"]
+    },
+    {
       "source": "^(.*)$",
       "target": "$1",
       "destination": "pydantic-agent-backend",

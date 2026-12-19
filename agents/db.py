@@ -1771,6 +1771,11 @@ class WorkflowApproval(Base):
     ``resume_status`` tracks the continuation an approval starts: ``running``
     from the approve on, ``finished`` once it ended; null for the others.
 
+    ``kind`` is ``approval`` or ``input`` (the step kind that waits; an
+    input step asks ``text``'s question and stores the person's ``answer``;
+    an answered input is ``approved``). Both columns were added in HANA
+    schema generation 18, in place.
+
     A new table of HANA schema generation 16; no ``Text`` column is ever
     compared, ordered or grouped (HANA's NCLOB).
     """
@@ -1803,15 +1808,21 @@ class WorkflowApproval(Base):
     expires_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Generation 18: the waiting step's kind and an input step's answer.
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="approval", server_default="approval"
+    )
+    answer: Mapped[str | None] = mapped_column(Text, nullable=True)
 
     def to_dict(self, *, with_text: bool = False) -> dict[str, Any]:
         """The approval as the admin API answers it; never ``state_json``.
 
-        ``text`` (model and SAP output) and ``note`` only ``with_text``: the
-        lists carry neither.
+        ``text`` (model and SAP output), ``note`` and ``answer`` only
+        ``with_text``: the lists carry none of them.
         """
         out: dict[str, Any] = {
             "id": self.id,
+            "kind": self.kind or "approval",
             "workflow_run_id": self.workflow_run_id,
             "workflow_id": self.workflow_id,
             "item_run_id": self.item_run_id,
@@ -1829,6 +1840,7 @@ class WorkflowApproval(Base):
         if with_text:
             out["text"] = self.text
             out["note"] = self.note
+            out["answer"] = self.answer
         return out
 
 
@@ -2549,6 +2561,11 @@ async def _create_and_migrate() -> None:
         # Cost in euros (2.50.0).
         await _ensure_column(conn, "orchestrator_config", "capacity_unit_price", "BIGINT")
         await _ensure_column(conn, "orchestrator_config", "prices_updated_at", tstz)
+        # The workflow input step (2.61.0).
+        await _ensure_column(
+            conn, "workflow_approvals", "kind", "VARCHAR(16) NOT NULL DEFAULT 'approval'"
+        )
+        await _ensure_column(conn, "workflow_approvals", "answer", "TEXT")
         await _backfill_ide_revisions(conn)
         await _resync_ide_revisions(conn)
         # create_all only creates indexes together with a new table; an
@@ -5058,6 +5075,7 @@ def validate_workflow_parts(
     # the dependency here means loading the models never pulls in httpx.
     from agents.step_kinds import (  # noqa: PLC0415
         APPROVAL_KIND,
+        INPUT_KIND,
         STEP_KINDS,
         validate_step_config,
     )
@@ -5102,6 +5120,13 @@ def validate_workflow_parts(
                         f"Step {s.get('position')} (approval) cannot be the first step "
                         "of the main line: there is nothing to approve yet."
                     )
+            if kind == INPUT_KIND and s.get("fan_out"):
+                # A question needs nothing before it, so an input step may be
+                # the first main-line step; it never lists items.
+                raise ValueError(
+                    f"Step {s.get('position')} (input) cannot be the fan-out step: "
+                    "an input step waits for a person and lists no items."
+                )
             if s.get("fan_out"):
                 raise ValueError(
                     f"The fan-out step must be an agent step; step "
@@ -5602,7 +5627,12 @@ APPROVAL_DECISIONS: dict[str, str] = {
     "approve": "approved", "approved": "approved",
     "reject": "rejected", "rejected": "rejected",
     "expire": "expired", "expired": "expired",
+    # An answered input step is approved: its continuation runs as for an
+    # approve, with the answer handed on.
+    "answer": "approved",
 }
+# What is no longer waiting (the inbox's "decided").
+APPROVAL_DECIDED: tuple[str, ...] = ("approved", "rejected", "expired")
 RESUME_RUNNING = "running"
 RESUME_FINISHED = "finished"
 
@@ -5620,6 +5650,7 @@ async def create_workflow_approval(
     item_run_id: str | None = None,
     branch_key: str | None = None,
     expires_after_hours: int | None = None,
+    kind: str = "approval",
     commit: bool = True,
 ) -> WorkflowApproval:
     """Store a new ``waiting`` approval and answer the row.
@@ -5642,6 +5673,7 @@ async def create_workflow_approval(
         text=text,
         state_json=state_json,
         status=APPROVAL_WAITING,
+        kind=str(kind)[:16],
         created_at=now,
         expires_at=(now + timedelta(hours=int(expires_after_hours))
                     if expires_after_hours is not None else None),
@@ -5667,17 +5699,30 @@ async def list_workflow_approvals(
     status: str | None = None,
     run_id: str | None = None,
     limit: int = 200,
+    statuses: tuple[str, ...] | None = None,
 ) -> list[WorkflowApproval]:
-    """Approvals, newest first, optionally of one status and/or one run."""
+    """Approvals, newest first, optionally of one status (or one of
+    ``statuses``) and/or one run."""
     stmt = select(WorkflowApproval).order_by(
         WorkflowApproval.created_at.desc(), WorkflowApproval.id.desc()
     ).limit(limit)
     if status is not None:
         stmt = stmt.where(WorkflowApproval.status == status)
+    if statuses is not None:
+        stmt = stmt.where(WorkflowApproval.status.in_(statuses))
     if run_id is not None:
         stmt = stmt.where(WorkflowApproval.workflow_run_id == run_id)
     result = await session.execute(stmt)
     return list(result.scalars().all())
+
+
+async def count_waiting_workflow_approvals(session: AsyncSession) -> int:
+    """How many approvals (of either kind) wait for a person."""
+    result = await session.execute(
+        select(func.count(WorkflowApproval.id))
+        .where(WorkflowApproval.status == APPROVAL_WAITING)
+    )
+    return int(result.scalar() or 0)
 
 
 async def decide_workflow_approval(
@@ -5687,6 +5732,7 @@ async def decide_workflow_approval(
     decision: str,
     decided_by: str | None,
     note: str | None,
+    answer: str | None = None,
 ) -> bool:
     """Record a decision; True only for the one call that made it.
 
@@ -5697,7 +5743,8 @@ async def decide_workflow_approval(
     none), so a second decision, a decision on an expired approval and two
     decisions at once all leave exactly one stored. An approve also sets
     ``resume_status = 'running'`` in the same statement: the continuation is
-    claimed by the decision itself. Commits.
+    claimed by the decision itself. ``answer`` (an input step's) is stored
+    by the same statement; the caller checked it. Commits.
     """
     status = APPROVAL_DECISIONS.get(decision) if isinstance(decision, str) else None
     if status is None:
@@ -5710,6 +5757,8 @@ async def decide_workflow_approval(
     }
     if status == "approved":
         values["resume_status"] = RESUME_RUNNING
+    if answer is not None:
+        values["answer"] = answer
     result = await session.execute(
         update(WorkflowApproval)
         .where(WorkflowApproval.id == approval_id,

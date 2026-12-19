@@ -10,8 +10,18 @@ with what the approver reads, and record a decision:
 * ``GET  /admin/api/workflow-approvals/{id}`` -- one approval with ``text``
   and ``note``.
 * ``POST /admin/api/workflow-approvals/{id}/decision`` -- exactly
-  ``{"decision": "approve" | "reject", "note"?: str}``; answers the approval
-  as the GET does.
+  ``{"decision": "approve" | "reject" | "answer", "note"?: str,
+  "answer"?: str}``; answers the approval as the GET does. An input step
+  (``kind`` ``input``) takes ``answer`` (with ``answer``) or ``reject``, an
+  approval ``approve`` or ``reject``; the other is a 422.
+
+Every item carries ``kind`` (``approval`` | ``input``); the one-item answer
+adds ``answer`` (an input step's, once answered).
+
+The inbox (``agents/inbox_routes.py``) reads and decides through the same
+helpers (``read_decision_body``, ``decide_or_refuse``, ``names_for``): one
+order of refusals, one set of fixed texts, one decide path
+(``workflow_approvals.decide``).
 
 ``agents/admin.py`` includes this router under its ``/admin`` prefix; each
 route carries ``require_admin`` itself, as the notification and OData routes
@@ -47,6 +57,7 @@ from agents.db import (
     get_workflow_approval,
     list_workflow_approvals,
 )
+from agents.step_input import ANSWER_NOT_ALLOWED_TEXT, INPUT_KIND, check_answer
 from agents.workflow_approvals import (
     NOTE_CONTROL_TEXT,
     NOTE_LONG_TEXT,
@@ -54,6 +65,7 @@ from agents.workflow_approvals import (
     AlreadyDecided,
     ApprovalExpired,
     ApprovalNotFound,
+    DecisionNotForKind,
     check_note,
     decide,
 )
@@ -67,28 +79,34 @@ STATUS_ALL = "all"
 # `fullmatch`: `$` would also match before a trailing newline.
 ID_RE = re.compile(r"[0-9a-f-]{1,36}")
 BODY_MAX = 16 * 1024
-DECISIONS = ("approve", "reject")
-_BODY_KEYS = {"decision", "note"}
+DECISIONS = ("approve", "reject", "answer")
+_BODY_KEYS = {"decision", "note", "answer"}
 
 # The fixed answers. A refusal names the field and the rule, never a value.
 STATUS_REFUSED = "status must be waiting, approved, rejected, expired or all"
 NOT_FOUND = "Approval not found"
 TOO_LARGE = "The request body is larger than 16 KB"
 BODY_REFUSED = "The body must be a JSON object"
-KEYS_REFUSED = "The body must hold decision and, optionally, note, and nothing else"
-DECISION_REFUSED = "decision must be approve or reject"
+KEYS_REFUSED = (
+    "The body must hold decision and, optionally, note and answer, and nothing else"
+)
+DECISION_REFUSED = "decision must be approve, reject or answer"
 NOTE_TYPE_REFUSED = NOTE_TYPE_TEXT
 NOTE_LONG_REFUSED = NOTE_LONG_TEXT
 NOTE_CONTROL_REFUSED = NOTE_CONTROL_TEXT
 ALREADY_DECIDED = "This approval was already decided."
 EXPIRED = "This approval has expired."
+# The same refusals for an input step: the person was asked a question, not
+# for an approval.
+INPUT_ALREADY_DECIDED = "This request was already answered or declined."
+INPUT_EXPIRED = "This request has expired."
 
 
 def _not_found() -> HTTPException:
     return HTTPException(status_code=404, detail=NOT_FOUND)
 
 
-async def _names(session, rows: list[WorkflowApproval]) -> tuple[dict[str, str], dict[str, str]]:
+async def names_for(session, rows: list[WorkflowApproval]) -> tuple[dict[str, str], dict[str, str]]:
     """The run's workflow name and the item's title for each row, read in two
     statements for the whole list (at most ``LIST_MAX`` ids each, below every
     database's ``IN`` limit). A run or item that is gone answers no name."""
@@ -126,7 +144,7 @@ async def _one(approval_id: str) -> dict[str, Any]:
         row = await get_workflow_approval(session, approval_id)
         if row is None:
             raise _not_found()
-        return _answer(row, await _names(session, [row]), with_text=True)
+        return _answer(row, await names_for(session, [row]), with_text=True)
 
 
 @router.get("", dependencies=[Depends(require_admin)])
@@ -141,7 +159,7 @@ async def list_approvals(request: Request) -> list[dict[str, Any]]:
         rows = await list_workflow_approvals(
             session, status=None if wanted == STATUS_ALL else wanted, limit=LIST_MAX,
         )
-        names = await _names(session, rows)
+        names = await names_for(session, rows)
     return [_answer(row, names, with_text=False) for row in rows]
 
 
@@ -153,9 +171,14 @@ async def get_approval(approval_id: str) -> dict[str, Any]:
     return await _one(approval_id)
 
 
-async def _decision_body(request: Request) -> tuple[str, str | None]:
-    """The body's decision and note, or the one refusal for the first rule
-    it breaks. Every text is fixed: nothing of the body goes back."""
+async def read_decision_body(request: Request) -> tuple[str, str | None, str | None]:
+    """The body's decision, note and answer, or the one refusal for the
+    first rule it breaks. Every text is fixed: nothing of the body goes back.
+
+    In this order: 413 over ``BODY_MAX`` bytes; 422 not a JSON object, keys,
+    the decision verb, the note, the answer (required with ``answer``, else
+    refused). Whether the verb fits the item's kind is ``decide``'s.
+    """
     chunks: list[bytes] = []
     size = 0
     async for chunk in request.stream():
@@ -177,29 +200,50 @@ async def _decision_body(request: Request) -> tuple[str, str | None]:
         raise HTTPException(status_code=422, detail=DECISION_REFUSED)
     try:
         note = check_note(data.get("note"))
+        answer = data.get("answer")
+        if decision == "answer":
+            answer = check_answer(answer)
+        elif answer is not None:
+            raise ValueError(ANSWER_NOT_ALLOWED_TEXT)
     except ValueError as e:
-        # check_note's texts are fixed (NOTE_*_TEXT): they name the rule only.
+        # check_note's and check_answer's texts are fixed (NOTE_*_TEXT,
+        # ANSWER_*_TEXT): they name the rule only.
         raise HTTPException(status_code=422, detail=str(e)) from None
-    return decision, note
+    return decision, note, answer
+
+
+async def decide_or_refuse(approval_id: str, decision: str, note: str | None,
+                           answer: str | None) -> None:
+    """``workflow_approvals.decide`` as the calling person, its refusals as
+    HTTP answers: 404 unknown, 422 a decision that does not fit the kind,
+    409 expired or already decided (worded for the kind of the step)."""
+    try:
+        await decide(approval_id, decision, current_principal.get(), note,
+                     answer=answer)
+    except ApprovalNotFound:
+        raise _not_found() from None
+    except DecisionNotForKind as e:
+        raise HTTPException(status_code=422, detail=str(e)) from None
+    except ApprovalExpired as e:
+        detail = INPUT_EXPIRED if e.kind == INPUT_KIND else EXPIRED
+        raise HTTPException(status_code=409, detail=detail) from None
+    except AlreadyDecided as e:
+        detail = INPUT_ALREADY_DECIDED if e.kind == INPUT_KIND else ALREADY_DECIDED
+        raise HTTPException(status_code=409, detail=detail) from None
 
 
 @router.post("/{approval_id}/decision", dependencies=[Depends(require_admin)])
 async def decide_approval(approval_id: str, request: Request) -> dict[str, Any]:
-    """Approve or reject a waiting approval as the calling admin.
+    """Approve, reject or (an input step) answer a waiting item as the
+    calling admin.
 
-    404 for an unknown id; 409 when it was already decided, or has expired
-    (also when its ``expires_at`` passed before this decision: it is expired
-    right here, as the daily pass would). Answers the approval with text.
+    404 for an unknown id; 422 for a decision that does not fit the kind;
+    409 when it was already decided, or has expired (also when its
+    ``expires_at`` passed before this decision: it is expired right here, as
+    the daily pass would). Answers the approval with text.
     """
     if not ID_RE.fullmatch(approval_id):
         raise _not_found()
-    decision, note = await _decision_body(request)
-    try:
-        await decide(approval_id, decision, current_principal.get(), note)
-    except ApprovalNotFound:
-        raise _not_found() from None
-    except ApprovalExpired:
-        raise HTTPException(status_code=409, detail=EXPIRED) from None
-    except AlreadyDecided:
-        raise HTTPException(status_code=409, detail=ALREADY_DECIDED) from None
+    decision, note, answer = await read_decision_body(request)
+    await decide_or_refuse(approval_id, decision, note, answer)
     return await _one(approval_id)

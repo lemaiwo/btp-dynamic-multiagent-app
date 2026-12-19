@@ -1355,6 +1355,71 @@ console.log('\n== routines: the page ==');
   sbRoot.remove();
 }
 
+console.log('\n== the Inbox link (approvers) ==');
+{
+  const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const { createSidebar } = await import('../static/chat/render/sidebar.js');
+  const sbRoot = document.createElement('nav');
+  document.body.appendChild(sbRoot);
+  const sb = createSidebar(sbRoot, {});
+  const base = { conversations: [], query: '', currentId: null, principal: 'p', view: 'chat' };
+  const link = () => sbRoot.querySelector('a.sb-link.sb-inbox');
+  sb.render({ ...base });
+  check('Inbox link: hidden unless /me says approver', link() && link().hidden);
+  sb.render({ ...base, approver: true, inboxCount: null });
+  check('Inbox link: an approver sees it, pointing at /inbox, without a count until it is read',
+    !link().hidden && link().getAttribute('href') === '/inbox' && link().textContent === 'Inbox' && link().querySelector('.sb-count').hidden);
+  sb.render({ ...base, approver: true, inboxCount: 3 });
+  check('Inbox link: the waiting count', link().querySelector('.sb-count').textContent === '3' && !link().querySelector('.sb-count').hidden
+    && link().getAttribute('aria-label') === 'Inbox, 3 waiting');
+  sb.render({ ...base, approver: true, inboxCount: 0 });
+  check('Inbox link: no badge at zero', link().querySelector('.sb-count').hidden && link().getAttribute('aria-label') === 'Inbox');
+  sb.render({ ...base, approver: false, inboxCount: 3 });
+  check('Inbox link: hidden again when not an approver', link().hidden);
+  sbRoot.remove();
+
+  // the count: read at load and when the tab becomes visible, never on a timer
+  const { watchInboxCount } = await import('../static/chat/inboxCount.js');
+  let vis = 'visible';
+  const doc = new dom.window.EventTarget();
+  Object.defineProperty(doc, 'visibilityState', { get: () => vis });
+  let reads = 0;
+  let answer = { waiting: 4 };
+  const seen = [];
+  const w = watchInboxCount({ getCount: async () => { reads++; if (answer instanceof Error) throw answer; return answer; }, onCount: (n) => seen.push(n), doc });
+  await tick();
+  check('count: read once at load', reads === 1 && eq(seen, [4]));
+  await tick(120);
+  check('count: no timer', reads === 1);
+  vis = 'hidden';
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+  await tick();
+  check('count: not read when the tab is hidden', reads === 1);
+  vis = 'visible';
+  answer = { waiting: 2 };
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+  await tick();
+  check('count: read again when the tab becomes visible', reads === 2 && eq(seen, [4, 2]));
+  answer = { waiting: 'many' };
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+  await tick();
+  check('count: an answer that is no count shows none', eq(seen, [4, 2, null]));
+  answer = Object.assign(new Error('x'), { status: 403 });
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+  await tick();
+  doc.dispatchEvent(new dom.window.Event('visibilitychange'));
+  await tick();
+  check('count: a 403 shows none and stops reading', reads === 4 && seen.at(-1) === null);
+  w.stop();
+
+  // the API helper: /inbox/api/count with X-Requested-With
+  const chatApi = await import('../static/chat/api.js');
+  const got = [];
+  globalThis.fetch = async (url, init = {}) => { got.push([String(url), init.headers]); return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => ({ waiting: 1 }) }; };
+  const res = await chatApi.getInboxCount();
+  check('getInboxCount: GET /inbox/api/count with X-Requested-With', got[0][0] === '/inbox/api/count' && got[0][1]['X-Requested-With'] === 'XMLHttpRequest' && res.waiting === 1);
+}
+
 console.log('\n== themes ==');
 {
   const T = await import('../static/chat/theme.js');

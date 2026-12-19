@@ -184,6 +184,14 @@
         }
         .wf-approval-note { width: 100%; box-sizing: border-box; }
         .wf-approval-actions { display: flex; gap: 8px; margin-top: 6px; }
+        /* --- input steps --- a question waiting for an answer, an answered one */
+        .wf-input-question, .wf-input-answer-text {
+            white-space: pre-wrap; word-break: break-word; margin: 6px 0; font-size: 13px;
+        }
+        .wf-input-question { font-weight: 600; }
+        .wf-input-answer-text { max-height: 240px; overflow: auto; background: #fafbfc; padding: 6px; }
+        .wf-input-answer { width: 100%; box-sizing: border-box; }
+        .wf-input-decided { border-left: 3px solid var(--border); padding: 4px 10px; margin: 8px 0; }
         #run-detail p.error { color: var(--danger); }
         #run-detail .md img { max-width: 100%; height: auto; }
         #run-detail .md pre { overflow-x: auto; }
@@ -1494,9 +1502,13 @@ async function saveWorkflow() {
         toast('Max new items per run: a whole number from 1 to 500', 'error');
         return;
     }
+    const waitingStepConfig = {approval: approvalStepConfig, input: inputStepConfig};
     const approvalError = Array.from(document.querySelectorAll('#workflow-steps .wf-step-row'))
-        .filter(row => { const k = row.querySelector('.wf-step-kind'); return k && k.value === 'approval'; })
-        .map(row => approvalStepConfig(row).error)
+        .map(row => {
+            const k = row.querySelector('.wf-step-kind');
+            const read = k && waitingStepConfig[k.value];
+            return read ? read(row).error : null;
+        })
         .find(Boolean);
     if (approvalError) {
         toast(approvalError, 'error');
@@ -1847,9 +1859,10 @@ function collectWorkflowBranches() {
 // per-kind config shape. The server validates every config again on save.
 // {% raw %} -- this block mentions {{text}}-style placeholders that Jinja
 // must hand through untouched.
-const STEP_KINDS = ['agent', 'condition', 'transform', 'http', 'python', 'approval'];
+const STEP_KINDS = ['agent', 'condition', 'transform', 'http', 'python', 'approval', 'input'];
 const STEP_KIND_HINTS = {
     approval: 'Waits until an admin approves or rejects what the previous step handed on (Workflow runs). Not the first main-line step; never the fan-out step.',
+    input: 'Asks a person the question and waits for the answer (Workflow runs, inbox); the answer is handed on with what the step received. May be the first main-line step; never the fan-out step.',
     condition: 'Rules over the previous text (or the item / its JSON); first match wins. "stop" ends the run, the branch, or the join here.',
     transform: 'extract_json → regex → template → truncate, in that order. Placeholders: {{text}} {{item.id}} {{json.a.b}} {{source.NAME}}.',
     http: 'Calls a BTP destination with a relative path; the response body (JSON pretty-printed) becomes the text handed on.',
@@ -1970,6 +1983,23 @@ function stepConfigEditorHtml(kind, cfg) {
                            value="${hours}"></label>
             </div>`;
     }
+    if (kind === 'input') {
+        const hours = Number.isInteger(cfg.expires_after_hours) ? cfg.expires_after_hours : 168;
+        // No maxlength on title or question: the server counts code points.
+        return `
+            <div class="wf-cfg-grid">
+                <label class="full">title <span style="font-weight:normal">(one line, shown in the list)</span>
+                    <input type="text" class="wf-in-title" placeholder="e.g. Cost centre"
+                           value="${escapeHtml(cfg.title || '')}"></label>
+                <label class="full">question <span style="font-weight:normal">(what the person is asked; line breaks allowed)</span>
+                    <textarea class="wf-in-question" rows="4"
+                              placeholder="e.g. Which cost centre should this invoice be booked on?">${escapeHtml(cfg.question || '')}</textarea></label>
+                <label>expires after (hours)
+                    <input type="number" class="wf-in-hours" min="1" max="720" step="1"
+                           title="1 to 720 hours; a question nobody answers by then is declined"
+                           value="${hours}"></label>
+            </div>`;
+    }
     return '';
 }
 
@@ -1986,13 +2016,40 @@ function approvalStepConfig(row) {
     // Code points, as the server counts (an emoji is one, not two UTF-16
     // units); no maxlength on the input, which a browser counts in units.
     if (!title || Array.from(title).length > 200) return {config: null, error: APPROVAL_TITLE_REFUSAL};
-    const raw = hoursEl ? hoursEl.value.trim() : '';
-    if ((hoursEl && hoursEl.validity && hoursEl.validity.badInput) || !/^[0-9]{1,3}$/.test(raw)) {
-        return {config: null, error: APPROVAL_HOURS_REFUSAL};
-    }
-    const hours = parseInt(raw, 10);
-    if (hours < 1 || hours > 720) return {config: null, error: APPROVAL_HOURS_REFUSAL};
+    const hours = waitingStepHours(hoursEl);
+    if (hours === null) return {config: null, error: APPROVAL_HOURS_REFUSAL};
     return {config: {title, expires_after_hours: hours}, error: null};
+}
+
+// "expires after (hours)" of an approval or input step: a whole number 1..720,
+// else null. Text a number input cannot parse reads back "" with
+// validity.badInput: refused, never a default.
+function waitingStepHours(hoursEl) {
+    const raw = hoursEl ? hoursEl.value.trim() : '';
+    if ((hoursEl && hoursEl.validity && hoursEl.validity.badInput) || !/^[0-9]{1,3}$/.test(raw)) return null;
+    const hours = parseInt(raw, 10);
+    return hours >= 1 && hours <= 720 ? hours : null;
+}
+
+// --- input steps ---
+// The three fields of an input step (mirrors InputConfig in
+// agents/step_input.py): {config, error}, error a fixed refusal text (never a
+// value) or null. Title and question are trimmed at the edges (the server
+// refuses edge whitespace); the question keeps its inner line feeds and tabs.
+// Lengths in code points, as the server counts.
+const INPUT_TITLE_REFUSAL = 'Input step: a title of 1 to 200 characters is required';
+const INPUT_QUESTION_REFUSAL = 'Input step: a question of 1 to 2,000 characters is required';
+const INPUT_HOURS_REFUSAL = 'Input step: expires after a whole number of hours from 1 to 720';
+function inputStepConfig(row) {
+    const titleEl = row.querySelector('.wf-in-title');
+    const questionEl = row.querySelector('.wf-in-question');
+    const title = titleEl ? titleEl.value.trim() : '';
+    if (!title || Array.from(title).length > 200) return {config: null, error: INPUT_TITLE_REFUSAL};
+    const question = questionEl ? questionEl.value.trim() : '';
+    if (!question || Array.from(question).length > 2000) return {config: null, error: INPUT_QUESTION_REFUSAL};
+    const hours = waitingStepHours(row.querySelector('.wf-in-hours'));
+    if (hours === null) return {config: null, error: INPUT_HOURS_REFUSAL};
+    return {config: {title, question, expires_after_hours: hours}, error: null};
 }
 
 function parseJsonField(text, what, position) {
@@ -2061,6 +2118,10 @@ function collectStepConfig(kind, row, position) {
     if (kind === 'approval') {
         // saveWorkflow refuses an invalid approval step before it collects.
         return approvalStepConfig(row).config || {};
+    }
+    if (kind === 'input') {
+        // saveWorkflow refuses an invalid input step before it collects.
+        return inputStepConfig(row).config || {};
     }
     return {};
 }
@@ -2252,35 +2313,64 @@ async function showWorkflowRun(runId) {
 // are model, SAP or user output, never markup. A waiting approval's text does
 // not change, so it is read once per approval (GET /workflow-approvals/{id})
 // and kept; a typed note survives the re-render of a run that is still polled.
-const _approvalTexts = new Map();  // approval id -> text of a waiting approval
+// --- input steps --- an input item (`kind: input`) is listed here too: a
+// waiting one asks its question and takes an answer, an answered one shows the
+// answer (read from GET /workflow-approvals/{id}: the list carries no answer).
+// An item without a kind is an approval (a server before the input step).
+const _approvalTexts = new Map();  // id -> {text, question, answer} as read
 
+function isInputItem(a) {
+    return !!a && a.kind === 'input';
+}
+
+// What is read per item: every waiting one (its text, an input's question) and
+// an answered input (its answer). A decided item does not change, so its read
+// is kept; a waiting one's is dropped once it is decided here, and a copy read
+// while the item waited is read again once the list says it no longer waits
+// (decided elsewhere, e.g. in the inbox: the copy holds no answer).
 async function loadApprovalTexts(approvals) {
-    const waiting = approvals.filter(a => a && a.status === 'waiting' && typeof a.id === 'string');
-    await Promise.all(waiting.filter(a => !_approvalTexts.has(a.id)).map(async a => {
+    const wanted = approvals.filter(a => a && typeof a.id === 'string'
+        && (a.status === 'waiting' || (isInputItem(a) && a.status === 'approved')));
+    const stale = a => {
+        const cached = _approvalTexts.get(a.id);
+        return !cached || (cached.readWhile === 'waiting' && a.status !== 'waiting');
+    };
+    await Promise.all(wanted.filter(stale).map(async a => {
         try {
             const res = await api(`/workflow-approvals/${encodeURIComponent(a.id)}`);
             if (!res.ok) return;
             const full = await res.json();
-            if (full && typeof full.text === 'string') _approvalTexts.set(a.id, full.text);
+            if (!full || typeof full.text !== 'string') return;
+            _approvalTexts.set(a.id, {
+                text: full.text,
+                question: typeof full.question === 'string' ? full.question : null,
+                answer: typeof full.answer === 'string' ? full.answer : null,
+                // The status the detail answered with (the list's, failing
+                // that): a waiting copy is read again once decided.
+                readWhile: typeof full.status === 'string' ? full.status : a.status,
+            });
         } catch (e) { /* shown as "could not be loaded"; read again at the next render */ }
     }));
     const texts = {};
-    waiting.forEach(a => { if (_approvalTexts.has(a.id)) texts[a.id] = _approvalTexts.get(a.id); });
+    wanted.forEach(a => { if (_approvalTexts.has(a.id)) texts[a.id] = _approvalTexts.get(a.id); });
     return texts;
 }
 
-// The notes typed in the detail that shows this run: {approval id: text}, plus
-// which note had the focus, so a re-render can put both back.
+// What was typed in the detail that shows this run: notes and answers by id,
+// plus which field had the focus, so a re-render can put them back.
 function typedApprovalNotes(el, runId) {
-    const out = {notes: {}, focused: null};
+    const out = {notes: {}, answers: {}, focused: null};
     if (!detailShows(el, runId)) return out;
-    el.querySelectorAll('textarea.wf-approval-note').forEach(ta => {
-        const id = ta.dataset.approvalId;
-        if (!id) return;
-        out.notes[id] = ta.value;
-        if (document.activeElement === ta) {
-            out.focused = {id, start: ta.selectionStart, end: ta.selectionEnd};
-        }
+    [['textarea.wf-approval-note', 'notes', 'note'],
+     ['textarea.wf-input-answer', 'answers', 'answer']].forEach(([sel, key, field]) => {
+        el.querySelectorAll(sel).forEach(ta => {
+            const id = ta.dataset.approvalId;
+            if (!id) return;
+            out[key][id] = ta.value;
+            if (document.activeElement === ta) {
+                out.focused = {id, field, start: ta.selectionStart, end: ta.selectionEnd};
+            }
+        });
     });
     return out;
 }
@@ -2303,16 +2393,17 @@ function renderWorkflowApprovals(section, runId, approvals, itemTitleByRunId, te
     section.appendChild(apNode('h4', '', 'Approvals'));
     const table = apNode('table', 'wf-approvals');
     const head = apNode('tr');
-    ['Approval', 'Item', 'Status', 'Waiting since', 'Expires', 'Decided']
+    ['Approval', 'Kind', 'Item', 'Status', 'Waiting since', 'Expires', 'Decided']
         .forEach(h => head.appendChild(apNode('th', '', h)));
     table.appendChild(apNode('thead')).appendChild(head);
     const tbody = table.appendChild(apNode('tbody'));
     approvals.forEach(a => {
         const tr = apNode('tr');
         tr.appendChild(apNode('td', '', a.title || ''));
+        tr.appendChild(apNode('td', '', isInputItem(a) ? 'input' : 'approval'));
         tr.appendChild(apNode('td', '', itemOf(a)));
         const st = apNode('td');
-        st.appendChild(apNode('span', 'status-badge status-' + String(a.status || ''), a.status || ''));
+        st.appendChild(apNode('span', 'status-badge status-' + String(a.status || ''), approvalStatusLabel(a)));
         tr.appendChild(st);
         tr.appendChild(apNode('td', '', apWhen(a.created_at)));
         tr.appendChild(apNode('td', '', apWhen(a.expires_at)));
@@ -2324,40 +2415,84 @@ function renderWorkflowApprovals(section, runId, approvals, itemTitleByRunId, te
     });
     section.appendChild(table);
 
+    // An answered input: its answer, as text.
+    approvals.filter(a => isInputItem(a) && a.status === 'approved' && typeof a.id === 'string').forEach(a => {
+        const box = apNode('div', 'wf-input-decided');
+        box.dataset.approvalId = a.id;
+        const title = apNode('div');
+        title.appendChild(apNode('strong', '', a.title || ''));
+        title.appendChild(apNode('span', 'hint', ' — ' + itemOf(a) + ' — answer'));
+        box.appendChild(title);
+        const full = Object.prototype.hasOwnProperty.call(texts, a.id) ? texts[a.id] : null;
+        if (full && typeof full.answer === 'string') {
+            box.appendChild(apNode('div', 'wf-input-answer-text', full.answer));
+        } else {
+            box.appendChild(apNode('p', 'hint', 'The answer could not be loaded; refresh to try again.'));
+        }
+        section.appendChild(box);
+    });
+
     let focusTarget = null;
     approvals.filter(a => a.status === 'waiting' && typeof a.id === 'string').forEach(a => {
-        const card = apNode('div', 'wf-approval');
+        const input = isInputItem(a);
+        const card = apNode('div', input ? 'wf-approval wf-input' : 'wf-approval');
         card.dataset.approvalId = a.id;
         const title = apNode('div');
         title.appendChild(apNode('strong', '', a.title || ''));
         title.appendChild(apNode('span', 'hint', ' — ' + itemOf(a)));
         card.appendChild(title);
-        if (Object.prototype.hasOwnProperty.call(texts, a.id)) {
-            card.appendChild(apNode('pre', 'wf-approval-text', texts[a.id]));
-        } else {
+        const full = Object.prototype.hasOwnProperty.call(texts, a.id) ? texts[a.id] : null;
+        if (!full) {
             card.appendChild(apNode('p', 'hint', 'The text could not be loaded; refresh to try again.'));
+        } else if (input && full.question !== null) {
+            // The text starts with the question; what follows it is what the
+            // step received. Show the question once, then the rest.
+            card.appendChild(apNode('div', 'wf-input-question', full.question));
+            const rest = full.text.startsWith(full.question)
+                ? full.text.slice(full.question.length).replace(/^\n+/, '') : full.text;
+            if (rest) card.appendChild(apNode('pre', 'wf-approval-text', rest));
+        } else {
+            card.appendChild(apNode('pre', 'wf-approval-text', full.text));
+        }
+        let answer = null;
+        if (input) {
+            card.appendChild(apNode('label', '', 'Answer'));
+            // No maxlength: the server counts code points (checked on send).
+            answer = apNode('textarea', 'wf-input-answer');
+            answer.rows = 4;
+            answer.dataset.approvalId = a.id;
+            if (typed && Object.prototype.hasOwnProperty.call(typed.answers || {}, a.id)) {
+                answer.value = typed.answers[a.id];
+            }
+            card.appendChild(answer);
         }
         card.appendChild(apNode('label', '', 'Note (optional)'));
         const note = apNode('textarea', 'wf-approval-note');
         note.rows = 3;
-        note.maxLength = 2000;
+        // No maxlength: a browser counts UTF-16 units, the server code
+        // points; decideWorkflowApproval checks the length before sending.
         note.dataset.approvalId = a.id;
         if (typed && Object.prototype.hasOwnProperty.call(typed.notes, a.id)) {
             note.value = typed.notes[a.id];
         }
         card.appendChild(note);
         const actions = apNode('div', 'wf-approval-actions');
-        const approve = apNode('button', 'small wf-approval-approve', 'Approve');
-        const reject = apNode('button', 'small danger wf-approval-reject', 'Reject');
-        approve.type = 'button';
-        reject.type = 'button';
-        approve.addEventListener('click', () => decideWorkflowApproval(runId, a.id, 'approve', card));
-        reject.addEventListener('click', () => decideWorkflowApproval(runId, a.id, 'reject', card));
-        actions.appendChild(approve);
-        actions.appendChild(reject);
+        const [yes, no] = input
+            ? [apNode('button', 'small wf-input-send', 'Send answer'),
+               apNode('button', 'small danger wf-input-decline', 'Decline')]
+            : [apNode('button', 'small wf-approval-approve', 'Approve'),
+               apNode('button', 'small danger wf-approval-reject', 'Reject')];
+        yes.type = 'button';
+        no.type = 'button';
+        yes.addEventListener('click', () => decideWorkflowApproval(runId, a.id, input ? 'answer' : 'approve', card));
+        no.addEventListener('click', () => decideWorkflowApproval(runId, a.id, 'reject', card));
+        actions.appendChild(yes);
+        actions.appendChild(no);
         card.appendChild(actions);
         section.appendChild(card);
-        if (typed && typed.focused && typed.focused.id === a.id) focusTarget = note;
+        if (typed && typed.focused && typed.focused.id === a.id) {
+            focusTarget = typed.focused.field === 'answer' && answer ? answer : note;
+        }
     });
     if (focusTarget) {
         try {
@@ -2370,13 +2505,43 @@ function renderWorkflowApprovals(section, runId, approvals, itemTitleByRunId, te
 // Approve or reject one waiting approval. A 409 (decided meanwhile, or
 // expired) shows the server's text and reloads the run, whose state has
 // changed; any other refusal leaves the card as it is.
+// --- input steps --- `answer` sends the typed answer, trimmed at the edges
+// (the server refuses edge whitespace), 1..20,000 code points, checked before
+// anything is sent; `reject` on an input is "Decline" and sends no answer.
+const INPUT_ANSWER_REFUSAL = 'Answer: 1 to 20,000 characters are required';
+// A note on either kind: at most 2,000 code points, as the server counts.
+const NOTE_REFUSAL = 'Note: at most 2,000 characters';
+const DECISION_TOASTS = {approve: 'Approved.', answer: 'Answer sent.'};
+
+// The status shown for an item: an input's `approved` is "answered", its
+// `rejected` "declined"; the badge colour stays the status's.
+function approvalStatusLabel(a) {
+    const status = String((a && a.status) || '');
+    if (isInputItem(a) && status === 'approved') return 'answered';
+    if (isInputItem(a) && status === 'rejected') return 'declined';
+    return status;
+}
+
 async function decideWorkflowApproval(runId, approvalId, decision, card) {
-    const buttons = Array.from(card.querySelectorAll('button'));
-    buttons.forEach(b => { b.disabled = true; });
+    const body = {decision};
+    if (decision === 'answer') {
+        const answerEl = card.querySelector('.wf-input-answer');
+        const answer = answerEl ? answerEl.value.trim() : '';
+        if (!answer || Array.from(answer).length > 20000) {
+            toast(INPUT_ANSWER_REFUSAL, 'error');
+            return;
+        }
+        body.answer = answer;
+    }
     const noteEl = card.querySelector('.wf-approval-note');
     const note = noteEl ? noteEl.value : '';
-    const body = {decision};
+    if (Array.from(note).length > 2000) {
+        toast(NOTE_REFUSAL, 'error');
+        return;
+    }
     if (note.trim()) body.note = note;
+    const buttons = Array.from(card.querySelectorAll('button'));
+    buttons.forEach(b => { b.disabled = true; });
     let res;
     try {
         res = await api(`/workflow-approvals/${encodeURIComponent(approvalId)}/decision`,
@@ -2388,7 +2553,8 @@ async function decideWorkflowApproval(runId, approvalId, decision, card) {
     }
     if (res.ok) {
         _approvalTexts.delete(approvalId);
-        toast(decision === 'approve' ? 'Approved.' : 'Rejected.', 'success');
+        const declined = decision === 'reject' && card.classList.contains('wf-input');
+        toast(DECISION_TOASTS[decision] || (declined ? 'Declined.' : 'Rejected.'), 'success');
         await reloadWorkflowRunDetail(runId);
         return;
     }

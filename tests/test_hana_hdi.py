@@ -164,6 +164,17 @@ def test_generation_14_adds_the_cost_tables_and_appends_two_orchestrator_columns
                           "PRIMARY KEY (id)"]
 
 
+def test_generation_18_appends_kind_and_answer_to_workflow_approvals():
+    """The workflow input step: two columns appended to ``workflow_approvals``
+    (HDI alters the table in place), the NOT NULL one with its default for
+    the rows that are already there; nothing undeployed."""
+    assert GEN >= 18
+    lines = [line.strip().rstrip(",")
+             for line in FILES["src/workflow_approvals.hdbtable"].splitlines()[1:-1]]
+    assert lines[-3:] == ["kind NVARCHAR(16) DEFAULT 'approval' NOT NULL",
+                          "answer NCLOB", "PRIMARY KEY (id)"]
+
+
 def test_a_unique_constraint_and_a_partial_index_are_plain_unique_indexes():
     assert FILES["src/uq_agent_configs_name.hdbindex"] == (
         "UNIQUE INDEX uq_agent_configs_name ON agent_configs (name)\n"

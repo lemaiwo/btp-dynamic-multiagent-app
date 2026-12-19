@@ -14,7 +14,8 @@ import { createRoutinesPage } from './render/routines.js';
 import { createContextDrawer } from './render/contextDrawer.js';
 import { createViewer } from './render/viewer.js';
 import { pickerGroups, agentNameOf, refOffered, isAdvanced } from './myagents.js';
-import { initTheme, setTheme, onSkinChange, THEMES } from './theme.js';
+import { createThemeMenu } from './render/themeMenu.js';
+import { watchInboxCount } from './inboxCount.js';
 import { titleFromText, formatTokens, usageChipTitle, formatPct, fillLevel, contextIndicatorText, normalizeAccess, rememberedAccess, rememberAccess } from './util.js';
 import { excludedFileIds } from './state.js';
 
@@ -111,84 +112,9 @@ function notify(text, kind = 'info') {
 }
 
 // ---------- theme ----------
-// The button opens a menu of radio items (THEMES, grouped); the choice is
-// remembered in localStorage by theme.js.
-const themeMenu = $('#theme-menu');
-// In <body>, not the top bar: its backdrop-filter would make a fixed menu
-// position against the bar instead of the viewport.
-document.body.appendChild(themeMenu);
-const themeItems = [];
-{
-  let group = null;
-  for (const t of THEMES) {
-    if (t.group !== group) {
-      group = t.group;
-      const h = document.createElement('div');
-      h.className = 'menu-group';
-      h.setAttribute('role', 'presentation');
-      h.textContent = group;
-      themeMenu.appendChild(h);
-    }
-    const b = document.createElement('button');
-    b.type = 'button';
-    b.setAttribute('role', 'menuitemradio');
-    b.dataset.themeId = t.id;
-    b.tabIndex = -1;
-    const sw = document.createElement('span');
-    sw.className = 'theme-swatch';
-    sw.dataset.swatch = t.id;
-    sw.setAttribute('aria-hidden', 'true');
-    const label = document.createElement('span');
-    label.textContent = t.label;
-    b.append(sw, label);
-    themeMenu.appendChild(b);
-    themeItems.push(b);
-  }
-}
-function reflectTheme(id, mode) {
-  const t = THEMES.find((x) => x.id === id);
-  themeBtn.setAttribute('aria-label', `Theme: ${t ? t.label : id}`);
-  themeBtn.title = `Theme: ${t ? t.label : id}`;
-  themeBtn.dataset.theme = mode;
-  for (const b of themeItems) b.setAttribute('aria-checked', String(b.dataset.themeId === id));
-}
-onSkinChange(reflectTheme);
-initTheme();
-function closeThemeMenu(refocus = false) {
-  if (themeMenu.hidden) return;
-  themeMenu.hidden = true;
-  themeBtn.setAttribute('aria-expanded', 'false');
-  if (refocus) themeBtn.focus();
-}
-function openThemeMenu() {
-  themeMenu.hidden = false;
-  themeBtn.setAttribute('aria-expanded', 'true');
-  const r = themeBtn.getBoundingClientRect();
-  themeMenu.style.top = `${Math.max(8, Math.min(r.bottom + 4, window.innerHeight - themeMenu.offsetHeight - 8))}px`;
-  themeMenu.style.left = `${Math.max(8, Math.min(r.right - themeMenu.offsetWidth, window.innerWidth - themeMenu.offsetWidth - 8))}px`;
-  (themeItems.find((b) => b.getAttribute('aria-checked') === 'true') || themeItems[0]).focus();
-}
-themeBtn.addEventListener('click', () => { if (themeMenu.hidden) openThemeMenu(); else closeThemeMenu(); });
-themeMenu.addEventListener('click', (e) => {
-  const b = e.target.closest('[data-theme-id]');
-  if (!b) return;
-  setTheme(b.dataset.themeId);
-  closeThemeMenu(true);
-});
-themeMenu.addEventListener('keydown', (e) => {
-  const i = themeItems.indexOf(document.activeElement);
-  const n = themeItems.length;
-  if (e.key === 'Escape') { e.preventDefault(); closeThemeMenu(true); }
-  else if (e.key === 'ArrowDown') { e.preventDefault(); themeItems[(i + 1) % n].focus(); }
-  else if (e.key === 'ArrowUp') { e.preventDefault(); themeItems[(i - 1 + n) % n].focus(); }
-  else if (e.key === 'Home') { e.preventDefault(); themeItems[0].focus(); }
-  else if (e.key === 'End') { e.preventDefault(); themeItems[n - 1].focus(); }
-  else if (e.key === 'Tab') closeThemeMenu();
-});
-document.addEventListener('pointerdown', (e) => {
-  if (!themeMenu.hidden && !themeMenu.contains(e.target) && !themeBtn.contains(e.target)) closeThemeMenu();
-});
-window.addEventListener('resize', () => closeThemeMenu());
+// The button opens a menu of radio items (render/themeMenu.js, shared with the
+// inbox); the choice is remembered in localStorage by theme.js.
+createThemeMenu(themeBtn, $('#theme-menu'));
 
 // ---------- session expiry ----------
 api.setUnauthorizedHandler(() => {
@@ -809,6 +735,7 @@ store.subscribe((s) => {
   sidebar.render({
     conversations: s.conversations, query: s.query, currentId: s.currentId,
     principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true,
+    approver: s.me?.approver === true, inboxCount: s.inboxCount ?? null,
   });
   const title = s.view === 'agents' ? 'Agents & skills' : s.view === 'routines' ? 'Routines' : (s.conversation?.title || s.me?.app_name || 'SAP BTP Multi-Agent');
   if (titleEl.textContent !== title) {
@@ -875,6 +802,8 @@ async function boot() {
     // the switch's value: the last choice of this principal, else the server's default; basic for everyone else
     const draftAccess = me?.developer === true ? rememberedAccess(me.principal, normalizeAccess(me.access_default)) : 'basic';
     store.set({ me, draftAccess });
+    // approvers: the sidebar's Inbox link with the waiting count (read at load and when the tab shows again)
+    if (me?.approver === true) watchInboxCount({ getCount: api.getInboxCount, onCount: (n) => store.set({ inboxCount: n }) });
     fillModels(me.models);
     reflectModel();
     reflectAccess();
