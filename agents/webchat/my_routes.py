@@ -31,8 +31,8 @@ from agents.access import ADVANCED, BASIC, agent_allowed, caller_is_developer, t
 from agents.auth import require_user
 from agents.db import SessionLocal, SkillConfig
 from agents.multipart_form import FormRefused, FormSpec, read_multipart
+from agents.webchat import my_draft, my_store, run, store
 from agents.webchat import my_models as m
-from agents.webchat import my_store, run, store
 from agents.webchat import user_agents as ua
 
 logger = logging.getLogger(__name__)
@@ -173,6 +173,18 @@ async def create_my_agent(body: m.AgentIn) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail=AGENT_EXISTS) from None
         return my_store.agent_out(row, await ua.chat_agents(db),
                                   await ua.tool_sources(db))
+
+
+@router.post("/my/agents/draft")
+async def draft_my_agent(request: Request) -> dict[str, str]:
+    """A drafted name, description and instructions from one sentence
+    (``my_draft``); stores nothing."""
+    try:
+        my_draft.check_content_type(request.headers.get("content-type"))
+        description = my_draft.parse_description(await my_draft.read_body(request))
+        return await my_draft.draft(store.caller(), description)
+    except my_draft.DraftRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.detail) from None
 
 
 async def _my_agent(db: Any, principal: str, aid: str) -> Any:
