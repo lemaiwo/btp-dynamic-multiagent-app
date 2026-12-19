@@ -539,6 +539,11 @@ dialog.confirm p { margin: 0 0 18px; color: var(--muted); }
 .conv.active .conv-tag { border-color: var(--accent); color: var(--accent); }
 .check.deep-toggle { padding: 8px 0; }
 .sb-link[hidden] { display: none; }
+.sb-count {
+  margin-left: auto; min-width: 1.6em; padding: 0 6px; border-radius: 999px; text-align: center;
+  background: var(--accent); color: var(--accent-ink); font-size: 11.5px; line-height: 1.6; font-variant-numeric: tabular-nums;
+}
+.sb-count[hidden] { display: none; }
 
 /* ---------- routines: the page and the editor ---------- */
 .routine-hint { margin: 10px 0 0; padding: 8px 12px; border-left: 3px solid var(--accent); background: var(--accent-tint); border-radius: 0 var(--radius-s) var(--radius-s) 0; color: var(--ink-2); font-size: 13.5px; max-width: 62ch; }
