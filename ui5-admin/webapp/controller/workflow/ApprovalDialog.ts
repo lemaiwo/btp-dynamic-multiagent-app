@@ -6,7 +6,7 @@ import ErrorHandler from "../../service/ErrorHandler";
 import { AdminError } from "../../service/AdminService";
 import formatter from "../../model/formatter";
 import {
-    answerProblem, approvalStatusState, canDecide, decisionBody, isInput, kindTextKey, noteProblem
+    answerProblem, approvalStatusState, canDecide, decisionBody, isInput, kindTextKey, noteProblem, statusTextKey
 } from "../../model/workflowApprovals";
 import type AdminService from "../../service/AdminService";
 import type View from "sap/ui/core/mvc/View";
@@ -64,6 +64,13 @@ export default class ApprovalDialog {
     /** Fragment formatters (the fragment's controller is this object). */
     public statusState = approvalStatusState;
     public timestamp = formatter.timestamp;
+
+    /** The status as the run detail words it: "Answered" / "Declined" for
+     * a decided input item, else the status as it is. */
+    public statusText(status: string | null | undefined, kind: string | null | undefined): string {
+        const key = statusTextKey(status, kind);
+        return key ? this.context.text(key) : (status ?? "");
+    }
 
     /** Opens the approval `id`; `context.onDone` hears once the dialog has
      * closed. A read that fails is reported and ends without a dialog. */

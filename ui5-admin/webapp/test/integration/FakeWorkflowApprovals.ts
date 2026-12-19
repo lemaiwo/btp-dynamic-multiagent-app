@@ -324,8 +324,12 @@ export default class FakeWorkflowApprovals {
                 this.settle(approval);
             }
             if (approval.status !== "waiting") {
-                return json({ detail: approval.status === "expired"
-                    ? "This approval has expired." : "This approval was already decided." }, 409);
+                // An input item has texts of its own (the inbox's wording).
+                const expired = approval.status === "expired";
+                const detail = input
+                    ? (expired ? "This request has expired." : "This request was already answered or declined.")
+                    : (expired ? "This approval has expired." : "This approval was already decided.");
+                return json({ detail }, 409);
             }
             const goesOn = body.decision === "approve" || body.decision === "answer";
             approval.status = goesOn ? "approved" : "rejected";
