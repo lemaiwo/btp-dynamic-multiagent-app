@@ -362,6 +362,136 @@ async def test_a_run_waiting_for_both_kinds_names_both():
 
 
 # ---------------------------------------------------------------------------
+# What the join receives when a waiting step closes a branch, or stands in it
+# ---------------------------------------------------------------------------
+LEGAL = {"key": "legal", "description": "l", "position": 2}
+
+
+def join_prompt(sources, position=2):
+    """The join agent's prompt for these sources, as ``build_prompt`` writes it."""
+    return wr.build_prompt(f"do step {position}", sources)
+
+
+async def test_an_input_at_the_end_of_a_branch_keeps_the_branch_work():
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+                    FakeAgent("second"), FakeAgent("brancher"))
+    run_id = await run_workflow("ask-last", [
+        step(1, agent="reader", fan_out=True), step(2, agent="second"),
+        step(1, agent="brancher", branch="billing"), question(2, branch="billing"),
+    ], branches=[BILLING])
+    (row,) = await approval_rows(run_id)
+    await answer(row.id, "CC-4711")
+    (prompt,) = fakes["second"].prompts
+    assert prompt == join_prompt([("brancher", "brancher-out"), ("input#2", "CC-4711")])
+    assert (await item_rows(run_id))["m1"].status == "success"
+    assert (await run_row(run_id)).status == "success"
+
+
+async def test_an_input_as_the_only_step_of_a_branch_hands_on_the_item_and_the_answer():
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+                    FakeAgent("second"))
+    run_id = await run_workflow("ask-only", [
+        step(1, agent="reader", fan_out=True), step(2, agent="second"),
+        question(1, branch="billing"),
+    ], branches=[BILLING])
+    (row,) = await approval_rows(run_id)
+    await answer(row.id, "CC-1")
+    (prompt,) = fakes["second"].prompts
+    assert prompt == join_prompt([("reader", "text of m1"), ("input#1", "CC-1")])
+    assert (await run_row(run_id)).status == "success"
+
+
+async def test_a_branch_input_keeps_the_branches_before_and_after_it():
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing", "legal"]))),
+                    FakeAgent("second"), FakeAgent("brancher"), FakeAgent("lawyer"))
+    run_id = await run_workflow("ask-two", [
+        step(1, agent="reader", fan_out=True), step(2, agent="second"),
+        step(1, agent="brancher", branch="billing"), question(2, branch="billing"),
+        step(1, agent="lawyer", branch="legal"),
+    ], branches=[BILLING, LEGAL])
+    (row,) = await approval_rows(run_id)
+    await answer(row.id, "yes")
+    (prompt,) = fakes["second"].prompts
+    assert prompt == join_prompt([("brancher", "brancher-out"), ("input#2", "yes"),
+                                  ("lawyer", "lawyer-out")])
+
+
+async def test_an_input_inside_the_join_hands_on_the_branches_and_the_answer():
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+                    FakeAgent("brancher"), FakeAgent("second"))
+    run_id = await run_workflow("ask-join", [
+        step(1, agent="reader", fan_out=True), question(2), step(3, agent="second"),
+        step(1, agent="brancher", branch="billing"),
+    ], branches=[BILLING])
+    (row,) = await approval_rows(run_id)
+    assert row.text == f"{QUESTION}\n\n## From brancher\nbrancher-out"
+    assert json.loads(row.state_json)["place"] == "join"
+    assert fakes["second"].prompts == []
+    await answer(row.id, "go")
+    (prompt,) = fakes["second"].prompts
+    assert prompt == join_prompt([("brancher", "brancher-out"), ("input#2", "go")],
+                                 position=3)
+    assert (await item_rows(run_id))["m1"].status == "success"
+    assert (await run_row(run_id)).status == "success"
+
+
+async def test_an_input_as_the_last_join_step_completes_the_item():
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))), FakeAgent("brancher"))
+    run_id = await run_workflow("ask-join-last", [
+        step(1, agent="reader", fan_out=True), question(2),
+        step(1, agent="brancher", branch="billing"),
+    ], branches=[BILLING])
+    (row,) = await approval_rows(run_id)
+    await answer(row.id, "done")
+    assert (await item_rows(run_id))["m1"].status == "success"
+    (input_step,) = [s for s in await step_rows(run_id) if s.agent_name == "input"]
+    assert (input_step.status, input_step.output) == ("success", "done")
+    assert (await run_row(run_id)).status == "success"
+
+
+async def test_an_approval_at_the_end_of_a_branch_still_passes_its_sources_through():
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+                    FakeAgent("second"), FakeAgent("brancher"))
+    run_id = await run_workflow("approve-last", [
+        step(1, agent="reader", fan_out=True), step(2, agent="second"),
+        step(1, agent="brancher", branch="billing"), approval(2, branch="billing"),
+    ], branches=[BILLING])
+    (row,) = await approval_rows(run_id)
+    await approvals.decide(row.id, "approve", "approver@example.com")
+    await drain()
+    (prompt,) = fakes["second"].prompts
+    assert prompt == join_prompt([("brancher", "brancher-out")])
+
+
+async def test_an_approval_as_the_only_step_of_a_branch_passes_the_item_through():
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+                    FakeAgent("second"))
+    run_id = await run_workflow("approve-only", [
+        step(1, agent="reader", fan_out=True), step(2, agent="second"),
+        approval(1, branch="billing"),
+    ], branches=[BILLING])
+    (row,) = await approval_rows(run_id)
+    await approvals.decide(row.id, "approve", "approver@example.com")
+    await drain()
+    (prompt,) = fakes["second"].prompts
+    assert prompt == join_prompt([("reader", "text of m1")])
+
+
+async def test_branches_without_a_waiting_step_hand_the_join_one_source_each():
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing", "legal"]))),
+                    FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"),
+                    FakeAgent("lawyer"))
+    run_id = await run_workflow("no-wait", [
+        step(1, agent="reader", fan_out=True), step(2, agent="second"),
+        step(1, agent="brancher", branch="billing"), step(2, agent="first", branch="billing"),
+        step(1, agent="lawyer", branch="legal"),
+    ], branches=[BILLING, LEGAL])
+    assert (await run_row(run_id)).status == "success"
+    (prompt,) = fakes["second"].prompts
+    assert prompt == join_prompt([("first", "first-out"), ("lawyer", "lawyer-out")])
+
+
+# ---------------------------------------------------------------------------
 # Decisions that do not fit the kind
 # ---------------------------------------------------------------------------
 async def test_approve_on_an_input_and_answer_on_an_approval_are_refused():

@@ -1322,7 +1322,6 @@ async def _run_item_branches(run_id, workflow, branches, branch_steps,
         else:
             chained = [(fan_step.agent_name, item.text)]
             begin = 0
-        last_agent, last_output = chained[-1]
         wait = {"place": "branch", "item": item.model_dump(),
                 "fan_agent": fan_step.agent_name, "done_sources": list(sources)}
         for index, step in enumerate(steps_in_branch[begin:], start=begin):
@@ -1340,5 +1339,10 @@ async def _run_item_branches(run_id, workflow, branches, branch_steps,
                     run_id, item_run_id, steps_in_branch[index + 1:]
                 )
                 break
-        sources.append((last_agent, last_output))
+        # What the branch hands the join: after any step that ran, its one
+        # output. When the branch resumed after its LAST step (nothing ran
+        # here), what that waiting step handed on: an approval its one
+        # received source, an input step those sources plus `input#<n>`, so
+        # the work before the question is not lost.
+        sources.extend(chained)
     return sources

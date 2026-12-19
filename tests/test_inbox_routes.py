@@ -14,13 +14,14 @@ from __future__ import annotations
 import asyncio
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fastapi import FastAPI, HTTPException
 from httpx import ASGITransport, AsyncClient
-from sqlalchemy import delete
+from sqlalchemy import delete, update
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -304,9 +305,50 @@ async def test_unknown_id_is_404_and_a_second_decision_409(client):
     _, input_id, _ = await waiting_input()
     await post(client, f"{API}/items/{input_id}/decision",
                {"decision": "answer", "answer": "one"})
+    for base, body in ((API + "/items", {"decision": "answer", "answer": "two"}),
+                       (ADMIN, {"decision": "reject"})):
+        r = await post(client, f"{base}/{input_id}/decision", body)
+        assert (r.status_code, r.json()) == (
+            409, {"detail": "This request was already answered or declined."})
+        assert r.json()["detail"] == admin_routes.INPUT_ALREADY_DECIDED
+
+
+async def test_an_expired_input_is_409_with_the_request_text(client):
+    _, input_id, _ = await waiting_input()
+    async with SessionLocal() as s:
+        await s.execute(update(WorkflowApproval).where(WorkflowApproval.id == input_id)
+                        .values(expires_at=datetime.now(timezone.utc) - timedelta(minutes=1)))
+        await s.commit()
     r = await post(client, f"{API}/items/{input_id}/decision",
-                   {"decision": "answer", "answer": "two"})
-    assert (r.status_code, r.json()) == (409, {"detail": admin_routes.ALREADY_DECIDED})
+                   {"decision": "answer", "answer": "late"})
+    assert (r.status_code, r.json()) == (409, {"detail": "This request has expired."})
+    r = await post(client, f"{ADMIN}/{input_id}/decision", {"decision": "reject"})
+    assert (r.status_code, r.json()) == (409, {"detail": admin_routes.INPUT_EXPIRED})
+
+
+async def test_an_approval_item_keeps_the_approval_texts_on_both_routers(client):
+    install(FakeAgent("first"), FakeAgent("second"))
+    run_id = await run_workflow("inbox-approval-409", [
+        step(1, agent="first"), approval(2), step(3, agent="second")])
+    (row,) = await approval_rows(run_id)
+    assert (await post(client, f"{API}/items/{row.id}/decision",
+                       {"decision": "approve"})).status_code == 200
+    await drain()
+    for base in (API + "/items", ADMIN):
+        r = await post(client, f"{base}/{row.id}/decision", {"decision": "reject"})
+        assert (r.status_code, r.json()) == (
+            409, {"detail": "This approval was already decided."})
+
+    expired = await run_workflow("inbox-approval-late", [
+        step(1, agent="first"), approval(2), step(3, agent="second")])
+    (late,) = await approval_rows(expired)
+    async with SessionLocal() as s:
+        await s.execute(update(WorkflowApproval).where(WorkflowApproval.id == late.id)
+                        .values(expires_at=datetime.now(timezone.utc) - timedelta(minutes=1)))
+        await s.commit()
+    for base in (API + "/items", ADMIN):
+        r = await post(client, f"{base}/{late.id}/decision", {"decision": "approve"})
+        assert (r.status_code, r.json()) == (409, {"detail": "This approval has expired."})
 
 
 # ---------------------------------------------------------------------------
