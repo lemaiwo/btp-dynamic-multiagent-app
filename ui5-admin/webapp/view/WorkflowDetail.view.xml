@@ -81,9 +81,10 @@
                         <Label text="{i18n>runTimeout}" />
                         <StepInput
                             id="workflowRunTimeout"
+                            tooltip="{i18n>workflowRunTimeoutTooltip}"
                             value="{workflow>/data/run_timeout_seconds}"
                             min="60"
-                            max="1800"
+                            max="86400"
                             step="60" />
 
                         <Label text="{i18n>maxParallelItems}" />

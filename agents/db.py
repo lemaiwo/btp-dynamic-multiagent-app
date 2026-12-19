@@ -1316,6 +1316,11 @@ class InaQuery(Base):
         return data
 
 
+# The longest a workflow RUN may be given (``run_timeout_seconds``), checked by
+# the admin payload; one day since 2.57.0 (1800 before). A step keeps 1800.
+WORKFLOW_RUN_TIMEOUT_MAX = 86400
+
+
 class Workflow(Base):
     """A declared, ordered sequence of agents run as one background job.
 
@@ -3109,8 +3114,12 @@ _MAIL_THEME_URLS = frozenset({"builtin:smtp", "builtin:outlook"})
 # stored for it, whatever the block carried.
 _SHAREPOINT_URL = "builtin:sharepoint"
 # Of these, those present: the workbook (`path` and `views`, together or not
-# at all) and the upload folder with its switch (`allow_upload` only as true).
-_SHAREPOINT_OPTIONAL_KEYS = ("path", "views", "upload_folder", "allow_upload")
+# at all), the upload folder with its switch (`allow_upload` only as true),
+# and, only with that switch, the documents folder and the register. Appended
+# last, so an entry without them is stored byte for byte as before.
+_SHAREPOINT_OPTIONAL_KEYS = (
+    "path", "views", "upload_folder", "allow_upload", "documents_folder", "register",
+)
 _SHAREPOINT_CREDENTIAL_KEYS = ("client_id", "client_secret", "uaa_url", "token_url", "scope")
 
 
@@ -3133,11 +3142,17 @@ def _clean_sharepoint_entry(
     its exact form and returns nothing, so a pin repaired here would be
     stored in a form no gate has seen, and a number or a list would become
     its ``str()``. The check (``check_entry``: pins, workbook, upload
-    folder) runs on the very dict that is returned. The views are stored in
-    their checked form (``views_config``), never the posted ones; a false
+    folder, documents folder, register) runs on the very dict that is
+    returned. The views and the register are stored in their checked form
+    (``views_config``, ``register_stored``), never the posted ones; a false
     ``allow_upload`` is not stored.
     """
-    from agents.sharepoint_views import check_entry, views_config
+    from agents.sharepoint_views import (
+        check_entry,
+        register_config,
+        register_stored,
+        views_config,
+    )
 
     src = oauth if isinstance(oauth, dict) else {}
     if mode not in (AUTH_MODE_DESTINATION, AUTH_MODE_APP_ONLY):
@@ -3178,6 +3193,11 @@ def _clean_sharepoint_entry(
     views = check_entry(cleaned)
     if views is not None:
         cleaned["views"] = views_config(views)
+    # Like the views: the checked form (plain lists, its own key order, no
+    # empty `manual_columns`), never the posted one.
+    register = register_config(cleaned)
+    if register is not None:
+        cleaned["register"] = register_stored(register)
     # A JSON boolean (`check_entry` refused anything else), stored only as true.
     if cleaned.get("allow_upload") is not True:
         cleaned.pop("allow_upload", None)
@@ -5979,7 +5999,9 @@ async def sweep_stale_workflow_runs(
     owns none of them). Otherwise only runs older than their workflow's
     ``run_timeout_seconds`` are swept -- a young row may be one of our own --
     mirroring sweep_stale_runs. A run whose workflow no longer exists gets
-    the 1800s ceiling every workflow is bounded by.
+    the ceiling every workflow is bounded by (:data:`WORKFLOW_RUN_TIMEOUT_MAX`,
+    one day since 2.57.0): its row locks nothing any more, so waiting longer
+    than needed costs nothing, while sweeping a live run would.
     """
     result = await session.execute(
         select(WorkflowRun).where(WorkflowRun.status == ACTIVE_RUN_STATUS)
@@ -5997,7 +6019,8 @@ async def sweep_stale_workflow_runs(
             if row.workflow_id not in timeouts:
                 wf = await session.get(Workflow, row.workflow_id)
                 timeouts[row.workflow_id] = (
-                    int(wf.run_timeout_seconds) if wf is not None else 1800
+                    int(wf.run_timeout_seconds) if wf is not None
+                    else WORKFLOW_RUN_TIMEOUT_MAX
                 )
             if (now - started).total_seconds() <= timeouts[row.workflow_id]:
                 continue

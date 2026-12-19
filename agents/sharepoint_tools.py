@@ -101,6 +101,8 @@ from agents.sharepoint_views import (
     CalendarView,
     TableView,
     check_entry,
+    documents_folder_of,
+    register_config,
     site_host,
     upload_config,
 )
@@ -169,7 +171,9 @@ _parse_turns: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Semap
 # registry gives each server of an agent that has several (``sharepoint_``,
 # or ``sharepoint_0_`` when two entries share the slug).
 _TOOL_NAME_RE = re.compile(
-    r"(?:sharepoint(?:_[0-9]+)?_)?(read_table|read_calendar|upload_workbook|upload_document)")
+    r"(?:sharepoint(?:_[0-9]+)?_)?"
+    r"(read_table|read_calendar|upload_workbook|upload_document|update_register"
+    r"|check_register)")
 _CODE_RE = re.compile(r"[a-z][a-z0-9_]{0,39}")
 
 
@@ -507,6 +511,12 @@ class SharePointFile(SharePointLibrary):
                 _in_flight.remove(part)
         return b"".join(chunks)
 
+    async def download(self, location: Any) -> bytes:
+        """The bytes behind a drive item's ``@microsoft.graph.downloadUrl``,
+        through the credential-free client, uncached: for a caller that needs
+        the bytes of exactly the item it read (the register's update)."""
+        return await self._download(self._checked_download_url(location))
+
     async def fetch(self) -> tuple[bytes, str]:
         """The workbook's bytes and its last-modified time (ISO, from Graph)."""
         async with self._lock:
@@ -603,6 +613,15 @@ def activity_summary(tool_name: Any, result: Any) -> str | None:
         if result.get("already_stored") is True:
             return f"{tool}: already stored"
         return f"{tool}: stored, {_count(result.get('size'))} bytes"
+    if tool == "update_register":
+        # Counts only: the rows hold supplier names and cell values.
+        line = f"{tool}: {_count(result.get('added'))} added, " \
+               f"{_count(result.get('updated'))} updated"
+        return f"{line}, unchanged" if result.get("unchanged") is True else line
+    if tool == "check_register":
+        if result.get("exists") is False:
+            return f"{tool}: no file yet"
+        return f"{tool}: {_count(result.get('total_rows'))} rows"
     skipped = _count(result.get("skipped_rows"))
     if tool == "read_table":
         rows = result.get("rows")
@@ -638,6 +657,10 @@ def sharepoint_toolset(
     The reading tools exist when the entry has a workbook (``path`` and
     ``views``), ``upload_workbook`` (:mod:`agents.sharepoint_upload`) when its
     ``allow_upload`` is exactly ``true``; both share one library resolution.
+    An entry with a ``register`` gets ``update_register``
+    (:mod:`agents.sharepoint_register`) instead of ``upload_workbook``, and a
+    ``documents_folder`` is where ``upload_document`` stores (else the upload
+    folder). ``download_transport`` is also the register's download seam.
     """
     mode = auth_mode or AUTH_MODE_DESTINATION
     if mode not in SUPPORTED_AUTH_MODES:
@@ -658,6 +681,11 @@ def sharepoint_toolset(
     # with an upload folder only has no workbook and so no reading tools.
     parsed = check_entry(oauth)
     folder, allow_upload = upload_config(oauth)
+    # The register and the documents folder (`None` without the keys: the
+    # tools are then exactly those of before).
+    writes = {"register": register_config(oauth),
+              "documents_folder": documents_folder_of(oauth),
+              "download_transport": download_transport}
 
     session = http or graph_http_client(oauth, server_key, mode)
     toolset = FunctionToolset()
@@ -670,7 +698,7 @@ def sharepoint_toolset(
 
             register_upload(toolset, session,
                             SharePointLibrary(session, oauth["site"], oauth["library"]),
-                            folder, clock, shelf=shelf)
+                            folder, clock, shelf=shelf, **writes)
         return toolset
     views = parsed
     source = SharePointFile(
@@ -792,6 +820,6 @@ def sharepoint_toolset(
         from agents.sharepoint_upload import register_upload
 
         # The workbook's library is the upload's: resolved once for both.
-        register_upload(toolset, session, source, folder, clock, shelf=shelf)
+        register_upload(toolset, session, source, folder, clock, shelf=shelf, **writes)
 
     return toolset

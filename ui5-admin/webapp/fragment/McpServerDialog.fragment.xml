@@ -273,6 +273,43 @@
             <Text id="oauthSharePointAllowUploadHint" text="{i18n>sharePointAllowUploadHint}"
                   visible="{= ${server>/url} === 'builtin:sharepoint' }" />
 
+            <!-- sharepoint: where stored PDFs go, and the one register workbook the
+                 app keeps. Both need Allow upload: each is enabled while the switch
+                 is on, and stays enabled while it holds something, so that it can
+                 be cleared after the switch went off (it then shows why the save
+                 is refused). The documents folder is sent as typed; the register
+                 is edited as JSON like the views (oauthConfig.parseRegister). -->
+            <Label text="{i18n>sharePointDocumentsFolderLabel}" labelFor="oauthSharePointDocumentsFolder"
+                   visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Input
+                id="oauthSharePointDocumentsFolder"
+                value="{server>/oauth/documents_folder}"
+                valueLiveUpdate="true"
+                maxLength="400"
+                placeholder="{i18n>sharePointDocumentsFolderHint}"
+                enabled="{= ${server>/oauth/allow_upload} === true || !!${server>/oauth/documents_folder} }"
+                valueState="{= ${server>/oauth/allow_upload} !== true &amp;&amp; !!${server>/oauth/documents_folder} ? 'Error' : 'None' }"
+                valueStateText="{i18n>sharePointNeedsUpload}"
+                visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+
+            <Label text="{i18n>sharePointRegisterLabel}" labelFor="oauthSharePointRegister"
+                   visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <TextArea
+                id="oauthSharePointRegister"
+                value="{server>/registerJson}"
+                valueLiveUpdate="true"
+                rows="8"
+                width="100%"
+                placeholder="{i18n>sharePointRegisterPlaceholder}"
+                enabled="{= ${server>/oauth/allow_upload} === true || !!${server>/registerJson} }"
+                valueState="{= ${server>/errors/register} ? 'Error' : (${server>/oauth/allow_upload} !== true &amp;&amp; !!${server>/registerJson} ? 'Error' : 'None') }"
+                valueStateText="{= ${server>/errors/register} || ${i18n>sharePointNeedsUpload} }"
+                ariaDescribedBy="oauthSharePointRegisterHint"
+                visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Label text="" visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+            <Text id="oauthSharePointRegisterHint" text="{i18n>sharePointRegisterHint}"
+                  visible="{= ${server>/url} === 'builtin:sharepoint' }" />
+
             <!-- ariba: the event types and statuses the agent may read, as
                  comma-separated text under server>/ariba (AribaEntryPart); a
                  blank field sends no key. -->
