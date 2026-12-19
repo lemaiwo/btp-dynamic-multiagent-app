@@ -5,6 +5,10 @@ import formatter from "../model/formatter";
 import { buildDefinitionGraph, decorateWithRun, FlowGraph } from "../model/processFlowGraph";
 import Poller, { clockText, isLiveStatus, statusLine } from "../model/autoRefresh";
 import type { PollOutcome } from "../model/autoRefresh";
+import { approvalStatusState, isRunLive, itemLabel } from "../model/workflowApprovals";
+import ApprovalDialog from "./workflow/ApprovalDialog";
+import type ColumnListItem from "sap/m/ColumnListItem";
+import type { WorkflowApproval } from "../service/workflowApprovalTypes";
 import type Event from "sap/ui/base/Event";
 import type Select from "sap/m/Select";
 import type { Route$PatternMatchedEvent } from "sap/ui/core/routing/Route";
@@ -37,9 +41,14 @@ export default class WorkflowRunDetail extends BaseController {
     private lastRefreshed = "";
     private lastPollFailed = false;
 
+    /** The dialog that shows and decides one approval; built on first use. */
+    private approvalDialog?: ApprovalDialog;
+
+    public approvalStatusState = approvalStatusState;
+
     public onInit(): void {
         this.setModel(new JSONModel({
-            data: {}, preFanOutSteps: [], items: [],
+            data: {}, preFanOutSteps: [], items: [], approvals: [],
             auto: { enabled: true, status: "" }
         }), "run");
         this.setModel(new JSONModel({
@@ -69,6 +78,7 @@ export default class WorkflowRunDetail extends BaseController {
             model.setProperty("/data", {});
             model.setProperty("/preFanOutSteps", []);
             model.setProperty("/items", []);
+            model.setProperty("/approvals", []);
 
             const detail = await this.run(
                 this.getAdminService().getWorkflowRun(this.runId),
@@ -98,6 +108,7 @@ export default class WorkflowRunDetail extends BaseController {
         model.setProperty("/data", detail.run);
         model.setProperty("/preFanOutSteps", preFanOutSteps);
         model.setProperty("/items", items);
+        model.setProperty("/approvals", detail.approvals ?? []);
         this.lastRefreshed = clockText(new Date());
         this.updateStatusLine();
     }
@@ -194,7 +205,7 @@ export default class WorkflowRunDetail extends BaseController {
             this.lastPollFailed = false;
             this.applyRun(detail);
             this.refreshFlow(detail.items, detail.steps);
-            return isLiveStatus(detail.run.status) ? "live" : "done";
+            return isRunLive(detail.run.status, detail.approvals ?? []) ? "live" : "done";
         } catch {
             if (!this.lastPollFailed) {
                 MessageToast.show(this.text("autoRefreshFailed"));
@@ -209,7 +220,7 @@ export default class WorkflowRunDetail extends BaseController {
     private syncPolling(): void {
         const model = this.getModel("run") as JSONModel;
         const enabled = !!model.getProperty("/auto/enabled");
-        const live = isLiveStatus((model.getProperty("/data/status") as string) || "");
+        const live = this.isLive();
         if (enabled && live) {
             if (!this.poller.isActive()) {
                 this.poller.start("live");
@@ -224,11 +235,63 @@ export default class WorkflowRunDetail extends BaseController {
         const model = this.getModel("run") as JSONModel;
         model.setProperty("/auto/status", statusLine({
             enabled: !!model.getProperty("/auto/enabled"),
-            live: isLiveStatus((model.getProperty("/data/status") as string) || ""),
+            live: this.isLive(),
             failed: this.lastPollFailed,
             lastRefreshed: this.lastRefreshed,
             intervals: this.poller.intervals
         }));
+    }
+
+    /** Whether the run is still moving: running, or an approval decision
+     * being resumed. A run that only waits for a person is not polled. */
+    private isLive(): boolean {
+        const model = this.getModel("run") as JSONModel;
+        const status = (model.getProperty("/data/status") as string) || "";
+        // An empty page (nothing loaded yet) counts as live, as before.
+        if (!status) {
+            return isLiveStatus(status);
+        }
+        return isRunLive(status, (model.getProperty("/approvals") as WorkflowApproval[]) || []);
+    }
+
+    // --- approvals ---
+
+    /** "Main line" or the item's title, for the approvals table and the dialog. */
+    public approvalItemText(itemRunId: string | null, itemTitle: string | null | undefined): string {
+        const items = ((this.getModel("run") as JSONModel).getProperty("/items") as WorkflowItemRun[]) || [];
+        const label = itemLabel({ item_run_id: itemRunId, item_title: itemTitle ?? undefined } as WorkflowApproval, items);
+        return label === null ? this.text("stepMainLine") : label;
+    }
+
+    /** Who decided and when; empty while the approval waits. */
+    public approvalDecidedText(decidedBy: string | null, decidedAt: string | null): string {
+        if (!decidedBy) {
+            return "";
+        }
+        return this.text("approvalDecidedBy", [decidedBy, formatter.timestamp(decidedAt)]);
+    }
+
+    /** A row of the approvals table: show it, and decide it while it waits.
+     * The run is reloaded after a decision, and after a 409 / 404 that says
+     * it was decided, expired or removed meanwhile. */
+    public async onOpenApproval(event: Event): Promise<void> {
+        const approval = (event.getSource() as ColumnListItem)
+            .getBindingContext("run")?.getObject() as WorkflowApproval | undefined;
+        if (!approval) {
+            return;
+        }
+        this.approvalDialog ??= new ApprovalDialog();
+        await this.approvalDialog.open(this.getView()!, approval.id, {
+            service: this.getAdminService(),
+            text: (key, args) => this.text(key, args),
+            itemText: this.approvalItemText(approval.item_run_id, approval.item_title),
+            decidedText: this.approvalDecidedText(approval.decided_by, approval.decided_at),
+            onDone: (outcome) => {
+                if (outcome !== "closed") {
+                    void this.load();
+                }
+            }
+        });
     }
 
     public onToggleAutoRefresh(): void {

@@ -55,9 +55,13 @@ export function statusState(status: string): ValueState {
             return ValueState.Success;
         case "partial":
         case "interrupted":
+        case "rejected":
             return ValueState.Warning;
         case "failed":
             return ValueState.Error;
+        case "waiting":
+            // An approval step waits for a person.
+            return ValueState.Information;
         default:
             return ValueState.None;
     }
@@ -69,7 +73,10 @@ export function statusIcon(status: string): string {
             return "sap-icon://sys-enter-2";
         case "partial":
         case "interrupted":
+        case "rejected":
             return "sap-icon://alert";
+        case "waiting":
+            return "sap-icon://pending";
         case "failed":
             return "sap-icon://error";
         default:

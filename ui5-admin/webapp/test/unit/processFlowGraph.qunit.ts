@@ -1,4 +1,6 @@
 import {
+    APPROVAL_GLYPH,
+    APPROVAL_STATE_TEXT,
     buildDefinitionGraph,
     decorateWithRun,
     DETERMINISTIC_GLYPH,
@@ -327,4 +329,23 @@ QUnit.test("a run that stopped at a condition shows the skipped steps as skipped
     assert.strictEqual(decorated.nodes[1].state, "Positive", "the condition ran");
     assert.strictEqual(decorated.nodes[2].stateText, "skipped", "the skipped step says so");
     assert.strictEqual(decorated.nodes[2].state, "Neutral", "skipped is neither success nor failure");
+});
+
+QUnit.test("an approval step has its own marker and shows waiting and rejected runs", function (assert) {
+    const graph = buildDefinitionGraph([], [
+        step({ position: 1, agent_name: "reader" }),
+        step({ position: 2, agent_name: "", kind: "approval", config: { title: "Send it?", expires_after_hours: 24 } }),
+        step({ position: 3, agent_name: "", kind: "approval", config: { title: "Really?", expires_after_hours: 24 } })
+    ]);
+    assert.strictEqual(graph.nodes[1].title, `${APPROVAL_GLYPH} approval`);
+    assert.strictEqual(graph.nodes[1].texts[1], "Send it?", "its second line is the title");
+    assert.strictEqual(graph.nodes[1].stateText, APPROVAL_STATE_TEXT);
+    const decorated = decorateWithRun(graph, [
+        stepRun({ position: 1, agent_name: "reader", status: "success" }),
+        stepRun({ position: 2, agent_name: "approval", status: "waiting" }),
+        stepRun({ position: 3, agent_name: "approval", status: "rejected" })
+    ], null);
+    assert.strictEqual(decorated.nodes[1].state, "Critical", "waiting is drawn as in flight");
+    assert.strictEqual(decorated.nodes[1].stateText, "waiting");
+    assert.strictEqual(decorated.nodes[2].state, "Negative", "rejected is drawn as stopped");
 });
