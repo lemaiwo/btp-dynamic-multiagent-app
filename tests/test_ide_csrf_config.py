@@ -39,7 +39,7 @@ BASELINE = {
         # The inbox (agents/inbox_routes.py) and the static files its page
         # loads: csrf off like /chat; the app's Origin check covers /inbox/api.
         "^/inbox/api/(.*)$": False,
-        "^/inbox/?$": False,
+        "^/inbox/?(\\?.*)?$": False,
         "^/static/(.*)$": False,
         "^(.*)$": False,
     },
