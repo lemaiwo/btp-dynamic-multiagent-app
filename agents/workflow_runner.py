@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 from pydantic_ai.usage import RunUsage
 
 from agents import job_runner, model_usage
+from agents import workflow_approvals as approvals
 from agents.auth import run_as
 from agents.db import (
     SessionLocal,
@@ -48,6 +49,7 @@ logger = logging.getLogger(__name__)
 
 # --- step kinds ---
 from agents.step_kinds import (  # noqa: E402
+    APPROVAL_KIND,
     StepFailed,
     context_from_sources,
     execute_step,
@@ -578,13 +580,28 @@ async def _run_any_step(
     workflow: Workflow,
     sources: list[tuple[str, str]],
     item=None,
+    wait: dict | None = None,
 ) -> tuple[str, str, bool]:
     """Run one step of either kind. Returns (source name, output text, stop).
 
     An agent step gets its prompt built from ``sources`` exactly as before; a
     deterministic step gets the same sources as a StepContext. ``stop`` is
     only ever True for a condition that chose it.
+
+    An approval step never returns: it records the wait and raises
+    ``approvals.ApprovalPending``. ``wait`` is what only the caller knows
+    about where the run stands (``place`` and, for an item, the item, the
+    fan-out agent and the branches already done); see
+    ``workflow_approvals.wait_here``. ``None`` is the main line.
     """
+    if getattr(step, "kind", None) == APPROVAL_KIND:
+        try:
+            await approvals.wait_here(
+                run_id=run_id, workflow=workflow, item_run_id=item_run_id,
+                step=step, sources=sources, wait=wait,
+            )
+        except approvals.ApprovalStepFailed as e:
+            raise _WorkflowError(str(e)) from None
     if _is_agent_step(step):
         output = await _run_step(
             run_id=run_id, item_run_id=item_run_id, step=step,
@@ -742,20 +759,78 @@ async def _run_bounded(coro, timeout: float | None):
     return task.result()
 
 
-async def execute_workflow_run(run_id: str, workflow_id: int) -> None:
+async def execute_workflow_run(
+    run_id: str,
+    workflow_id: int,
+    *,
+    resume_after: int | None = None,
+    previous: list[tuple[str, str]] | None = None,
+) -> None:
     """Run the workflow under the run id the agent register logs its model
     calls with (see ``_execute_workflow_run``)."""
     with nexus_run(run_id):
-        await _execute_workflow_run(run_id, workflow_id)
+        await _execute_workflow_run(
+            run_id, workflow_id, resume_after=resume_after, previous=previous
+        )
 
 
-async def _execute_workflow_run(run_id: str, workflow_id: int) -> None:
+# The fixed text a continuation fails with when the step it stood at is no
+# longer an approval step (the definition was edited while it waited).
+DEFINITION_CHANGED = "The workflow changed while this approval waited."
+
+
+def _layout(steps):
+    """The definition as the run walks it.
+
+    Returns ``(main_line, branch_steps, fan_index, before, after)``: the
+    main-line steps by position, each branch's steps by position, the index
+    of the fan-out step (``None`` without one), the main-line steps before
+    it and those after it (the join).
+    """
+    main_line = sorted(
+        [s for s in steps if s.branch_key is None], key=lambda s: s.position
+    )
+    branch_steps: dict[str, list] = {}
+    for s in steps:
+        if s.branch_key is not None:
+            branch_steps.setdefault(s.branch_key, []).append(s)
+    for group in branch_steps.values():
+        group.sort(key=lambda s: s.position)
+    fan_index = next(
+        (i for i, s in enumerate(main_line) if s.fan_out), None
+    )
+    before = main_line if fan_index is None else main_line[:fan_index]
+    after = [] if fan_index is None else main_line[fan_index + 1:]
+    return main_line, branch_steps, fan_index, before, after
+
+
+def _approval_index(group, position: int) -> int | None:
+    """Index of the approval step at ``position`` in ``group``, else None."""
+    return next(
+        (i for i, s in enumerate(group)
+         if s.position == position and getattr(s, "kind", None) == APPROVAL_KIND),
+        None,
+    )
+
+
+async def _execute_workflow_run(
+    run_id: str,
+    workflow_id: int,
+    *,
+    resume_after: int | None = None,
+    previous: list[tuple[str, str]] | None = None,
+) -> None:
     """Run the workflow and record the outcome.
 
     Never raises — the row this writes to IS the overlap lock, so any escaping
     exception would leave it stuck 'running' forever. CancelledError is the one
     exception: it is recorded as 'interrupted' and re-raised so app shutdown
     still unwinds normally.
+
+    ``resume_after`` is set by an approved main-line approval
+    (``workflow_approvals.resume``): the main line goes on after the
+    approval step at that position, with ``previous`` as the sources it
+    received. Same load, preflight, bound and outcome handling as a run.
     """
     workflow = None
     # Accumulated by _run_items as items finish, and shared by reference so the
@@ -778,6 +853,12 @@ async def _execute_workflow_run(run_id: str, workflow_id: int) -> None:
             workflow = _snapshot([row])[0]
             branches, steps = _snapshot(branches), _snapshot(steps)
 
+        if resume_after is not None:
+            before = _layout(steps)[3]
+            if _approval_index(before, resume_after) is None:
+                await _finalize(run_id, status="failed", error=DEFINITION_CHANGED)
+                return
+
         try:
             agent_rows = await _preflight(workflow, steps)
         except _WorkflowError as e:
@@ -786,7 +867,8 @@ async def _execute_workflow_run(run_id: str, workflow_id: int) -> None:
             return
 
         await _run_bounded(
-            _run_main_line(run_id, workflow, branches, steps, agent_rows, counts),
+            _run_main_line(run_id, workflow, branches, steps, agent_rows, counts,
+                           resume_after=resume_after, previous=previous),
             workflow.run_timeout_seconds,
         )
     except asyncio.TimeoutError:
@@ -814,23 +896,17 @@ async def _execute_workflow_run(run_id: str, workflow_id: int) -> None:
 
 
 async def _run_main_line(run_id, workflow, branches, steps, agent_rows,
-                         counts) -> None:
-    """Run the pre-fan-out steps once, then every item through the rest."""
-    main_line = sorted(
-        [s for s in steps if s.branch_key is None], key=lambda s: s.position
-    )
-    branch_steps: dict[str, list] = {}
-    for s in steps:
-        if s.branch_key is not None:
-            branch_steps.setdefault(s.branch_key, []).append(s)
-    for group in branch_steps.values():
-        group.sort(key=lambda s: s.position)
+                         counts, *, resume_after: int | None = None,
+                         previous: list[tuple[str, str]] | None = None) -> None:
+    """Run the pre-fan-out steps once, then every item through the rest.
 
-    fan_index = next(
-        (i for i, s in enumerate(main_line) if s.fan_out), None
-    )
-    before = main_line if fan_index is None else main_line[:fan_index]
-    after = [] if fan_index is None else main_line[fan_index + 1:]
+    ``resume_after``/``previous``: start after the approval step at that
+    main-line position, with the sources it received (an approved
+    continuation; checked by ``_execute_workflow_run``). The approval step
+    is transparent, so the next step sees what it would have seen without
+    it.
+    """
+    main_line, branch_steps, fan_index, before, after = _layout(steps)
 
     cap = None
     if fan_index is not None:
@@ -849,15 +925,24 @@ async def _run_main_line(run_id, workflow, branches, steps, agent_rows,
             )
             return
 
-    previous: list[tuple[str, str]] = []
-    for index, step in enumerate(before):
+    start = 0
+    if resume_after is not None:
+        start = (_approval_index(before, resume_after) or 0) + 1
+    previous = list(previous or [])
+    for index, step in enumerate(before[start:], start=start):
         try:
             name, output, stop = await _run_any_step(
                 run_id=run_id, item_run_id=None, step=step,
                 agent_rows=agent_rows, workflow=workflow, sources=previous,
+                wait={"place": "main"},
             )
         except _WorkflowError as e:
             await _finalize(run_id, status="failed", error=str(e))
+            return
+        except approvals.ApprovalPending:
+            # The main line waits for a person: this run task ends here, and
+            # the run is settled `waiting` (the continuation goes on).
+            await approvals.settle_run(run_id, force=True)
             return
         previous = [(name, output)]
         if stop:
@@ -948,6 +1033,12 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
     checked by ``_run_main_line`` before any step ran): it limits how many
     new items this run processes; see ``_apply_item_cap``. Without a cap
     every item runs, exactly as before the cap existed.
+
+    An item that reaches an approval step waits (its row ``waiting``) while
+    the others go on. When at least one did, the run is settled from its
+    item rows (``workflow_approvals.settle_run``), because a decision may
+    already have moved such an item on; otherwise the in-memory counts below
+    finish the run exactly as before the approval step existed.
     """
     counts["items_total"] = len(items)
     seen_before: dict[str, bool] = {}
@@ -956,8 +1047,10 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
         items, seen_before, waiting = await _apply_item_cap(workflow, items, cap)
     semaphore = asyncio.Semaphore(max(1, workflow.max_parallel_items))
     lock = asyncio.Lock()
+    waiting_for_approval = 0
 
     async def process(item: WorkItem) -> None:
+        nonlocal waiting_for_approval
         async with semaphore:
             # item_run is created inside this try, not before it: creating the
             # row (create_item_run, in either the skip or the normal path) can
@@ -965,10 +1058,10 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
             # failure — never escape process() and abort sibling items via
             # asyncio.gather below, which has no return_exceptions=True.
             item_run = None
-            # Set the moment the row reaches a terminal status, so a
-            # cancellation landing between that write and the count increment
-            # below cannot rewrite a finished item as `interrupted`.
-            finished = False
+            # Set once _drive_item owns the row: from then on it records every
+            # outcome itself, a cancellation included, so this frame must not
+            # rewrite a finished (or waiting) item as `interrupted`.
+            driven = False
             # One key for both the lookup and the row, always within the
             # column's 255 characters — see item_key_for.
             item_key = item_key_for(item.id)
@@ -988,7 +1081,7 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
                                 title=item.title, branches=item.branches,
                             )
                             await finish_item_run(session, item_run.id, status="skipped")
-                        finished = True
+                        driven = True
                         async with lock:
                             counts["items_skipped"] += 1
                         return
@@ -998,53 +1091,33 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
                         session, run_id=run_id, item_key=item_key,
                         title=item.title, branches=item.branches,
                     )
-                sources = await _run_item_branches(
-                    run_id, workflow, branches, branch_steps, agent_rows,
-                    item, item_run.id, fan_step,
+                driven = True
+                item_run_id = item_run.id
+                outcome = await _drive_item(
+                    run_id, item_run_id, item.id,
+                    lambda: _run_item_rest(
+                        run_id, workflow, branches, branch_steps, after,
+                        agent_rows, item, item_run_id, fan_step,
+                    ),
                 )
-                for index, step in enumerate(after):
-                    name, output, stop = await _run_any_step(
-                        run_id=run_id, item_run_id=item_run.id, step=step,
-                        agent_rows=agent_rows, workflow=workflow,
-                        sources=sources, item=item,
-                    )
-                    sources = [(name, output)]
-                    if stop:
-                        # A condition on the join line chose `stop`: the rest
-                        # of the join is skipped for this item, which still
-                        # counts as succeeded.
-                        await _record_skipped_steps(run_id, item_run.id, after[index + 1:])
-                        break
-                # Inside the try, not after it: a DB failure while recording the
-                # success would otherwise escape process(), and the gather below
-                # (deliberately without return_exceptions) propagates it *without*
-                # cancelling the sibling item tasks — the run would finalize
-                # `failed`, releasing the overlap lock, while orphaned tasks kept
-                # invoking agents and writing rows against a finished run.
-                async with SessionLocal() as session:
-                    await finish_item_run(session, item_run.id, status="success")
-                finished = True
                 async with lock:
-                    counts["items_succeeded"] += 1
+                    if outcome == ITEM_SUCCEEDED:
+                        counts["items_succeeded"] += 1
+                    elif outcome == ITEM_FAILED:
+                        counts["items_failed"] += 1
+                    else:
+                        waiting_for_approval += 1
             except asyncio.CancelledError:
                 # SIGTERM, or the run_timeout_seconds wait_for expiring. Without
                 # this the in-flight item's row stays `running` forever — and on
                 # a timeout nothing ever sweeps it, because the process lives on.
-                if item_run is not None and not finished:
+                if item_run is not None and not driven:
                     async with SessionLocal() as session:
                         await finish_item_run(
                             session, item_run.id, status="interrupted",
                             error=_cancel_message(),
                         )
                 raise
-            except _WorkflowError as e:
-                if item_run is not None:
-                    async with SessionLocal() as session:
-                        await finish_item_run(session, item_run.id, status="failed",
-                                              error=str(e))
-                async with lock:
-                    counts["items_failed"] += 1
-                return
             except Exception as e:  # noqa: BLE001
                 # Anything else unexpected here — most plausibly create_item_run
                 # or item_succeeded_before hitting a DB error — is a failure of
@@ -1064,6 +1137,12 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
 
     await asyncio.gather(*(process(i) for i in items))
 
+    if waiting_for_approval:
+        await approvals.settle_run(
+            run_id, items_total=counts["items_total"], force=True
+        )
+        return
+
     if counts["items_failed"]:
         status = "partial" if counts["items_succeeded"] or counts["items_skipped"] else "failed"
     else:
@@ -1078,20 +1157,104 @@ async def _run_items(run_id, workflow, branches, branch_steps, after,
     await _finalize(run_id, status=status, summary=summary, counts=counts)
 
 
-async def _run_item_branches(run_id, workflow, branches, branch_steps,
-                             agent_rows, item, item_run_id,
-                             fan_step) -> list[tuple[str, str]]:
-    """Run the branches this item selected and return one source per branch.
+# What _drive_item answers about one item.
+ITEM_SUCCEEDED = "succeeded"
+ITEM_FAILED = "failed"
+ITEM_WAITING = "waiting"
 
-    The branches taken are the ones the fan-out step selected, never every
-    branch declared — that is the whole point of having a cheap model read the
-    question first. Selected branches run sequentially in declared position
-    order: concurrent branches would multiply load on the target systems and
-    the model quota.
 
-    Returns one (agent_name, output) pair per branch, which the join step's
-    prompt renders as one "## From" block each. An item that selected nothing
-    yields the item text itself, so the join still has something to read.
+async def _drive_item(run_id: str, item_run_id: str, item_id: str, run) -> str:
+    """Run one item's remaining steps (``run()``) and record its outcome.
+
+    Shared by the first pass (``_run_items``) and an approved continuation
+    (``workflow_approvals.resume``), so an item ends the same way in both:
+    ``success``; ``failed`` for a step failure or anything unexpected;
+    ``interrupted`` on cancellation (shutdown or the run's timeout, re-raised);
+    an approval step leaves the row ``waiting`` (written with the approval).
+    Answers ITEM_SUCCEEDED, ITEM_FAILED or ITEM_WAITING.
+    """
+    # Set the moment the row reaches a terminal status, so a cancellation
+    # landing after that write cannot rewrite a finished item as
+    # `interrupted`.
+    finished = False
+    try:
+        await run()
+        # Inside the try, not after it: a DB failure while recording the
+        # success would otherwise escape, and the gather in _run_items
+        # (deliberately without return_exceptions) propagates it *without*
+        # cancelling the sibling item tasks — the run would finalize
+        # `failed`, releasing the overlap lock, while orphaned tasks kept
+        # invoking agents and writing rows against a finished run.
+        async with SessionLocal() as session:
+            await finish_item_run(session, item_run_id, status="success")
+        finished = True
+        return ITEM_SUCCEEDED
+    except approvals.ApprovalPending:
+        return ITEM_WAITING
+    except asyncio.CancelledError:
+        if not finished:
+            async with SessionLocal() as session:
+                await finish_item_run(
+                    session, item_run_id, status="interrupted",
+                    error=_cancel_message(),
+                )
+        raise
+    except _WorkflowError as e:
+        async with SessionLocal() as session:
+            await finish_item_run(session, item_run_id, status="failed",
+                                  error=str(e))
+        return ITEM_FAILED
+    except Exception as e:  # noqa: BLE001
+        logger.exception(
+            "Workflow run %s item %s failed outside step handling",
+            run_id, item_id,
+        )
+        async with SessionLocal() as session:
+            await finish_item_run(session, item_run_id, status="failed",
+                                  error=describe_exception(e))
+        return ITEM_FAILED
+
+
+async def _run_item_rest(run_id, workflow, branches, branch_steps, after,
+                         agent_rows, item, item_run_id, fan_step, *,
+                         resume: dict | None = None) -> None:
+    """One item's branches, then the join (the main-line steps after the
+    fan-out), from the start or from where an approval stood.
+
+    ``resume`` (an approved continuation, see ``workflow_approvals``):
+    ``place`` ``branch`` goes on inside ``_run_item_branches``; ``join``
+    skips the branches and goes on after the join's approval step at
+    ``index`` with ``sources``, what that step received.
+    """
+    if resume is not None and resume["place"] == "join":
+        sources = [tuple(s) for s in resume["sources"]]
+        start = resume["index"] + 1
+    else:
+        sources = await _run_item_branches(
+            run_id, workflow, branches, branch_steps, agent_rows,
+            item, item_run_id, fan_step, resume=resume,
+        )
+        start = 0
+    wait = {"place": "join", "item": item.model_dump(),
+            "fan_agent": fan_step.agent_name}
+    for index, step in enumerate(after[start:], start=start):
+        name, output, stop = await _run_any_step(
+            run_id=run_id, item_run_id=item_run_id, step=step,
+            agent_rows=agent_rows, workflow=workflow,
+            sources=sources, item=item, wait=wait,
+        )
+        sources = [(name, output)]
+        if stop:
+            # A condition on the join line chose `stop`: the rest of the join
+            # is skipped for this item, which still counts as succeeded.
+            await _record_skipped_steps(run_id, item_run_id, after[index + 1:])
+            break
+
+
+def _selected_branches(run_id, workflow, branches, item) -> list:
+    """The declared branches this item selected, in declared order.
+
+    Raises _WorkflowError for an unknown key unless the workflow skips them.
     """
     by_key = {b.key: b for b in branches}
     selected = []
@@ -1113,20 +1276,59 @@ async def _run_item_branches(run_id, workflow, branches, branch_steps,
     # Declared order, not the order the reader happened to list them in, so two
     # runs of the same item produce the same sequence.
     selected.sort(key=lambda b: (b.position, b.id))
+    return selected
+
+
+async def _run_item_branches(run_id, workflow, branches, branch_steps,
+                             agent_rows, item, item_run_id,
+                             fan_step, *,
+                             resume: dict | None = None) -> list[tuple[str, str]]:
+    """Run the branches this item selected and return one source per branch.
+
+    The branches taken are the ones the fan-out step selected, never every
+    branch declared — that is the whole point of having a cheap model read the
+    question first. Selected branches run sequentially in declared position
+    order: concurrent branches would multiply load on the target systems and
+    the model quota.
+
+    Returns one (agent_name, output) pair per branch, which the join step's
+    prompt renders as one "## From" block each. An item that selected nothing
+    yields the item text itself, so the join still has something to read.
+
+    ``resume`` (an approved continuation in a branch): the branches before
+    ``branch_key`` are done (their sources are ``done_sources``); that branch
+    goes on after its approval step at ``index`` with ``sources``, what the
+    approval step received; the branches after it run as usual.
+    """
+    selected = _selected_branches(run_id, workflow, branches, item)
 
     if not selected:
         return [(fan_step.agent_name, item.text)]
 
     sources: list[tuple[str, str]] = []
+    resuming = resume is not None
+    if resuming:
+        sources = [tuple(s) for s in resume["done_sources"]]
     for branch in selected:
-        chained: list[tuple[str, str]] = [(fan_step.agent_name, item.text)]
-        last_agent, last_output = fan_step.agent_name, item.text
         steps_in_branch = branch_steps.get(branch.key, [])
-        for index, step in enumerate(steps_in_branch):
+        if resuming:
+            if branch.key != resume["branch_key"]:
+                # Before the branch the approval stood in: already done.
+                continue
+            resuming = False
+            chained = [tuple(s) for s in resume["sources"]]
+            begin = resume["index"] + 1
+        else:
+            chained = [(fan_step.agent_name, item.text)]
+            begin = 0
+        last_agent, last_output = chained[-1]
+        wait = {"place": "branch", "item": item.model_dump(),
+                "fan_agent": fan_step.agent_name, "done_sources": list(sources)}
+        for index, step in enumerate(steps_in_branch[begin:], start=begin):
             last_agent, last_output, stop = await _run_any_step(
                 run_id=run_id, item_run_id=item_run_id, step=step,
                 agent_rows=agent_rows, workflow=workflow,
-                sources=chained, item=item,
+                sources=chained, item=item, wait=wait,
             )
             chained = [(last_agent, last_output)]
             if stop:
