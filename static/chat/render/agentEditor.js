@@ -27,8 +27,8 @@ function el(tag, className, text) {
 
 let fieldSeq = 0;
 
-/** A labelled control with an error line; `control` is the input element. */
-function field(label, control, { hint } = {}) {
+/** A labelled control with an error line; `control` is the input element (also used by the routine editor). */
+export function field(label, control, { hint } = {}) {
   const id = `fld-${++fieldSeq}`;
   const wrap = el('div', 'field');
   const lab = el('label', 'field-label', label);

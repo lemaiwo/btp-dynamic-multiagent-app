@@ -82,6 +82,17 @@ What it serves:
   ``POST .../context/attachments/{file_id}`` ``{"excluded": bool}`` toggles the
   flag on the stored upload (409 while a turn runs, 404 for a generated file or
   a file of another conversation, 422 for a body that is no boolean)
+- routines: ``GET /me`` carries ``routines`` (false with ``--no-routines``) and
+  ``max_routines`` (5); ``GET|POST /chat/api/my/routines``,
+  ``PUT|DELETE /chat/api/my/routines/{id}`` and ``POST .../{id}/run`` with the
+  texts and status codes of ``agents/webchat/routine_routes.py`` (409 on the
+  name and while running, 422 at the limit, ``Unknown agent`` and the
+  basic-access text for the agent, 404 ``No such routine``); the schedule is
+  UTC on the wire. A Run now is ``running`` for a few seconds (scaled by
+  ``--slow``), then makes a conversation titled ``<name> · <date> UTC`` with
+  the prompt and a canned answer and turns ``completed``. Seeded: one daily
+  routine whose last run is the first conversation, one weekly routine
+  switched off after five failures
 
 Three conversations are seeded (today, yesterday, older) so the sidebar
 groups show; the first one holds a stored turn with agent, tool, usage and
@@ -421,6 +432,18 @@ def tiny_png(size: int = 96) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw, 9)) + chunk(b"IEND", b""))
 
 
+def next_occurrence(schedule: dict, after: datetime) -> datetime:
+    """The first run strictly after ``after`` (UTC), as ``agents/webchat/routines.py``."""
+    hh, mm = (int(x) for x in schedule["time"].split(":"))
+    cand = after.replace(hour=hh, minute=mm, second=0, microsecond=0)
+    if schedule["kind"] == "weekly":
+        cand += timedelta(days=(schedule["weekday"] - after.weekday()) % 7)
+        step = timedelta(days=7)
+    else:
+        step = timedelta(days=1)
+    return cand + step if cand <= after else cand
+
+
 class Store:
     def __init__(self) -> None:
         self.lock = threading.Lock()
@@ -430,7 +453,46 @@ class Store:
         self.cancel_flags: dict[str, threading.Event] = {}
         self.my_agents: dict[str, dict] = {}
         self.my_skills: dict[str, dict] = {}
+        self.routines: dict[str, dict] = {}
         self.seed()
+        self.seed_routines()
+
+    # ---- routines ----
+    def seed_routines(self) -> None:
+        first = next(iter(self.conversations), None)
+        t = now()
+        self.put_routine(None, {"name": "Morning summary", "agent_ref": None,
+                                "prompt": "Summarise what changed in the dev subaccount since yesterday.",
+                                "schedule": {"kind": "daily", "time": "06:30"}, "enabled": True})
+        r = next(iter(self.routines.values()))
+        r.update(last_status="completed", last_run_at=t - timedelta(hours=4), last_conversation_id=first)
+        self.put_routine(None, {"name": "Weekly cost check", "agent_ref": "admin:btp-admin",
+                                "prompt": "Which services cost more than last week?",
+                                "schedule": {"kind": "weekly", "time": "07:00", "weekday": 0}, "enabled": True})
+        r = list(self.routines.values())[-1]
+        r.update(enabled=False, next_run_at=None, last_status="disabled", last_error="timeout", failures=5,
+                 last_run_at=t - timedelta(days=2))
+
+    def put_routine(self, rid: str | None, body: dict) -> dict:
+        old = self.routines.get(rid) if rid else None
+        s = body["schedule"]
+        row = dict(old or {"id": str(uuid.uuid4()), "last_run_at": None, "last_status": None, "last_error": None,
+                           "last_conversation_id": None, "failures": 0})
+        row.update(name=body["name"], agent_ref=body["agent_ref"], prompt=body["prompt"],
+                   schedule={"kind": s["kind"], "time": s["time"], "weekday": s.get("weekday") if s["kind"] == "weekly" else None},
+                   enabled=body["enabled"])
+        if body["enabled"] and old is not None and not old["enabled"]:
+            row.update(failures=0, last_error=None)
+            if row["last_status"] == "disabled":
+                row["last_status"] = None
+        row["next_run_at"] = next_occurrence(row["schedule"], now()) if body["enabled"] else None
+        self.routines[row["id"]] = row
+        return row
+
+    def routine_out(self, r: dict) -> dict:
+        ok, name = self.resolve_ref(r["agent_ref"], "basic")
+        agent_name = name if ok else (f"{name} (deleted)" if name else "Agent (deleted)")
+        return {k: (utc(v) if isinstance(v, datetime) else v) for k, v in r.items()} | {"agent_name": agent_name}
 
     # ---- seed ----
     def seed(self) -> None:
@@ -785,9 +847,43 @@ class Store:
         return out
 
 
+ROUTINES = True
 STORE = Store()
 FAST = False
 SLOW = 1.0
+
+
+ROUTINE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9 _.()-]{0,63}$")
+ROUTINE_TIME_RE = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+NEEDS_BASIC = "Routines run with basic access: pick an agent that does not need advanced access"
+
+
+def check_routine(body) -> list[tuple[str, str]]:
+    """FastAPI-shaped refusals of a routine body (field and rule, never the value)."""
+    if not isinstance(body, dict):
+        return [("body", "pattern")]
+    errs = [(k, "unknown_key") for k in body if k not in {"name", "agent_ref", "prompt", "schedule", "enabled"}]
+    errs += [(k, "missing") for k in ("name", "agent_ref", "prompt", "schedule", "enabled") if k not in body]
+    if errs:
+        return errs
+    if not isinstance(body["name"], str) or not ROUTINE_NAME_RE.match(body["name"]):
+        errs.append(("name", "pattern"))
+    if body["agent_ref"] is not None and not isinstance(body["agent_ref"], str):
+        errs.append(("agent_ref", "pattern"))
+    p = body["prompt"]
+    if not isinstance(p, str) or not p.strip() or len(p) > 4000 or any(ord(ch) < 32 and ch not in "\n\t" for ch in p):
+        errs.append(("prompt", "pattern"))
+    s = body["schedule"]
+    if not isinstance(s, dict) or s.get("kind") not in ("daily", "weekly") or not isinstance(s.get("time"), str) \
+            or not ROUTINE_TIME_RE.match(s["time"]) or set(s) - {"kind", "time", "weekday"}:
+        errs.append(("schedule", "pattern"))
+    elif s["kind"] == "weekly" and not (isinstance(s.get("weekday"), int) and 0 <= s["weekday"] <= 6):
+        errs.append(("schedule", "weekday"))
+    elif s["kind"] == "daily" and s.get("weekday") is not None:
+        errs.append(("schedule", "weekday"))
+    if not isinstance(body["enabled"], bool):
+        errs.append(("enabled", "pattern"))
+    return errs
 
 
 def nap(seconds: float) -> None:
@@ -1109,6 +1205,7 @@ class Handler(BaseHTTPRequestHandler):
         if parts == ["me"] and method == "GET":
             return self.send_json(200, {"principal": PRINCIPAL, "models": MODELS, "app_name": APP_NAME,
                                         "developer": DEVELOPER, "access_default": "basic", "tiers": list(TIERS),
+                                        "routines": ROUTINES, "max_routines": 5,
                                         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_files": MAX_FILES,
                                                    "media_types": MEDIA_TYPES}})
         if parts == ["catalog"] and method == "GET":
@@ -1259,6 +1356,10 @@ class Handler(BaseHTTPRequestHandler):
                 "Cache-Control": "private, no-store"})
         if parts == ["import"] and method == "POST":
             return self.import_bundle()
+        if parts[:1] == ["routines"]:
+            if not ROUTINES:
+                return self.detail(404, "Not Found")
+            return self.routines(method, parts[1:])
         if not parts or parts[0] not in ("agents", "skills"):
             return self.detail(404, "not found")
         kind = parts[0]
@@ -1294,6 +1395,61 @@ class Handler(BaseHTTPRequestHandler):
                 return None
             return self.detail(405, "method not allowed")
         return self.detail(404, "not found")
+
+    def routines(self, method: str, parts: list[str]) -> None:
+        if not parts:
+            if method == "GET":
+                with STORE.lock:
+                    rows = sorted(STORE.routines.values(), key=lambda r: (r["name"].lower(), r["id"]))
+                    return self.send_json(200, [STORE.routine_out(r) for r in rows])
+            if method == "POST":
+                return self.write_routine(None)
+            return self.detail(405, "method not allowed")
+        rid = parts[0]
+        with STORE.lock:
+            row = STORE.routines.get(rid)
+        if row is None:
+            return self.detail(404, "No such routine")
+        if len(parts) == 1 and method == "PUT":
+            return self.write_routine(rid)
+        if len(parts) == 1 and method == "DELETE":
+            with STORE.lock:
+                STORE.routines.pop(rid, None)
+            self.send_response(204)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return None
+        if parts[1:] == ["run"] and method == "POST":
+            with STORE.lock:
+                if row["last_status"] == "running":
+                    return self.detail(409, "The routine is running")
+                row.update(last_status="running", last_run_at=now())
+            threading.Thread(target=finish_routine_run, args=(rid,), daemon=True).start()
+            return self.send_json(202, {"started": True})
+        return self.detail(404, "not found")
+
+    def write_routine(self, rid: str | None) -> None:
+        try:
+            body = json.loads(self.body() or b"{}")
+        except ValueError:
+            return self.errors_422([("body", "pattern")])
+        errs = check_routine(body)
+        if errs:
+            return self.errors_422(errs)
+        with STORE.lock:
+            old = STORE.routines.get(rid) if rid else None
+            if rid is None or body["enabled"] or old["agent_ref"] != body["agent_ref"]:
+                ok, _name = STORE.resolve_ref(body["agent_ref"], "basic")
+                if not ok:
+                    wider, _ = STORE.resolve_ref(body["agent_ref"], "advanced")
+                    return self.detail(422, NEEDS_BASIC if wider else "Unknown agent")
+            if body["name"].lower() in {r["name"].lower() for r in STORE.routines.values() if r["id"] != rid}:
+                return self.detail(409, "a routine of this name exists")
+            if rid is None and len(STORE.routines) >= 5:
+                return self.detail(422, "You can have at most 5 routines")
+            row = STORE.put_routine(rid, body)
+            out = STORE.routine_out(row)
+        return self.send_json(200 if rid else 201, out)
 
     def write_my(self, kind: str, rid: str | None) -> None:
         raw = self.body()
@@ -1626,8 +1782,23 @@ class Handler(BaseHTTPRequestHandler):
                 conv["updated_at"] = now()
 
 
+def finish_routine_run(rid: str) -> None:
+    """A Run now: a few seconds 'running', then a new conversation with the prompt and a canned answer."""
+    nap(6)
+    with STORE.lock:
+        r = STORE.routines.get(rid)
+        if r is None:
+            return
+        at = now()
+        conv = STORE.new_conversation(f"{r['name']} \u00b7 {at.strftime('%Y-%m-%d %H:%M')} UTC", None, at)
+        conv["agent_ref"] = r["agent_ref"]
+        STORE.add_message(conv["id"], "user", r["prompt"], at=at)
+        STORE.add_message(conv["id"], "assistant", "Nothing unusual since the last run: no new subaccounts, no quota changes.", at=at)
+        r.update(last_status="completed", last_error=None, failures=0, last_conversation_id=conv["id"])
+
+
 def main(argv=None) -> int:
-    global FAST, SLOW, DEVELOPER, ADMIN
+    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=7935)
     ap.add_argument("--host", default="127.0.0.1")
@@ -1635,7 +1806,9 @@ def main(argv=None) -> int:
     ap.add_argument("--slow", type=float, default=1.0, help="multiply every sleep (screenshots mid-turn)")
     ap.add_argument("--basic-user", action="store_true", help="the signed-in user has no developer role (addendum d)")
     ap.add_argument("--admin", action="store_true", help="the signed-in user has the admin scope: instructions visible in the context drawer (addendum e)")
+    ap.add_argument("--no-routines", action="store_true", help="CHAT_ROUTINES=0: /me says routines false, the routes answer 404")
     args = ap.parse_args(argv)
+    ROUTINES = not args.no_routines
     ADMIN = args.admin
     FAST = args.fast
     SLOW = max(0.0, args.slow)

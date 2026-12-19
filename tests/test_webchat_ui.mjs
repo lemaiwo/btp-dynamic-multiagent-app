@@ -1025,6 +1025,304 @@ console.log('\n== dashboards (addendum i) ==');
   v.el.remove();
 }
 
+// ---------------------------------------------------------------- routines
+console.log('\n== routines: time and wording ==');
+{
+  const R = await import('../static/chat/routines.js');
+  const plus2 = () => 120;
+  const minus5 = () => -300;
+  const zero = () => 0;
+  // local -> UTC: the weekday shifts with the time
+  check('a local Monday 00:30 in UTC+2 is a UTC Sunday 22:30',
+    eq(R.toUtcSchedule({ kind: 'weekly', weekday: 0, time: '00:30' }, plus2), { kind: 'weekly', time: '22:30', weekday: 6 }));
+  check('a local Sunday 21:00 in UTC-5 is a UTC Monday 02:00',
+    eq(R.toUtcSchedule({ kind: 'weekly', weekday: 6, time: '21:00' }, minus5), { kind: 'weekly', time: '02:00', weekday: 0 }));
+  check('daily: only the time moves, weekday null',
+    eq(R.toUtcSchedule({ kind: 'daily', weekday: 3, time: '07:30' }, plus2), { kind: 'daily', time: '05:30', weekday: null }));
+  check('UTC -> local is the inverse (weekly and daily)',
+    eq(R.toLocalSchedule({ kind: 'weekly', time: '22:30', weekday: 6 }, plus2), { kind: 'weekly', time: '00:30', weekday: 0 })
+    && eq(R.toLocalSchedule({ kind: 'daily', time: '23:15', weekday: null }, () => 90), { kind: 'daily', time: '00:45', weekday: null }));
+  let round = true;
+  for (const off of [-720, -330, -60, 0, 45, 345, 840]) {
+    for (const wd of [0, 3, 6]) for (const t of ['00:00', '00:30', '12:00', '23:59']) {
+      const back = R.toLocalSchedule(R.toUtcSchedule({ kind: 'weekly', weekday: wd, time: t }, () => off), () => off);
+      if (back.weekday !== wd || back.time !== t) round = false;
+    }
+  }
+  check('round trip over offsets, weekdays and edge times', round);
+  check('the offset function is asked once with a Date', (() => { const seen = []; R.toUtcSchedule({ kind: 'daily', time: '01:00' }, (d) => { seen.push(d); return 0; }); return seen.length === 1 && seen[0] instanceof Date; })());
+  // wording in local time
+  check('"Every day at 07:30" in local time', R.scheduleText({ kind: 'daily', time: '05:30', weekday: null }, plus2) === 'Every day at 07:30');
+  check('"Every Monday at 00:30" from a UTC Sunday 22:30', R.scheduleText({ kind: 'weekly', time: '22:30', weekday: 6 }, plus2) === 'Every Monday at 00:30');
+  check('a schedule of another shape is worded as unknown', R.scheduleText({ kind: 'hourly', time: '01:00' }, zero) === 'Unknown schedule' && R.scheduleText(null, zero) === 'Unknown schedule');
+  check('parseTime: strict HH:MM in ASCII digits', R.parseTime('07:30') === 450 && R.parseTime('23:59') === 1439
+    && R.parseTime('24:00') === null && R.parseTime('7:30') === null && R.parseTime('٠٧:٣٠') === null && R.parseTime('07:60') === null);
+  // when
+  const now = new Date('2026-12-19T10:00:00Z');
+  check('formatWhen: today / tomorrow / yesterday in local time',
+    R.formatWhen('2026-12-19T22:30:00+00:00', { now, offset: zero }) === 'Today at 22:30'
+    && R.formatWhen('2026-12-19T22:30:00+00:00', { now, offset: plus2 }) === 'Tomorrow at 00:30'
+    && R.formatWhen('2026-12-18T07:00:00Z', { now, offset: zero }) === 'Yesterday at 07:00');
+  check('formatWhen: other days as weekday, day and month', R.formatWhen('2026-12-24T07:30:00Z', { now, offset: zero }) === 'Thu 24 Dec at 07:30');
+  check('formatWhen: another year carries the year', R.formatWhen('2027-01-04T07:30:00Z', { now, offset: zero }) === 'Mon 4 Jan 2027 at 07:30');
+  check('formatWhen: nothing or garbage is empty', R.formatWhen(null, { now, offset: zero }) === '' && R.formatWhen('not a date', { now, offset: zero }) === '');
+  // last run wording
+  check('last run: not run yet', R.lastRunText({ last_status: null }).text === 'Not run yet');
+  check('last run: no status but a run time (switched on again) says no status', R.lastRunText({ last_status: null, last_run_at: '2026-12-18T07:00:00Z' }).text === '');
+  check('last run: running', R.lastRunText({ last_status: 'running' }).text === 'Running…' && R.lastRunText({ last_status: 'running' }).tone === 'running');
+  check('last run: completed and canceled', R.lastRunText({ last_status: 'completed' }).text === 'Completed' && R.lastRunText({ last_status: 'canceled' }).text === 'Canceled');
+  const failed = (code) => R.lastRunText({ last_status: 'failed', last_error: code, failures: 1 });
+  check('last run: each error code worded with a fixed text',
+    failed('agent_unavailable').detail === R.ERROR_TEXTS.agent_unavailable && failed('timeout').detail === R.ERROR_TEXTS.timeout
+    && failed('interrupted').detail === R.ERROR_TEXTS.interrupted && failed('run_failed').detail === R.ERROR_TEXTS.run_failed
+    && failed('agent_unavailable').text === 'Failed' && failed('x').tone === 'error');
+  check('last run: an unknown code reads as the run failed, never the code', failed('<b>weird</b>').detail === R.ERROR_TEXTS.run_failed);
+  check('last run: switched off after five failures',
+    R.lastRunText({ last_status: 'disabled', last_error: 'timeout', failures: 5 }).detail === R.TEXTS.disabled_failures
+    && R.lastRunText({ last_status: 'disabled', last_error: 'timeout', failures: 5 }).text === 'Switched off');
+  check('last run: switched off because the agent is gone', R.lastRunText({ last_status: 'disabled', last_error: 'agent_unavailable', failures: 0 }).detail === R.TEXTS.disabled_agent);
+  // checks with fixed texts
+  const good = { name: 'Morning report', agent_ref: null, prompt: 'Summarise the news.', kind: 'daily', weekday: null, time: '07:30', enabled: true };
+  check('validateRoutine: a good form passes', eq(R.validateRoutine(good), {}));
+  check('validateRoutine: the name rule of personal agents', R.validateRoutine({ ...good, name: ' x' }).name === my.TEXTS.name && R.validateRoutine({ ...good, name: '' }).name === my.TEXTS.name);
+  check('validateRoutine: a taken name (case-insensitive)', R.validateRoutine({ ...good, name: 'MORNING report' }, { taken: new Set(['morning report']) }).name === R.TEXTS.name_taken);
+  check('validateRoutine: prompt 1..4,000 code points', R.validateRoutine({ ...good, prompt: '   ' }).prompt === R.TEXTS.prompt
+    && R.validateRoutine({ ...good, prompt: 'x'.repeat(4001) }).prompt === R.TEXTS.prompt
+    && R.validateRoutine({ ...good, prompt: '\u{1F600}'.repeat(4000) }).prompt === undefined
+    && R.validateRoutine({ ...good, prompt: '\u{1F600}'.repeat(4001) }).prompt === R.TEXTS.prompt);
+  check('validateRoutine: control characters other than tab and line feed', R.validateRoutine({ ...good, prompt: 'a\u0007b' }).prompt === R.TEXTS.control
+    && R.validateRoutine({ ...good, prompt: 'a\r\nb' }).prompt === R.TEXTS.control && R.validateRoutine({ ...good, prompt: 'a\n\tb' }).prompt === undefined);
+  check('validateRoutine: weekly needs a weekday', R.validateRoutine({ ...good, kind: 'weekly', weekday: null }).weekday === R.TEXTS.weekday
+    && R.validateRoutine({ ...good, kind: 'weekly', weekday: 7 }).weekday === R.TEXTS.weekday && R.validateRoutine({ ...good, kind: 'weekly', weekday: 4 }).weekday === undefined);
+  check('validateRoutine: the time of day', R.validateRoutine({ ...good, time: '' }).time === R.TEXTS.time && R.validateRoutine({ ...good, time: '25:00' }).time === R.TEXTS.time);
+  check('validateRoutine: kind daily or weekly', R.validateRoutine({ ...good, kind: 'hourly' }).kind === R.TEXTS.kind);
+  // the request body
+  check('routinePayload: exactly the five keys, schedule in UTC',
+    eq(R.routinePayload({ ...good, kind: 'weekly', weekday: 0, time: '00:30' }, plus2),
+      { name: 'Morning report', agent_ref: null, prompt: 'Summarise the news.', schedule: { kind: 'weekly', time: '22:30', weekday: 6 }, enabled: true }));
+  check('routinePayload: daily sends no weekday, "" agent is the orchestrator',
+    eq(R.routinePayload({ ...good, agent_ref: '', weekday: 2 }, zero).schedule, { kind: 'daily', time: '07:30' })
+    && R.routinePayload({ ...good, agent_ref: '' }, zero).agent_ref === null);
+  const stored = { id: 'r1', name: 'N', agent_ref: 'admin:x', agent_name: 'X', prompt: 'P', schedule: { kind: 'weekly', time: '22:30', weekday: 6 }, enabled: true, next_run_at: null, last_status: 'failed', failures: 2 };
+  check('bodyOf: a stored routine as a PUT body, enabled replaced, schedule kept in UTC',
+    eq(R.bodyOf(stored, { enabled: false }), { name: 'N', agent_ref: 'admin:x', prompt: 'P', schedule: { kind: 'weekly', time: '22:30', weekday: 6 }, enabled: false })
+    && eq(R.bodyOf({ ...stored, schedule: { kind: 'daily', time: '01:00', weekday: null } }).schedule, { kind: 'daily', time: '01:00' }));
+  check('anyRunning', R.anyRunning([{ last_status: 'completed' }, { last_status: 'running' }]) && !R.anyRunning([{ last_status: 'failed' }]) && !R.anyRunning(null));
+  check('agentGroups: basic only, advanced and personal deep agents left out',
+    (() => {
+      const g = R.agentGroups({ orchestrator: { name: 'Orchestrator' }, agents: [{ name: 'hr', tier: 'basic' }, { name: 'abap', tier: 'advanced' }] },
+        [{ id: 'm1', name: 'Mine' }, { id: 'm2', name: 'Deep', deep: true }], null);
+      const values = g.flatMap((x) => x.options.map((o) => o.value));
+      return eq(values, ['', 'mine:m1', 'admin:hr']);
+    })());
+  check('agentGroups: a stored ref that is not offered shows as unavailable', R.agentGroups({ agents: [] }, [], 'admin:gone', 'Gone (deleted)').at(-1).options[0].disabled === true);
+}
+
+console.log('\n== routines: the page ==');
+{
+  const R = await import('../static/chat/routines.js');
+  const { createRoutinesPage } = await import('../static/chat/render/routines.js');
+  const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
+  const offset = () => 120;
+  const now = () => new Date('2026-12-19T10:00:00Z');
+  const routine = (over = {}) => ({
+    id: 'r1', name: 'Morning report', agent_ref: null, agent_name: 'Orchestrator', prompt: 'Summarise the news.',
+    schedule: { kind: 'weekly', time: '22:30', weekday: 6 }, enabled: true,
+    next_run_at: '2026-12-20T22:30:00+00:00', last_run_at: '2026-12-13T22:30:00+00:00',
+    last_status: 'completed', last_error: null, last_conversation_id: 'c-42', failures: 0, ...over,
+  });
+  const catalog = { orchestrator: { name: 'Orchestrator' }, agents: [{ name: 'hr-helper', description: 'HR', tier: 'basic' }, { name: 'abap-dev', tier: 'advanced' }], skills: [] };
+  const mine = [{ id: 'm1', name: 'My helper' }, { id: 'm2', name: 'Deep one', deep: true }];
+  let routines = [routine()];
+  const calls = [];
+  const answers = {}; // "METHOD path" -> {status, body}
+  globalThis.fetch = async (url, init = {}) => {
+    const method = init.method || 'GET';
+    const path = String(url).replace('/chat/api', '');
+    calls.push({ method, path, body: init.body ? JSON.parse(init.body) : undefined, headers: init.headers });
+    const key = `${method} ${path}`;
+    let status = 200;
+    let body;
+    if (answers[key]) ({ status, body } = typeof answers[key] === 'function' ? answers[key]() : answers[key]);
+    else if (key === 'GET /my/routines') body = routines;
+    else if (key.startsWith('GET /catalog')) body = catalog;
+    else if (key === 'GET /my/agents') body = mine;
+    else body = {};
+    return { ok: status < 300, status, headers: { get: () => 'application/json' }, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const notes = [];
+  const root = document.createElement('section');
+  document.body.appendChild(root);
+  let finished = 0;
+  const page = createRoutinesPage(root, { notify: (t, k) => notes.push([t, k || 'info']), getMax: () => 5, offset, now, pollMs: 40, onRunFinished: () => { finished++; } });
+  page.show();
+  await tick();
+  const rows = () => [...root.querySelectorAll('li.routine-row')];
+  check('load: GET /my/routines, the basic catalogue and my agents, with X-Requested-With',
+    calls.some((c) => c.path === '/my/routines') && calls.some((c) => c.path === '/catalog?access=basic') && calls.some((c) => c.path === '/my/agents')
+    && calls.every((c) => c.headers['X-Requested-With'] === 'XMLHttpRequest'));
+  const r0 = rows()[0];
+  check('row: name, agent, schedule in local time', r0 && r0.querySelector('.row-name').textContent.startsWith('Morning report')
+    && r0.querySelector('.routine-agent').textContent === 'Orchestrator'
+    && r0.querySelector('.routine-schedule').textContent === 'Every Monday at 00:30');
+  check('row: next run in local time', r0.querySelector('.routine-next').textContent === 'Next run: Mon 21 Dec at 00:30');
+  check('row: last run with its status and a link to the conversation',
+    r0.querySelector('.routine-last').textContent.includes('Completed') && r0.querySelector('a.routine-open').getAttribute('href') === '#/c/c-42');
+  check('the hint says how a routine runs', root.textContent.includes(R.TEXTS.hint));
+
+  // server strings are text
+  routines = [routine({ name: '<img src=x onerror=alert(1)>', agent_name: '<b>bold</b>', last_conversation_id: null, last_status: 'failed', last_error: 'timeout', failures: 1 })];
+  await page.load();
+  check('names from the server are text, never markup', !root.querySelector('li.routine-row img') && !root.querySelector('li.routine-row b')
+    && rows()[0].querySelector('.row-name').textContent.startsWith('<img'));
+  check('a failed run is worded with the fixed text; no link without a conversation',
+    rows()[0].querySelector('.routine-last').textContent.includes(R.ERROR_TEXTS.timeout) && !rows()[0].querySelector('a.routine-open'));
+  routines = [routine({ enabled: false, last_status: 'disabled', last_error: 'run_failed', failures: 5, next_run_at: null })];
+  await page.load();
+  check('switched off after failures: worded, no next run', rows()[0].querySelector('.routine-last').textContent.includes(R.TEXTS.disabled_failures)
+    && rows()[0].querySelector('.routine-next').textContent === 'Next run: none (switched off)');
+
+  // the limit
+  routines = [1, 2, 3, 4, 5].map((i) => routine({ id: `r${i}`, name: `R ${i}` }));
+  await page.load();
+  const newBtn = root.querySelector('button.routine-new');
+  check('"New routine" is disabled at max_routines, with the hint', newBtn.disabled && root.querySelector('.routine-limit').textContent === R.TEXTS.limit && !root.querySelector('.routine-limit').hidden);
+  routines = [routine()];
+  await page.load();
+  check('below the limit it is enabled and the hint hidden', !root.querySelector('button.routine-new').disabled && root.querySelector('.routine-limit').hidden);
+
+  // the on/off toggle PUTs the whole routine
+  calls.length = 0;
+  answers['PUT /my/routines/r1'] = () => ({ status: 200, body: routine({ enabled: false, next_run_at: null }) });
+  rows()[0].querySelector('input.routine-toggle').click();
+  await tick();
+  const put = calls.find((c) => c.method === 'PUT');
+  check('toggle: PUT /my/routines/r1 with the stored values and enabled false',
+    put && put.path === '/my/routines/r1' && eq(put.body, { name: 'Morning report', agent_ref: null, prompt: 'Summarise the news.', schedule: { kind: 'weekly', time: '22:30', weekday: 6 }, enabled: false }));
+  check('toggle: the row follows the answer', rows()[0].querySelector('input.routine-toggle').checked === false);
+  answers['PUT /my/routines/r1'] = { status: 422, body: { detail: 'Unknown agent' } };
+  routines = [routine({ enabled: false, next_run_at: null })];
+  await page.load();
+  notes.length = 0;
+  rows()[0].querySelector('input.routine-toggle').click();
+  await tick();
+  check('toggle refused: the server text, the switch back', notes.some(([t, k]) => t === 'Unknown agent' && k === 'error') && rows()[0].querySelector('input.routine-toggle').checked === false);
+  delete answers['PUT /my/routines/r1'];
+
+  // Run now: 202, the row shows running, the list is polled until it is not
+  routines = [routine()];
+  await page.load();
+  calls.length = 0;
+  answers['POST /my/routines/r1/run'] = { status: 202, body: { started: true } };
+  let polls = 0;
+  answers['GET /my/routines'] = () => { polls++; return { status: 200, body: [routine({ last_status: polls < 2 ? 'running' : 'completed', last_conversation_id: 'c-43' })] }; };
+  rows()[0].querySelector('button.routine-run').click();
+  await tick(5);
+  check('Run now: POST /my/routines/r1/run, the row shows running', calls.some((c) => c.method === 'POST' && c.path === '/my/routines/r1/run')
+    && rows()[0].querySelector('.routine-last').textContent.includes('Running…'));
+  await tick(200);
+  const after = polls;
+  check('polled while running, stopped once nothing runs', polls >= 2 && rows()[0].querySelector('.routine-last').textContent.includes('Completed')
+    && rows()[0].querySelector('a.routine-open').getAttribute('href') === '#/c/c-43');
+  await tick(150);
+  check('no poll after the run ended', polls === after);
+  check('the end of a run seen running is reported once (the sidebar reloads)', finished === 1);
+  // hidden page: no poll
+  polls = 0;
+  answers['GET /my/routines'] = () => { polls++; return { status: 200, body: [routine({ last_status: 'running' })] }; };
+  await page.load();
+  const seen = polls;
+  page.hide();
+  await tick(150);
+  check('no poll while the page is hidden', polls === seen);
+  delete answers['GET /my/routines'];
+  routines = [routine()];
+  page.show();
+  await tick();
+  answers['POST /my/routines/r1/run'] = { status: 409, body: { detail: 'The routine is running' } };
+  notes.length = 0;
+  rows()[0].querySelector('button.routine-run').click();
+  await tick();
+  check('Run now 409: the server text', notes.some(([t, k]) => t === 'The routine is running' && k === 'error'));
+  delete answers['POST /my/routines/r1/run'];
+
+  // delete, asked first
+  const confirmDlg = [...document.querySelectorAll('dialog.confirm.routine-delete')].at(-1);
+  rows()[0].querySelector('button.routine-delete-btn').click();
+  check('Delete asks first', confirmDlg.open && confirmDlg.textContent.includes('Morning report'));
+  calls.length = 0;
+  confirmDlg.querySelector('button.btn:not(.danger)').click();
+  await tick();
+  check('Cancel deletes nothing', !confirmDlg.open && !calls.some((c) => c.method === 'DELETE'));
+  rows()[0].querySelector('button.routine-delete-btn').click();
+  answers['DELETE /my/routines/r1'] = { status: 204, body: null };
+  confirmDlg.querySelector('button.btn.danger').click();
+  await tick();
+  check('OK: DELETE /my/routines/r1', calls.some((c) => c.method === 'DELETE' && c.path === '/my/routines/r1'));
+  delete answers['DELETE /my/routines/r1'];
+
+  // the editor
+  const dlg = () => [...document.querySelectorAll('dialog.panel.routine-editor')].at(-1);
+  routines = [routine({ id: 'r2', name: 'Other' })];
+  await page.load();
+  root.querySelector('button.routine-new').click();
+  await tick();
+  const q = (sel) => dlg().querySelector(sel);
+  check('editor: opens with name, agent, prompt, Daily / Weekly, weekday, time, enabled',
+    dlg().open && q('input.routine-name') && q('select.routine-agent') && q('textarea.routine-prompt')
+    && q('input[type=radio][value=daily]') && q('input[type=radio][value=weekly]') && q('select.routine-weekday') && q('input.routine-time') && q('input.routine-enabled'));
+  check('editor: the fixed hint', q('.routine-hint').textContent === R.TEXTS.hint);
+  const opts = [...q('select.routine-agent').options].map((o) => o.value);
+  check('editor: agents as a basic conversation offers them', eq(opts, ['', 'mine:m1', 'admin:hr-helper']));
+  check('editor: daily by default, the weekday hidden', q('input[value=daily]').checked && q('.routine-weekday-field').hidden);
+  q('input[value=weekly]').click();
+  check('editor: weekly shows the weekday', !q('.routine-weekday-field').hidden);
+  calls.length = 0;
+  q('form').requestSubmit();
+  await tick();
+  check('editor: empty fields are refused with fixed texts, nothing sent', calls.length === 0
+    && q('.routine-name-field .field-error').textContent === my.TEXTS.name && q('.routine-prompt-field .field-error').textContent === R.TEXTS.prompt);
+  q('input.routine-name').value = 'Weekly digest';
+  q('select.routine-agent').value = 'admin:hr-helper';
+  q('textarea.routine-prompt').value = 'What changed this week?';
+  q('select.routine-weekday').value = '0';
+  q('input.routine-time').value = '00:30';
+  answers['POST /my/routines'] = { status: 409, body: { detail: 'a routine of this name exists' } };
+  q('form').requestSubmit();
+  await tick();
+  const post = calls.find((c) => c.method === 'POST' && c.path === '/my/routines');
+  check('editor: POST with the schedule in UTC (local Monday 00:30 at UTC+2 = Sunday 22:30)',
+    post && eq(post.body, { name: 'Weekly digest', agent_ref: 'admin:hr-helper', prompt: 'What changed this week?', schedule: { kind: 'weekly', time: '22:30', weekday: 6 }, enabled: true }));
+  check('editor: a 409 shows the server text in the error line', !q('.form-error').hidden && q('.form-error').textContent === 'a routine of this name exists' && dlg().open);
+  answers['POST /my/routines'] = { status: 422, body: { detail: 'Routines run with basic access: pick an agent that does not need advanced access' } };
+  q('form').requestSubmit();
+  await tick();
+  check('editor: a 422 shows the server text', q('.form-error').textContent.startsWith('Routines run with basic access'));
+  answers['POST /my/routines'] = { status: 201, body: routine({ id: 'r3', name: 'Weekly digest' }) };
+  q('form').requestSubmit();
+  await tick();
+  check('editor: 201 closes the editor and reloads the list', !dlg().open && notes.some(([t]) => t === 'Routine created.'));
+  delete answers['POST /my/routines'];
+
+  // editing shows the stored UTC schedule in local time
+  routines = [routine()];
+  await page.load();
+  rows()[0].querySelector('button.routine-edit').click();
+  await tick();
+  check('edit: the stored UTC Sunday 22:30 shows as local Monday 00:30', q('input[value=weekly]').checked && q('select.routine-weekday').value === '0' && q('input.routine-time').value === '00:30'
+    && q('input.routine-name').value === 'Morning report' && q('textarea.routine-prompt').value === 'Summarise the news.');
+  calls.length = 0;
+  answers['PUT /my/routines/r1'] = { status: 200, body: routine() };
+  q('input.routine-enabled').click();
+  q('form').requestSubmit();
+  await tick();
+  const put2 = calls.find((c) => c.method === 'PUT');
+  check('edit: PUT /my/routines/r1 with the form', put2 && put2.path === '/my/routines/r1' && put2.body.enabled === false && eq(put2.body.schedule, { kind: 'weekly', time: '22:30', weekday: 6 }));
+  delete answers['PUT /my/routines/r1'];
+  page.hide();
+  root.remove();
+}
+
 console.log('\n== themes ==');
 {
   const T = await import('../static/chat/theme.js');

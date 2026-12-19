@@ -109,6 +109,14 @@ export const getMySkill = (id) => request(`/my/skills/${encodeURIComponent(id)}`
 export const updateMySkill = (id, body) => request(`/my/skills/${encodeURIComponent(id)}`, { method: 'PUT', body });
 export const deleteMySkill = (id) => request(`/my/skills/${encodeURIComponent(id)}`, { method: 'DELETE' });
 
+// ---- routines (a scheduled prompt; the schedule is UTC on the wire) ----
+export const listRoutines = () => request('/my/routines');
+export const createRoutine = (body) => request('/my/routines', { method: 'POST', body });
+export const updateRoutine = (id, body) => request(`/my/routines/${encodeURIComponent(id)}`, { method: 'PUT', body });
+export const deleteRoutine = (id) => request(`/my/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+/** POST /my/routines/{id}/run: 202 {started: true}; 409 while it runs. */
+export const runRoutine = (id) => request(`/my/routines/${encodeURIComponent(id)}/run`, { method: 'POST' });
+
 /** The filename of a Content-Disposition header (RFC 5987 form first), or the fallback. */
 export function attachmentFilename(header, fallback = 'webchat-bundle.json') {
   const h = String(header || '');

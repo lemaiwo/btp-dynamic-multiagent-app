@@ -62,9 +62,17 @@ export function createSidebar(root, handlers) {
   agentsLink.appendChild(svg('M12 3l8 4.5v9L12 21l-8-4.5v-9L12 3zM12 12l8-4.5M12 12v9M12 12L4 7.5', 16));
   agentsLink.appendChild(document.createTextNode('Agents & skills'));
   agentsLink.addEventListener('click', () => handlers.onAgents?.());
+  // Routines: shown only when /me says `routines: true`
+  const routinesLink = document.createElement('a');
+  routinesLink.className = 'sb-link';
+  routinesLink.href = '#/routines';
+  routinesLink.hidden = true;
+  routinesLink.appendChild(svg('M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z', 16));
+  routinesLink.appendChild(document.createTextNode('Routines'));
+  routinesLink.addEventListener('click', () => handlers.onAgents?.());
   const who = document.createElement('span');
   who.className = 'sb-who';
-  foot.append(agentsLink, who);
+  foot.append(agentsLink, routinesLink, who);
 
   root.append(top, newBtn, search, list, foot);
 
@@ -250,14 +258,17 @@ export function createSidebar(root, handlers) {
     current = state;
     const sig = JSON.stringify([
       state.conversations.map((c) => [c.id, c.title, c.updated_at, c.status, c.agent_ref, c.agent_name, c.access]),
-      state.query, state.currentId, state.principal, renaming, state.view,
+      state.query, state.currentId, state.principal, renaming, state.view, state.routines === true,
     ]);
     if (sig === lastSig) return;
     lastSig = sig;
     who.textContent = state.principal || '';
-    const onAgents = state.view === 'agents';
-    agentsLink.classList.toggle('active', onAgents);
-    if (onAgents) agentsLink.setAttribute('aria-current', 'page'); else agentsLink.removeAttribute('aria-current');
+    for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines']]) {
+      const on = state.view === view;
+      link.classList.toggle('active', on);
+      if (on) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
+    }
+    routinesLink.hidden = state.routines !== true;
     if (search.value !== state.query) search.value = state.query;
     const groups = groupConversations(filterConversations(state.conversations, state.query));
     list.replaceChildren();

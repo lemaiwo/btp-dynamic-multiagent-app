@@ -1,4 +1,4 @@
-// Bootstrap: layout, router (#/c/<id>, #/agents), store wiring, streaming
+// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines), store wiring, streaming
 // turns; the Basic | Advanced access switch of addendum (d) (developers only:
 // it PATCHes the open conversation, is the default of the next one and is
 // remembered per principal), the catalogue per access and the picker.
@@ -10,6 +10,7 @@ import { createMessageList, renderEmpty } from './render/messages.js';
 import { createComposer } from './composer.js';
 import { createAgentsPage } from './render/agents.js';
 import { createAgentEditor } from './render/agentEditor.js';
+import { createRoutinesPage } from './render/routines.js';
 import { createContextDrawer } from './render/contextDrawer.js';
 import { createViewer } from './render/viewer.js';
 import { pickerGroups, agentNameOf, refOffered, isAdvanced } from './myagents.js';
@@ -317,7 +318,7 @@ contextBtn.addEventListener('click', () => {
 let contextSig = null;
 // The header button ("Context 12%"), the composer indicator and the open drawer follow the store.
 function reflectContext(s) {
-  const show = !!s.conversation && s.view !== 'agents';
+  const show = !!s.conversation && s.view === 'chat';
   contextBtn.hidden = !show;
   const h = s.context?.history;
   const fill = h ? fillLevel(h.estimated_tokens, h.measured_tokens, s.context.model?.context_window) : null;
@@ -463,7 +464,7 @@ function effectiveAccess() {
 }
 function reflectAccess() {
   const s = store.get();
-  accessEl.hidden = !isDeveloper() || s.view === 'agents';
+  accessEl.hidden = !isDeveloper() || s.view !== 'chat';
   const cur = effectiveAccess();
   for (const b of accessBtns) {
     const on = b.dataset.access === cur;
@@ -555,19 +556,30 @@ const agentsPage = createAgentsPage(pageEl, {
     }
   },
 });
+// ---------- Routines page (shown only when /me says `routines: true`) ----------
+const routinesPage = createRoutinesPage(pageEl, {
+  notify,
+  getMax: () => store.get().me?.max_routines,
+  onRunFinished: () => refreshList(), // the run's conversation exists now
+});
+function routinesOn() { return store.get().me?.routines === true; }
+
+/** 'chat' | 'agents' | 'routines': a page view hides the log, the composer and the pickers. */
 function showView(view) {
-  const agents = view === 'agents';
+  const page = view !== 'chat';
   store.set({ view });
-  if (agents) viewer.close(false);
-  logEl.hidden = agents;
-  composerWrap.hidden = agents;
-  pageEl.hidden = !agents;
-  agentSel.parentElement.hidden = agents;
-  modelSel.parentElement.hidden = agents;
-  usageChip.hidden = agents || usageChip.hidden;
-  contextBtn.hidden = agents || contextBtn.hidden;
+  if (page) viewer.close(false);
+  logEl.hidden = page;
+  composerWrap.hidden = page;
+  pageEl.hidden = !page;
+  pageEl.setAttribute('aria-label', view === 'routines' ? 'Routines' : 'Agents and skills');
+  agentSel.parentElement.hidden = page;
+  modelSel.parentElement.hidden = page;
+  usageChip.hidden = page || usageChip.hidden;
+  contextBtn.hidden = page || contextBtn.hidden;
   reflectAccess();
-  if (agents) agentsPage.show(); else agentsPage.hide();
+  if (view === 'agents') agentsPage.show(); else agentsPage.hide();
+  if (view === 'routines') routinesPage.show(); else routinesPage.hide();
 }
 
 // ---------- router ----------
@@ -576,6 +588,7 @@ function parseHash() {
   return m ? decodeURIComponent(m[1]) : null;
 }
 function isAgentsHash() { return /^#\/agents(?:[/?#]|$)/.test(location.hash || ''); }
+function isRoutinesHash() { return /^#\/routines(?:[/?#]|$)/.test(location.hash || ''); }
 function goTo(id) {
   const target = id ? `#/c/${encodeURIComponent(id)}` : '#/';
   if (location.hash === target) route();
@@ -601,6 +614,13 @@ async function route() {
     routeSeq++;
     store.set({ currentId: null, conversation: null, context: null, contextError: false });
     showView('agents');
+    return;
+  }
+  if (isRoutinesHash()) {
+    if (!routinesOn()) { goTo(null); return; }
+    routeSeq++;
+    store.set({ currentId: null, conversation: null, context: null, contextError: false });
+    showView('routines');
     return;
   }
   if (store.get().view !== 'chat') showView('chat');
@@ -775,7 +795,7 @@ async function refreshList() {
 // ---------- rendering ----------
 function renderMessages() {
   const s = store.get();
-  viewer.setConversation(s.view === 'agents' ? null : s.conversation);
+  viewer.setConversation(s.view !== 'chat' ? null : s.conversation);
   if (!s.conversation) return;
   if (!s.run && !(s.conversation.messages || []).length) {
     renderEmptyFor(s.conversation.agent_ref || null, s.conversation.agent_name || '');
@@ -787,9 +807,9 @@ function renderMessages() {
 store.subscribe((s) => {
   sidebar.render({
     conversations: s.conversations, query: s.query, currentId: s.currentId,
-    principal: s.me?.principal || '', view: s.view,
+    principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true,
   });
-  const title = s.view === 'agents' ? 'Agents & skills' : (s.conversation?.title || s.me?.app_name || 'SAP BTP Multi-Agent');
+  const title = s.view === 'agents' ? 'Agents & skills' : s.view === 'routines' ? 'Routines' : (s.conversation?.title || s.me?.app_name || 'SAP BTP Multi-Agent');
   if (titleEl.textContent !== title) {
     titleEl.textContent = title;
     document.title = s.conversation?.title ? `${s.conversation.title} · ${s.me?.app_name || 'SAP BTP Multi-Agent'}` : (s.me?.app_name || 'SAP BTP Multi-Agent');
@@ -798,7 +818,7 @@ store.subscribe((s) => {
   reflectAccess();
   fillAgents();
   reflectUsage(s.conversation?.usage);
-  if (s.view === 'agents') usageChip.hidden = true;
+  if (s.view !== 'chat') usageChip.hidden = true;
   reflectContext(s);
   if (s.conversation && !s.run) renderMessages();
 });
