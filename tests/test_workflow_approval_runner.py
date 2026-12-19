@@ -941,11 +941,14 @@ async def test_an_interrupted_run_is_settled_when_its_last_approval_closes():
     assert run.summary == "2 item(s): 1 succeeded, 1 failed, 0 skipped."
 
 
-async def test_an_interrupted_run_whose_items_all_end_well_settles_success():
+async def test_an_interrupted_run_whose_items_all_end_well_settles_partial_at_best():
+    # The first pass was cut off: items it never reached have no rows, so a
+    # recomputed interrupted run is never `success`, and keeps its reason.
     run_id = await _interrupted_with_a_waiting_item("interrupted-ok", [("m1", ["billing"])])
     await decide((await approval_rows(run_id))[0].id)
     run = await run_row(run_id)
-    assert run.status == "success" and run.summary == "1 item(s): 1 succeeded, 0 failed, 0 skipped."
+    assert run.status == "partial" and run.summary == "1 item(s): 1 succeeded, 0 failed, 0 skipped."
+    assert run.error == "Run was still marked running at startup."
 
 
 async def test_an_interrupted_run_stays_interrupted_while_an_approval_is_open():
@@ -1073,6 +1076,8 @@ async def test_a_late_decision_whose_rejection_fails_still_answers_expired(monke
     monkeypatch.setattr(approvals, "finish_item_run", real)
     assert await approvals.expire_due() == 0
     assert (await item_rows(run_id))["m1"].status == "waiting"
+    # Nothing is open, but the rejection is unfinished: no settle with a ghost.
+    assert (await run_row(run_id)).status == "waiting"
 
     # The retention pass (also run at startup) finishes what the decision
     # could not: the expired row's item is still waiting.
@@ -1111,3 +1116,203 @@ async def test_a_rejection_that_fails_after_the_decision_is_finished_later(monke
     (approval_step,) = [s for s in await step_rows(run_id) if s.agent_name == "approval"]
     assert approval_step.status == "rejected"
     assert await approvals.finish_rejections(later) == 0
+
+
+# ---------------------------------------------------------------------------
+# Fix round 3 (final review)
+# ---------------------------------------------------------------------------
+async def test_a_continuation_cancelled_during_its_preflight_interrupts_the_item(monkeypatch):
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("preflight-cancel", branch_flow(), branches=[BILLING],
+                                skip_seen=True)
+    (only,) = await approval_rows(run_id)
+    in_preflight = asyncio.Event()
+
+    async def slow_preflight(*args, **kwargs):
+        in_preflight.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(wr, "_preflight", slow_preflight)
+    await approvals.decide(only.id, "approve", "a@example.com")
+    await asyncio.wait_for(in_preflight.wait(), 5)
+    await approvals.cancel_all()
+    rows = await item_rows(run_id)
+    assert rows["m1"].status == "interrupted"
+    assert rows["m1"].error == "Cancelled (app shutting down)."
+    (closed,) = await approval_rows(run_id)
+    assert closed.resume_status == "finished"
+    assert (await run_row(run_id)).status == "failed"
+    async with SessionLocal() as s:
+        wf = await get_workflow_by_name(s, "preflight-cancel")
+        assert not await item_succeeded_before(s, workflow_id=wf.id, item_key="m1")
+
+
+async def test_the_startup_sweep_interrupts_an_item_the_continuation_never_reached():
+    install(FakeAgent("reader", items=items(("m1", ["billing"]), ("m2", []))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("never-reached", branch_flow(), branches=[BILLING])
+    (only,) = await approval_rows(run_id)
+    # The decision was committed, then the process died: the item still waits.
+    async with SessionLocal() as s:
+        assert await decide_workflow_approval(s, only.id, decision="approve",
+                                              decided_by="a@example.com", note=None)
+    assert (await item_rows(run_id))["m1"].status == "waiting"
+    assert await approvals.sweep_resuming_at_startup() == 1
+    rows = await item_rows(run_id)
+    assert rows["m1"].status == "interrupted" and rows["m1"].error == approvals.RESTART_TEXT
+    run = await run_row(run_id)
+    assert run.status == "partial"
+    assert run.summary == "2 item(s): 1 succeeded, 1 failed, 0 skipped."
+
+
+async def test_the_startup_sweep_leaves_an_item_that_waits_at_its_next_approval():
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("next-approval", [
+        step(1, agent="reader", fan_out=True),
+        step(1, agent="brancher", branch="billing"),
+        approval(2, branch="billing", title="One"),
+        step(3, agent="first", branch="billing"),
+        approval(4, branch="billing", title="Two"),
+        step(5, agent="second", branch="billing"),
+    ], branches=[BILLING])
+    (one,) = await approval_rows(run_id)
+    await decide(one.id)
+    # The continuation reached approval Two; the process died before it
+    # marked itself finished.
+    async with SessionLocal() as s:
+        await s.execute(update(WorkflowApproval).where(WorkflowApproval.id == one.id)
+                        .values(resume_status="running"))
+        await s.commit()
+    assert await approvals.sweep_resuming_at_startup() == 1
+    assert (await item_rows(run_id))["m1"].status == "waiting"
+    _one, two = await approval_rows(run_id)
+    assert two.status == "waiting"
+    assert (await run_row(run_id)).status == "waiting"
+
+
+async def test_the_startup_pass_finishes_a_rejection_without_the_grace(monkeypatch):
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("startup-grace", branch_flow(), branches=[BILLING])
+    (only,) = await approval_rows(run_id)
+    real = approvals.finish_item_run
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(approvals, "finish_item_run", broken)
+    await approvals.decide(only.id, "reject", "a@example.com")
+    monkeypatch.setattr(approvals, "finish_item_run", real)
+    # Decided seconds ago: the daily pass waits for the grace, startup does not.
+    await approvals.expire_due()
+    assert (await item_rows(run_id))["m1"].status == "waiting"
+    await approvals.sweep_resuming_at_startup()
+    assert (await item_rows(run_id))["m1"].status == "rejected"
+    run = await run_row(run_id)
+    assert run.status == "success" and "1 rejected" in run.summary
+
+
+async def test_the_pass_settles_a_waiting_run_with_nothing_open(monkeypatch):
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("orphan-waiting", branch_flow(), branches=[BILLING])
+    (only,) = await approval_rows(run_id)
+    real = approvals.settle_run
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(approvals, "settle_run", broken)
+    await approvals.decide(only.id, "reject", "a@example.com")
+    monkeypatch.setattr(approvals, "settle_run", real)
+    assert (await item_rows(run_id))["m1"].status == "rejected"
+    assert (await run_row(run_id)).status == "waiting"
+    await approvals.expire_due()
+    run = await run_row(run_id)
+    assert run.status == "success" and "1 rejected" in run.summary
+    # The startup pass does the same.
+    async with SessionLocal() as s:
+        await s.execute(update(WorkflowRun).where(WorkflowRun.id == run_id)
+                        .values(status="waiting"))
+        await s.commit()
+    await approvals.sweep_resuming_at_startup()
+    assert (await run_row(run_id)).status == "success"
+
+
+class CountingAgent(FakeAgent):
+    """Records how many of its runs overlap."""
+
+    def __init__(self, name):
+        super().__init__(name)
+        self.now = 0
+        self.most = 0
+        self.gate = asyncio.Event()
+
+    async def run(self, prompt, **kwargs):
+        self.now += 1
+        self.most = max(self.most, self.now)
+        try:
+            await self.gate.wait()
+            return await super().run(prompt, **kwargs)
+        finally:
+            self.now -= 1
+
+
+async def test_item_continuations_keep_to_max_parallel_items():
+    counting = CountingAgent("first")
+    install(FakeAgent("reader", items=items(("m1", ["billing"]), ("m2", ["billing"]),
+                                            ("m3", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), counting)
+    async with SessionLocal() as s:
+        await upsert_workflow(s, name="parallel", description="d", enabled=True,
+                              branches=[BILLING], max_parallel_items=1,
+                              steps=branch_flow())
+        wf = await get_workflow_by_name(s, "parallel")
+    await wr.start_workflow_run(wf, trigger="manual")
+    await drain()
+    async with SessionLocal() as s:
+        rows = await list_workflow_approvals(s, run_id=None)
+    assert len(rows) == 3
+    counting.gate.clear()
+    for row in rows:
+        await approvals.decide(row.id, "approve", "a@example.com")
+    # Give every continuation the chance to reach the agent at once.
+    for _ in range(50):
+        await asyncio.sleep(0.02)
+        if counting.now >= 3:
+            break
+    assert counting.most == 1
+    counting.gate.set()
+    await drain()
+    assert len(counting.prompts) == 3
+    assert counting.most == 1
+
+
+def test_the_principal_key_is_public_in_notifications():
+    from agents import notifications
+
+    assert approvals.principal_key is notifications.principal_key
+
+
+async def test_a_main_line_continuation_cancelled_in_its_preflight_ends_the_run(monkeypatch):
+    install(FakeAgent("first"), FakeAgent("brancher"),
+            FakeAgent("reader", items=items(("m1", ["billing"]))))
+    run_id = await run_workflow("main-preflight-cancel", main_flow(), branches=[BILLING])
+    (only,) = await approval_rows(run_id)
+    in_preflight = asyncio.Event()
+
+    async def slow_preflight(*args, **kwargs):
+        in_preflight.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(wr, "_preflight", slow_preflight)
+    await approvals.decide(only.id, "approve", "a@example.com")
+    await asyncio.wait_for(in_preflight.wait(), 5)
+    await approvals.cancel_all()
+    (closed,) = await approval_rows(run_id)
+    assert closed.resume_status == "finished"
+    run = await run_row(run_id)
+    assert run.status == "interrupted", run.error
+    assert "shutting down" in run.error
