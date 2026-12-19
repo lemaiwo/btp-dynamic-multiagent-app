@@ -12,6 +12,8 @@ items:
 - a waiting approval that somebody else decides first: its decision answers
   409 ``This approval was already decided.`` and it turns ``approved``,
 - a waiting approval whose expiry has passed: 409 ``This approval has expired.``,
+- the same two for an input item, with the input texts: 409 ``This request
+  was already answered or declined.`` / ``This request has expired.``,
 - two decided items (an approved approval with a note, a declined input).
 
 A decision changes the item's state (``approved`` / ``rejected``, the
@@ -35,6 +37,11 @@ TEMPLATE = ROOT / "templates" / "inbox.html"
 ID_RE = re.compile(r"[0-9a-f-]{1,36}")
 NOTE_MAX = 2000
 ANSWER_MAX = 20000
+# the 409 texts per kind (decide_or_refuse in agents/workflow_approval_routes.py)
+APPROVAL_ALREADY_DECIDED = "This approval was already decided."
+APPROVAL_EXPIRED = "This approval has expired."
+INPUT_ALREADY_DECIDED = "This request was already answered or declined."
+INPUT_EXPIRED = "This request has expired."
 LIST_KEYS = ("id", "kind", "title", "workflow_name", "item_title", "status", "created_at",
              "expires_at", "decided_by", "decided_at", "resume_status")
 
@@ -92,6 +99,14 @@ class InboxStore:
         self._add(id="0a1f0c2e-0004-4000-8000-000000000004", kind="approval", title="Close the incident INC-2231",
                   workflow_name="Incident follow-up", item_title="INC-2231", created_at=t - timedelta(days=8),
                   expires_at=t - timedelta(hours=1), text="## From triage\nNo recurrence in seven days.")
+        self._add(id="0a1f0c2e-0007-4000-8000-000000000007", kind="input", title="Delivery address for order 8812",
+                  workflow_name="Order intake", item_title="Order 8812", created_at=t - timedelta(hours=5),
+                  expires_at=t + timedelta(days=3), question="Which depot should order 8812 go to?",
+                  text="Which depot should order 8812 go to?", conflict=True)
+        self._add(id="0a1f0c2e-0008-4000-8000-000000000008", kind="input", title="Approver for the travel budget",
+                  workflow_name="Travel requests", created_at=t - timedelta(days=9),
+                  expires_at=t - timedelta(hours=2), question="Who approves the 2027 travel budget?",
+                  text="Who approves the 2027 travel budget?")
         self._add(id="0a1f0c2e-0005-4000-8000-000000000005", kind="approval", title="Release the payment run of 12 December",
                   workflow_name="Supplier payments", created_at=t - timedelta(days=7, hours=3),
                   expires_at=t - timedelta(days=1), text="## From pay-run-builder\n9 invoices, 74,210.00 EUR.",
@@ -232,11 +247,12 @@ def _decide(handler, store: InboxStore, iid: str) -> bool:
     if r["status"] == "waiting" and r["conflict"]:
         r.update(status="approved", decided_by="someone.else@example.org", decided_at=t - timedelta(seconds=30),
                  resume_status="running", conflict=False)
+    is_input = r["kind"] == "input"
     if r["status"] == "waiting" and r["expires_at"] is not None and r["expires_at"] <= t:
         r.update(status="expired", decided_at=t)
-        return _send(handler, 409, {"detail": "This approval has expired."})
+        return _send(handler, 409, {"detail": INPUT_EXPIRED if is_input else APPROVAL_EXPIRED})
     if r["status"] != "waiting":
-        return _send(handler, 409, {"detail": "This approval was already decided."})
+        return _send(handler, 409, {"detail": INPUT_ALREADY_DECIDED if is_input else APPROVAL_ALREADY_DECIDED})
     note = body.get("note") or None
     r.update(status="rejected" if decision == "reject" else "approved", decided_by=store.principal, decided_at=t,
              note=note, answer=body.get("answer") if decision == "answer" else None,
