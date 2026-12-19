@@ -82,8 +82,10 @@ LIST_KEYS = {
     "id", "workflow_run_id", "workflow_id", "item_run_id", "step_run_id",
     "branch_key", "position", "title", "status", "resume_status", "decided_by",
     "decided_at", "created_at", "expires_at", "workflow_name", "item_title",
+    # 2.61.0: the waiting step's kind (approval | input); an input's answer.
+    "kind",
 }
-ONE_KEYS = LIST_KEYS | {"text", "note"}
+ONE_KEYS = LIST_KEYS | {"text", "note", "answer"}
 
 
 @pytest.fixture(autouse=True)

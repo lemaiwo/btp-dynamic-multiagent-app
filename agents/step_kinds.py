@@ -23,10 +23,13 @@ step::
                 "timeout_seconds": 30, "expect_status": [200, ..., 299]}
     python     {"code": "...", "timeout_seconds": 10}
     approval   {"title": "one line, 1..200", "expires_after_hours": 168}
+    input      {"title": "one line, 1..200", "question": "1..2,000",
+                "expires_after_hours": 168}
 
-``approval`` is a step kind with a config but not a deterministic one: it
-pauses for a person, which only the workflow runner can do, so it is not in
-``DETERMINISTIC_KINDS`` and ``execute_step`` refuses it.
+``approval`` and ``input`` (``agents/step_input.py``) are step kinds with a
+config but not deterministic ones: they pause for a person, which only the
+workflow runner can do, so they are not in ``DETERMINISTIC_KINDS`` and
+``execute_step`` refuses them (``WAITING_KINDS``).
 
 Templates (``transform.template``, ``condition.then.output``, ``http.path``,
 ``http.query`` values and ``http.body``) know four placeholders:
@@ -70,6 +73,7 @@ from pydantic import (
 )
 
 from agents.loc_fields import loc_field, one_line_text
+from agents.step_input import INPUT_KIND, InputConfig
 
 logger = logging.getLogger(__name__)
 
@@ -78,11 +82,13 @@ AGENT_KIND = "agent"
 # config (``ApprovalConfig``) but is run by the workflow runner, never by
 # ``execute_step``: what it does is wait, which only the runner can.
 APPROVAL_KIND = "approval"
+# The kinds that wait for a person: an approval, and a question to answer.
+WAITING_KINDS: tuple[str, ...] = (APPROVAL_KIND, INPUT_KIND)
 STEP_KINDS: tuple[str, ...] = (
-    "agent", "condition", "transform", "http", "python", APPROVAL_KIND,
+    "agent", "condition", "transform", "http", "python", APPROVAL_KIND, INPUT_KIND,
 )
 DETERMINISTIC_KINDS: tuple[str, ...] = tuple(
-    k for k in STEP_KINDS if k not in (AGENT_KIND, APPROVAL_KIND)
+    k for k in STEP_KINDS if k != AGENT_KIND and k not in WAITING_KINDS
 )
 
 RUNNER_PATH = Path(__file__).resolve().parent / "_python_step_runner.py"
@@ -369,6 +375,7 @@ CONFIG_MODELS: dict[str, type[BaseModel]] = {
     "http": HttpConfig,
     "python": PythonConfig,
     APPROVAL_KIND: ApprovalConfig,
+    INPUT_KIND: InputConfig,
 }
 
 
@@ -449,6 +456,14 @@ def approval_config(config: Any) -> ApprovalConfig:
     ValueError naming the field and the rule, never the value.
     """
     return _validate_model(ApprovalConfig, config)  # type: ignore[return-value]
+
+
+def input_config(config: Any) -> InputConfig:
+    """An input step's config (a dict or the stored JSON text).
+
+    ValueError naming the field and the rule, never the value.
+    """
+    return _validate_model(InputConfig, config)  # type: ignore[return-value]
 
 
 def validate_step_config(kind: str, config: Any, *, fan_out: bool = False) -> None:
@@ -1158,7 +1173,7 @@ async def execute_step(
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> StepOutcome:
     """Run one deterministic step. Raises StepFailed (or ValueError on bad config)."""
-    if kind in (AGENT_KIND, APPROVAL_KIND):
+    if kind == AGENT_KIND or kind in WAITING_KINDS:
         raise ValueError(f"{kind} steps are run by the workflow runner, not execute_step")
     cfg = parse_step_config(kind, config)
     if kind == "condition":
@@ -1204,6 +1219,6 @@ def summarize_config(kind: str, config: Any) -> str:
     if isinstance(cfg, PythonConfig):
         first = next((ln.strip() for ln in cfg.code.splitlines() if ln.strip()), "")
         return _excerpt(first, 40)
-    if isinstance(cfg, ApprovalConfig):
+    if isinstance(cfg, (ApprovalConfig, InputConfig)):
         return cfg.title
     return kind
