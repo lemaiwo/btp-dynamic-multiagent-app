@@ -39,7 +39,7 @@ import json
 import logging
 import unicodedata
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, NoReturn
 
@@ -47,6 +47,7 @@ from agents.db import (
     OPEN_PART_STATUSES,
     RESUME_RUNNING,
     SessionLocal,
+    WorkflowStepRun,
     create_step_run,
     create_workflow_approval,
     decide_workflow_approval,
@@ -61,12 +62,17 @@ from agents.db import (
     list_expired_workflow_approvals,
     list_item_runs,
     list_resuming_workflow_approvals,
+    list_unsettled_rejections,
     list_workflow_approvals,
     run_has_open_approvals,
     set_item_run_open,
     set_step_run_waiting,
 )
 from agents.errors import exception_class
+
+# The rule that keys a principal of any length into a String(255) column:
+# itself, or `sha256:<hex>` when it does not fit (the notification marker's).
+from agents.notifications import _marker_key as principal_key
 from agents.step_kinds import APPROVAL_KIND, approval_config
 
 logger = logging.getLogger(__name__)
@@ -101,6 +107,9 @@ RESTART_RUN_TEXT = (
 
 # The run statuses a settle may still change; any other one is an outcome.
 _SETTLEABLE = ("running", "waiting")
+# How long after its decision a rejection that did not finish is left to the
+# decision still acting on it, before `finish_rejections` completes it.
+SETTLE_GRACE = timedelta(minutes=10)
 
 # Continuation tasks, kept referenced (asyncio holds weak references only).
 _tasks: set[asyncio.Task] = set()
@@ -477,6 +486,12 @@ async def decide(
     waiting row can be overdue) expires it right here, exactly as the pass
     would (no ``decided_by``, no note), and raises ``ApprovalExpired``; an
     approval already ``expired`` raises it too.
+
+    ``decided_by`` is ``principal_key(principal)``: a principal over 255
+    characters is stored as its ``sha256:<hex>`` digest. A rejection whose
+    writes fail after the decision is stored is logged by exception class and
+    the decision still answered (or ``ApprovalExpired`` raised): the stored
+    decision stands, and ``finish_rejections`` completes the rest.
     """
     if not isinstance(decision, str) or decision not in DECISIONS:
         raise ValueError("decision: must be approve, reject or expire")
@@ -491,7 +506,7 @@ async def decide(
         effective = "expire" if late else decision
         won = snap.status == "waiting" and await decide_workflow_approval(
             session, approval_id, decision=effective,
-            decided_by=None if late else principal,
+            decided_by=None if late or not principal else principal_key(principal),
             note=None if late else note,
         )
         if not won:
@@ -523,7 +538,15 @@ async def decide(
                            "approved (%s)", approval_id, type(exc).__name__)
         _spawn(resume(approval_id))
     else:
-        await _apply_rejection(snap, expired=decision == "expire")
+        try:
+            await _apply_rejection(snap, expired=decision == "expire")
+        except Exception as exc:  # noqa: BLE001
+            # The decision is stored: the caller is told what was decided,
+            # not a 500. The rest is finished by `finish_rejections` (the
+            # retention pass, also at startup); until then the run stays
+            # `waiting`, never settled with a ghost item.
+            logger.warning("Approval %s: the rejection could not be applied (%s)",
+                           approval_id, exception_class(exc))
     if late:
         raise ApprovalExpired(approval_id)
 
@@ -593,12 +616,21 @@ async def _remaining_steps(snap, state: dict) -> list:
         return []
 
 
-async def _apply_rejection(snap, *, expired: bool) -> None:
-    """A rejected (or expired) approval: close its step, item or run."""
+async def _apply_rejection(snap, *, expired: bool, step: bool = True) -> None:
+    """A rejected (or expired) approval: close its step, item or run, then
+    settle the run.
+
+    ``step=False`` (``finish_rejections``): the step run and its skipped
+    steps were written by the first attempt; only the item or run is left.
+    Raises when a write fails, and then does NOT settle: a settle now would
+    count the item that still says ``waiting`` as failed and give the run an
+    outcome that no later settle changes. The run stays ``waiting`` until
+    ``finish_rejections`` completes it.
+    """
     from agents import workflow_runner as runner
 
     run_id = snap.workflow_run_id
-    try:
+    if step:
         async with SessionLocal() as session:
             await finish_step_run(
                 session, snap.step_run_id, status="rejected",
@@ -607,20 +639,19 @@ async def _apply_rejection(snap, *, expired: bool) -> None:
         await runner._record_skipped_steps(
             run_id, snap.item_run_id, await _remaining_steps(snap, _state(snap))
         )
-        if snap.item_run_id is not None:
-            async with SessionLocal() as session:
-                await finish_item_run(
-                    session, snap.item_run_id, status="rejected",
-                    error=EXPIRED_STEP_TEXT if expired else None,
-                )
-        else:
-            what = "expired before a decision" if expired else "was rejected"
-            await runner._finalize(
-                run_id, status="rejected",
-                summary=f"Step {snap.position} (approval) {what}.",
+    if snap.item_run_id is not None:
+        async with SessionLocal() as session:
+            await finish_item_run(
+                session, snap.item_run_id, status="rejected",
+                error=EXPIRED_STEP_TEXT if expired else None,
             )
-    finally:
-        await settle_run(run_id)
+    else:
+        what = "expired before a decision" if expired else "was rejected"
+        await runner._finalize(
+            run_id, status="rejected",
+            summary=f"Step {snap.position} (approval) {what}.",
+        )
+    await settle_run(run_id)
 
 
 # ---------------------------------------------------------------------------
@@ -772,7 +803,48 @@ async def expire_due(now: datetime | None = None) -> int:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Workflow approval %s could not expire (%s)",
                            approval_id, type(exc).__name__)
+    await finish_rejections(now)
     return expired
+
+
+async def finish_rejections(now: datetime | None = None) -> int:
+    """Complete the rejections a failure cut short; answers how many.
+
+    A rejected or expired approval decided at least ``SETTLE_GRACE`` before
+    ``now`` whose step run, item run or (main line) run still says
+    ``waiting``: the decision was stored but acting on it failed (``decide``
+    logged it). The grace keeps a decision that is still being acted on out.
+    A step still ``waiting`` gets the whole rejection again; a step already
+    closed only its item (or run), so no skipped step is written twice. Run
+    by ``expire_due`` (the retention pass, which also runs at startup).
+    Never raises (but cancellation).
+    """
+    now = now or datetime.now(timezone.utc)
+    try:
+        async with SessionLocal() as session:
+            rows = [_snap(r) for r in
+                    await list_unsettled_rejections(session, now - SETTLE_GRACE)]
+            steps = {}
+            for snap in rows:
+                step_row = await session.get(WorkflowStepRun, snap.step_run_id)
+                steps[snap.id] = step_row is not None and step_row.status == "waiting"
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Unfinished workflow rejections could not be read (%s)",
+                       exception_class(exc))
+        return 0
+    finished = 0
+    for snap in rows:
+        try:
+            await _apply_rejection(snap, expired=snap.status == "expired",
+                                   step=steps[snap.id])
+            finished += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Approval %s: the rejection could not be finished (%s)",
+                           snap.id, exception_class(exc))
+    if finished:
+        logger.info("Finished %d workflow approval rejection(s) left unfinished",
+                    finished)
+    return finished
 
 
 async def sweep_resuming_at_startup() -> int:

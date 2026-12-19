@@ -1000,3 +1000,114 @@ async def test_an_expired_item_counts_as_seen():
         assert await item_succeeded_before(s, workflow_id=run.workflow_id, item_key="m1")
     later = await run_again("expired-seen")
     assert (await item_rows(later))["m1"].status == "skipped"
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2
+# ---------------------------------------------------------------------------
+async def test_a_long_principal_is_stored_as_its_digest():
+    import hashlib
+
+    install(FakeAgent("reader", items=items(("m1", ["billing"]), ("m2", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("long-principal", branch_flow(), branches=[BILLING])
+    one, two = await approval_rows(run_id)
+    long_principal = "u" * 300 + "@example.com"
+    answer = await decide(one.id, "reject", principal=long_principal)
+    digest = "sha256:" + hashlib.sha256(long_principal.encode("utf-8")).hexdigest()
+    assert answer["decided_by"] == digest
+    exact = "e" * 255
+    assert (await decide(two.id, "reject", principal=exact))["decided_by"] == exact
+
+
+async def test_an_id_with_a_trailing_newline_is_refused_before_anything_is_read(monkeypatch):
+    from fastapi import HTTPException
+
+    from agents import workflow_approval_routes as routes
+
+    async def must_not_read(*args, **kwargs):
+        raise AssertionError("the approval was looked up")
+
+    class NoBody:
+        async def stream(self):
+            raise AssertionError("the body was read")
+            yield b""  # pragma: no cover
+
+    monkeypatch.setattr(routes, "_one", must_not_read)
+    bad = "0123abcd\n"
+    with pytest.raises(HTTPException) as got:
+        await routes.get_approval(bad)
+    assert got.value.status_code == 404
+    with pytest.raises(HTTPException) as got:
+        await routes.decide_approval(bad, NoBody())
+    assert got.value.status_code == 404
+
+
+async def test_a_late_decision_whose_rejection_fails_still_answers_expired(monkeypatch):
+    install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+            FakeAgent("second"), FakeAgent("brancher"), FakeAgent("first"))
+    run_id = await run_workflow("late-broken", branch_flow(), branches=[BILLING])
+    (only,) = await approval_rows(run_id)
+    async with SessionLocal() as s:
+        await s.execute(update(WorkflowApproval).where(WorkflowApproval.id == only.id)
+                        .values(expires_at=datetime.now(timezone.utc) - timedelta(hours=1)))
+        await s.commit()
+    real = approvals.finish_item_run
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(approvals, "finish_item_run", broken)
+    with pytest.raises(approvals.ApprovalExpired):
+        await approvals.decide(only.id, "approve", "a@example.com")
+    await drain()
+    (row,) = await approval_rows(run_id)
+    assert row.status == "expired"
+    assert (await item_rows(run_id))["m1"].status == "waiting"
+    (approval_step,) = [s for s in await step_rows(run_id) if s.agent_name == "approval"]
+    assert approval_step.status == "rejected"  # written before the item failed
+    run = await run_row(run_id)
+    assert run.status == "waiting"  # not settled with the ghost item
+
+    # Within the grace the pass leaves it to the decision still acting on it.
+    monkeypatch.setattr(approvals, "finish_item_run", real)
+    assert await approvals.expire_due() == 0
+    assert (await item_rows(run_id))["m1"].status == "waiting"
+
+    # The retention pass (also run at startup) finishes what the decision
+    # could not: the expired row's item is still waiting.
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert await approvals.expire_due(later) == 0
+    assert (await item_rows(run_id))["m1"].status == "rejected"
+    (approval_step,) = [s for s in await step_rows(run_id) if s.agent_name == "approval"]
+    assert approval_step.status == "rejected"
+    run = await run_row(run_id)
+    assert run.status == "success" and "1 rejected" in run.summary
+    skipped = len([s for s in await step_rows(run_id) if s.status == "skipped"])
+    # Nothing is done twice on the next pass.
+    assert await approvals.finish_rejections(later) == 0
+    assert len([s for s in await step_rows(run_id) if s.status == "skipped"]) == skipped
+
+
+async def test_a_rejection_that_fails_after_the_decision_is_finished_later(monkeypatch):
+    install(FakeAgent("first"), FakeAgent("brancher"),
+            FakeAgent("reader", items=items(("m1", ["billing"]))))
+    run_id = await run_workflow("main-broken", main_flow(), branches=[BILLING])
+    (only,) = await approval_rows(run_id)
+    real = approvals.finish_step_run
+
+    async def broken(*args, **kwargs):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(approvals, "finish_step_run", broken)
+    answer = await approvals.decide(only.id, "reject", "a@example.com")
+    assert answer["status"] == "rejected"
+    assert (await run_row(run_id)).status == "waiting"
+    monkeypatch.setattr(approvals, "finish_step_run", real)
+    later = datetime.now(timezone.utc) + timedelta(hours=1)
+    assert await approvals.finish_rejections(later) == 1
+    run = await run_row(run_id)
+    assert run.status == "rejected" and run.summary == "Step 2 (approval) was rejected."
+    (approval_step,) = [s for s in await step_rows(run_id) if s.agent_name == "approval"]
+    assert approval_step.status == "rejected"
+    assert await approvals.finish_rejections(later) == 0
