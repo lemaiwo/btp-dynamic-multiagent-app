@@ -63,8 +63,9 @@ router = APIRouter(prefix="/api/workflow-approvals", tags=["workflow-approvals"]
 LIST_MAX = 200
 STATUSES = ("waiting", "approved", "rejected", "expired")
 STATUS_ALL = "all"
-# An approval id is a uuid4 string; anything else cannot name a row.
-ID_RE = re.compile(r"^[0-9a-f-]{1,36}$")
+# An approval id is a uuid4 string; anything else cannot name a row. Always
+# `fullmatch`: `$` would also match before a trailing newline.
+ID_RE = re.compile(r"[0-9a-f-]{1,36}")
 BODY_MAX = 16 * 1024
 DECISIONS = ("approve", "reject")
 _BODY_KEYS = {"decision", "note"}
@@ -147,7 +148,7 @@ async def list_approvals(request: Request) -> list[dict[str, Any]]:
 @router.get("/{approval_id}", dependencies=[Depends(require_admin)])
 async def get_approval(approval_id: str) -> dict[str, Any]:
     """One approval with ``text`` (what the approver reads) and ``note``."""
-    if not ID_RE.match(approval_id):
+    if not ID_RE.fullmatch(approval_id):
         raise _not_found()
     return await _one(approval_id)
 
@@ -190,7 +191,7 @@ async def decide_approval(approval_id: str, request: Request) -> dict[str, Any]:
     (also when its ``expires_at`` passed before this decision: it is expired
     right here, as the daily pass would). Answers the approval with text.
     """
-    if not ID_RE.match(approval_id):
+    if not ID_RE.fullmatch(approval_id):
         raise _not_found()
     decision, note = await _decision_body(request)
     try:

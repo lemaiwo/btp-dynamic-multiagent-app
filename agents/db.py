@@ -5697,6 +5697,47 @@ async def list_resuming_workflow_approvals(session: AsyncSession) -> list[Workfl
     return list(result.scalars().all())
 
 
+async def list_unsettled_rejections(
+    session: AsyncSession, decided_before: datetime
+) -> list[WorkflowApproval]:
+    """Rejected or expired approvals whose rejection did not finish.
+
+    The decision is stored first and acted on after its commit, so a failure
+    in between leaves the approval decided while its step run, its item run
+    or (main line) its run still says ``waiting``. Only rows decided at or
+    before ``decided_before`` (a UTC instant; naive is taken as UTC): a
+    decision still being acted on is not picked up. String columns only
+    (HANA cannot compare a ``Text``).
+    """
+    if decided_before.tzinfo is None:
+        decided_before = decided_before.replace(tzinfo=timezone.utc)
+    step_waiting = exists().where(
+        WorkflowStepRun.id == WorkflowApproval.step_run_id,
+        WorkflowStepRun.status == "waiting",
+    )
+    item_waiting = exists().where(
+        WorkflowItemRun.id == WorkflowApproval.item_run_id,
+        WorkflowItemRun.status == "waiting",
+    )
+    run_waiting = exists().where(
+        WorkflowRun.id == WorkflowApproval.workflow_run_id,
+        WorkflowRun.status == "waiting",
+    )
+    result = await session.execute(
+        select(WorkflowApproval).where(
+            WorkflowApproval.status.in_(("rejected", "expired")),
+            WorkflowApproval.decided_at.is_not(None),
+            WorkflowApproval.decided_at <= decided_before.astimezone(timezone.utc),
+            or_(
+                step_waiting,
+                item_waiting,
+                WorkflowApproval.item_run_id.is_(None) & run_waiting,
+            ),
+        ).order_by(WorkflowApproval.created_at, WorkflowApproval.id)
+    )
+    return list(result.scalars().all())
+
+
 async def run_has_open_approvals(session: AsyncSession, run_id: str) -> bool:
     """Does this run still wait for a person, or run a continuation?"""
     result = await session.execute(
