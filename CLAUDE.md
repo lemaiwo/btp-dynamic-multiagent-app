@@ -4051,24 +4051,39 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (`routine_runner.spawn`, which binds the principal and the public base URL
     itself), so Run now does not carry the request's token either. Tools that
     need the user's token refuse as in any run without one, and the turn is not
-    interactive (a sign-in fails fast). **A run** creates a new conversation of
+    interactive: a routine never waits for a sign-in click. **Known limit**: a
+    specialist reached by delegation whose per-user `oauth2` MCP server needs a
+    new sign-in answers with its static sign-in text
+    (`registry._authorization_prompt`) instead of failing, so the turn is stored
+    as done and the routine counts as `completed`: such a routine is never
+    switched off by the five-failure rule. **A run** creates a new conversation of
     the owner (title `<name> · <YYYY-MM-DD HH:MM> UTC`, access `basic`, the
     routine's `agent_ref`) and runs ONE ordinary web chat turn with the prompt as
     the user message through `run.prepare_turn` + `run.start_turn` (document
     tools, parts, usage, the cost ledger and retention as for any conversation;
     nobody listens to the stream), bounded by `TURN_SECONDS` (600: then
-    cancelled and `failed` with `timeout`). Outcome (`routine_store.finish_run`):
+    cancelled and `failed` with `timeout`). When `store.claim_run` or
+    `run.prepare_turn` fails, the new conversation is unused and is discarded
+    (lock released, conversation deleted, best effort) and the routine is
+    recorded `failed` / `run_failed`. The routine is read again when its run
+    starts: one deleted since its claim does not run and nothing is recorded. Outcome (`routine_store.finish_run`):
     a stored turn is `completed` (`failures` back to 0); `failed` carries the
     turn's fixed code (`agent_unavailable`, `credential_required`, ...) or
     `run_failed` and adds 1 to `failures`; a turn cancelled at shutdown is
-    `canceled` and counts nothing. **At 5 failures in a row** (`MAX_FAILURES`)
+    `canceled` and counts nothing. A row that `disable_for_agent` switched off
+    while its run was in flight keeps `last_error` `agent_unavailable`, whatever
+    the run recorded (a `case` in `finish_run`). **At 5 failures in a row** (`MAX_FAILURES`)
     the routine is switched off (`enabled` 0, no next run, `last_status`
     `disabled`); switching it on again resets `failures` and `last_error`.
-    Deleting a personal agent, or an edit that makes it advanced, switches its
-    routines off with `last_error` `agent_unavailable` (`disable_for_agent`).
+    Deleting a personal agent, or saving one that becomes advanced, switches
+    its routines off with `last_error` `agent_unavailable` (`disable_for_agent`,
+    called only by those two routes of `my_routes.py`); a bundle import with
+    replace or an admin's tier change does not: those routines fail with
+    `agent_unavailable` until the five-failure switch-off.
     **Limits**: 5 routines per user (`MAX_ROUTINES`), name by the personal
     agent's name rule, unique per user case-insensitively, prompt 1 to 4,000
-    code points, not blank, no control character other than line feed and tab,
+    code points (a CR or CRLF is made a line feed first, then the checks run),
+    not blank, no control character other than line feed and tab,
     `time` exactly `HH:MM` in ASCII digits, `weekday` required for weekly and
     refused for daily. **The loop** (`routine_runner.start` / `stop`, from the
     lifespan: `start` before the background tasks, `stop` before the chat turns
@@ -4078,8 +4093,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `next_run_at` to the next slot after now (a routine due while the app was
     down runs once) and sets `running`; at most `MAX_CONCURRENT` (2) runs at a
     time per process (a semaphore); a row `running` for longer than
-    `STALE_RUNNING` (900 s) counts as dead, and a run waiting for a slot renews
-    its stamp every 300 s. An iteration never raises (logged by class). At
+    `STALE_RUNNING` (900 s) counts as dead. The process keeps the ids of the
+    routines it holds, queued or running, in memory (`holds`), and the tick and
+    Run now never claim one of those; a run waiting for a slot renews its
+    `last_run_at` every `QUEUE_STAMP_SECONDS` (300) and once more when it takes
+    the slot, so another app instance never reads it as stale. An iteration never raises (logged by class). At
     start, every row left `running` becomes `failed` / `interrupted`
     (`sweep_running_at_startup`, `failures` unchanged; assumes ONE app
     instance, like the app's other startup sweeps). `CHAT_ROUTINES` exactly `0`
