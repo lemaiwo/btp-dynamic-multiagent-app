@@ -39,6 +39,7 @@ BASIC = "basic"
 ADVANCED = "advanced"
 DEVELOPER_SCOPE = "developer"
 ADMIN_SCOPE = "admin"
+APPROVER_SCOPE = "approver"
 # Either grants advanced access.
 ADVANCED_SCOPES = (DEVELOPER_SCOPE, ADMIN_SCOPE)
 
@@ -61,6 +62,13 @@ def is_admin(claims: dict[str, Any] | None) -> bool:
     up. The web chat's context view shows admin-authored instructions only
     to an admin."""
     return _has_any_scope(claims, (ADMIN_SCOPE,))
+
+
+def is_approver(claims: dict[str, Any] | None) -> bool:
+    """Whether ``claims`` reach the inbox: the approver OR the admin scope
+    (the scope rule of ``auth.require_approver``), with :func:`is_admin`'s
+    behaviour without a validator. The web chat shows its Inbox link by it."""
+    return _has_any_scope(claims, (APPROVER_SCOPE, ADMIN_SCOPE))
 
 
 def _has_any_scope(claims: dict[str, Any] | None, scopes: tuple[str, ...]) -> bool:

@@ -722,7 +722,7 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
             # JSON rather than silently sending nothing.
             check("step kind selector is rendered per row", "wf-step-kind" in js)
             check("step kinds mirror the server's set",
-                  "['agent', 'condition', 'transform', 'http', 'python', 'approval']" in js)
+                  "['agent', 'condition', 'transform', 'http', 'python', 'approval', 'input']" in js)
             kinds_harness = r"""
 'use strict';
 const assert = require('node:assert');
@@ -5142,6 +5142,432 @@ main().catch(err => { console.error(err && err.stack || err); process.exitCode =
                 )
             finally:
                 os.unlink(approval_harness_path)
+
+            # --- input steps --- the step kind `input` in the workflow editor
+            # (title, question and expiry hours sent as exactly the config,
+            # three refusals before the save; allowed as the first main-line
+            # step) and the run detail: an input item listed with its kind, a
+            # waiting one with its question, the text, an answer and a note,
+            # "Send answer" and "Decline"; an answered one shows its answer as
+            # text; an approval card next to it behaves as before.
+            input_harness = r"""
+'use strict';
+const assert = require('node:assert');
+const { JSDOM } = require('jsdom');
+
+const dom = new JSDOM(`<!doctype html><html><body>
+  <div id="toast"></div>
+  <div id="workflow-modal"></div>
+  <span id="workflow-modal-title"></span>
+  <input id="workflow-id"><input id="workflow-name">
+  <input id="workflow-description"><input id="workflow-api-slug">
+  <input id="workflow-run-as"><input id="workflow-timeout">
+  <input id="workflow-max-parallel">
+  <select id="workflow-on-unknown-branch">
+    <option value="fail">fail</option><option value="skip">skip</option>
+  </select>
+  <input type="checkbox" id="workflow-skip-seen">
+  <input type="checkbox" id="workflow-enabled">
+  <div id="workflow-branches"></div>
+  <div id="workflow-steps"></div>
+  <div id="text-editor-modal" class="modal-backdrop">
+    <h3 id="text-editor-title"></h3>
+    <textarea id="text-editor-textarea"></textarea>
+    <span id="text-editor-counter"></span>
+  </div>
+  <div id="workflow-run-detail"></div>
+</body></html>`);
+global.window = dom.window;
+global.document = dom.window.document;
+
+""" + js_no_autoinvoke + r"""
+
+const QUESTION = 'Which cost centre?\n\tGive the <b>number</b> only.';
+const DEF = {
+    id: 4, name: 'inputs', description: '', api_slug: '', run_as_principal: '',
+    run_timeout_seconds: 1200, skip_seen_items: false, max_parallel_items: 1,
+    on_unknown_branch: 'fail', enabled: true, branches: [],
+    steps: [
+        {branch_key: null, position: 1, kind: 'input', agent_name: '',
+         instructions: '', fan_out: false, step_timeout_seconds: 600,
+         config: {title: 'Cost <i>centre</i>', question: QUESTION, expires_after_hours: 48}},
+        {branch_key: null, position: 2, kind: 'agent', agent_name: 'reader',
+         instructions: 'x', fan_out: true, step_timeout_seconds: 300, config: {}},
+    ],
+};
+const SOURCES = '## From reader\n<img src=x onerror="globalThis.pwned=1"> & more';
+const ANSWER = 'CC <b>4711</b>\nsecond line';
+const ROW = (id, extra) => ({id, workflow_run_id: 'w-2', workflow_id: 4, item_run_id: null,
+    step_run_id: 's-' + id, branch_key: null, position: 1, resume_status: null,
+    decided_by: null, decided_at: null, created_at: '2026-12-19T01:39:15+00:00',
+    expires_at: '2026-12-21T01:39:15+00:00', ...extra});
+const RUN = () => ({
+    run: {id: 'w-2', workflow_name: 'wf', status: 'waiting', trigger: 'manual', started_at: null,
+          finished_at: null, summary: null, error: null, usage: null},
+    items: [{id: 'i-1', title: 'Invoice 4711', item_key: 'k', status: 'waiting', branches: [], error: null}],
+    steps: [],
+    approvals: [
+        ROW('in-1', {kind: 'input', item_run_id: 'i-1', title: 'Cost <i>centre</i>', status: 'waiting'}),
+        ROW('in-2', {kind: 'input', title: 'Earlier question', status: 'approved',
+                     resume_status: 'finished', decided_by: 'clerk@example.com',
+                     decided_at: '2026-12-18T09:00:00+00:00'}),
+        ROW('a-1', {kind: 'approval', title: 'Sign off', status: 'waiting'}),
+        ROW('in-3', {kind: 'input', title: 'Declined one', status: 'rejected',
+                     decided_by: 'clerk@example.com', decided_at: '2026-12-18T10:00:00+00:00'}),
+    ],
+});
+const DETAIL = {
+    'in-1': {text: QUESTION + '\n\n' + SOURCES, question: QUESTION, answer: null, note: null},
+    'in-2': {text: 'Earlier?', question: 'Earlier?', answer: ANSWER, note: null},
+    'a-1': {text: 'Approve <b>this</b>', question: null, answer: null, note: null},
+};
+let saved = null;
+let calls = [];
+let decisionAnswer = {status: 200, body: {}};
+let answeredElsewhere = false;
+const runNow = () => {
+    const r = RUN();
+    if (answeredElsewhere) {
+        r.approvals[0] = {...r.approvals[0], status: 'approved', resume_status: 'finished',
+                          decided_by: 'inbox@example.com', decided_at: '2026-12-19T02:00:00+00:00'};
+    }
+    return r;
+};
+global.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    calls.push(method + ' ' + url);
+    if (url.startsWith('/admin/api/workflows/')) {
+        if (method === 'GET') return {ok: true, json: async () => DEF};
+        saved = JSON.parse(opts.body);
+        return {ok: true, json: async () => ({})};
+    }
+    if (url === '/admin/api/workflow-runs/w-2') {
+        return {ok: true, status: 200, json: async () => runNow()};
+    }
+    const m = /^\/admin\/api\/workflow-approvals\/([^/]+)(\/decision)?$/.exec(url);
+    if (m && !m[2] && method === 'GET' && DETAIL[m[1]]) {
+        const row = runNow().approvals.find(a => a.id === m[1]);
+        const extra = (answeredElsewhere && m[1] === 'in-1') ? {answer: 'Given in the inbox'} : {};
+        return {ok: true, status: 200, json: async () => ({...row, ...DETAIL[m[1]], ...extra})};
+    }
+    if (m && m[2] && method === 'POST') {
+        calls.push('BODY ' + opts.body);
+        const a = decisionAnswer;
+        return {ok: a.status < 300, status: a.status, statusText: 'x', json: async () => a.body};
+    }
+    return {ok: false, status: 404, json: async () => ({detail: 'Not found'})};
+};
+loadWorkflows = async () => {};
+const settle = () => new Promise(r => setTimeout(r, 30));
+const toastEl = document.getElementById('toast');
+const rows = () => Array.from(document.querySelectorAll('#workflow-steps .wf-step-row'));
+const bodies = () => calls.filter(c => c.startsWith('BODY ')).map(c => JSON.parse(c.slice(5)));
+
+async function main() {
+    allAgents = [{id: 1, name: 'reader'}];
+
+    // 1. The editor: `input` is offered, a stored input step (the first
+    //    main-line step) loads into its three fields and is sent back as is.
+    await editWorkflow(4);
+    const kinds = [...rows()[0].querySelectorAll('.wf-step-kind option')].map(o => o.value);
+    assert.ok(kinds.includes('input'), 'input is a step kind');
+    const st = rows()[0];
+    assert.strictEqual(st.querySelector('.wf-step-kind').value, 'input');
+    assert.strictEqual(st.querySelector('.wf-step-agent').style.display, 'none', 'no agent field');
+    assert.strictEqual(st.querySelector('.wf-step-fanout-label').style.display, 'none', 'never a fan-out step');
+    assert.ok(st.querySelector('.wf-step-kind-hint').textContent.length > 0, 'a hint');
+    assert.strictEqual(st.querySelector('.wf-in-title').value, 'Cost <i>centre</i>');
+    assert.strictEqual(st.querySelector('textarea.wf-in-question').value, QUESTION);
+    assert.ok(!st.querySelector('.wf-step-config i') && !st.querySelector('.wf-step-config b'),
+        'title and question are values, never markup');
+    assert.strictEqual(st.querySelector('.wf-in-hours').value, '48');
+    saved = null;
+    await saveWorkflow();
+    assert.ok(saved, 'a stored input step as the first main-line step is sent');
+    assert.deepStrictEqual(saved.steps[0], {
+        branch_key: null, position: 1, kind: 'input', agent_name: '', instructions: '',
+        fan_out: false, step_timeout_seconds: 600,
+        config: {title: 'Cost <i>centre</i>', question: QUESTION, expires_after_hours: 48},
+    });
+
+    // 2. A new step switched to input: blank title and question, 168 hours.
+    addWorkflowStepRow();
+    const fresh = rows()[2];
+    const sel = fresh.querySelector('.wf-step-kind');
+    sel.value = 'input';
+    onWorkflowStepKindChange(sel);
+    const title = fresh.querySelector('.wf-in-title');
+    const question = fresh.querySelector('.wf-in-question');
+    const hours = fresh.querySelector('.wf-in-hours');
+    assert.strictEqual(title.value, '');
+    assert.strictEqual(question.value, '');
+    assert.strictEqual(hours.value, '168');
+    assert.strictEqual(title.hasAttribute('maxlength'), false, 'no maxlength on the title');
+    assert.strictEqual(question.hasAttribute('maxlength'), false, 'no maxlength on the question');
+    const TITLE_REFUSAL = 'Input step: a title of 1 to 200 characters is required';
+    const QUESTION_REFUSAL = 'Input step: a question of 1 to 2,000 characters is required';
+    const HOURS_REFUSAL = 'Input step: expires after a whole number of hours from 1 to 720';
+    question.value = 'Which one?';
+    for (const bad of ['', '   ', 'x'.repeat(201), '\u{1F600}' + 'x'.repeat(200)]) {
+        title.value = bad;
+        saved = null;
+        toastEl.textContent = '';
+        await saveWorkflow();
+        assert.strictEqual(saved, null, 'title refused before the save');
+        assert.strictEqual(toastEl.textContent, TITLE_REFUSAL);
+    }
+    title.value = '  Ask  ';
+    for (const bad of ['', '  \n\t ', 'x'.repeat(2001), '\u{1F600}' + 'x'.repeat(2000)]) {
+        question.value = bad;
+        saved = null;
+        toastEl.textContent = '';
+        await saveWorkflow();
+        assert.strictEqual(saved, null, 'question refused before the save');
+        assert.strictEqual(toastEl.textContent, QUESTION_REFUSAL);
+    }
+    question.value = 'Which one?';
+    for (const bad of ['', '0', '721', '2.5', '-3', '1e2']) {
+        hours.value = bad;
+        saved = null;
+        toastEl.textContent = '';
+        await saveWorkflow();
+        assert.strictEqual(saved, null, 'hours refused before the save: ' + bad);
+        assert.strictEqual(toastEl.textContent, HOURS_REFUSAL);
+    }
+    hours.value = '';
+    Object.defineProperty(hours, 'validity', {value: {badInput: true}, configurable: true});
+    saved = null;
+    await saveWorkflow();
+    assert.strictEqual(saved, null, 'unparsable hours are refused');
+    assert.strictEqual(toastEl.textContent, HOURS_REFUSAL);
+    delete hours.validity;
+    // The server counts code points: 2,000 astral characters are 4,000 units.
+    const astral = '\u{1F600}'.repeat(2000);
+    question.value = astral;
+    hours.value = '1';
+    saved = null;
+    await saveWorkflow();
+    assert.ok(saved, 'a question of 2,000 code points is sent');
+    assert.strictEqual(saved.steps[2].config.question, astral);
+    question.value = '\n  Which one?\n\tPick a number.  \n';
+    hours.value = '720';
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[2], {
+        branch_key: null, position: 3, kind: 'input', agent_name: '', instructions: '',
+        fan_out: false, step_timeout_seconds: 600,
+        config: {title: 'Ask', question: 'Which one?\n\tPick a number.', expires_after_hours: 720},
+    }, 'title and question trimmed at the edges, inner line feeds and tabs kept');
+
+    // 3. The run detail lists every waiting item with its kind; an input
+    //    card shows the question, the text, an answer, a note and two
+    //    buttons; an answered input shows its answer; the approval card
+    //    is unchanged.
+    calls = [];
+    await openRunDetail('workflow-run', 'w-2');
+    const el = document.getElementById('workflow-run-detail');
+    const trs = [...el.querySelectorAll('table.wf-approvals tbody tr')];
+    assert.strictEqual(trs.length, 4, 'one row per approval or input');
+    assert.ok(trs[0].textContent.includes('input'), 'the kind of an input');
+    assert.ok(trs[0].textContent.includes('Cost <i>centre</i>'), 'title as text');
+    assert.ok(trs[0].textContent.includes('Invoice 4711'));
+    assert.ok(trs[1].textContent.includes('answered'), 'an answered input reads answered');
+    assert.ok(trs[1].textContent.includes('clerk@example.com'));
+    assert.ok(trs[2].textContent.includes('approval'), 'the kind of an approval');
+    assert.ok(trs[3].textContent.includes('declined'), 'a declined input reads declined');
+    const inCard = el.querySelector('.wf-approval[data-approval-id="in-1"]');
+    const apCard = el.querySelector('.wf-approval[data-approval-id="a-1"]');
+    assert.ok(inCard && apCard, 'a card per waiting item');
+    assert.strictEqual(el.querySelectorAll('.wf-approval').length, 2, 'only waiting items get a card');
+    assert.strictEqual(inCard.querySelector('.wf-input-question').textContent, QUESTION,
+        'the question exactly, as text');
+    assert.strictEqual(inCard.querySelector('.wf-approval-text').textContent, SOURCES,
+        'the text handed to the step, without repeating the question');
+    assert.ok(!el.querySelector('img') && !el.querySelector('b') && !el.querySelector('i'),
+        'nothing of an item becomes markup');
+    assert.strictEqual(globalThis.pwned, undefined);
+    const answerTa = inCard.querySelector('textarea.wf-input-answer');
+    assert.ok(answerTa, 'an answer field');
+    assert.strictEqual(answerTa.hasAttribute('maxlength'), false, 'no maxlength on the answer');
+    assert.ok(inCard.querySelector('textarea.wf-approval-note'), 'a note field');
+    assert.strictEqual(inCard.querySelector('button.wf-input-send').textContent, 'Send answer');
+    assert.strictEqual(inCard.querySelector('button.wf-input-decline').textContent, 'Decline');
+    assert.ok(!inCard.querySelector('button.wf-approval-approve'), 'no Approve on an input');
+    assert.strictEqual(apCard.querySelector('button.wf-approval-approve').textContent, 'Approve');
+    assert.strictEqual(apCard.querySelector('button.wf-approval-reject').textContent, 'Reject');
+    assert.ok(!apCard.querySelector('textarea.wf-input-answer'), 'no answer on an approval');
+    assert.strictEqual(apCard.querySelector('.wf-approval-text').textContent, 'Approve <b>this</b>');
+    const answered = el.querySelector('.wf-input-decided[data-approval-id="in-2"]');
+    assert.ok(answered, 'an answered input is shown');
+    assert.strictEqual(answered.querySelector('.wf-input-answer-text').textContent, ANSWER,
+        'its answer exactly, as text');
+    assert.ok(!el.querySelector('.wf-input-decided[data-approval-id="in-3"] .wf-input-answer-text'),
+        'a declined input has no answer');
+    assert.strictEqual(calls.filter(c => c === 'GET /admin/api/workflow-approvals/in-3').length, 0,
+        'a declined input is not read');
+
+    // 4. A re-render keeps a typed answer and note and the answer's focus,
+    //    and reads no detail again.
+    inCard.querySelector('textarea.wf-input-answer').value = 'CC 4711\nline';
+    inCard.querySelector('textarea.wf-approval-note').value = 'my note';
+    const ta = inCard.querySelector('textarea.wf-input-answer');
+    ta.focus();
+    ta.setSelectionRange(2, 4);
+    await showWorkflowRun('w-2');
+    const ta2 = el.querySelector('.wf-approval[data-approval-id="in-1"] textarea.wf-input-answer');
+    assert.strictEqual(ta2.value, 'CC 4711\nline', 'answer kept');
+    assert.strictEqual(el.querySelector('.wf-approval[data-approval-id="in-1"] textarea.wf-approval-note').value,
+        'my note', 'note kept');
+    assert.strictEqual(document.activeElement, ta2, 'the answer keeps the focus');
+    for (const id of ['in-1', 'in-2', 'a-1']) {
+        assert.strictEqual(calls.filter(c => c === 'GET /admin/api/workflow-approvals/' + id).length, 1,
+            'read once: ' + id);
+    }
+
+    // 5. The answer is checked before anything is sent.
+    const card = () => el.querySelector('.wf-approval[data-approval-id="in-1"]');
+    const ANSWER_REFUSAL = 'Answer: 1 to 20,000 characters are required';
+    for (const bad of ['', ' \n\t ', 'x'.repeat(20001), '\u{1F600}'.repeat(20001)]) {
+        card().querySelector('textarea.wf-input-answer').value = bad;
+        calls = [];
+        toastEl.textContent = '';
+        card().querySelector('button.wf-input-send').click();
+        await settle();
+        assert.strictEqual(bodies().length, 0, 'refused before the POST');
+        assert.strictEqual(toastEl.textContent, ANSWER_REFUSAL);
+        assert.strictEqual(card().querySelector('button.wf-input-send').disabled, false);
+    }
+
+    // 6. Send answer: trimmed at the edges, no note when blank; a toast, a reload.
+    card().querySelector('textarea.wf-input-answer').value = '  CC 4711\n\tfloor 2 \n';
+    card().querySelector('textarea.wf-approval-note').value = '   ';
+    calls = [];
+    decisionAnswer = {status: 200, body: {}};
+    card().querySelector('button.wf-input-send').click();
+    await settle();
+    assert.ok(calls.includes('POST /admin/api/workflow-approvals/in-1/decision'));
+    assert.deepStrictEqual(bodies()[0], {decision: 'answer', answer: 'CC 4711\n\tfloor 2'});
+    assert.strictEqual(toastEl.textContent, 'Answer sent.');
+    assert.ok(calls.includes('GET /admin/api/workflow-runs/w-2'), 'the run is reloaded');
+
+    // 20,000 astral characters are 20,000 code points; a note is sent as typed.
+    const longAnswer = '\u{1F600}'.repeat(20000);
+    card().querySelector('textarea.wf-input-answer').value = longAnswer;
+    card().querySelector('textarea.wf-approval-note').value = 'Checked.\nOK';
+    calls = [];
+    card().querySelector('button.wf-input-send').click();
+    await settle();
+    assert.deepStrictEqual(bodies()[0], {decision: 'answer', answer: longAnswer, note: 'Checked.\nOK'});
+
+    // 7. Decline: exactly {decision: reject} (+ note), never the typed answer.
+    card().querySelector('textarea.wf-input-answer').value = 'typed';
+    card().querySelector('textarea.wf-approval-note').value = '';
+    calls = [];
+    card().querySelector('button.wf-input-decline').click();
+    await settle();
+    assert.deepStrictEqual(bodies()[0], {decision: 'reject'});
+    assert.strictEqual(toastEl.textContent, 'Declined.');
+    assert.ok(calls.includes('GET /admin/api/workflow-runs/w-2'));
+    card().querySelector('textarea.wf-approval-note').value = 'not ours';
+    calls = [];
+    card().querySelector('button.wf-input-decline').click();
+    await settle();
+    assert.deepStrictEqual(bodies()[0], {decision: 'reject', note: 'not ours'});
+
+    // 8. A 409: the server's text, then the run reloaded.
+    card().querySelector('textarea.wf-input-answer').value = 'CC 1';
+    calls = [];
+    decisionAnswer = {status: 409, body: {detail: 'This approval has expired.'}};
+    card().querySelector('button.wf-input-send').click();
+    await settle();
+    assert.strictEqual(toastEl.textContent, 'This approval has expired.');
+    assert.ok(toastEl.className.includes('error'));
+    assert.ok(calls.includes('GET /admin/api/workflow-runs/w-2'), 'reloaded after a 409');
+
+    // 9. Any other refusal: a toast, nothing reloaded, the buttons back.
+    card().querySelector('textarea.wf-input-answer').value = 'CC 1';
+    calls = [];
+    decisionAnswer = {status: 422, body: {detail: 'answer: must not hold control or format characters other than line feeds and tabs'}};
+    card().querySelector('button.wf-input-send').click();
+    await settle();
+    assert.strictEqual(toastEl.textContent,
+        'Decision failed: answer: must not hold control or format characters other than line feeds and tabs');
+    assert.ok(!calls.includes('GET /admin/api/workflow-runs/w-2'), 'no reload after a 422');
+    assert.strictEqual(card().querySelector('button.wf-input-send').disabled, false);
+    assert.strictEqual(card().querySelector('button.wf-input-decline').disabled, false);
+
+    // 10. The approval card next to it sends exactly what it sent before.
+    calls = [];
+    decisionAnswer = {status: 200, body: {}};
+    el.querySelector('.wf-approval[data-approval-id="a-1"] button.wf-approval-approve').click();
+    await settle();
+    assert.ok(calls.includes('POST /admin/api/workflow-approvals/a-1/decision'));
+    assert.deepStrictEqual(bodies()[0], {decision: 'approve'});
+    assert.strictEqual(toastEl.textContent, 'Approved.');
+
+    // 11. Notes have no maxlength (a browser counts UTF-16 units); a note is
+    //     checked in code points before anything is sent, on both card kinds.
+    const NOTE_REFUSAL = 'Note: at most 2,000 characters';
+    for (const id of ['in-1', 'a-1']) {
+        const c = () => el.querySelector(`.wf-approval[data-approval-id="${id}"]`);
+        assert.strictEqual(c().querySelector('textarea.wf-approval-note').hasAttribute('maxlength'), false,
+            'no maxlength on the note: ' + id);
+        const yes = id === 'a-1' ? 'button.wf-approval-approve' : 'button.wf-input-send';
+        if (id === 'in-1') c().querySelector('textarea.wf-input-answer').value = 'CC 1';
+        c().querySelector('textarea.wf-approval-note').value = '\u{1F600}'.repeat(2001);
+        calls = [];
+        toastEl.textContent = '';
+        c().querySelector(yes).click();
+        await settle();
+        assert.strictEqual(bodies().length, 0, 'a note of 2,001 code points is refused: ' + id);
+        assert.strictEqual(toastEl.textContent, NOTE_REFUSAL);
+        assert.strictEqual(c().querySelector(yes).disabled, false);
+        const longNote = '\u{1F600}'.repeat(2000);
+        c().querySelector('textarea.wf-approval-note').value = longNote;
+        calls = [];
+        c().querySelector(yes).click();
+        await settle();
+        assert.strictEqual(bodies()[0].note, longNote, 'a note of 2,000 code points is sent: ' + id);
+    }
+
+    // 12. An input answered elsewhere (the inbox) while this detail showed it
+    //     waiting: the next refresh reads it again and shows its answer.
+    answeredElsewhere = true;
+    calls = [];
+    await showWorkflowRun('w-2');
+    assert.strictEqual(calls.filter(c => c === 'GET /admin/api/workflow-approvals/in-1').length, 1,
+        'the item is read again once it is no longer waiting');
+    const now = el.querySelector('.wf-input-decided[data-approval-id="in-1"] .wf-input-answer-text');
+    assert.ok(now, 'the answer given elsewhere is shown');
+    assert.strictEqual(now.textContent, 'Given in the inbox');
+    calls = [];
+    await showWorkflowRun('w-2');
+    assert.strictEqual(calls.filter(c => c === 'GET /admin/api/workflow-approvals/in-1').length, 0,
+        'then it is kept');
+
+    console.log('input step scenarios passed');
+}
+
+main().catch(err => { console.error(err && err.stack || err); process.exitCode = 1; });
+"""
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", delete=False, dir=ROOT, encoding="utf-8"
+            ) as f:
+                f.write(input_harness)
+                input_harness_path = f.name
+            try:
+                result = subprocess.run(
+                    ["node", input_harness_path], capture_output=True, text=True, timeout=30,
+                )
+                check(
+                    "input steps: editor sends title, question and hours, refuses each before "
+                    "the save; run detail lists the kind, answers, declines, shows an answer "
+                    "as text; approval cards unchanged",
+                    result.returncode == 0 and "input step scenarios passed" in result.stdout,
+                    (result.stdout + result.stderr).strip()[:1500],
+                )
+            finally:
+                os.unlink(input_harness_path)
 
             # --- run detail auto-refresh --- the poller under jsdom with hand
             # driven timers: starts for a live run, stops on a terminal

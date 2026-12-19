@@ -49,7 +49,7 @@ logger = logging.getLogger(__name__)
 
 # --- step kinds ---
 from agents.step_kinds import (  # noqa: E402
-    APPROVAL_KIND,
+    WAITING_KINDS,
     StepFailed,
     context_from_sources,
     execute_step,
@@ -588,13 +588,13 @@ async def _run_any_step(
     deterministic step gets the same sources as a StepContext. ``stop`` is
     only ever True for a condition that chose it.
 
-    An approval step never returns: it records the wait and raises
-    ``approvals.ApprovalPending``. ``wait`` is what only the caller knows
+    An approval (or input) step never returns: it records the wait and
+    raises ``approvals.ApprovalPending``. ``wait`` is what only the caller knows
     about where the run stands (``place`` and, for an item, the item, the
     fan-out agent and the branches already done); see
     ``workflow_approvals.wait_here``. ``None`` is the main line.
     """
-    if getattr(step, "kind", None) == APPROVAL_KIND:
+    if getattr(step, "kind", None) in WAITING_KINDS:
         try:
             await approvals.wait_here(
                 run_id=run_id, workflow=workflow, item_run_id=item_run_id,
@@ -805,10 +805,11 @@ def _layout(steps):
 
 
 def _approval_index(group, position: int) -> int | None:
-    """Index of the approval step at ``position`` in ``group``, else None."""
+    """Index of the approval (or input) step at ``position`` in ``group``,
+    else None."""
     return next(
         (i for i, s in enumerate(group)
-         if s.position == position and getattr(s, "kind", None) == APPROVAL_KIND),
+         if s.position == position and getattr(s, "kind", None) in WAITING_KINDS),
         None,
     )
 
@@ -1321,7 +1322,6 @@ async def _run_item_branches(run_id, workflow, branches, branch_steps,
         else:
             chained = [(fan_step.agent_name, item.text)]
             begin = 0
-        last_agent, last_output = chained[-1]
         wait = {"place": "branch", "item": item.model_dump(),
                 "fan_agent": fan_step.agent_name, "done_sources": list(sources)}
         for index, step in enumerate(steps_in_branch[begin:], start=begin):
@@ -1339,5 +1339,10 @@ async def _run_item_branches(run_id, workflow, branches, branch_steps,
                     run_id, item_run_id, steps_in_branch[index + 1:]
                 )
                 break
-        sources.append((last_agent, last_output))
+        # What the branch hands the join: after any step that ran, its one
+        # output. When the branch resumed after its LAST step (nothing ran
+        # here), what that waiting step handed on: an approval its one
+        # received source, an input step those sources plus `input#<n>`, so
+        # the work before the question is not lost.
+        sources.extend(chained)
     return sources

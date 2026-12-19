@@ -43,6 +43,10 @@
       "description": "Ask agents exposed to SAP Joule as the signed-in user (Joule Work web and desktop)"
     },
     {
+      "name": "$XSAPPNAME.approver",
+      "description": "Decide waiting workflow approvals and answer workflow input steps in the inbox"
+    },
+    {
       "name": "$XSAPPNAME.JOBSCHEDULER",
       "description": "Trigger scheduled agent and workflow runs (Job Scheduling Service)",
       "grant-as-authority-to-apps": ["$XSSERVICENAME(agent-jobscheduler)"]
@@ -78,6 +82,11 @@
       "name": "AgentJouleUser",
       "description": "Ask the agents made available to SAP Joule as the signed-in user (joule only; the chat needs Agent User)",
       "scope-references": ["$XSAPPNAME.joule"]
+    },
+    {
+      "name": "AgentApprover",
+      "description": "Decide waiting workflow approvals and answer workflow input steps in the inbox (approver only; reads the text of every waiting item)",
+      "scope-references": ["$XSAPPNAME.approver"]
     }
   ],
   "role-collections": [
@@ -110,6 +119,11 @@
       "name": "Agent Joule User",
       "description": "Users who may ask the agents made available to SAP Joule from Joule Work (web and desktop)",
       "role-template-references": ["$XSAPPNAME.AgentJouleUser"]
+    },
+    {
+      "name": "Agent Approver",
+      "description": "People who decide waiting workflow approvals and answer workflow input steps in the inbox",
+      "role-template-references": ["$XSAPPNAME.AgentApprover"]
     }
   ]
 }

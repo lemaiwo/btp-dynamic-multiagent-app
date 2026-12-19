@@ -518,7 +518,7 @@ export default class WorkflowDetail extends BaseController {
     public stepKindText(kind: string | undefined): string {
         const key: Record<string, string> = {
             agent: "stepKindAgent", condition: "stepKindCondition", transform: "stepKindTransform",
-            http: "stepKindHttp", python: "stepKindPython", approval: "stepKindApproval"
+            http: "stepKindHttp", python: "stepKindPython", approval: "stepKindApproval", input: "stepKindInput"
         };
         return this.text(key[kindOf({ kind: kind as UiStep["kind"] })]);
     }
@@ -531,7 +531,7 @@ export default class WorkflowDetail extends BaseController {
         kind: UiStep["kind"], instructions: string, rules: UiStepConfig["rules"] | undefined,
         extractJson: string, regexPattern: string, template: string, truncate: string,
         method: UiStepConfig["method"], destination: string, path: string, code: string,
-        approvalTitle?: string
+        approvalTitle?: string, inputTitle?: string
     ): string {
         const k = kindOf({ kind });
         const cfg: UiStepConfig = {
@@ -545,7 +545,8 @@ export default class WorkflowDetail extends BaseController {
             destination: destination || "",
             path: path || "/",
             code: code || "",
-            approval_title: approvalTitle || ""
+            approval_title: approvalTitle || "",
+            input_title: inputTitle || ""
         };
         return stepListSummary({ kind: k, instructions: instructions || "", cfg });
     }

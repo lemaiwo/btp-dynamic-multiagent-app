@@ -5,7 +5,9 @@ import formatter from "../model/formatter";
 import { buildDefinitionGraph, decorateWithRun, FlowGraph } from "../model/processFlowGraph";
 import Poller, { clockText, isLiveStatus, statusLine } from "../model/autoRefresh";
 import type { PollOutcome } from "../model/autoRefresh";
-import { approvalStatusState, decidedText, isRunLive, itemLabel } from "../model/workflowApprovals";
+import {
+    approvalStatusState, decidedText, isRunLive, itemLabel, kindTextKey, statusTextKey
+} from "../model/workflowApprovals";
 import ApprovalDialog from "./workflow/ApprovalDialog";
 import type ColumnListItem from "sap/m/ColumnListItem";
 import type { WorkflowApproval } from "../service/workflowApprovalTypes";
@@ -261,6 +263,18 @@ export default class WorkflowRunDetail extends BaseController {
         const items = ((this.getModel("run") as JSONModel).getProperty("/items") as WorkflowItemRun[]) || [];
         const label = itemLabel({ item_run_id: itemRunId, item_title: itemTitle ?? undefined } as WorkflowApproval, items);
         return label === null ? this.text("stepMainLine") : label;
+    }
+
+    /** The status cell: "Answered" / "Declined" for a decided input item,
+     * else the status as it is. */
+    public approvalStatusText(status: WorkflowApproval["status"], kind: WorkflowApproval["kind"]): string {
+        const key = statusTextKey(status, kind);
+        return key ? this.text(key) : (status ?? "");
+    }
+
+    /** "Approval" or "Input", for the Kind column. */
+    public approvalKindText(kind: WorkflowApproval["kind"]): string {
+        return this.text(kindTextKey(kind));
     }
 
     /** Who decided and when, or when it expired; empty while it waits. */

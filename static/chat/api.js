@@ -58,22 +58,30 @@ function unauthorized(res) {
   if (res.status === 401 && typeof handlers.onUnauthorized === 'function') handlers.onUnauthorized();
 }
 
-/** JSON request. Returns parsed JSON, or null for 204. Throws ApiError. */
-export async function request(path, { method = 'GET', body, headers, signal } = {}) {
+/**
+ * JSON request to a same-origin URL (the inbox page uses it for /inbox/api).
+ * Returns parsed JSON, or null for 204. Throws ApiError.
+ */
+export async function requestUrl(url, { method = 'GET', body, headers, signal } = {}) {
   const init = { method, headers: baseHeaders(headers), signal, credentials: 'same-origin' };
-  if (body instanceof FormData) init.body = body;
+  if (typeof FormData !== 'undefined' && body instanceof FormData) init.body = body;
   else if (body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(body);
   }
-  const res = await fetchImpl(BASE + path, init);
+  const res = await fetchImpl(url, init);
   if (!res.ok) throw await fail(res);
   if (res.status === 204) return null;
   const ct = res.headers.get('content-type') || '';
   return ct.includes('json') ? res.json() : res.text();
 }
 
+/** JSON request under /chat/api. */
+export const request = (path, opts) => requestUrl(BASE + path, opts);
+
 export const getMe = () => request('/me');
+/** GET /inbox/api/count -> {waiting: n}: the sidebar's Inbox badge (approvers only). */
+export const getInboxCount = () => requestUrl('/inbox/api/count');
 export const listConversations = (q = '') =>
   request(`/conversations?limit=50${q ? `&q=${encodeURIComponent(q)}` : ''}`);
 export const createConversation = (body = {}) => request('/conversations', { method: 'POST', body });

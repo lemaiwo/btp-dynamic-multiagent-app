@@ -70,9 +70,21 @@ export function createSidebar(root, handlers) {
   routinesLink.appendChild(svg('M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z', 16));
   routinesLink.appendChild(document.createTextNode('Routines'));
   routinesLink.addEventListener('click', () => handlers.onRoutines?.());
+  // Inbox: a page of its own (/inbox), shown only when /me says `approver: true`,
+  // with the number of waiting items when it is known and not zero
+  const inboxLink = document.createElement('a');
+  inboxLink.className = 'sb-link sb-inbox';
+  inboxLink.href = '/inbox';
+  inboxLink.hidden = true;
+  inboxLink.appendChild(svg('M4 13l2.5-7h11L20 13v5H4v-5zM4 13h5l1 2h4l1-2h5', 16));
+  inboxLink.appendChild(document.createTextNode('Inbox'));
+  const inboxCount = document.createElement('span');
+  inboxCount.className = 'sb-count';
+  inboxCount.hidden = true;
+  inboxLink.appendChild(inboxCount);
   const who = document.createElement('span');
   who.className = 'sb-who';
-  foot.append(agentsLink, routinesLink, who);
+  foot.append(agentsLink, routinesLink, inboxLink, who);
 
   root.append(top, newBtn, search, list, foot);
 
@@ -259,9 +271,15 @@ export function createSidebar(root, handlers) {
     const sig = JSON.stringify([
       state.conversations.map((c) => [c.id, c.title, c.updated_at, c.status, c.agent_ref, c.agent_name, c.access]),
       state.query, state.currentId, state.principal, renaming, state.view, state.routines === true,
+      state.approver === true, state.inboxCount ?? null,
     ]);
     if (sig === lastSig) return;
     lastSig = sig;
+    inboxLink.hidden = state.approver !== true;
+    const waiting = Number.isInteger(state.inboxCount) && state.inboxCount > 0 ? state.inboxCount : 0;
+    inboxCount.textContent = waiting ? String(waiting) : '';
+    inboxCount.hidden = !waiting;
+    inboxLink.setAttribute('aria-label', waiting ? `Inbox, ${waiting} waiting` : 'Inbox');
     who.textContent = state.principal || '';
     for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines']]) {
       const on = state.view === view;

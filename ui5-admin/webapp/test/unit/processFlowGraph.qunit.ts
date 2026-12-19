@@ -5,7 +5,9 @@ import {
     decorateWithRun,
     DETERMINISTIC_GLYPH,
     DETERMINISTIC_STATE_TEXT,
-    FlowGraph
+    FlowGraph,
+    INPUT_GLYPH,
+    INPUT_STATE_TEXT
 } from "com/agent/admin/model/processFlowGraph";
 import { WorkflowBranch, WorkflowStep, WorkflowStepRun } from "com/agent/admin/service/types";
 
@@ -348,4 +350,20 @@ QUnit.test("an approval step has its own marker and shows waiting and rejected r
     assert.strictEqual(decorated.nodes[1].state, "Critical", "waiting is drawn as in flight");
     assert.strictEqual(decorated.nodes[1].stateText, "waiting");
     assert.strictEqual(decorated.nodes[2].state, "Negative", "rejected is drawn as stopped");
+});
+
+QUnit.test("an input step has its own marker: a person answers", function (assert) {
+    const graph = buildDefinitionGraph([], [
+        step({ position: 1, agent_name: "", kind: "input", config: { title: "Cost centre", question: "Which?", expires_after_hours: 24 } }),
+        step({ position: 2, agent_name: "reader" })
+    ]);
+    assert.strictEqual(INPUT_STATE_TEXT, "a person answers");
+    assert.notStrictEqual(INPUT_GLYPH, APPROVAL_GLYPH);
+    assert.strictEqual(graph.nodes[0].title, `${INPUT_GLYPH} input`);
+    assert.strictEqual(graph.nodes[0].texts[graph.nodes[0].texts.length - 1], "Cost centre", "its last line is the title");
+    assert.strictEqual(graph.nodes[0].stateText, INPUT_STATE_TEXT);
+    const decorated = decorateWithRun(graph, [
+        stepRun({ position: 1, agent_name: "input", status: "waiting" })
+    ], null);
+    assert.strictEqual(decorated.nodes[0].state, "Critical", "waiting for an answer is drawn as in flight");
 });

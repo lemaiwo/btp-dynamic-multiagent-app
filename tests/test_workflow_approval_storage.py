@@ -263,10 +263,16 @@ def test_the_model_columns():
         "id", "workflow_run_id", "workflow_id", "item_run_id", "step_run_id",
         "branch_key", "position", "title", "text", "state_json", "status",
         "resume_status", "note", "decided_by", "decided_at", "created_at", "expires_at",
+        # Generation 18 (the input step).
+        "kind", "answer",
     }
     for name in ("item_run_id", "branch_key", "text", "state_json", "resume_status",
-                 "note", "decided_by", "decided_at", "expires_at"):
+                 "note", "decided_by", "decided_at", "expires_at", "answer"):
         assert cols[name].nullable, name
+    # NOT NULL with a server default: HDI and _ensure_column add it to a
+    # table that holds rows.
+    assert not cols["kind"].nullable
+    assert cols["kind"].server_default.arg == "approval"
     indexed = {next(iter(ix.columns)).name for ix in table.indexes}
     assert {"workflow_run_id", "workflow_id", "item_run_id", "status"} <= indexed
     assert all(ix.name and ix.name.startswith("ix_workflow_approvals_")

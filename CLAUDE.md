@@ -93,7 +93,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `approved`, `rejected`, `expired`; NOT NULL, `server_default` `"waiting"`),
   `resume_status` (`NULL`, `running`, `finished`: the continuation of an
   approve), `note`, `decided_by` (255), `decided_at`, `created_at`,
-  `expires_at` (`NULL` = never). Five NOT NULL columns have no
+  `expires_at` (`NULL` = never), and since 2.61.0 (HANA schema generation 18,
+  added in place) `kind` (`approval` | `input`, `String(16)` NOT NULL,
+  `server_default` `"approval"`) and `answer` (`Text`, an input step's answer;
+  `decide_workflow_approval(..., answer=)` stores it in the same statement, the
+  decision `answer` sets status `approved`; `APPROVAL_DECIDED`,
+  `list_workflow_approvals(statuses=)` and `count_waiting_workflow_approvals`
+  serve the inbox). Five NOT NULL columns have no
   `server_default` (`workflow_run_id`, `workflow_id`, `step_run_id`,
   `position`, `title`) and are pinned in
   `tests/fixtures/hana/not_null_without_default.json`, as for `reconcile_runs`
@@ -387,6 +393,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   contextvars, `principal_from_token`, `XsuaaValidator`,
   `require_user`/`require_admin`/`require_developer` FastAPI dependencies
   (`require_developer` = the `$XSAPPNAME.developer` scope, for the ABAP Assistant),
+  `require_approver` (2.61.0, the inbox: the `approver` OR the `admin` scope,
+  403 `Approver scope required` otherwise, then a signed-in user by
+  `is_user_token`, 403 "A signed-in user is required" for a client token;
+  no validator passes as `local-dev`; the same OIDC gap as `require_joule_user`
+  below; `access.is_approver` is its scope rule, for the web chat's link),
   `require_a2a` (the `a2a` scope, on `/a2a`) and `require_jobscheduler` (the
   `JOBSCHEDULER` scope, on the two scheduler run endpoints), `require_joule`
   (the `joule` scope, for the Joule Work MCP server) and `require_joule_user`
@@ -4066,7 +4077,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   compared) and `chat_files` (uploads and generated files as `LargeBinary`,
   never selected in a list) are **HANA schema generation 4**. Design:
   `docs/designs/2026-10-31-webchat.md` (local).
-  - `routes.py` — `GET /me` (principal, models, limits), conversations CRUD
+  - `routes.py` — `GET /me` (principal, models, limits; since 2.61.0 also
+    `approver`, `access.is_approver`: the Inbox link), conversations CRUD
     (list newest first, `PATCH` title/model, `DELETE` 409 while running),
     `POST /conversations/{id}/messages` (multipart `text` + `files` 0..5 +
     `model`; answers an SSE stream: `start`, then `text`/`tool`/`note`/
@@ -4523,7 +4535,55 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   serves the page on a scripted backend for browser work. `routines.js` (pure:
   local time and weekday to the API's UTC schedule and back, the wording, the
   pre-save checks) with `render/routines.js` and `render/routineEditor.js` is
-  the Routines page (see Routines above)
+  the Routines page (see Routines above). Since 2.61.0 the theme menu is
+  `render/themeMenu.js` (`createThemeMenu(button, menu)`, moved out of `app.js`
+  unchanged in behaviour and shared with the inbox page: one `chat.theme`
+  choice in localStorage), `api.js` has `requestUrl(url, opts)` (the one fetch
+  helper for any same-origin API; `request(path)` is it under `/chat/api`) and
+  `getInboxCount()`, and the sidebar has an "Inbox" link to `/inbox`
+  (`a.sb-link.sb-inbox`, hidden unless `/me` says `approver: true`, a `.sb-count`
+  badge for a positive count, `aria-label` "Inbox, n waiting"); the count is
+  `inboxCount.js` (`watchInboxCount`: `GET /inbox/api/count` once at load and
+  again whenever the tab becomes visible, no timer; a 401 or 403 stops it, an
+  answer that is no count reads as unknown). `tests/test_webchat_ui.mjs`, "the
+  Inbox link (approvers)"
+- `templates/inbox.html` + `static/inbox/` — the **inbox page** at `GET /inbox`
+  (2.61.0; `agents/inbox_routes.py` serves it behind `require_approver`), in the
+  web chat's style: vanilla ES modules, no build step, nothing from a CDN, the
+  web chat's `static/chat/styles.css` with `inbox.css` after it (layout only, no
+  colour literal: a test checks), the theme menu of `static/chat/render/themeMenu.js`
+  and the web chat's fetch helper (`X-Requested-With` on every call). Files:
+  `api.js` (`listItems`, `getItem`, `decide`, `getCount`, `getMe` under
+  `/inbox/api`), `inbox.js` (pure: texts, labels (an answered input reads
+  Answered, a declined one Declined), times through the routines module's
+  `formatWhen`, the client checks, `decisionBody`), `page.js`
+  (`createInboxPage`), `app.js` (bootstrap: theme menu, "Session expired"
+  banner, toasts). Two tabs, Waiting (default, with the count) and Decided,
+  arrow keys between them; a list (kind, title, `workflow · item` or "Main
+  line", waiting since and expires, or for a decided item who and when) and a
+  detail pane (`GET /items/{id}`): the text in a scrollable `<pre>` set with
+  `textContent`; for an input the question, then what the workflow sent when
+  there is more than the question. A waiting item has an answer box (input),
+  an optional note and Approve / Reject or Send answer / Decline: all
+  `type=button`, none primary, no `<form>`, no autofocus, no `maxlength`. The
+  client checks mirror the server's and add none (code points: note at most
+  2,000, no control character but line feed and tab, no lone surrogate; the
+  ANSWER IS TRIMMED, then 1 to 20,000, no control character but line feed and
+  tab, no format, surrogate, line or paragraph separator); the body is exactly
+  `{decision}` plus `note` when not blank (as typed) plus `answer` only with
+  `answer`. 200: a toast, the item read-only, the list reloaded; 422: the
+  server's text in the pane; 409 / 404: the server's text, the list reloaded
+  and the item read again, read-only; 401: polling stops, the "Session
+  expired" banner; 403: the fixed "You need the Agent Approver role to use the
+  inbox.", tabs and panes hidden, polling stops. It polls `GET /items` and
+  `/count` every 15 s while the tab is not hidden (one read at once when it
+  becomes visible again), re-rendering the list only, so a typed note or
+  answer survives. At most 760 px wide: the list, then the detail with "Back
+  to the list". Tests: `node tests/test_inbox_ui.mjs` (jsdom);
+  `tests/e2e/inbox_fake.py` is the inbox part of the fake backend, hooked into
+  `tests/e2e/webchat_fake_server.py` (`--not-approver`: `/me` says `approver:
+  false` and the inbox API answers 403). Seen in a browser on the fake backend only, never against `app.py`
+  or a landscape; screen readers not tried
 - `agents/workflow_runner.py` — runs a workflow: the declared main line, a
   fan-out step returning `WorkItem`s, and per-item branches the fan-out step
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
@@ -4567,11 +4627,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   **approval step** of a workflow (2.58.0; design
   `docs/designs/2026-12-19-workflow-approval-step.md`, local like the other
   `docs/` files): a workflow stops an item, or the main line before the
-  fan-out, until an admin approves or rejects what the previous step produced.
+  fan-out, until an admin approves or rejects what the previous step produced
+  (since 2.61.0 an approver can decide it too, in the inbox, and the `input`
+  step waits through the same table and code: see the next entry).
   It is a stored continuation, not a live task, so a wait survives a restart
   and is not bound by the run timeout.
   - **What waits.** `wait_here` (called only by
-    `workflow_runner._run_any_step` for the kind `approval`) opens the step
+    `workflow_runner._run_any_step` for the kinds of `WAITING_KINDS`:
+    `approval`, and since 2.61.0 `input`) opens the step
     run, reads the config with `approval_config` and then, in ONE transaction,
     sets the step run `waiting`, sets the item run `waiting` (branch and join)
     and writes the `workflow_approvals` row: the title, the `text` the
@@ -4615,7 +4678,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `settle_waiting_runs`, called by the retention pass and the startup sweep,
     so a settle that failed after the last approval closed does not leave it
     `waiting` for good.
-  - **Decide.** `decide(approval_id, decision, principal, note)`: the
+  - **Decide.** `decide(approval_id, decision, principal, note)` (since 2.61.0
+    `decide(..., note=None, *, answer=None)`, the decision `answer` for an
+    input step, a kind that does not fit `DecisionNotForKind`: the next entry): the
     decision is `approve`, `reject` or `expire` (anything else, a non-string
     included, is a `ValueError` before the database is read), the note goes
     through `check_note` (a string of at most `NOTE_MAX` = 2,000 characters; a
@@ -4711,7 +4776,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     optionally, note, and nothing else`; another verb, 422 `decision must be
     approve or reject`; a bad note, 422 `note: ...` with the rule; an unknown
     id, 404; an expired approval, 409 `This approval has expired.`; a decided
-    one (or a lost race), 409 `This approval was already decided.`. Nothing a
+    one (or a lost race), 409 `This approval was already decided.`. Since
+    2.61.0 the body is exactly `{"decision": "approve"|"reject"|"answer",
+    "note"?, "answer"?}` and two of those texts read `The body must hold
+    decision and, optionally, note and answer, and nothing else` and `decision
+    must be approve, reject or answer`; the answer's 422 comes after the
+    note's, the kind's 422 after the unknown id's 404; an input item's two 409
+    texts are its own; every item carries `kind` and the
+    one-item answer adds `answer` (the next entry). Nothing a
     caller sent is echoed, and `state_json` is in no answer. `GET
     /admin/api/workflow-runs/{id}` adds `approvals` (the run's approvals
     without `text`, `note` and names).
@@ -4733,7 +4805,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     failed on its run timeout stays `failed` after a later approval of one of
     its items (only `interrupted` runs are recomputed). The expiry is the
     daily pass, see above. A late decision, also a reject, answers 409.
-  - **Size.** `agents/workflow_runner.py` (about 1,340 lines) and
+  - **Size.** Since 2.61.0 expiry, the startup sweep and the shutdown cancel
+    are `agents/workflow_approval_sweeps.py` (the next entry), and
+    `agents/workflow_approvals.py` is 973 lines. `agents/workflow_runner.py` (about 1,340 lines) and
     `agents/step_kinds.py` (about 1,210) are over the 1,000-line maximum and are
     split candidates (by concern: the item and branch drivers, the step kinds).
   - **Tests.** `tests/test_workflow_approval_storage.py`,
@@ -4744,6 +4818,149 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `npm test`. **Unit-tested only: never run on a landscape; the opt-in
     Postgres and HANA suites and the HDI deploy of generation 16 were not
     run.**
+- `agents/inbox_routes.py` + the `input` step (`agents/step_input.py`) + the
+  approver role — the **inbox** (2.61.0; design `docs/designs/2026-12-19-inbox.md`,
+  local): one place where people who decide but are not admins see and decide
+  every workflow item that waits for a person, and a second waiting step kind,
+  `input`, that asks a question and hands the typed answer on.
+  - **Access.** Scope `$XSAPPNAME.approver`, role template `AgentApprover`
+    (that scope only) and role collection `Agent Approver` (`xs-security.json`,
+    assigned per landscape). Every route of the router and the page carry
+    `auth.require_approver`: the `approver` OR the `admin` scope (else 403
+    `Approver scope required`; no token 401), and a signed-in user
+    (`is_user_token`; a client-credentials token, or one with neither
+    `user_name` nor `user_uuid`, is 403 `A signed-in user is required`: a
+    decision is a person's); no validator (local dev) passes as `local-dev`.
+    **Known gap:** an OIDC token has neither claim, so under `OIDC_ISSUER` the
+    inbox refuses every caller (as the Joule MCP server does). Everyone who
+    holds the role sees and decides EVERY waiting item: there is no per-step
+    assignment, so an approver reads the waiting text (model and SAP output) of
+    every workflow that has an approval or input step. The decider is
+    `current_principal`, never anything of the request. The CSRF defence of
+    `app.py` covers `/inbox/api` (a cross-site Origin on a state-changing
+    request is 403), and `/static/` is public on the backend as before.
+  - **Routes** (prefix `/inbox/api`; nothing a caller sent is echoed, nothing
+    is logged by the router): `GET /inbox` the page (`templates/inbox.html`);
+    `GET /me` `{principal, admin}` (`admin` = the admin scope); `GET /count`
+    `{waiting: n}` (both kinds; the web chat's badge); `GET /items?status=`
+    `waiting` (default) | `decided` (`approved`, `rejected`, `expired`) | `all`,
+    else 422 `status must be waiting, decided or all`: newest first by
+    `created_at` (also on the Decided tab), at most 200, each exactly `{id,
+    kind, title, workflow_name, item_title` (null on the main line)`, status,
+    created_at, expires_at, decided_by, decided_at, resume_status}` (no run,
+    step or workflow ids, no text, note or answer); `GET /items/{id}` adds
+    `text`, `question` (an input step's, from the continuation, else null),
+    `note` and `answer`, 404 `Approval not found` for an id that is not
+    `ID_RE` or unknown (the same text for an input); `POST
+    /items/{id}/decision` with exactly `{"decision": "approve"|"reject"|"answer",
+    "note"?, "answer"?}` answers the item as the GET does. Its refusals are
+    the admin route's, in its order, through the same helpers
+    (`workflow_approval_routes.read_decision_body`, `decide_or_refuse`,
+    `names_for`) and the one `workflow_approvals.decide`: 404 (id form), 413
+    `The request body is larger than 16 KB`, 422 `The body must be a JSON
+    object`, 422 `The body must hold decision and, optionally, note and answer,
+    and nothing else`, 422 `decision must be approve, reject or answer`, 422
+    the note's rule, 422 the answer's rule, 404 unknown id, 422 the kind's
+    rule, 409 expired / already decided, worded per kind by `decide_or_refuse`
+    (from the `kind` that `ApprovalExpired` / `AlreadyDecided` carry): an
+    approval `This approval has expired.` / `This approval was already
+    decided.` (unchanged), an input `This request has expired.` /
+    `This request was already answered or declined.` (`INPUT_EXPIRED`,
+    `INPUT_ALREADY_DECIDED`); both routes. The admin route `/admin/api/workflow-approvals` takes the same
+    body, so an admin answers or declines an input step there too; its list
+    and run-detail items carry `kind`, its one-item answer `answer`.
+  - **The `input` step.** Config (`InputConfig`, `extra="forbid"`, strict
+    types) exactly `{"title": ..., "question": ..., "expires_after_hours":
+    n}`: `title` the approval's rule (one line, 1 to 200, no control or format
+    character, no edge whitespace); `question` 1 to 2,000 characters, line feed
+    and tab allowed, every other control character (a carriage return
+    included), a format character, a lone surrogate, a line or paragraph
+    separator and edge whitespace refused, never trimmed
+    (`step_input.multiline_problem`); `expires_after_hours` 1 to 720, default
+    168, written out. A refusal names the field and the rule (`Step <n>
+    (input) has an invalid config: question: must not begin or end with
+    whitespace`). **Placement**: anywhere an approval may stand (the main line
+    before the fan-out, a branch, the join) AND as the first step of the main
+    line (a question needs nothing before it); never the fan-out step (`Step
+    <n> (input) cannot be the fan-out step: an input step waits for a person
+    and lists no items.`). `step_kinds.WAITING_KINDS = ("approval", "input")`:
+    the runner (`_run_any_step`, `_approval_index`), `wait_here` and
+    `execute_step` (which refuses both) dispatch on it; `input` is not in
+    `DETERMINISTIC_KINDS`; `summarize_config` answers the title; the step run's
+    `agent_name` is `input`. `_approval_index` finds either waiting kind at the
+    stored position, so a continuation does not tell an approval that became an
+    input (or the other way round) from an unchanged step.
+  - **Storage.** `workflow_approvals.kind` (`String(16)`, NOT NULL,
+    `server_default` `"approval"`) and `answer` (`Text`, nullable), added last;
+    `_ensure_column` adds both to an existing Postgres or SQLite table; on HANA
+    they are **schema generation 18** (two columns added in place, nothing
+    undeployed, no `HANA_HDI_ALLOW_DROP`). An input's `text` is the question,
+    then, when the step received sources, a blank line and the `## From <name>`
+    blocks (`input_text`, cut at 60,000 like an approval's); the question is
+    also kept in `state_json` (`question_of(row)`).
+  - **Decisions.** An approval takes `approve` or `reject`, an input `answer`
+    (with `answer`) or `reject` (declined); both `expire` from the retention
+    pass. A mismatch is `DecisionNotForKind` before anything is decided, 422
+    `An input step takes the decision answer or reject` / `An approval step
+    takes the decision approve or reject` (checked also on an item that is no
+    longer waiting). The answer (`step_input.check_answer`): `answer:
+    required with the decision answer`, `answer: only with the decision
+    answer`, `answer: must be text`, `answer: must be 1 to 20,000 characters`,
+    `answer: must not begin or end with whitespace`, `answer: must not hold
+    control or format characters other than line feeds and tabs` (the
+    question's character rules; refused, never trimmed). An answered input is
+    status `approved` (`resume_status` `running`, then `finished`), the answer
+    stored on the row by the same conditional `UPDATE` (not on a late decision,
+    which expires the item instead), the step run `success` with the answer as
+    its output; the continuation runs as after an approve and receives the
+    sources the step received plus one more, `input#<position>`, holding the
+    answer (as data, like any step output). What the join gets: for an input
+    that is the LAST step of a branch, what that step received (the previous
+    branch step's output) plus `input#<n>`; for the ONLY step of a branch, the
+    fan-out agent's item text plus `input#<n>`; inside the join, the next join
+    step gets the branches' sources plus `input#<n>`, and an input as the last
+    join step completes the item with the answer as its step output.
+    (`_run_item_branches` ends a branch with `sources.extend(chained)`: after a
+    step that ran, its one output; resumed after its last step, what the
+    waiting step handed on, so an approval there passes its one received source
+    through.) A declined input has the effect of a rejected approval. **The
+    three UIs differ on a typed answer**: the inbox and the classic admin TRIM
+    it before checking and sending it, the UI5 admin sends it as typed and
+    refuses edge whitespace (`answerProblem`, `inputAnswerEdge`), as the
+    server does.
+  - **Summaries and texts.** Main line: `Waiting for input at step <n>.`,
+    `Continuing after input at step <n>.`, `Step <n> (input) was declined.`,
+    `Step <n> (input) expired before an answer.`; the step's and item's error
+    on expiry `The input expired before anybody answered.`; the item summary
+    names input waits apart (`..., w waiting for approval, i waiting for
+    input.`). Every approval text is byte for byte as before.
+  - **Split.** `expire_due`, `settle_waiting_runs`, `finish_rejections`,
+    `sweep_resuming_at_startup` and `cancel_all` moved to
+    `agents/workflow_approval_sweeps.py` (re-exported by
+    `workflow_approvals`; it reaches that module's helpers as `wa.<name>` at
+    call time, so a patch of `workflow_approvals.settle_run` reaches the
+    passes too); both kinds go through them.
+  - **Logged.** The INFO lines of the approval step, the wait naming the kind
+    (`waits for input <id> at step <n>`), the decision its verb. Never the
+    question, the answer, the text, the note or the title.
+  - **Accepted limits.** The role is broad (per-step approvers were offered and
+    not chosen). One app instance, as for the approval step. The OIDC gap
+    above. The Decided tab is ordered by `created_at`, so a just-decided old
+    item lands low. The approuter's `/static/...` route admits the approver
+    scope (the page loads `/static/chat/` and `/static/inbox/`; the catch-all
+    demands `user`). `agents/workflow_runner.py` (1,344 lines) and
+    `agents/step_kinds.py` (1,224) are still over the 1,000-line maximum.
+  - **Tests.** `tests/test_workflow_input_step.py` (config, placement, storage,
+    the runner: the answer goes on as `input#n`), `tests/test_inbox_access.py`
+    (scope, role, approuter routes with and without a query, approver, admin,
+    a user without the role, a client token, the Origin check, `/chat/api/me`),
+    `tests/test_inbox_routes.py`, additions to
+    `tests/test_workflow_approval_routes.py`,
+    `tests/test_workflow_approval_storage.py`, `tests/test_hana_hdi.py`
+    (generation 18) and `tests/test_ide_csrf_config.py`, the conftest HANA
+    statement compile check. **Unit-tested only: never run on a landscape; the
+    opt-in Postgres and HANA suites and the HDI deploy of generation 18 were
+    not run.**
 - `agents/step_kinds.py` — `FanOutConfig` (2.53.0): the only agent step with a
   config, and only the fan-out one: exactly `{"max_new_items": N}`, `N` a whole
   number 1..500 (`StrictInt`, `extra="forbid"`, absent or `null` = no cap);
@@ -4781,6 +4998,16 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   The step row stores `agent_name` `""` like the deterministic kinds, and its
   step run's `agent_name` is the kind label `approval`. The step is
   transparent: the sources it received go on unchanged after an approve.
+  **The `input` kind** (2.61.0): `InputConfig` lives in `agents/step_input.py`
+  (with `check_answer` and `multiline_problem`, standard library and pydantic
+  only, so this module and `agents/workflow_approvals.py` both read it) and is
+  registered in `CONFIG_MODELS`; `input_config` is the reading;
+  `WAITING_KINDS = ("approval", "input")` replaces the approval-only checks of
+  `execute_step` and `DETERMINISTIC_KINDS`; exactly `{"title", "question",
+  "expires_after_hours"}`, placed like an approval but allowed as step 1 of the
+  main line, never the fan-out step (`validate_workflow_parts`); after an answer
+  it hands on what it received plus `input#<position>` (`step_label`). See the
+  inbox entry above.
   **Regexes never run on the event loop**: `re` holds the GIL for the whole
   match, so a thread would not help either; every `condition`
   `matches`/`not_matches` and every `transform` `regex` runs in a
@@ -5260,7 +5487,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   to the server's 422. The run detail has an "Approvals" section before the
   items when the run has approvals: a table and, per waiting approval, a card
   with the text (`GET /workflow-approvals/{id}`, read once per approval and
-  cached), a note textarea (maxlength 2000) and Approve and Reject buttons.
+  cached), a note textarea (maxlength 2000; since 2.61.0 no `maxlength`, see
+  below) and Approve and Reject buttons.
   Titles, item titles, principals and the text are set with `textContent`, so
   model or SAP output is never markup; a typed note and its focus survive the
   re-render of a polled run. A decision POSTs `{decision}` plus `note` only
@@ -5277,6 +5505,39 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   item-level approval (the jsdom harness "approval steps" in
   `tests/test_admin_ui.py` renders one), and nothing on a landscape.
   `tests/test_admin_ui.py` needs `PYTHONUTF8=1` on Windows.
+  **Workflow input steps** (2.61.0): the step editor offers the kind `input`
+  (with a hint) with a title input, a question textarea (no `maxlength` on
+  either) and "expires after (hours)" (default 168); `inputStepConfig` is the
+  one reading: title and question TRIMMED at the edges (inner line feeds and
+  tabs kept), title 1 to 200 and question 1 to 2,000 code points, the hours
+  through `waitingStepHours` (shared with `approvalStepConfig`, same texts), the
+  fixed toasts `Input step: a title of 1 to 200 characters is required`, `Input
+  step: a question of 1 to 2,000 characters is required` and `Input step:
+  expires after a whole number of hours from 1 to 720`; control and format
+  characters are left to the server's 422. Sent as exactly `{title, question,
+  expires_after_hours}` with `agent_name` empty, never the fan-out step. The
+  run detail's Approvals table has a Kind column (an item without `kind` is an
+  approval), and an input's status reads `answered` / `declined` for
+  `approved` / `rejected`. `loadApprovalTexts` caches `{text, question,
+  answer}` per id, with `readWhile` (the status the detail answered with),
+  and reads every waiting item and every answered input (the list carries no
+  `answer`); a decided item's read is kept, and a copy read while the item
+  waited is read again once the list says it no longer waits (decided
+  elsewhere, e.g. in the inbox), then kept. The note textarea of both card
+  kinds has no `maxlength` (a browser counts UTF-16 units): the note is
+  checked in code points before anything is sent, at most 2,000, toast `Note:
+  at most 2,000 characters`. A waiting input card shows the question,
+  then the rest of `text` after it (the whole text when it does not start
+  with the question), an Answer textarea, the optional note and Send answer
+  / Decline; the answer is trimmed and checked before anything is sent (1 to
+  20,000 code points, toast `Answer: 1 to 20,000 characters are required`),
+  the POST is `{decision: "answer", answer}` or `{decision: "reject"}` plus
+  `note` only when not blank, toasts `Answer sent.` / `Declined.`, 409 and
+  other failures as for approvals; typed answers, notes and their focus
+  survive a re-render. An answered input shows its answer as text. Everything
+  with `textContent`; approval cards unchanged. The jsdom harness "input
+  steps" in `tests/test_admin_ui.py`; not run in a browser or against
+  `app.py`.
 - `ui5-admin/` — SAPUI5 (TypeScript) rebuild of the admin UI (the workflow detail's fan-out step has an "Max new items per run" input, `stepMaxNewItems`: blank = no cap, 1 to 500 checked by `validators.ts`, sent as the step's `config`), deployed to the
   BTP HTML5 Application Repository and served at `/ui5admin`. Runs **alongside**
   `templates/admin.html`, which is still the supported admin at `/admin`. All HTTP goes through `webapp/service/AdminService.ts`, which sends
@@ -5554,6 +5815,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `APPROVAL_HOURS_MAX` 720, `APPROVAL_TITLE_MAX` 200; the config is exactly
     `{title, expires_after_hours}`, the title sent as typed and never trimmed;
     icon `sap-icon://approvals`). `approvalStepProblem` in `model/validators.ts`
+    (since 2.61.0 in `model/workflowStepRules.ts`, re-exported by it)
     refuses, in the server's order, the fan-out step, the first step of the
     main line, a missing title, one over 200 code points, edge whitespace,
     Cc, Cf, Zl and Zp characters and an expiry that is not a whole number 1 to
@@ -5578,7 +5840,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     while a dialog is open as work in progress). `AdminService` has
     `getWorkflowApprovals`, `getWorkflowApproval` and `decideWorkflowApproval`
     (types in `service/workflowApprovalTypes.ts`); the list across runs has no
-    page yet. `isRunLive` keeps the poller running while a continuation runs
+    page in the UI5 admin (since 2.61.0 the inbox, `/inbox`, is that list for
+    approvers and admins). `isRunLive` keeps the poller running while a continuation runs
     (`resume_status` `running`); a run that only waits for a person is not
     polled. Colours: `waiting` Information (`sap-icon://pending` in the
     notifications), `rejected` Warning; in the process flow `waiting` is
@@ -5591,6 +5854,41 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     1129 of 1129. The first assertion of `ImportJourney.ts` now waits for the
     import dialog to close (it failed once under load). Seen on the fake
     backend only, never against `app.py` or a landscape.
+  - Workflow input steps (2.61.0): `model/stepKinds.ts` adds `input` (editor
+    fields `input_title`, `input_question`, `input_hours`, default 168;
+    `INPUT_QUESTION_MAX` 2000; the config is exactly `{title, question,
+    expires_after_hours}`, sent as typed; summary the title; icon
+    `sap-icon://question-mark`). The workflow step rules moved from
+    `model/validators.ts` (it had passed 1,000 lines; now about 900, and it
+    re-exports every moved name) to `model/workflowStepRules.ts`:
+    `inputStepProblem` (never the fan-out step, may be step 1 of the main line,
+    the approval's title rules, question 1 to 2,000 code points with
+    `multilineProblem`, the mirror of `step_input.multiline_problem`, expiry 1
+    to 720); the approval texts are unchanged. The kind `Select` offers Input,
+    disabled on the fan-out row; the question is a `TextArea` without
+    `maxLength`. `controller/WorkflowDetail.controller.ts` is at 993 lines: the
+    next step kind must split it first. The run detail's Approvals table has a
+    Kind column. `ApprovalDialog` shows a Kind row; for an input the text under
+    "Question", an answer `TextArea` (focus starts there, value state with the
+    rule from `model/workflowApprovals.answerProblem`, which mirrors
+    `check_answer`'s order) and Send answer / Decline (neither Emphasized) in
+    place of Approve / Reject; `decisionBody(decision, note, answer?)` sends the
+    answer as typed and only with `answer`; a decided input shows its answer and
+    note read-only. The approvals table and the dialog word a decided input
+    item's status as Answered (`approved`) / Declined (`rejected`)
+    (`statusTextKey`, i18n `approvalStatusAnswered` / `approvalStatusDeclined`),
+    as the inbox and the classic admin do; approval items, and waiting or
+    expired input items, read as before. In the process flow an input node reads "✎" with "a person
+    answers" (`INPUT_GLYPH`, `INPUT_STATE_TEXT`). The admin route answers no
+    separate `question`, so the dialog shows `text` (question first). Tests:
+    additions to the step kind, validator, flow graph and `workflowApprovals`
+    QUnit tests, `FakeWorkflowApprovals.ts` (the server's two new texts, `kind`
+    on every item, the answer and kind refusals in the server's order, a run
+    `wf-run-input`; for an input item the server's two 409 texts, `This request
+    was already answered or declined.` and `This request has expired.`) and
+    journeys in `WorkflowApprovalJourney.ts` (one shows the 409 text for an
+    answer that lost the race); `npm test` ran 1160 of 1160. Seen on the fake
+    backend only.
   - Karma runs in a fixed desktop window (`karma.conf.js`, launcher
     `ChromeHeadlessDesktop`, 1440x900): at headless Chrome's default 800x600
     what fits in an `OverflowToolbar` depends on the machine's fonts, and on
@@ -6014,7 +6312,24 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   by the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource or
   role. `CHAT_ROUTINES` is not in the descriptor (default on; exactly `0` switches it
   off). Unit-tested only: never run on a landscape; the opt-in Postgres and HANA suites
-  and the HDI deploy of generation 17 were not run
+  and the HDI deploy of generation 17 were not run;
+  2.61.0 adds the inbox (`agents/inbox_routes.py`, `templates/inbox.html`,
+  `static/inbox/`, an Inbox link in the web chat) and the workflow step kind `input`
+  (`agents/step_input.py`): people with the new role decide waiting approvals and
+  answer or decline input steps of every workflow, and both admin UIs edit the input
+  step and answer it on the run detail. `xs-security.json` gains the scope
+  `$XSAPPNAME.approver`, role template `AgentApprover` and role collection `Agent
+  Approver` (the deploy updates `uaa-service`; the collection is assigned per
+  landscape), `approuter/xs-app.json` the routes `/inbox`, `/inbox/api/...` (approver
+  or admin) and `/static/...` (user, approver or admin). Two columns on
+  `workflow_approvals` (`kind`, `answer`), HANA schema generation 18 (added in place
+  by the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource or
+  environment variable. Two fixed texts of the admin decision route changed (they name
+  `answer`). Rollback: an older version does not know the `input` kind and refuses a
+  workflow that holds an input step (at save and at run), so remove input steps, and
+  answer, decline or let expire the waiting inputs, before a rollback; it ignores the
+  two columns. Unit-tested only: never run on a landscape; the opt-in Postgres and
+  HANA suites and the HDI deploy of generation 18 were not run
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -6221,7 +6536,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Assistant; `AgentInvoker` / `Agent Invoker` grants `invoke` ONLY, not the
   chat; `joule` is `$XSAPPNAME.joule`, role template `AgentJouleUser`
   (scope reference `joule` ONLY, like `AgentInvoker`), role collection `Agent Joule User`,
-  assigned per landscape to the people who use the agents from Joule Work),
+  assigned per landscape to the people who use the agents from Joule Work;
+  (2.61.0) `approver` is `$XSAPPNAME.approver`, role template `AgentApprover`
+  (scope reference `approver` ONLY; its description says it reads the text of
+  every waiting item), role collection `Agent Approver`, assigned per landscape
+  to the people who decide in the inbox; not an authority),
   plus the `JOBSCHEDULER` scope granted as authority to the
   `agent-jobscheduler` instance (no role), and (2.48.0) the top-level
   `authorities: ["$XSAPPNAME.invoke"]`: a client-credentials token of any
@@ -6241,7 +6560,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `/.well-known/oauth-authorization-server` and `/mcp/oauth/register`, `authorize`
   (GET page and POST decision: the form has its own cookie and signature binding),
   `token` and `callback` (`agents/joule_oauth.py`); `/.well-known/agent-card.json`
-  is anonymous. The approuter matches `source` against the URL WITH its query
+  is anonymous. Since 2.61.0, before the catch-all, `xsuaa` and csrf off (the
+  app's Origin check covers `/inbox/api`): `^/inbox/api/(.*)$` and
+  `^/inbox/?(\\?.*)?$` (target `/inbox$1`) require `approver` OR `admin` (the
+  `scope` array: any of), and `^/static/(.*)$` requires `user`, `approver` or
+  `admin`, so a person holding only Agent Approver can load the page's
+  `/static/chat/` and `/static/inbox/` files (the catch-all demands `user`;
+  the backend serves `/static/` without a token anyway). The approuter matches `source` against the URL WITH its query
   string, so a route that takes query parameters needs `(\\?.*)?` before `$` (and
   no `target`, which would drop the query; seen on a landscape 2026-12-10). The two IDE backend routes
   (`/ui5ide/backend/...` and `/ide/api/...`, also in `ui5-ide/xs-app.json`)
@@ -6329,6 +6654,20 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    or `failed`), and the route answers the approval with its text and note.
    The daily retention pass expires approvals past `expires_at` the same way
    as a reject.
+12. `POST /inbox/api/items/{id}/decision` (a person with Agent Approver or the
+   admin scope, from the inbox page): `require_approver` checks the scope and
+   that the token is a signed-in user's, the Origin check refuses a cross-site
+   request, then the same body reading and the same `decide` as step 11, with
+   one more verb: an approval takes `approve` or `reject`, an input step
+   `answer` (with the person's text) or `reject` (declined), any other pairing
+   is 422 before anything is decided. An answer is stored on the row, the step
+   run is `success` with the answer as its output, and the continuation runs as
+   after an approve with one more source, `input#<position>`, holding the
+   answer (also when the input ended a branch: the join gets what the step
+   received plus the answer); a decline has the effect of a reject; a 409 is
+   worded for the kind. The route answers the item
+   (text, question, note, answer), and the page reloads its list and shows the
+   item read-only.
 
 ## Running locally
 ```bash
@@ -6338,6 +6677,7 @@ python app.py         # listens on 127.0.0.1; HOST=0.0.0.0 to open it up
 # Chat:  http://127.0.0.1:7932/       (stock pydantic-ai UI)
 # Web chat: http://127.0.0.1:7932/chat  (agents/webchat; conversations, uploads, Word/PDF/Excel)
 # Admin: http://127.0.0.1:7932/admin  (no XSUAA locally → open access)
+# Inbox: http://127.0.0.1:7932/inbox  (waiting approvals and input steps; open locally too)
 ```
 
 Local falls back to SQLite if no `DATABASE_URL` is set. A `hana://` URL

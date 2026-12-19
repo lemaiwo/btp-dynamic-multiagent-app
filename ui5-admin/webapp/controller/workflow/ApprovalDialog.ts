@@ -5,7 +5,9 @@ import { ValueState } from "sap/ui/core/library";
 import ErrorHandler from "../../service/ErrorHandler";
 import { AdminError } from "../../service/AdminService";
 import formatter from "../../model/formatter";
-import { approvalStatusState, canDecide, decisionBody, noteProblem } from "../../model/workflowApprovals";
+import {
+    answerProblem, approvalStatusState, canDecide, decisionBody, isInput, kindTextKey, noteProblem, statusTextKey
+} from "../../model/workflowApprovals";
 import type AdminService from "../../service/AdminService";
 import type View from "sap/ui/core/mvc/View";
 import type Dialog from "sap/m/Dialog";
@@ -39,7 +41,10 @@ export type ApprovalOutcome = "decided" | "stale" | "closed";
  * The dialog of one workflow approval on the run detail: the text the
  * approver reads (fetched with `GET workflow-approvals/{id}`, plain text in
  * a read-only TextArea), a note, and separate Approve and Reject buttons
- * (only while the approval waits). The note is checked by the server's
+ * (only while the approval waits). An input step's item (`kind` `input`)
+ * shows its text (the question, then what the step received), an answer
+ * and the buttons Send answer and Decline in their place; once decided it
+ * shows the answer read-only. The answer is checked like the note. The note is checked by the server's
  * rules before anything is sent; a 409 shows the server's own text through
  * ErrorHandler (a MessageBox) and closes the dialog, any other refusal keeps
  * it open.
@@ -60,6 +65,13 @@ export default class ApprovalDialog {
     public statusState = approvalStatusState;
     public timestamp = formatter.timestamp;
 
+    /** The status as the run detail words it: "Answered" / "Declined" for
+     * a decided input item, else the status as it is. */
+    public statusText(status: string | null | undefined, kind: string | null | undefined): string {
+        const key = statusTextKey(status, kind);
+        return key ? this.context.text(key) : (status ?? "");
+    }
+
     /** Opens the approval `id`; `context.onDone` hears once the dialog has
      * closed. A read that fails is reported and ends without a dialog. */
     public async open(view: View, id: string, context: ApprovalDialogContext): Promise<void> {
@@ -75,11 +87,19 @@ export default class ApprovalDialog {
             context.onDone((error instanceof AdminError && error.status === 404) ? "stale" : "closed");
             return;
         }
+        const input = isInput(approval);
         this.model.setData({
             data: approval,
+            isInput: input,
+            kindText: context.text(kindTextKey(approval.kind)),
+            textLabel: context.text(input ? "inputDialogText" : "approvalDialogText"),
+            notePlaceholder: context.text(input ? "inputDialogNotePlaceholder" : "approvalDialogNotePlaceholder"),
             itemText: context.itemText,
             decidedText: context.decidedText,
             canDecide: canDecide(approval),
+            answer: "",
+            answerState: ValueState.None,
+            answerStateText: "",
             note: "",
             noteState: ValueState.None,
             noteStateText: "",
@@ -100,7 +120,7 @@ export default class ApprovalDialog {
                 this.context.onDone(this.outcome);
             });
         }
-        const focus = canDecide(approval) ? "approvalNote" : "approvalClose";
+        const focus = !canDecide(approval) ? "approvalClose" : input ? "approvalAnswer" : "approvalNote";
         this.dialog.setInitialFocus(`${view.getId()}--${focus}`);
         this.dialog.open();
     }
@@ -108,6 +128,16 @@ export default class ApprovalDialog {
     public onNoteChange(): void {
         this.model.setProperty("/noteState", ValueState.None);
         this.model.setProperty("/noteStateText", "");
+    }
+
+    public onAnswerChange(): void {
+        this.model.setProperty("/answerState", ValueState.None);
+        this.model.setProperty("/answerStateText", "");
+    }
+
+    /** An input step: send the answer. */
+    public onAnswer(): void {
+        void this.decide("answer");
     }
 
     public onApprove(): void {
@@ -124,8 +154,26 @@ export default class ApprovalDialog {
         }
     }
 
+    private static toastKey(decision: WorkflowApprovalDecision, input: boolean): string {
+        if (decision === "answer") {
+            return "inputAnsweredToast";
+        }
+        if (decision === "approve") {
+            return "approvalApprovedToast";
+        }
+        return input ? "inputDeclinedToast" : "approvalRejectedToast";
+    }
+
     private async decide(decision: WorkflowApprovalDecision): Promise<void> {
         if (this.model.getProperty("/busy")) {
+            return;
+        }
+        const answer = String(this.model.getProperty("/answer") ?? "");
+        const answerRefused = decision === "answer" ? answerProblem(answer) : "";
+        if (answerRefused) {
+            this.model.setProperty("/answerState", ValueState.Error);
+            this.model.setProperty("/answerStateText", this.context.text(answerRefused));
+            (Fragment.byId(this.viewId, "approvalAnswer") as Control | undefined)?.focus();
             return;
         }
         const note = String(this.model.getProperty("/note") ?? "");
@@ -138,10 +186,10 @@ export default class ApprovalDialog {
         }
         this.model.setProperty("/busy", true);
         try {
-            await this.context.service.decideWorkflowApproval(this.approvalId, decisionBody(decision, note));
+            await this.context.service.decideWorkflowApproval(this.approvalId, decisionBody(decision, note, answer));
             this.outcome = "decided";
             this.model.setProperty("/busy", false);
-            MessageToast.show(this.context.text(decision === "approve" ? "approvalApprovedToast" : "approvalRejectedToast"));
+            MessageToast.show(this.context.text(ApprovalDialog.toastKey(decision, !!this.model.getProperty("/isInput"))));
             this.dialog?.close();
         } catch (error) {
             this.model.setProperty("/busy", false);

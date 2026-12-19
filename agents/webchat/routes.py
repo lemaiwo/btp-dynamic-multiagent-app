@@ -25,7 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field
 
-from agents.access import BASIC, TIERS, caller_is_developer
+from agents.access import BASIC, TIERS, caller_is_developer, is_approver
 from agents.auth import current_claims, current_principal, require_user
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
@@ -135,6 +135,8 @@ async def me() -> dict[str, Any]:
         "tiers": list(TIERS),
         "routines": routines_enabled(),
         "max_routines": MAX_ROUTINES,
+        # The inbox link (agents/inbox_routes.py): approver or admin.
+        "approver": is_approver(current_claims.get()),
     }
 
 

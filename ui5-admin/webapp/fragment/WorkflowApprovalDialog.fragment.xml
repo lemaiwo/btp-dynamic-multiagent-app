@@ -2,11 +2,12 @@
     xmlns="sap.m"
     xmlns:core="sap.ui.core"
     xmlns:f="sap.ui.layout.form">
-    <!-- One approval of a workflow run (controller/workflow/ApprovalDialog.ts).
+    <!-- One approval or input of a workflow run (controller/workflow/ApprovalDialog.ts).
          The text is model and SAP output: a read-only TextArea, plain text,
-         never HTML. Approve and Reject are two separate buttons, neither of
-         them emphasized, and the focus starts in the note: Enter there is a
-         line break, so no key press decides by default. -->
+         never HTML. Approve and Reject (an input: Send answer and Decline)
+         are two separate buttons, neither of them emphasized, and the focus
+         starts in the note (an input: the answer): Enter there is a line
+         break, so no key press decides by default. -->
     <Dialog
         id="approvalDialog"
         title="{approval>/data/title}"
@@ -20,12 +21,14 @@
                 <f:SimpleForm layout="ResponsiveGridLayout" editable="false" labelSpanL="3" labelSpanM="4" columnsL="1" columnsM="1">
                     <Label text="{i18n>colWorkflow}" />
                     <Text id="approvalWorkflow" text="{approval>/data/workflow_name}" />
+                    <Label text="{i18n>colApprovalKind}" />
+                    <Text id="approvalKind" text="{approval>/kindText}" />
                     <Label text="{i18n>colApprovalItem}" />
                     <Text id="approvalItem" text="{approval>/itemText}" />
                     <Label text="{i18n>colStatus}" />
                     <ObjectStatus
                         id="approvalStatus"
-                        text="{approval>/data/status}"
+                        text="{ parts: ['approval>/data/status', 'approval>/data/kind'], formatter: '.statusText' }"
                         state="{ path: 'approval>/data/status', formatter: '.statusState' }" />
                     <Label text="{i18n>colWaitingSince}" />
                     <Text text="{ path: 'approval>/data/created_at', formatter: '.timestamp' }" />
@@ -35,8 +38,14 @@
                     <Text id="approvalDecided" text="{approval>/decidedText}" visible="{= !${approval>/canDecide} }" />
                     <Label text="{i18n>approvalDecidedNote}" visible="{= !${approval>/canDecide} &amp;&amp; !!${approval>/data/note} }" />
                     <Text id="approvalDecidedNote" text="{approval>/data/note}" visible="{= !${approval>/canDecide} &amp;&amp; !!${approval>/data/note} }" />
+                    <Label text="{i18n>inputDecidedAnswer}" visible="{= !${approval>/canDecide} &amp;&amp; !!${approval>/data/answer} }" />
+                    <Text
+                        id="approvalDecidedAnswer"
+                        text="{approval>/data/answer}"
+                        renderWhitespace="true"
+                        visible="{= !${approval>/canDecide} &amp;&amp; !!${approval>/data/answer} }" />
                 </f:SimpleForm>
-                <Label text="{i18n>approvalDialogText}" labelFor="approvalText" class="sapUiSmallMarginTop" />
+                <Label text="{approval>/textLabel}" labelFor="approvalText" class="sapUiSmallMarginTop" />
                 <TextArea
                     id="approvalText"
                     value="{approval>/data/text}"
@@ -44,6 +53,26 @@
                     rows="14"
                     width="100%"
                     class="stepEditorTextArea" />
+                <!-- An input step: the answer, checked by the server's rules
+                     (model/workflowApprovals.answerProblem). No maxLength: a
+                     browser counts UTF-16 units, the server code points. -->
+                <Label
+                    text="{i18n>inputDialogAnswer}"
+                    labelFor="approvalAnswer"
+                    required="true"
+                    class="sapUiSmallMarginTop"
+                    visible="{= ${approval>/canDecide} &amp;&amp; ${approval>/isInput} }" />
+                <TextArea
+                    id="approvalAnswer"
+                    value="{approval>/answer}"
+                    valueLiveUpdate="true"
+                    liveChange=".onAnswerChange"
+                    valueState="{approval>/answerState}"
+                    valueStateText="{approval>/answerStateText}"
+                    placeholder="{i18n>inputDialogAnswerPlaceholder}"
+                    visible="{= ${approval>/canDecide} &amp;&amp; ${approval>/isInput} }"
+                    rows="5"
+                    width="100%" />
                 <Label text="{i18n>approvalDialogNote}" labelFor="approvalNote" class="sapUiSmallMarginTop" visible="{approval>/canDecide}" />
                 <TextArea
                     id="approvalNote"
@@ -52,7 +81,7 @@
                     liveChange=".onNoteChange"
                     valueState="{approval>/noteState}"
                     valueStateText="{approval>/noteStateText}"
-                    placeholder="{i18n>approvalDialogNotePlaceholder}"
+                    placeholder="{approval>/notePlaceholder}"
                     visible="{approval>/canDecide}"
                     rows="3"
                     width="100%" />
@@ -64,14 +93,28 @@
                 text="{i18n>approvalApprove}"
                 type="Accept"
                 icon="sap-icon://accept"
-                visible="{approval>/canDecide}"
+                visible="{= ${approval>/canDecide} &amp;&amp; !${approval>/isInput} }"
                 press=".onApprove" />
             <Button
                 id="approvalReject"
                 text="{i18n>approvalReject}"
                 type="Reject"
                 icon="sap-icon://decline"
-                visible="{approval>/canDecide}"
+                visible="{= ${approval>/canDecide} &amp;&amp; !${approval>/isInput} }"
+                press=".onReject" />
+            <Button
+                id="inputSendAnswer"
+                text="{i18n>inputSendAnswer}"
+                type="Accept"
+                icon="sap-icon://paper-plane"
+                visible="{= ${approval>/canDecide} &amp;&amp; ${approval>/isInput} }"
+                press=".onAnswer" />
+            <Button
+                id="inputDecline"
+                text="{i18n>inputDecline}"
+                type="Reject"
+                icon="sap-icon://decline"
+                visible="{= ${approval>/canDecide} &amp;&amp; ${approval>/isInput} }"
                 press=".onReject" />
             <Button id="approvalClose" text="{i18n>approvalCloseButton}" press=".onClose" />
         </buttons>
