@@ -2225,6 +2225,55 @@ class ChatUserSkill(Base):
     )
 
 
+class ChatRoutine(Base):
+    """A routine of the web chat: a prompt one principal scheduled to run by
+    itself, daily or weekly at ``minute_of_day`` (UTC), for the orchestrator,
+    an admin agent or one of the owner's personal agents (``agent_ref`` as a
+    conversation's). Each run answers in a new conversation of the owner.
+
+    ``name_key`` is the case-folded name, unique per principal. The scheduler
+    claims a due row with one conditional UPDATE on ``next_run_at`` judged by
+    its rowcount (``agents/webchat/routine_store.py``), so two app instances
+    cannot both run it. ``last_error`` is a fixed code, never a text.
+    ``prompt`` is ``Text``: never compared, ordered or grouped in SQL.
+
+    A new table of HANA schema generation 17.
+    """
+
+    __tablename__ = "chat_routines"
+    __table_args__ = (
+        UniqueConstraint("principal", "name_key", name="uq_chat_routines_name"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_chat_uuid)
+    principal: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    name_key: Mapped[str] = mapped_column(String(64), nullable=False)
+    agent_ref: Mapped[str | None] = mapped_column(String(80), nullable=True)
+    prompt: Mapped[str] = mapped_column(Text, nullable=False)
+    kind: Mapped[str] = mapped_column(String(16), nullable=False)  # daily | weekly
+    weekday: Mapped[int | None] = mapped_column(Integer, nullable=True)  # 0 = Monday
+    minute_of_day: Mapped[int] = mapped_column(Integer, nullable=False)  # 0..1439, UTC
+    enabled: Mapped[int] = mapped_column(Integer, nullable=False, default=1, server_default="1")
+    next_run_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True, index=True
+    )
+    last_run_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # running | completed | failed | canceled | disabled
+    last_status: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    last_error: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    last_conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    failures: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+
+
 class McpOAuthToken(Base):
     """Per-user OAuth2 tokens for an MCP server (auth_mode="oauth2").
 

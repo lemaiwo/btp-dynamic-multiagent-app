@@ -247,11 +247,12 @@ async def test_an_approval_step_is_stored_like_a_deterministic_step():
 
 
 def test_the_table_is_hana_schema_generation_16():
-    assert hana_hdi.HANA_SCHEMA_GENERATION == 16
+    # Generation 16 added the table; a later generation keeps it (the
+    # current digest is pinned by tests/test_hana_hdi.py).
+    assert hana_hdi.HANA_SCHEMA_GENERATION >= 16
     files = hana_hdi.artifacts(Base.metadata)
     assert any(p.endswith("workflow_approvals.hdbtable") for p in files)
-    history = hana_hdi.load_history()
-    assert history.get(16) == hana_hdi.schema_digest(files)
+    assert 16 in hana_hdi.load_history()
 
 
 def test_the_model_columns():

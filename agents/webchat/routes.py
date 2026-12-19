@@ -30,6 +30,7 @@ from agents.auth import current_claims, current_principal, require_user
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
 from agents.webchat import context, preview, run, store, uploads, user_agents
+from agents.webchat.routines import MAX_ROUTINES, routines_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -132,6 +133,8 @@ async def me() -> dict[str, Any]:
         "developer": caller_is_developer(),
         "access_default": BASIC,
         "tiers": list(TIERS),
+        "routines": routines_enabled(),
+        "max_routines": MAX_ROUTINES,
     }
 
 
