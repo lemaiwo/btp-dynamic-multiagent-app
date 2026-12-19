@@ -212,8 +212,13 @@ async def replace_my_agent(aid: str, body: m.AgentIn) -> dict[str, Any]:
             row = await my_store.replace_agent(db, row, body, refs)
         except (my_store.NameTaken, IntegrityError):
             raise HTTPException(status_code=409, detail=AGENT_EXISTS) from None
-        return my_store.agent_out(row, await ua.chat_agents(db),
-                                  await ua.tool_sources(db))
+        usable, sources = await ua.chat_agents(db), await ua.tool_sources(db)
+        if ua.personal_tier(row, usable, sources) != BASIC:
+            # Routines run at basic access: on an agent that is advanced now
+            # every run would fail, so they are switched off, as at a delete.
+            await routine_store.disable_for_agent(db, principal,
+                                                  f"{ua.MINE_PREFIX}{row.id}")
+        return my_store.agent_out(row, usable, sources)
 
 
 @router.delete("/my/agents/{aid}", status_code=204)

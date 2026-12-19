@@ -146,7 +146,7 @@ def test_model_refuses_bad_schedules(schedule: dict[str, Any]) -> None:
 
 @pytest.mark.parametrize("over", [
     {"enabled": "true"}, {"enabled": 1}, {"prompt": ""}, {"prompt": "  \n "},
-    {"prompt": "a\x07b"}, {"prompt": "a\rb"}, {"prompt": "a\x00b"}, {"prompt": "a\ud800b"},
+    {"prompt": "a\x07b"}, {"prompt": "a\x00b"}, {"prompt": "\r\n\r"}, {"prompt": "a\ud800b"},
     {"prompt": "x" * 4001}, {"name": ""}, {"name": "bad/name"}, {"name": "x" * 65},
     {"agent_ref": "x" * 81}, {"agent_ref": 3}, {"extra": SECRET},
 ])
@@ -162,6 +162,12 @@ def test_model_requires_every_key(missing: str) -> None:
     del raw[missing]
     with pytest.raises(ValidationError):
         r.RoutineIn.model_validate(raw)
+
+
+def test_prompt_carriage_returns_become_line_feeds() -> None:
+    assert r.RoutineIn.model_validate(body(prompt="a\r\nb\rc\n")).prompt == "a\nb\nc\n"
+    # Counted after the normalisation: 2,000 CRLF pairs are 2,000 code points.
+    assert len(r.RoutineIn.model_validate(body(prompt="x\r\n" * 2000)).prompt) == 4000
 
 
 def test_prompt_keeps_newline_and_tab_and_counts_code_points() -> None:
@@ -471,6 +477,29 @@ async def test_disable_for_agent() -> None:
     assert (rh.enabled, rh.last_status, rh.last_error) == (0, "running", "agent_unavailable")
     assert (await fetch(other_ref.id)).enabled == 1
     assert (await fetch(other_user.id)).enabled == 1
+
+
+async def test_a_run_ending_on_a_row_switched_off_for_its_agent_keeps_the_reason() -> None:
+    ref = "mine:agent-1"
+    row = await create(agent_ref=ref)
+    await set_next(row.id, NOW, last_status="running", last_run_at=NOW)
+    async with SessionLocal() as s:
+        assert await rs.disable_for_agent(s, ALICE, ref) == 1
+    for status, error in (("completed", None), ("failed", "timeout"), ("canceled", "canceled")):
+        async with SessionLocal() as s:
+            assert await rs.finish_run(s, row.id, status=status, error=error,
+                                       conversation_id="c1") is True
+        stored = await fetch(row.id)
+        assert (stored.enabled, stored.last_status, stored.last_error) == \
+            (0, status, "agent_unavailable"), status
+
+
+async def test_a_completed_run_still_clears_other_errors() -> None:
+    row = await create()
+    await set_next(row.id, NOW, enabled=0, last_error="timeout")
+    async with SessionLocal() as s:
+        await rs.finish_run(s, row.id, status="completed")
+    assert (await fetch(row.id)).last_error is None
 
 
 def test_routine_out_shape() -> None:

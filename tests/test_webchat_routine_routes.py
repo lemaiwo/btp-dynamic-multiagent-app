@@ -289,3 +289,42 @@ async def test_deleting_a_personal_agent_switches_its_routines_off(client: Async
     assert by_id[rid]["last_status"] == "disabled"
     assert by_id[rid]["agent_name"] == "Agent (deleted)"
     assert by_id[other]["enabled"] is True
+
+
+async def test_a_personal_agent_saved_as_advanced_switches_its_routines_off(
+        client: AsyncClient) -> None:
+    mine = (await client.post(f"{API}/my/agents", json={
+        "name": "Own", "instructions": "Be brief."})).json()
+    rid = (await client.post(URL, json=routine(agent_ref=mine["ref"]))).json()["id"]
+    other = (await client.post(URL, json=routine(name="Other"))).json()["id"]
+    # A save that keeps it basic changes nothing.
+    r = await client.put(f"{API}/my/agents/{mine['id']}", json={
+        "name": "Own", "instructions": "Be briefer."})
+    assert r.status_code == 200
+    assert all(x["enabled"] for x in (await client.get(URL)).json())
+    r = await client.put(f"{API}/my/agents/{mine['id']}", json={
+        "name": "Own", "instructions": "Be thorough.", "deep": True})
+    assert r.status_code == 200 and r.json()["tier"] == "advanced"
+    by_id = {x["id"]: x for x in (await client.get(URL)).json()}
+    assert by_id[rid]["enabled"] is False and by_id[rid]["next_run_at"] is None
+    assert by_id[rid]["last_error"] == "agent_unavailable"
+    assert by_id[other]["enabled"] is True
+
+
+async def test_a_personal_agent_that_consults_an_advanced_agent_switches_routines_off(
+        client: AsyncClient) -> None:
+    await admin_agent("abap-dev", tier="advanced")
+    mine = (await client.post(f"{API}/my/agents", json={
+        "name": "Own", "instructions": "Be brief."})).json()
+    rid = (await client.post(URL, json=routine(agent_ref=mine["ref"]))).json()["id"]
+    r = await client.put(f"{API}/my/agents/{mine['id']}", json={
+        "name": "Own", "instructions": "Be brief.", "consults": ["abap-dev"]})
+    assert r.status_code == 200 and r.json()["tier"] == "advanced"
+    assert (await client.get(URL)).json()[0]["enabled"] is False
+    assert rid
+
+
+async def test_a_crlf_prompt_is_stored_with_line_feeds(client: AsyncClient) -> None:
+    r = await client.post(URL, json=routine(prompt="Line one\r\nLine two\r"))
+    assert r.status_code == 201, r.text
+    assert r.json()["prompt"] == "Line one\nLine two\n"

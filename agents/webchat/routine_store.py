@@ -33,7 +33,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
-from sqlalchemy import case, delete, func, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -331,7 +331,9 @@ async def finish_run(session: AsyncSession, routine_id: str, *, status: str,
     clears ``last_error``; ``failed`` adds one; ``canceled`` (shutdown)
     leaves the count. ``error`` is stored only in the form of a code
     (``[a-z][a-z0-9_]*``, at most 64), anything else as
-    :data:`FALLBACK_ERROR`. When ``failures`` reaches :data:`MAX_FAILURES`
+    :data:`FALLBACK_ERROR`; a row that :func:`disable_for_agent` switched
+    off meanwhile keeps ``agent_unavailable``, so it is never off without a
+    reason. When ``failures`` reaches :data:`MAX_FAILURES`
     the routine is switched off (``enabled`` 0, no next run, ``last_status``
     ``disabled``). False when the routine no longer exists. ``next_run_at``
     is not touched: the claim moved it."""
@@ -340,8 +342,15 @@ async def finish_run(session: AsyncSession, routine_id: str, *, status: str,
     code: str | None = None
     if status != COMPLETED and error is not None:
         code = error if _CODE_RE.fullmatch(error) else FALLBACK_ERROR
-    values: dict[str, Any] = {"last_status": status, "last_error": code,
-                              "updated_at": utcnow()}
+    # A row switched off for its agent while this run ran
+    # (:func:`disable_for_agent`) keeps that reason, whatever the run did.
+    switched_off = and_(ChatRoutine.enabled == 0,
+                        ChatRoutine.last_error == AGENT_UNAVAILABLE)
+    values: dict[str, Any] = {
+        "last_status": status,
+        "last_error": case((switched_off, AGENT_UNAVAILABLE), else_=code),
+        "updated_at": utcnow(),
+    }
     if conversation_id is not None:
         values["last_conversation_id"] = conversation_id
     if status == COMPLETED:
