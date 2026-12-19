@@ -164,8 +164,8 @@
       "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"]
     },
     {
-      "source": "^/inbox/?$",
-      "target": "/inbox",
+      "source": "^/inbox/?(\\?.*)?$",
+      "target": "/inbox$1",
       "destination": "pydantic-agent-backend",
       "authenticationType": "xsuaa",
       "csrfProtection": false,

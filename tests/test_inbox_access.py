@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -68,7 +69,7 @@ def test_the_approver_scope_role_template_and_collection():
 # --------------------------------------------------------------------------
 INBOX_ROUTES = {
     "^/inbox/api/(.*)$": "/inbox/api/$1",
-    "^/inbox/?$": "/inbox",
+    "^/inbox/?(\\?.*)?$": "/inbox$1",
     "^/static/(.*)$": "/static/$1",
 }
 
@@ -85,13 +86,47 @@ def test_the_inbox_routes_need_approver_or_admin_before_the_catch_all():
         assert sources.index(source) < sources.index("^(.*)$")
     assert sorted(next(r for r in routes if r["source"] == "^/inbox/api/(.*)$")["scope"]) \
         == sorted([ADMIN, APPROVER])
-    assert sorted(next(r for r in routes if r["source"] == "^/inbox/?$")["scope"]) \
+    assert sorted(next(r for r in routes if r["source"] == "^/inbox/?(\\?.*)?$")["scope"]) \
         == sorted([ADMIN, APPROVER])
     # The page's scripts and styles: an approver without the user role reads them too.
     assert sorted(next(r for r in routes if r["source"] == "^/static/(.*)$")["scope"]) \
         == sorted([ADMIN, APPROVER, "$XSAPPNAME.user"])
     # The catch-all is unchanged.
     assert routes[-1]["source"] == "^(.*)$" and routes[-1]["scope"] == "$XSAPPNAME.user"
+
+
+def _forwarded(url: str) -> tuple[str, str | None]:
+    """The first approuter route whose ``source`` matches ``url`` (the
+    approuter matches the path WITH its query string) and the path it
+    forwards: ``target`` with ``$n`` replaced (an unmatched group is empty),
+    or the URL itself for a route without a target."""
+    for route in _routes():
+        match = re.match(route["source"], url)
+        if match is None:
+            continue
+        target = route.get("target")
+        if target is None:
+            return route["source"], url
+        return route["source"], re.sub(
+            r"\$(\d)", lambda m: match.group(int(m.group(1))) or "", target)
+    raise AssertionError(f"no route for {url}")
+
+
+@pytest.mark.parametrize("url, source, forwarded", [
+    ("/inbox", "^/inbox/?(\\?.*)?$", "/inbox"),
+    ("/inbox/", "^/inbox/?(\\?.*)?$", "/inbox"),
+    ("/inbox?item=0f3a-1", "^/inbox/?(\\?.*)?$", "/inbox?item=0f3a-1"),
+    ("/inbox/?item=0f3a-1", "^/inbox/?(\\?.*)?$", "/inbox?item=0f3a-1"),
+    ("/inbox/api/items?status=decided", "^/inbox/api/(.*)$",
+     "/inbox/api/items?status=decided"),
+    ("/inbox/api/items/0f3a-1/decision", "^/inbox/api/(.*)$",
+     "/inbox/api/items/0f3a-1/decision"),
+    ("/static/inbox/inbox.js?v=2", "^/static/(.*)$", "/static/inbox/inbox.js?v=2"),
+    # Not the inbox: the catch-all (user scope), untouched.
+    ("/inboxes", "^(.*)$", "/inboxes"),
+])
+def test_an_inbox_url_with_or_without_a_query_reaches_its_route(url, source, forwarded):
+    assert _forwarded(url) == (source, forwarded)
 
 
 # --------------------------------------------------------------------------
