@@ -137,11 +137,14 @@ async def run_routine(rid: str) -> dict[str, bool]:
     """Run the routine now, exactly as the schedule would: as its owner,
     without the caller's token or claims, at basic access
     (``routine_runner.spawn``). Does not move the schedule; 409 while the
-    routine runs (a Run now or a scheduled run)."""
+    routine runs (a Run now or a scheduled run), also while its run waits
+    for a slot in this process (``routine_runner.holds``)."""
     principal = store.caller()
     async with SessionLocal() as db:
         if await rs.get_routine(db, principal, rid) is None:
             raise HTTPException(status_code=404, detail=NOT_FOUND)
+        if routine_runner.holds(rid):
+            raise HTTPException(status_code=409, detail=IS_RUNNING)
         if not await rs.claim_now(db, principal, rid, rs.utcnow()):
             raise HTTPException(status_code=409, detail=IS_RUNNING)
     routine_runner.spawn(rid)
