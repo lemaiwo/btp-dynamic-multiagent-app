@@ -10,7 +10,8 @@ Standard library and pydantic only, no FastAPI and no database: the storage
 all read the same rules from here.
 
 The request model refuses rather than repairs: a prompt with a control
-character other than line feed and tab is refused (not stripped), a time is
+character other than line feed and tab is refused (not stripped; only a
+carriage return is first made a line feed, as a pasted CRLF text), a time is
 exactly ``HH:MM`` in ASCII digits, ``weekday`` belongs to a weekly routine
 only. Every refusal is a fixed text naming the field and the rule, never the
 value (the app's 422 handler drops the input).
@@ -132,6 +133,16 @@ class RoutineIn(BaseModel):
     prompt: Annotated[str, Field(min_length=1, max_length=PROMPT_MAX)]
     schedule: ScheduleIn
     enabled: bool
+
+    @field_validator("prompt", mode="before")
+    @classmethod
+    def _line_feeds(cls, value: Any) -> Any:
+        # A CRLF or a lone CR (a pasted Windows text) becomes a line feed
+        # before the length and character checks: the stored prompt holds
+        # line feeds only. A non-string is left for the strict type check.
+        if isinstance(value, str):
+            return value.replace("\r\n", "\n").replace("\r", "\n")
+        return value
 
     @field_validator("prompt")
     @classmethod
