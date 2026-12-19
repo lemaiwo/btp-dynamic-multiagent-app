@@ -575,6 +575,32 @@ def require_joule_user(request: Request) -> dict[str, Any]:
     return claims
 
 
+_APPROVER_REQUIRED = "Approver scope required"
+
+
+def require_approver(request: Request) -> dict[str, Any]:
+    """The inbox (``agents/inbox_routes.py``): the `<xsappname>.approver` OR
+    the `<xsappname>.admin` scope, and a signed-in user.
+
+    A decision on a waiting workflow item is a person's, recorded under
+    their principal: a client-credentials (technical) token is refused even
+    when it carries a scope, with the fixed text of `require_joule_user`
+    (`is_user_token`). In local dev (no validator) everyone passes as
+    `local-dev`, as for every other scope.
+    """
+    validator = get_validator()
+    if validator is None:
+        return {"user_name": "local-dev", "scope": ["approver"]}
+    payload = _validated_claims(request, validator)
+    if not (validator.has_scope(payload, "approver") or validator.has_scope(payload, "admin")):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail=_APPROVER_REQUIRED)
+    if not is_user_token(payload):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN, detail=_JOULE_USER_REQUIRED
+        )
+    return payload
+
+
 def require_jobscheduler(request: Request) -> dict[str, Any]:
     """Ensure the caller holds the `<xsappname>.JOBSCHEDULER` scope.
 
