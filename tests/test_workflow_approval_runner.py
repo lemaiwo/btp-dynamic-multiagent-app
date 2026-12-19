@@ -1316,3 +1316,35 @@ async def test_a_main_line_continuation_cancelled_in_its_preflight_ends_the_run(
     run = await run_row(run_id)
     assert run.status == "interrupted", run.error
     assert "shutting down" in run.error
+
+
+async def test_a_second_continuation_is_not_interrupted_by_the_first_ones_cleanup():
+    hold = asyncio.Event()
+    fakes = install(FakeAgent("reader", items=items(("m1", ["billing"]))),
+                    FakeAgent("second", hold=hold), FakeAgent("brancher"),
+                    FakeAgent("first"))
+    run_id = await run_workflow("two-continuations", [
+        step(1, agent="reader", fan_out=True),
+        step(1, agent="brancher", branch="billing"),
+        approval(2, branch="billing", title="One"),
+        step(3, agent="first", branch="billing"),
+        approval(4, branch="billing", title="Two"),
+        step(5, agent="second", branch="billing"),
+    ], branches=[BILLING])
+    (one,) = await approval_rows(run_id)
+    await decide(one.id)
+    _one, two = await approval_rows(run_id)
+    # Approval Two is approved at once: its continuation sets the item
+    # `running` and is still in its step...
+    await approvals.decide(two.id, "approve", "a@example.com")
+    await asyncio.wait_for(fakes["second"].started.wait(), 5)
+    assert (await item_rows(run_id))["m1"].status == "running"
+    # ...when continuation One's cleanup runs (its `finally`, late).
+    async with SessionLocal() as s:
+        first = approvals._snap(await s.get(WorkflowApproval, one.id))
+    await approvals._close_stalled(first, cancelled=False)
+    assert (await item_rows(run_id))["m1"].status == "running"
+    hold.set()
+    await drain()
+    assert (await item_rows(run_id))["m1"].status == "success"
+    assert (await run_row(run_id)).status == "success"
