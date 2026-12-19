@@ -4225,7 +4225,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `force` while it still runs, so a decision that lands during the first pass
     does not settle under it. A run left `interrupted` that has item approvals
     is recomputed from its item rows when the last of them closes (its `error`
-    kept); an `interrupted` run without item approvals is never touched.
+    kept) and becomes `partial` at best, never `success`, since the
+    interruption is not undone; an `interrupted` run without item approvals is
+    never touched. A `waiting` run with nothing open (no waiting approval, no
+    unfinished rejection: `list_waiting_runs_to_settle`) is settled by
+    `settle_waiting_runs`, called by the retention pass and the startup sweep,
+    so a settle that failed after the last approval closed does not leave it
+    `waiting` for good.
   - **Decide.** `decide(approval_id, decision, principal, note)`: the
     decision is `approve`, `reject` or `expire` (anything else, a non-string
     included, is a `ValueError` before the database is read), the note goes
@@ -4238,8 +4244,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     route's 409), logged as one INFO line; any other row that is no longer
     `waiting` is `AlreadyDecided`. One INFO line names approval id, decision
     and principal, never the text or the note. `decided_by` is the principal,
-    or `sha256:<hex>` of it when it is over 255 characters (`principal_key`,
-    the notifications' marker key). **Approve:** the step run is `success` with
+    or `sha256:<hex>` of it when it is over 255 characters
+    (`agents.notifications.principal_key`, the public name of the marker key
+    rule; `_marker_key` stays as an alias). **Approve:** the step run is `success` with
     the approval text as its output, then `resume` runs in a task created with
     an EMPTY `contextvars.Context()` and kept in `_tasks`. **Reject and
     expire:** the step run is `rejected` (expire: error `The approval expired
@@ -4269,23 +4276,37 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     sets the item run `running` and runs the item's remaining part (the rest of
     that branch, the later branches, the join) bounded by
     `run_timeout_seconds`. A further approval step waits again with a new row.
-    In `finally`, `finish_workflow_approval_resume` and `settle_run` run, also
-    after a failure or a cancel (a cancel leaves the item `interrupted`).
+    Item continuations of one workflow share an `asyncio.Semaphore` of its
+    `max_parallel_items` (`_continuation_slots`, one per workflow id and size,
+    per process and event loop; held around setting the item `running` and
+    running it; a queued item stays `waiting`; a size change makes a new
+    semaphore, so old and new continuations can overlap once). In `finally`,
+    `_close_stalled` runs first: an approved item (or main-line run) whose
+    continuation ended before it set the item `running` (a cancel during the
+    preflight or the wait for a slot) is marked `interrupted` by
+    `db.interrupt_stalled_item`, ONE conditional `UPDATE` that leaves an item
+    with a waiting approval of its own alone; such an item is not "seen", so a
+    later run does not skip it. Then `finish_workflow_approval_resume` and
+    `settle_run` run, also after a failure or a cancel.
   - **Expiry, restart, shutdown.** `expire_due` is a pass of the daily
     retention loop in `app.py` (and of its startup pass; one INFO line `Retention:
     n workflow approval(s) expired`): every waiting approval past `expires_at`
     is decided `expire` (same effect as a reject, `decided_by` empty). It ends
     with `finish_rejections`, which completes rejections a failure cut short
     (`list_unsettled_rejections`: a step, item or main-line run still `waiting`
-    after a rejected or expired decision), only for rows decided at least
-    `SETTLE_GRACE` (10 minutes) earlier so a decision that is still acting is
-    not picked up twice; a row decided less than 10 minutes before a restart
-    waits for the next daily pass. So an approval can wait up to about a day
+    after a rejected or expired decision). The daily pass takes only rows
+    decided at least `SETTLE_GRACE` (10 minutes) earlier, so a decision that is
+    still acting is not picked up twice; the startup call
+    (`sweep_resuming_at_startup`) uses `grace=timedelta(0)`, since no decision
+    of this process is in flight then. `expire_due` also calls
+    `settle_waiting_runs`. So an approval can wait up to about a day
     past `expires_at`, unless somebody tries to decide it (that expires it at
     once and answers 409). `sweep_resuming_at_startup` (lifespan, after the
     existing sweeps) closes every approval whose `resume_status` is `running`:
     `finished`, its running item (or, on the main line, every running item and
-    step row of the run) `interrupted` with `RESTART_TEXT`, a main-line run
+    step row of the run) `interrupted` with `RESTART_TEXT` (an approved item
+    still `waiting` because its continuation never started is closed the same
+    way by `interrupt_stalled_item`), a main-line run
     with nothing else open `interrupted` (`RESTART_RUN_TEXT`; with items that
     still wait the run stays `waiting`), then `settle_run`; a run that only
     waits is untouched. `cancel_all()` cancels the continuations at shutdown,
@@ -4320,11 +4341,18 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     exactly as before (the summary of a finished run is byte for byte the old
     one, pinned by a test). Both UIs word the new statuses.
   - **Accepted limits.** One app instance is assumed, as for every runner (the
-    per-run settle lock and the task set are in memory). A later run of the
-    workflow may overlap a continuation on the target system. A run that
+    per-run settle lock, the continuation slots and the task set are in
+    memory). A later run of the workflow may overlap a continuation on the
+    target system. A continuation carries no bearer token, even when the first
+    pass was a "Run now" that carried the trigger's JWT, so a step on a `jwt`
+    MCP server or a `user_context` destination can work before an approval
+    step and fail after it (decided: not changed). A run that
     failed on its run timeout stays `failed` after a later approval of one of
     its items (only `interrupted` runs are recomputed). The expiry is the
     daily pass, see above. A late decision, also a reject, answers 409.
+  - **Size.** `agents/workflow_runner.py` (about 1,340 lines) and
+    `agents/step_kinds.py` (about 1,210) are over the 1,000-line maximum and are
+    split candidates (by concern: the item and branch drivers, the step kinds).
   - **Tests.** `tests/test_workflow_approval_storage.py`,
     `tests/test_workflow_approval_runner.py` (fake specialists, the
     continuation tasks gathered), `tests/test_workflow_approval_routes.py`,
@@ -4834,11 +4862,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `(partly priced)` when `complete` is false, `no price for this model` in place of an
   amount when `complete` is false and the amount 0; nothing for `null`); `tests/test_admin_ui.py`.
   **Workflow approval steps** (2.56.0): the step editor offers the kind
-  `approval` (`STEP_KINDS`, with a hint) with a title input (maxlength 200) and
+  `approval` (`STEP_KINDS`, with a hint) with a title input (no `maxlength`: a browser counts UTF-16 units) and
   "expires after (hours)" (default 168); `approvalStepConfig` is the one
   reading: the title is TRIMMED before it is sent (the server refuses edge
   whitespace; the other pin fields on this page are sent as typed), 1 to 200
-  characters, and the hours a whole number 1 to 720 (`validity.badInput`
+  characters counted in code points (`Array.from(title).length`, as the server
+  counts), and the hours a whole number 1 to 720 (`validity.badInput`
   refused), each refusal a fixed toast before the save. The config is sent as
   exactly `{title, expires_after_hours}` with `agent_name` empty, and a row of
   this kind is never the fan-out step; "not the first main-line step" is left
