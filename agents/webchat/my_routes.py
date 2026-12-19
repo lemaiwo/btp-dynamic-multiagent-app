@@ -31,7 +31,7 @@ from agents.access import ADVANCED, BASIC, agent_allowed, caller_is_developer, t
 from agents.auth import require_user
 from agents.db import SessionLocal, SkillConfig
 from agents.multipart_form import FormRefused, FormSpec, read_multipart
-from agents.webchat import my_draft, my_store, run, store
+from agents.webchat import my_draft, my_store, routine_routes, routine_store, run, store
 from agents.webchat import my_models as m
 from agents.webchat import user_agents as ua
 
@@ -220,7 +220,12 @@ async def replace_my_agent(aid: str, body: m.AgentIn) -> dict[str, Any]:
 async def delete_my_agent(aid: str) -> Response:
     principal = store.caller()
     async with SessionLocal() as db:
-        await my_store.delete_agent(db, await _my_agent(db, principal, aid))
+        row = await _my_agent(db, principal, aid)
+        # The caller's routines on this agent are switched off in the same
+        # transaction (``last_error`` ``agent_unavailable``).
+        await routine_store.disable_for_agent(db, principal, f"{ua.MINE_PREFIX}{row.id}",
+                                              commit=False)
+        await my_store.delete_agent(db, row)
     return Response(status_code=204)
 
 
@@ -388,3 +393,9 @@ async def import_bundle(
         except IntegrityError:
             await db.rollback()
             raise HTTPException(status_code=409, detail=IMPORT_COLLIDED) from None
+
+
+# ---------------------------------------------------------------------------
+# Routines (``routine_routes``: ``/chat/api/my/routines``)
+# ---------------------------------------------------------------------------
+router.include_router(routine_routes.router)
