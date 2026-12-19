@@ -5738,6 +5738,74 @@ async def list_unsettled_rejections(
     return list(result.scalars().all())
 
 
+async def list_waiting_runs_to_settle(session: AsyncSession) -> list[str]:
+    """Ids of ``waiting`` runs that nothing will settle any more.
+
+    No approval of the run is open (``waiting``, or a continuation still
+    ``running``) and none is a rejection that did not finish (a rejected or
+    expired approval whose step run, item run or main-line run still says
+    ``waiting``: ``finish_rejections`` completes that one first, and a
+    settle now would count its item as failed). Left by a settle that failed
+    after the last approval closed. String columns only.
+    """
+    open_approval = exists().where(
+        WorkflowApproval.workflow_run_id == WorkflowRun.id,
+        or_(WorkflowApproval.status == APPROVAL_WAITING,
+            WorkflowApproval.resume_status == RESUME_RUNNING),
+    )
+    step_waiting = exists().where(
+        WorkflowStepRun.id == WorkflowApproval.step_run_id,
+        WorkflowStepRun.status == "waiting",
+    )
+    item_waiting = exists().where(
+        WorkflowItemRun.id == WorkflowApproval.item_run_id,
+        WorkflowItemRun.status == "waiting",
+    )
+    unfinished_rejection = exists().where(
+        WorkflowApproval.workflow_run_id == WorkflowRun.id,
+        WorkflowApproval.status.in_(("rejected", "expired")),
+        or_(step_waiting, item_waiting, WorkflowApproval.item_run_id.is_(None)),
+    )
+    result = await session.execute(
+        select(WorkflowRun.id).where(
+            WorkflowRun.status == "waiting",
+            ~open_approval,
+            ~unfinished_rejection,
+        ).order_by(WorkflowRun.id)
+    )
+    return list(result.scalars().all())
+
+
+async def interrupt_stalled_item(
+    session: AsyncSession, item_run_id: str, *, error: str
+) -> bool:
+    """Mark an item ``interrupted`` that an approved continuation left open.
+
+    One conditional UPDATE by rowcount: only while the item is ``running``
+    or ``waiting`` AND it has no ``waiting`` approval of its own (an item
+    that waits at its next approval is left alone). For a continuation that
+    ended before it set the item ``running`` (a cancel during its preflight,
+    a process that died after the decision's commit): ``waiting`` is a seen
+    status, so the item would otherwise be skipped by every later run.
+    Commits; True when the row changed.
+    """
+    own_waiting = exists().where(
+        WorkflowApproval.item_run_id == item_run_id,
+        WorkflowApproval.status == APPROVAL_WAITING,
+    )
+    result = await session.execute(
+        update(WorkflowItemRun)
+        .where(WorkflowItemRun.id == item_run_id,
+               WorkflowItemRun.status.in_(OPEN_PART_STATUSES),
+               ~own_waiting)
+        .values(status="interrupted", error=error,
+                finished_at=datetime.now(timezone.utc))
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return (result.rowcount or 0) == 1
+
+
 async def run_has_open_approvals(session: AsyncSession, run_id: str) -> bool:
     """Does this run still wait for a person, or run a continuation?"""
     result = await session.execute(

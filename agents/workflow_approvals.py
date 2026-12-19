@@ -38,6 +38,7 @@ import contextvars
 import json
 import logging
 import unicodedata
+import weakref
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -59,20 +60,19 @@ from agents.db import (
     get_workflow_parts,
     get_workflow_run,
     interrupt_open_parts,
+    interrupt_stalled_item,
     list_expired_workflow_approvals,
     list_item_runs,
     list_resuming_workflow_approvals,
     list_unsettled_rejections,
+    list_waiting_runs_to_settle,
     list_workflow_approvals,
     run_has_open_approvals,
     set_item_run_open,
     set_step_run_waiting,
 )
 from agents.errors import exception_class
-
-# The rule that keys a principal of any length into a String(255) column:
-# itself, or `sha256:<hex>` when it does not fit (the notification marker's).
-from agents.notifications import _marker_key as principal_key
+from agents.notifications import principal_key
 from agents.step_kinds import APPROVAL_KIND, approval_config
 
 logger = logging.getLogger(__name__)
@@ -104,6 +104,13 @@ RESTART_TEXT = "Interrupted (app restart) while the approved continuation ran."
 RESTART_RUN_TEXT = (
     "Run was interrupted (app restart) while an approved continuation ran."
 )
+CANCEL_RUN_TEXT = (
+    "Run was interrupted (app shutting down) while an approved continuation ran."
+)
+ENDED_TEXT = "Interrupted: the approved continuation ended before the item finished."
+ENDED_RUN_TEXT = (
+    "Run was interrupted: the approved continuation ended before it finished."
+)
 
 # The run statuses a settle may still change; any other one is an outcome.
 _SETTLEABLE = ("running", "waiting")
@@ -133,6 +140,22 @@ class _RunLock:
 # interleave between the two. An entry is removed only when nobody holds or
 # waits for it AND the run has an outcome (see ``_settling``).
 _settle_locks: dict[str, _RunLock] = {}
+
+# Item continuations per workflow, held to its `max_parallel_items` (the first
+# pass has its own semaphore; a main-line continuation runs its items under
+# that one). Per process and per event loop, made on demand and keyed by the
+# workflow id AND the size, so a changed size takes effect for the next ones.
+_item_slots: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+def _continuation_slots(workflow) -> asyncio.Semaphore:
+    size = max(1, int(getattr(workflow, "max_parallel_items", 1) or 1))
+    per_loop = _item_slots.setdefault(asyncio.get_running_loop(), {})
+    key = (workflow.id, size)
+    slots = per_loop.get(key)
+    if slots is None:
+        slots = per_loop[key] = asyncio.Semaphore(size)
+    return slots
 
 
 class ApprovalPending(Exception):
@@ -442,6 +465,11 @@ async def settle_run(
             failed = len(statuses) - succeeded - skipped
             if failed:
                 new_status = "partial" if succeeded or skipped else "failed"
+            elif status == "interrupted":
+                # The first pass was cut off: items it never reached have no
+                # rows, so a recomputed interrupted run is `partial` at best
+                # (its error, the interruption's reason, is kept).
+                new_status = "partial"
             else:
                 new_status = "success"
             summary = _summary(total, succeeded, failed, skipped, rejected, 0, later)
@@ -668,6 +696,7 @@ async def resume(approval_id: str) -> None:
     from agents.nexus.context import nexus_run
 
     snap = None
+    cancelled = False
     try:
         async with SessionLocal() as session:
             row = await get_workflow_approval(session, approval_id)
@@ -687,6 +716,7 @@ async def resume(approval_id: str) -> None:
             else:
                 await _resume_item(snap, state)
     except asyncio.CancelledError:
+        cancelled = True
         raise
     except Exception:  # noqa: BLE001
         logger.exception("Continuation of approval %s failed", approval_id)
@@ -694,6 +724,9 @@ async def resume(approval_id: str) -> None:
             await _fail_item(snap.item_run_id, "The continuation failed.")
     finally:
         if snap is not None:
+            # Before the continuation counts as finished: while it is still
+            # open, no pass settles the run beside this.
+            await _close_stalled(snap, cancelled=cancelled)
             try:
                 async with SessionLocal() as session:
                     await finish_workflow_approval_resume(session, approval_id)
@@ -705,6 +738,40 @@ async def resume(approval_id: str) -> None:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Workflow run %s could not be settled (%s)",
                                snap.workflow_run_id, type(exc).__name__)
+
+
+async def _close_stalled(snap, *, cancelled: bool) -> None:
+    """What a continuation that ended left open becomes ``interrupted``.
+
+    Its item (or, on the main line, its run) still ``waiting`` or
+    ``running`` without a ``waiting`` approval of its own: the continuation
+    ended before it set the item ``running`` (a cancel during the preflight
+    or the wait for a slot) or before it recorded an outcome. Never raises.
+    """
+    from agents import workflow_runner as runner
+
+    try:
+        if snap.item_run_id is not None:
+            text = runner._cancel_message({"timed_out": False}) if cancelled else ENDED_TEXT
+            async with SessionLocal() as session:
+                await interrupt_stalled_item(session, snap.item_run_id, error=text)
+            return
+        async with SessionLocal() as session:
+            run = await get_workflow_run(session, snap.workflow_run_id)
+            if run is None or run.status not in _SETTLEABLE:
+                return
+            others = [a for a in await list_workflow_approvals(
+                session, run_id=snap.workflow_run_id)
+                if a.id != snap.id and (a.status == "waiting"
+                                        or a.resume_status == RESUME_RUNNING)]
+        if not others:
+            await runner._finalize(
+                snap.workflow_run_id, status="interrupted",
+                error=CANCEL_RUN_TEXT if cancelled else ENDED_RUN_TEXT,
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Approval %s: what its continuation left open could not be "
+                       "closed (%s)", snap.id, exception_class(exc))
 
 
 async def _fail_item(item_run_id: str, message: str) -> None:
@@ -756,24 +823,27 @@ async def _resume_item(snap, state: dict) -> None:
         "sources": _sources(state.get("sources")),
         "done_sources": _sources(state.get("done_sources")),
     }
-    async with SessionLocal() as session:
-        await set_item_run_open(session, item_run_id, status="running")
-    runner._cancel_reason.set({"timed_out": False})
-    try:
-        await runner._run_bounded(
-            runner._drive_item(
-                run_id, item_run_id, item.id,
-                lambda: runner._run_item_rest(
-                    run_id, workflow, branches, branch_steps, after,
-                    agent_rows, item, item_run_id, fan, resume=position,
+    # Approving many items at once runs no more of them side by side than
+    # the workflow's `max_parallel_items`; a queued item stays `waiting`.
+    async with _continuation_slots(workflow):
+        async with SessionLocal() as session:
+            await set_item_run_open(session, item_run_id, status="running")
+        runner._cancel_reason.set({"timed_out": False})
+        try:
+            await runner._run_bounded(
+                runner._drive_item(
+                    run_id, item_run_id, item.id,
+                    lambda: runner._run_item_rest(
+                        run_id, workflow, branches, branch_steps, after,
+                        agent_rows, item, item_run_id, fan, resume=position,
+                    ),
                 ),
-            ),
-            workflow.run_timeout_seconds,
-        )
-    except asyncio.TimeoutError:
-        # _drive_item recorded the item `interrupted` (run timeout).
-        logger.warning("Continuation of workflow run %s exceeded its %ss timeout",
-                       run_id, workflow.run_timeout_seconds)
+                workflow.run_timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            # _drive_item recorded the item `interrupted` (run timeout).
+            logger.warning("Continuation of workflow run %s exceeded its %ss timeout",
+                           run_id, workflow.run_timeout_seconds)
 
 
 # ---------------------------------------------------------------------------
@@ -783,8 +853,10 @@ async def expire_due(now: datetime | None = None) -> int:
     """Decide every waiting approval past its ``expires_at`` as ``expired``.
 
     Same effect as a rejection, with no ``decided_by``. Called from the
-    app's daily retention pass. Never raises (but cancellation); answers
-    how many expired.
+    app's daily retention pass. Then completes the rejections a failure cut
+    short (``finish_rejections``) and settles the waiting runs nothing will
+    settle any more (``settle_waiting_runs``). Never raises (but
+    cancellation); answers how many expired.
     """
     now = now or datetime.now(timezone.utc)
     try:
@@ -804,10 +876,40 @@ async def expire_due(now: datetime | None = None) -> int:
             logger.warning("Workflow approval %s could not expire (%s)",
                            approval_id, type(exc).__name__)
     await finish_rejections(now)
+    await settle_waiting_runs()
     return expired
 
 
-async def finish_rejections(now: datetime | None = None) -> int:
+async def settle_waiting_runs() -> int:
+    """Settle every ``waiting`` run with no open approval and no unfinished
+    rejection (``db.list_waiting_runs_to_settle``): a settle that failed
+    after its last approval closed would leave it ``waiting`` for good, and
+    the admin pages poll a waiting run. Answers how many were settled.
+    Never raises (but cancellation).
+    """
+    try:
+        async with SessionLocal() as session:
+            run_ids = await list_waiting_runs_to_settle(session)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Waiting workflow runs could not be read (%s)",
+                       exception_class(exc))
+        return 0
+    settled = 0
+    for run_id in run_ids:
+        try:
+            await settle_run(run_id)
+            settled += 1
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Workflow run %s could not be settled (%s)",
+                           run_id, exception_class(exc))
+    if settled:
+        logger.info("Settled %d waiting workflow run(s) with nothing left open", settled)
+    return settled
+
+
+async def finish_rejections(
+    now: datetime | None = None, *, grace: timedelta = SETTLE_GRACE
+) -> int:
     """Complete the rejections a failure cut short; answers how many.
 
     A rejected or expired approval decided at least ``SETTLE_GRACE`` before
@@ -816,14 +918,15 @@ async def finish_rejections(now: datetime | None = None) -> int:
     logged it). The grace keeps a decision that is still being acted on out.
     A step still ``waiting`` gets the whole rejection again; a step already
     closed only its item (or run), so no skipped step is written twice. Run
-    by ``expire_due`` (the retention pass, which also runs at startup).
-    Never raises (but cancellation).
+    by ``expire_due`` (the retention pass) with the grace, and by
+    ``sweep_resuming_at_startup`` with ``grace=timedelta(0)``: at startup no
+    decision of this process is in flight. Never raises (but cancellation).
     """
     now = now or datetime.now(timezone.utc)
     try:
         async with SessionLocal() as session:
             rows = [_snap(r) for r in
-                    await list_unsettled_rejections(session, now - SETTLE_GRACE)]
+                    await list_unsettled_rejections(session, now - grace)]
             steps = {}
             for snap in rows:
                 step_row = await session.get(WorkflowStepRun, snap.step_run_id)
@@ -852,9 +955,14 @@ async def sweep_resuming_at_startup() -> int:
 
     Each approved approval whose continuation is still marked running: the
     continuation is marked finished; its item's (or, on the main line, its
-    run's) ``running`` item and step rows ``interrupted``; a main-line run
-    with nothing else open ``interrupted`` too; then the run is settled.
-    Runs that only wait are untouched. Never raises (but cancellation).
+    run's) ``running`` item and step rows ``interrupted``, and its item too
+    when it still says ``waiting`` with no ``waiting`` approval of its own
+    (the decision was committed, the continuation never started); a
+    main-line run with nothing else open ``interrupted`` too; then the run
+    is settled. Runs that only wait are untouched. Then, with no grace (no
+    decision of this process is in flight), the rejections a failure cut
+    short are completed and the waiting runs with nothing open settled.
+    Never raises (but cancellation).
     """
     try:
         async with SessionLocal() as session:
@@ -875,6 +983,11 @@ async def sweep_resuming_at_startup() -> int:
                 await interrupt_open_parts(
                     session, run_id, error=RESTART_TEXT, item_run_id=snap.item_run_id,
                 )
+                if snap.item_run_id is not None:
+                    # The decision's commit came, the continuation never set
+                    # the item `running`: it still says `waiting`.
+                    await interrupt_stalled_item(session, snap.item_run_id,
+                                                 error=RESTART_TEXT)
                 open_now = await run_has_open_approvals(session, run_id)
                 run = await get_workflow_run(session, run_id)
                 run_status = run.status if run is not None else None
@@ -889,6 +1002,9 @@ async def sweep_resuming_at_startup() -> int:
                            snap.id, type(exc).__name__)
     if swept:
         logger.info("Closed %d approval continuation(s) cut off by a restart", swept)
+    # No decision of this process is in flight yet: no grace.
+    await finish_rejections(grace=timedelta(0))
+    await settle_waiting_runs()
     return swept
 
 
