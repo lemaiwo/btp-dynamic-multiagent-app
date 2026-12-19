@@ -299,6 +299,42 @@ const buttons = () => [...detail().querySelectorAll('button.decide')];
   buttons()[1].click();
   await tick();
   check('Decline: POST {decision: reject}, no answer', eq(calls.find((c) => c.method === 'POST')?.body, { decision: 'reject' }) && notes.some(([t]) => t === 'Declined.'));
+
+  // 409 on an input item: the input's own texts, shown as the server sends them
+  waiting = [input({ id: 'i3' })];
+  items.i3 = detailOf(input({ id: 'i3' }));
+  await page.load();
+  rows()[0].querySelector('button').click();
+  await tick();
+  q('textarea.detail-answer').value = '4711';
+  answers['POST /inbox/api/items/i3/decision'] = { status: 409, body: { detail: 'This request was already answered or declined.' } };
+  items.i3 = detailOf(input({ id: 'i3', status: 'approved', decided_by: 'carla', decided_at: '2026-12-19T09:40:00Z' }), { answer: '4712' });
+  waiting = [];
+  calls.length = 0;
+  buttons()[0].click();
+  await tick();
+  check('409 on an input: "This request was already answered or declined.", the list reloaded',
+    q('.detail-error').textContent === 'This request was already answered or declined.' && !q('.detail-error').hidden
+    && calls.some((c) => c.path === '/inbox/api/items?status=waiting') && !rows().length);
+  check('409 on an input: read-only with the other person\'s answer', !buttons().length && q('.detail-status').textContent.startsWith('Answered by carla')
+    && q('.detail-answer-view').textContent === '4712');
+  check('409 on an input: no approval wording anywhere in the pane', !/approval/i.test(detail().textContent));
+  delete answers['POST /inbox/api/items/i3/decision'];
+
+  waiting = [input({ id: 'i4', expires_at: '2026-12-19T08:00:00Z' })];
+  items.i4 = detailOf(input({ id: 'i4', expires_at: '2026-12-19T08:00:00Z' }));
+  await page.load();
+  rows()[0].querySelector('button').click();
+  await tick();
+  answers['POST /inbox/api/items/i4/decision'] = { status: 409, body: { detail: 'This request has expired.' } };
+  items.i4 = detailOf(input({ id: 'i4', status: 'expired', expires_at: '2026-12-19T08:00:00Z', decided_at: '2026-12-19T09:59:00Z' }));
+  waiting = [];
+  buttons()[1].click();
+  await tick();
+  check('409 on an expired input: "This request has expired.", read-only "Expired"',
+    q('.detail-error').textContent === 'This request has expired.' && !buttons().length && q('.detail-status').textContent.startsWith('Expired')
+    && !/approval/i.test(detail().textContent));
+  delete answers['POST /inbox/api/items/i4/decision'];
 }
 
 // Back on a narrow screen
