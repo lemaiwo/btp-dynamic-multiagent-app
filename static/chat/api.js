@@ -101,6 +101,8 @@ export const createMyAgent = (body) => request('/my/agents', { method: 'POST', b
 export const getMyAgent = (id) => request(`/my/agents/${encodeURIComponent(id)}`);
 export const updateMyAgent = (id, body) => request(`/my/agents/${encodeURIComponent(id)}`, { method: 'PUT', body });
 export const deleteMyAgent = (id) => request(`/my/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+/** POST /my/agents/draft {description} -> {name, description, instructions}; stores nothing. */
+export const draftMyAgent = (description) => request('/my/agents/draft', { method: 'POST', body: { description } });
 export const listMySkills = () => request('/my/skills');
 export const createMySkill = (body) => request('/my/skills', { method: 'POST', body });
 export const getMySkill = (id) => request(`/my/skills/${encodeURIComponent(id)}`);

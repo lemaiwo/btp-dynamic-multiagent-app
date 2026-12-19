@@ -616,6 +616,10 @@ dialog.panel::backdrop { background: rgba(10, 20, 30, 0.35); }
 .field.invalid input, .field.invalid select, .field.invalid textarea, .check-group.invalid { border-color: var(--danger); }
 .counter { margin: 0; font-size: 12px; color: var(--faint); text-align: right; font-variant-numeric: tabular-nums; }
 .counter.over { color: var(--danger); }
+.draft-section { padding: 12px 14px; border: 1px dashed var(--line-strong); border-radius: 10px; background: var(--surface); }
+.draft-section .field textarea { resize: vertical; min-height: 64px; }
+.draft-section .section-sub { margin: 0; }
+.draft-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
 .field-error { margin: 0; font-size: 12.5px; color: var(--danger); }
 .field-error[hidden] { display: none; }
 .check-group { border: 1px solid var(--line); border-radius: 10px; padding: 6px 12px 8px; margin: 0 0 10px; min-width: 0; }

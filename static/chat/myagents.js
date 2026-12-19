@@ -73,6 +73,7 @@ export const LIMITS = {
   consults: 10,
   tools: 5,
   agents: 50,
+  draft: 2_000,
   bundleBytes: 1024 * 1024,
 };
 
@@ -99,6 +100,10 @@ export const TEXTS = {
   server: 'The server did not accept this value.',
   bundle_type: 'Pick a .json file.',
   bundle_size: 'The file is over 1 MB.',
+  draft_empty: 'Describe the agent first, in a sentence or two.',
+  draft_long: 'Describe the agent in at most 2,000 characters.',
+  draft_failed: 'The draft could not be written. Try again.',
+  draft_replace: 'Replace the name, description and instructions with a new draft?',
 };
 
 // C0/C1 controls except tab, LF, CR; one line = none of those either
@@ -111,6 +116,18 @@ function checkText(value, { min = 0, max, oneLine = false }) {
   if (CONTROL_RE.test(v)) return 'control';
   if (oneLine && LINE_RE.test(v)) return 'length';
   return null;
+}
+
+/** The "Describe your agent" text -> a fixed text, or '' when it may be sent
+ * (the server's rules: 1 to 2,000 characters after trimming, tab and line feed
+ * the only control characters). */
+export function validateDraft(value) {
+  const v = typeof value === 'string' ? value : '';
+  if (CONTROL_RE.test(v) || /\r/.test(v)) return TEXTS.control;
+  const t = v.trim();
+  if (!t) return TEXTS.draft_empty;
+  if (t.length > LIMITS.draft) return TEXTS.draft_long;
+  return '';
 }
 
 /**

@@ -701,7 +701,7 @@ console.log('\n== tool sources (addendum g) ==');
   // a server 422 at tools is shown at the field
   editor.openAgent({ agent: null, catalog, mine, models: [], developer: true });
   dlg().querySelector('input[type=text]').value = 'Ticket bot';
-  dlg().querySelector('textarea').value = 'Answer tickets.';
+  dlg().querySelector('textarea.instructions').value = 'Answer tickets.';
   toolBoxes()[1].checked = true;
   answer = { status: 422, body: { detail: [{ loc: ['body', 'tools', 0], msg: 'tools: not a tool source you can use', type: 'value_error' }] } };
   dlg().querySelector('form').dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
@@ -732,6 +732,109 @@ console.log('\n== tool sources (addendum g) ==');
   const tag = (row) => row.querySelector('.share-tag')?.textContent || null;
   check('admin list: "Shares tools" for a catalogue agent that is a tool source', tag(adminRows[0]) === 'Shares tools' && tag(adminRows[1]) === null, JSON.stringify(adminRows.map(tag)));
   host.remove();
+}
+
+// ---------------------------------------------------------------- agent from one prompt
+console.log('\n== agent from one prompt ==');
+{
+  check('validateDraft: empty, too long and control characters are refused with fixed texts',
+    my.validateDraft('   ') === my.TEXTS.draft_empty && my.validateDraft('x'.repeat(2001)) === my.TEXTS.draft_long
+    && my.validateDraft('a\u0007') === my.TEXTS.control && my.validateDraft(`  ${'x'.repeat(2000)}\n`) === ''
+    && my.validateDraft('line\n\tline') === '');
+
+  const { createAgentEditor } = await import('../static/chat/render/agentEditor.js');
+  const editor = createAgentEditor({ notify: () => {}, onSaved: () => {} });
+  // this editor's own dialog (an earlier section made one too)
+  const dlg = () => [...document.querySelectorAll('dialog.panel')].at(-1);
+  const catalog = { agents: [], skills: [], tool_sources: [] };
+  const mine = { agents: [], skills: [] };
+  const draftBox = () => dlg().querySelector('textarea.draft-prompt');
+  const draftBtn = () => dlg().querySelector('button.draft-btn');
+  const nameIn = () => dlg().querySelector('input[type=text]');
+  const descIn = () => dlg().querySelectorAll('input[type=text]')[1];
+  const instrIn = () => dlg().querySelector('textarea.instructions');
+  const formErr = () => dlg().querySelector('.form-error');
+  const tick = () => new Promise((r) => setTimeout(r, 20));
+  const calls = [];
+  let answer = { status: 200, body: {} };
+  let release = null;
+  globalThis.fetch = async (url, init) => {
+    calls.push({ url, init });
+    if (release) await new Promise((r) => { const go = release; release = null; go(r); });
+    const { status, body } = answer;
+    return { ok: status < 300, status, headers: { get: () => 'application/json' }, json: async () => body, text: async () => JSON.stringify(body) };
+  };
+  const asked = [];
+  let confirmAnswer = true;
+  dom.window.confirm = (text) => { asked.push(text); return confirmAnswer; };
+
+  // a new agent: the box and button sit above the fields
+  editor.openAgent({ agent: null, catalog, mine, models: [], developer: false });
+  check('editor: "Describe your agent" box and a Draft button above the fields',
+    draftBox() && draftBtn() && draftBtn().textContent === 'Draft'
+    && (draftBox().compareDocumentPosition(nameIn()) & dom.window.Node.DOCUMENT_POSITION_FOLLOWING) !== 0
+    && dlg().querySelector(`label[for="${draftBox().id}"]`).textContent === 'Describe your agent');
+
+  // an empty box is refused in the editor, nothing sent
+  draftBtn().click();
+  await tick();
+  check('Draft with an empty box: the fixed text in the error line, nothing sent', calls.length === 0 && !formErr().hidden && formErr().textContent === my.TEXTS.draft_empty);
+
+  // the happy path on empty fields: no question, the three fields filled as values
+  draftBox().value = 'An agent that checks <b>invoices</b>';
+  let gate;
+  release = (r) => { gate = r; };
+  answer = { status: 200, body: { name: 'Invoice checker', description: '<img src=x onerror=alert(1)>', instructions: 'You check invoices.\nYou do not pay them.' } };
+  draftBtn().click();
+  await tick();
+  check('while drafting the button is disabled and reads "Drafting…"', draftBtn().disabled && draftBtn().textContent === 'Drafting…');
+  check('the request: POST /my/agents/draft with exactly {description}, X-Requested-With',
+    calls.length === 1 && calls[0].url === '/chat/api/my/agents/draft' && calls[0].init.method === 'POST'
+    && eq(JSON.parse(calls[0].init.body), { description: 'An agent that checks <b>invoices</b>' })
+    && calls[0].init.headers['X-Requested-With'] === 'XMLHttpRequest');
+  gate();
+  await tick();
+  check('the draft fills name, description and instructions; no question on empty fields',
+    asked.length === 0 && nameIn().value === 'Invoice checker' && descIn().value === '<img src=x onerror=alert(1)>'
+    && instrIn().value === 'You check invoices.\nYou do not pay them.');
+  check('the draft is text: no element was made from it', !dlg().querySelector('img') && !dlg().querySelector('b'));
+  check('after the draft the button is back', !draftBtn().disabled && draftBtn().textContent === 'Draft' && formErr().hidden);
+  check('the instructions counter follows the draft', dlg().querySelector('.counter').textContent.startsWith('40 /'));
+
+  // fields that hold text: asked first; Cancel sends nothing and keeps them
+  confirmAnswer = false;
+  draftBtn().click();
+  await tick();
+  check('fields with text: the user is asked first; Cancel keeps them and sends nothing',
+    asked.length === 1 && calls.length === 1 && nameIn().value === 'Invoice checker');
+  confirmAnswer = true;
+  answer = { status: 200, body: { name: 'Second', description: 'd2', instructions: 'i2' } };
+  draftBtn().click();
+  await tick();
+  check('OK replaces them', asked.length === 2 && calls.length === 2 && nameIn().value === 'Second' && descIn().value === 'd2' && instrIn().value === 'i2');
+
+  // an error shows the server's text in the editor's error line
+  answer = { status: 409, body: { detail: 'A draft is already being written.' } };
+  draftBtn().click();
+  await tick();
+  check('a refusal shows the server text in the error line, the fields untouched',
+    !formErr().hidden && formErr().textContent === 'A draft is already being written.' && nameIn().value === 'Second' && !draftBtn().disabled);
+  answer = { status: 502, body: {} };
+  draftBtn().click();
+  await tick();
+  check('a refusal without a text shows the fixed fallback', formErr().textContent === my.TEXTS.draft_failed);
+  editor.close();
+
+  // editing an agent: the box is there too, and the question is asked
+  asked.length = 0;
+  editor.openAgent({ agent: { id: 'a9', name: 'Old', description: '', instructions: 'Old text', skills: [], consults: [], tools: [], model: null }, catalog, mine, models: [], developer: false });
+  check('editing an agent: the box is there', !!draftBox() && !!draftBtn());
+  draftBox().value = 'A better one';
+  answer = { status: 200, body: { name: 'Better', description: '', instructions: 'New text' } };
+  draftBtn().click();
+  await tick();
+  check('editing: the user is asked before the stored text is replaced', asked.length === 1 && nameIn().value === 'Better' && instrIn().value === 'New text');
+  editor.close();
 }
 
 // ---------------------------------------------------------------- dashboards (addendum i)
