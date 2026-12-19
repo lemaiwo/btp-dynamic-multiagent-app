@@ -113,13 +113,12 @@ async def main() -> None:
         print("\n== numeric fields are bounded ==")
         # Unbounded, `run_timeout_seconds: 0` makes every run of this workflow
         # fail instantly at asyncio.wait_for -- a save that reads as accepted
-        # producing a workflow that can never run. The ceiling matters too: the
-        # BTP scheduler's async timeout defaults to 30 minutes, so a run
-        # allowed past 1800s is reported failed while it is still working.
+        # producing a workflow that can never run. The ceiling is one day
+        # (2.57.0): a long run needs the scheduler job's own async timeout
+        # raised too, or the scheduler reports it failed while it still works.
         for label, field, value in [
             ("zero run timeout", "run_timeout_seconds", 0),
-            ("run timeout past the scheduler's 30-minute limit",
-             "run_timeout_seconds", 3600),
+            ("run timeout past one day", "run_timeout_seconds", 86401),
             ("zero parallelism", "max_parallel_items", 0),
             ("unbounded parallelism", "max_parallel_items", 500),
         ]:
@@ -338,6 +337,36 @@ async def test_fan_out_cap_through_the_admin_api():
         assert 400 <= r.status_code < 500, r.text[:200]
         assert "Step 1 (fan-out) has an invalid config: max_new_items: " in r.text
         assert "9999" not in r.text
+
+
+async def test_a_workflow_run_may_take_up_to_one_day():
+    await init_db()
+    async with SessionLocal() as s:
+        for n in ("reader", "drafter"):
+            await upsert_agent(s, name=n, description=n, instructions=n,
+                               mcp_servers=SERVERS, run_as_principal="svc@example.com")
+    transport = ASGITransport(app=app_module.app)
+    async with AsyncClient(transport=transport, base_url="http://test") as c:
+        payload = {**_cap_payload("day-long", {}), "run_timeout_seconds": 86400}
+        r = await c.post("/admin/api/workflows", json=payload)
+        assert r.status_code in (200, 201), r.text[:200]
+        body = (await c.get(f"/admin/api/workflows/{r.json()['id']}")).json()
+        assert body["run_timeout_seconds"] == 86400
+
+        for value in (86401, 59):
+            payload = {**_cap_payload(f"too-long-{value}", {}), "run_timeout_seconds": value}
+            r = await c.post("/admin/api/workflows", json=payload)
+            assert r.status_code == 422, r.text[:200]
+        # The step timeout keeps its own ceiling.
+        payload = _cap_payload("step-too-long", {})
+        payload["steps"][1]["step_timeout_seconds"] = 1801
+        r = await c.post("/admin/api/workflows", json=payload)
+        assert r.status_code == 422, r.text[:200]
+    # The classic admin's field offers the same range.
+    html = (Path(__file__).resolve().parent.parent / "templates" / "admin.html").read_text(
+        encoding="utf-8")
+    assert '<input type="number" id="workflow-timeout" value="1800" min="60" max="86400">' \
+        in html
 
 
 if __name__ == "__main__":

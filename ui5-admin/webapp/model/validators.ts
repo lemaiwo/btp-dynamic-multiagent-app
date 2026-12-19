@@ -37,8 +37,31 @@ const SHAREPOINT_RUN_KEYS = ["member", "team", "kind", "status", "from", "to"];
 const SHAREPOINT_MAX_PATH_CHARS = 400;
 const SHAREPOINT_PATH_FORBIDDEN_RE = /[\\%?#:*"<>|]/;
 /** `_FOLDER_RULE` in `agents/sharepoint_views.py`, as a sentence. */
-const SHAREPOINT_FOLDER_RULE = "Upload folder must be the path of a folder below the library root, "
-    + "without \\ % ? # : * \" < > |, without empty, '.' or '..' parts, not ending in .xlsx.";
+const sharePointFolderRule = (label: string): string => `${label} must be the path of a folder below `
+    + "the library root, without \\ % ? # : * \" < > |, without empty, '.' or '..' parts, not ending in .xlsx.";
+const SHAREPOINT_FOLDER_RULE = sharePointFolderRule("Upload folder");
+/** The register of a `builtin:sharepoint` entry: `_REGISTER_KEYS`,
+ * `MAX_REGISTER_COLUMNS`, `MAX_MANUAL_COLUMNS`, `MAX_REGISTER_KEY`,
+ * `MAX_COLUMN_NAME_CHARS`, `MAX_SHEET_CHARS`, `_SHEET_FORBIDDEN` and
+ * `REVIEWED_AT_COLUMN` in `agents/sharepoint_views.py`. */
+// identifier_columns (2.57.0) is let through: the server judges its value.
+const SHAREPOINT_REGISTER_KEYS = ["path", "sheet", "key", "columns", "manual_columns", "identifier_columns"];
+const SHAREPOINT_MAX_REGISTER_COLUMNS = 30;
+const SHAREPOINT_MAX_MANUAL_COLUMNS = 10;
+const SHAREPOINT_MAX_REGISTER_KEY = 3;
+const SHAREPOINT_MAX_COLUMN_NAME_CHARS = 60;
+const SHAREPOINT_MAX_SHEET_CHARS = 31;
+const SHAREPOINT_SHEET_FORBIDDEN_RE = /[[\]:*?/\\]/;
+const SHAREPOINT_REVIEWED_AT_COLUMN = "Reviewed at (UTC)";
+const SHAREPOINT_SHEET_RULE = "Register sheet must be an Excel sheet name: 1 to "
+    + `${SHAREPOINT_MAX_SHEET_CHARS} characters, without [ ] : * ? / \\, not starting or ending `
+    + "with ', not History.";
+const SHAREPOINT_REGISTER_PATH_RULE = "Register path must be the path of an .xlsx file below the "
+    + "library root, without \\ % ? # : * \" < > |.";
+/** `_needs_upload` in `agents/sharepoint_views.py`: the two keys only say
+ * where an upload goes. */
+const needsUpload = (label: string): string => `${label} needs Allow upload: clear it, `
+    + "or switch Allow upload back on.";
 
 // --- ariba ---
 /** `MAX_PINS` and `MAX_PIN_CHARS` in `agents/ariba_filter.py`. */
@@ -67,6 +90,79 @@ function configuredName(value: unknown, limit: number): string | undefined {
  * already is the checked form. `label` starts the message; the value is
  * never part of it.
  */
+/** The length the server counts (`len` of a Python str): code points, not
+ * UTF-16 units, so an astral character counts once. */
+function codePoints(value: string): number {
+    return [...value].length;
+}
+
+/**
+ * A text the server stores as it was given (`_exact`): a string of 1 to
+ * `limit` characters on one line, already trimmed and composed. `label`
+ * starts the message; the value is never part of it.
+ */
+function exactTextError(value: unknown, label: string, limit: number): string {
+    if (typeof value !== "string") {
+        return `${label} must be a string.`;
+    }
+    const text = value.normalize("NFC").trim();
+    if (!text || codePoints(text) > limit) {
+        return `${label} must be 1 to ${limit} characters.`;
+    }
+    return exactPinError(value, label);
+}
+
+/**
+ * A path below the library root in its exact form (`_below_root`), with
+ * `rule` for a refused character or part. Never quotes the value.
+ */
+function belowRootError(value: unknown, label: string, rule: string): string {
+    if (typeof value !== "string" || !value) {
+        return rule;
+    }
+    const exactError = exactPinError(value, label);
+    if (exactError) {
+        return exactError;
+    }
+    if (codePoints(value) > SHAREPOINT_MAX_PATH_CHARS) {
+        return `${label} must be at most ${SHAREPOINT_MAX_PATH_CHARS} characters.`;
+    }
+    if (SHAREPOINT_PATH_FORBIDDEN_RE.test(value)
+        || value.split("/").some((part) => part.trim() !== part || part === "" || part === "."
+            || part === "..")) {
+        return rule;
+    }
+    return "";
+}
+
+/**
+ * A list of `low` to `high` column names of the register (`_names`), none
+ * repeated across the lists that share `seen` (case ignored), none the
+ * column the app writes itself. Names the position, never the name.
+ */
+function registerNamesError(value: unknown, label: string, low: number, high: number,
+    seen: Set<string>): string {
+    if (!Array.isArray(value) || value.length < low || value.length > high) {
+        return `${label} must be a list of ${low} to ${high} column names.`;
+    }
+    for (let i = 0; i < value.length; i++) {
+        const at = `${label}[${i}]`;
+        const error = exactTextError(value[i], at, SHAREPOINT_MAX_COLUMN_NAME_CHARS);
+        if (error) {
+            return error;
+        }
+        const folded = (value[i] as string).toLowerCase();
+        if (folded === SHAREPOINT_REVIEWED_AT_COLUMN.toLowerCase()) {
+            return `${at} is the column the app writes itself.`;
+        }
+        if (seen.has(folded)) {
+            return `${at} repeats a column name (case is ignored).`;
+        }
+        seen.add(folded);
+    }
+    return "";
+}
+
 function exactPinError(value: string, label: string): string {
     if (NOT_ONE_LINE_RE.test(value)) {
         return `${label} must be one line without control characters.`;
@@ -238,20 +334,10 @@ export default {
     validateSharePointUpload(cfg: Record<string, unknown>): string {
         const folder = cfg.upload_folder;
         if (folder !== undefined && folder !== null) {
-            if (typeof folder !== "string" || !folder) {
-                return SHAREPOINT_FOLDER_RULE;
-            }
-            const exactError = exactPinError(folder, "Upload folder");
-            if (exactError) {
-                return exactError;
-            }
-            if (folder.length > SHAREPOINT_MAX_PATH_CHARS) {
-                return `Upload folder must be at most ${SHAREPOINT_MAX_PATH_CHARS} characters.`;
-            }
-            if (SHAREPOINT_PATH_FORBIDDEN_RE.test(folder) || /\.xlsx$/i.test(folder)
-                || folder.split("/").some((part) => part.trim() !== part || part === ""
-                    || part === "." || part === "..")) {
-                return SHAREPOINT_FOLDER_RULE;
+            const folderError = belowRootError(folder, "Upload folder", SHAREPOINT_FOLDER_RULE)
+                || (/\.xlsx$/i.test(folder as string) ? SHAREPOINT_FOLDER_RULE : "");
+            if (folderError) {
+                return folderError;
             }
         }
         const allow = cfg.allow_upload;
@@ -260,6 +346,90 @@ export default {
         }
         if (allow === true && (folder === undefined || folder === null)) {
             return "Allow upload requires an upload folder.";
+        }
+        // `documents_folder_of`: the upload folder's rule, and the switch on.
+        const documents = cfg.documents_folder;
+        if (documents !== undefined && documents !== null) {
+            const rule = sharePointFolderRule("Documents folder");
+            const documentsError = belowRootError(documents, "Documents folder", rule)
+                || (/\.xlsx$/i.test(documents as string) ? rule : "");
+            if (documentsError) {
+                return documentsError;
+            }
+            if (allow !== true) {
+                return needsUpload("Documents folder");
+            }
+        }
+        return this.validateSharePointRegister(cfg);
+    },
+
+    /**
+     * The `register` of a `builtin:sharepoint` entry. Mirrors
+     * `register_config` in `agents/sharepoint_views.py`: an object of the
+     * five known keys, the path of an .xlsx file below the library root, a
+     * sheet name Excel accepts, 1 to 30 columns and at most 10 manual
+     * columns (distinct over both, case ignored, never the column the app
+     * writes), and a key of 1 to 3 of the columns. Needs Allow upload. The
+     * messages name the field and the position, never a value.
+     */
+    validateSharePointRegister(cfg: Record<string, unknown>): string {
+        const register = cfg.register;
+        if (register === undefined || register === null) {
+            return "";
+        }
+        if (!isPlainObject(register)) {
+            return "Register must be a JSON object.";
+        }
+        if (cfg.allow_upload !== true) {
+            return needsUpload("Register");
+        }
+        if (Object.keys(register).some((key) => SHAREPOINT_REGISTER_KEYS.indexOf(key) === -1)) {
+            return `Register: unknown key (allowed: ${SHAREPOINT_REGISTER_KEYS.join(", ")}).`;
+        }
+        const registerPath = register.path;
+        if (typeof registerPath !== "string") {
+            return SHAREPOINT_REGISTER_PATH_RULE;
+        }
+        const pathError = belowRootError(registerPath, "Register path", SHAREPOINT_REGISTER_PATH_RULE)
+            || (/\.xlsx$/i.test(registerPath) ? "" : SHAREPOINT_REGISTER_PATH_RULE);
+        if (pathError) {
+            return pathError;
+        }
+        // The register is written by the app: it must not be the workbook the
+        // agent reads (`register_config`, compared without case).
+        if (typeof cfg.path === "string" && cfg.path.toLowerCase() === registerPath.toLowerCase()) {
+            return "Register path must not be the workbook in the file path.";
+        }
+        const sheet = register.sheet;
+        if (exactTextError(sheet, "Register sheet", SHAREPOINT_MAX_SHEET_CHARS)
+            || SHAREPOINT_SHEET_FORBIDDEN_RE.test(sheet as string) || (sheet as string).startsWith("'")
+            || (sheet as string).endsWith("'") || (sheet as string).toLowerCase() === "history") {
+            return SHAREPOINT_SHEET_RULE;
+        }
+        const seen = new Set<string>();
+        const columnsError = registerNamesError(register.columns, "Register columns", 1,
+            SHAREPOINT_MAX_REGISTER_COLUMNS, seen);
+        if (columnsError) {
+            return columnsError;
+        }
+        const manual = register.manual_columns;
+        if (manual !== undefined && manual !== null && !(Array.isArray(manual) && manual.length === 0)) {
+            const manualError = registerNamesError(manual, "Register manual_columns", 1,
+                SHAREPOINT_MAX_MANUAL_COLUMNS, seen);
+            if (manualError) {
+                return manualError;
+            }
+        }
+        const key = register.key;
+        if (!Array.isArray(key) || key.length < 1 || key.length > SHAREPOINT_MAX_REGISTER_KEY) {
+            return `Register key must be a list of 1 to ${SHAREPOINT_MAX_REGISTER_KEY} column names.`;
+        }
+        const columns = register.columns as string[];
+        for (let i = 0; i < key.length; i++) {
+            const name: unknown = key[i];
+            if (typeof name !== "string" || columns.indexOf(name) === -1 || key.indexOf(name) !== i) {
+                return `Register key[${i}] must name a column of the register's columns, once.`;
+            }
         }
         return "";
     },

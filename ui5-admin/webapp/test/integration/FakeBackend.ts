@@ -486,6 +486,25 @@ export default class FakeBackend {
      * null is no cap, else a JSON integer 1..500 (a bool, string or float is
      * refused). The config of any other agent step is ignored and stored
      * empty, as the server does; that rewrite happens on `body` in place. */
+    /** `WorkflowPayload.run_timeout_seconds` (agents/admin.py): a whole
+     * number of 60 to 86400 seconds (24 hours); absent keeps the default. */
+    private static runTimeoutRefusal(body: Record<string, unknown> | undefined): Record<string, unknown> | null {
+        const timeout = body?.run_timeout_seconds;
+        if (timeout === undefined) {
+            return null;
+        }
+        if (typeof timeout !== "number" || !Number.isInteger(timeout)) {
+            return { loc: ["body", "run_timeout_seconds"], msg: "Input should be a valid integer", type: "int_type" };
+        }
+        if (timeout < 60) {
+            return { loc: ["body", "run_timeout_seconds"], msg: "Input should be greater than or equal to 60", type: "greater_than_equal" };
+        }
+        if (timeout > 86400) {
+            return { loc: ["body", "run_timeout_seconds"], msg: "Input should be less than or equal to 86400", type: "less_than_equal" };
+        }
+        return null;
+    }
+
     private static fanOutConfigRefusal(body: Record<string, unknown> | undefined): string | null {
         const steps = (body?.steps ?? []) as WorkflowStep[];
         for (const step of steps) {
@@ -1789,6 +1808,27 @@ export default class FakeBackend {
                 if (!hasPath && (folder === undefined || folder === null)) {
                     return refuse(i, "oauth: needs a workbook (path and views) or an upload_folder");
                 }
+                // `documents_folder_of` and `register_config`: both need the
+                // switch; the register is an object (its fields are the server's).
+                const documents = cfg.documents_folder;
+                if (documents !== undefined && documents !== null) {
+                    if (typeof documents !== "string" || !documents || /\.xlsx$/i.test(documents)) {
+                        return refuse(i, "oauth.documents_folder: must be the path of a folder below the "
+                            + "library root, without \\ % ? # : * \" < > |, not ending in .xlsx");
+                    }
+                    if (cfg.allow_upload !== true) {
+                        return refuse(i, "oauth.documents_folder: requires oauth.allow_upload");
+                    }
+                }
+                const register = cfg.register;
+                if (register !== undefined && register !== null) {
+                    if (typeof register !== "object" || Array.isArray(register)) {
+                        return refuse(i, "oauth.register: must be an object");
+                    }
+                    if (cfg.allow_upload !== true) {
+                        return refuse(i, "oauth.register: requires oauth.allow_upload");
+                    }
+                }
             }
             if (key(servers[i].url) === "builtin:ariba") {
                 for (const field of ["event_types", "event_statuses"]) {
@@ -2091,6 +2131,10 @@ export default class FakeBackend {
             const refusal = FakeBackend.fanOutConfigRefusal(body);
             if (refusal) {
                 return this.json({ detail: refusal }, 422);
+            }
+            const timeoutRefusal = FakeBackend.runTimeoutRefusal(body);
+            if (timeoutRefusal) {
+                return this.json({ detail: [timeoutRefusal] }, 422);
             }
         }
         if (path === "workflows" && method === "POST") {

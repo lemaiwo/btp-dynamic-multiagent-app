@@ -262,9 +262,11 @@ class FolderUpload:
         if cached is not None and cached[0] > _monotonic():
             return cached[1]
         path = "/".join(quote(part, safe="") for part in self._folder.split("/"))
+        # An empty folder is the library root (a register stored there).
+        target = f"root:/{path}" if self._folder else "root"
         with quiet_request_lines():
             item = await self._library.get(
-                "folder", f"/drives/{quote(drive, safe='!')}/root:/{path}",
+                "folder", f"/drives/{quote(drive, safe='!')}/{target}",
                 **{"$select": "id,folder"})
         if not isinstance(item.get("folder"), dict):
             raise _no_folder()
@@ -311,17 +313,30 @@ class FolderUpload:
 
     async def _put(self, send: _SendOnce, drive: str, folder_id: str, file_name: str,
                    data: bytes, content_type: str) -> dict[str, Any]:
-        """The one PUT. Answers the drive item, or raises a :class:`Refused`."""
+        """The one PUT of a new file. Answers the drive item, or raises a
+        :class:`Refused`."""
         # The query is written as Graph documents it ('@' not encoded);
         # `DestinationAuth` keeps a request's query as it is.
-        request = self._http.build_request(
-            "PUT",
+        return await self._put_url(
+            send,
             f"{GRAPH_V1}/drives/{quote(drive, safe='!')}/items/{folder_id}:"
             f"/{quote(file_name, safe='')}:/content"
             "?@microsoft.graph.conflictBehavior=fail",
-            content=data,
-            headers={"Content-Type": content_type},
+            data, content_type)
+
+    async def _put_url(self, send: _SendOnce, url: str, data: bytes, content_type: str,
+                       headers: dict[str, str] | None = None,
+                       refusal: Callable[[int], Refused] | None = None) -> dict[str, Any]:
+        """One PUT of ``data`` to ``url``, sent once (:class:`_SendOnce`), no
+        redirect followed, the body of an error status never read. An answer
+        other than 200 / 201 is ``refusal(status)`` (default
+        :meth:`_refusal`); a 2xx that is no drive item, a transport failure
+        once the request left or the deadline is :meth:`_unknown`."""
+        request = self._http.build_request(
+            "PUT", url, content=data,
+            headers={"Content-Type": content_type, **(headers or {})},
         )
+        refuse = refusal or self._refusal
         deadline = asyncio.timeout(UPLOAD_DEADLINE_SECONDS)
         # The request line names the folder: httpx must not log it. Set and
         # reset in this coroutine, the filter installed again first.
@@ -334,7 +349,7 @@ class FolderUpload:
                         status = response.status_code
                         if status not in (200, 201):
                             # Never the body of such an answer.
-                            raise self._refusal(status)
+                            raise refuse(status)
                         body = bytearray()
                         async for chunk in response.aiter_bytes():
                             body += chunk
@@ -450,11 +465,40 @@ def register_upload(
     folder: str,
     clock: Callable[[], datetime] | None = None,
     shelf: Any = None,
+    *,
+    register: Any = None,
+    documents_folder: str | None = None,
+    download_transport: httpx.AsyncBaseTransport | None = None,
 ) -> None:
     """Adds ``upload_workbook`` to ``toolset``, and ``upload_document``
     (:mod:`agents.sharepoint_documents`) when the agent has a document
     ``shelf``. Call only for an entry whose ``allow_upload`` is exactly
-    ``true``."""
+    ``true``.
+
+    With a ``register`` (:class:`agents.sharepoint_views.RegisterConfig`)
+    the entry gets ``update_register`` (:mod:`agents.sharepoint_register`)
+    INSTEAD of ``upload_workbook``: an agent that keeps one shared register
+    must not go back to one file per run. Stored documents go to
+    ``documents_folder`` when set, else to ``folder``. Without either key
+    the tools are exactly those of before."""
+    if register is not None:
+        from agents.sharepoint_register import register_update
+
+        register_update(toolset, http, library, register, clock,
+                        download_transport=download_transport,
+                        documents_folder=documents_folder)
+    else:
+        _register_workbook_upload(toolset, http, library, folder, clock)
+    if shelf is not None:
+        from agents.sharepoint_documents import register_documents
+
+        register_documents(toolset, http, library, documents_folder or folder, shelf)
+
+
+def _register_workbook_upload(toolset: FunctionToolset, http: httpx.AsyncClient,
+                              library: SharePointLibrary, folder: str,
+                              clock: Callable[[], datetime] | None) -> None:
+    """Adds ``upload_workbook`` to ``toolset``."""
     from agents.webchat.docgen import SheetSpec
 
     target = WorkbookUpload(http, library, folder, clock)
@@ -482,7 +526,3 @@ def register_upload(
         return await target.upload_in_run(getattr(ctx, "run_id", None), name, sheets)
 
     toolset.tool(upload_workbook)
-    if shelf is not None:
-        from agents.sharepoint_documents import register_documents
-
-        register_documents(toolset, http, library, folder, shelf)

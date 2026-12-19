@@ -15,6 +15,7 @@ import type ObjectNumber from "sap/m/ObjectNumber";
 import type ObjectStatus from "sap/m/ObjectStatus";
 import type Panel from "sap/m/Panel";
 import type Select from "sap/m/Select";
+import type StepInput from "sap/m/StepInput";
 import type Dialog from "sap/m/Dialog";
 import type Text from "sap/m/Text";
 import type TextArea from "sap/m/TextArea";
@@ -1695,6 +1696,61 @@ opaTest(
                 const sent = backend.bodies[`PUT workflows/${WORKFLOW_ID}`] as unknown as { steps: WorkflowStep[] };
                 Opa5.assert.ok(sent.steps.every((s) => !s.fan_out), "no fan-out step left");
                 Opa5.assert.deepEqual(sent.steps[0].config, {}, "the former fan-out step sends {}");
+            }
+        });
+        Then.iStopTheApp();
+    }
+);
+
+opaTest(
+    "the run timeout takes up to 24 hours (86400 s); the step timeout keeps its 10..1800 range",
+    function (Given: Common, When: Common, Then: Common) {
+        Given.iStartTheApp(`workflows/${WORKFLOW_ID}`);
+
+        Then.waitFor({
+            id: "workflowRunTimeout",
+            viewName: "WorkflowDetail",
+            success: function (element: UI5Element) {
+                const input = element as StepInput;
+                Opa5.assert.strictEqual(input.getMin(), 60, "a run takes at least a minute");
+                Opa5.assert.strictEqual(input.getMax(), 86400, "a run may take up to 24 hours");
+                Opa5.assert.ok(String(input.getTooltip()).indexOf("86400 seconds (24 hours)") !== -1, "the tooltip names the range");
+            }
+        });
+        Then.waitFor({
+            id: "stepTimeout",
+            viewName: "WorkflowDetail",
+            success: function (element: UI5Element) {
+                const input = element as StepInput;
+                Opa5.assert.strictEqual(input.getMin(), 10, "the step floor is unchanged");
+                Opa5.assert.strictEqual(input.getMax(), 1800, "the step ceiling stays 1800");
+            }
+        });
+
+        When.waitFor({
+            id: "workflowRunTimeout",
+            viewName: "WorkflowDetail",
+            actions: function (element: UI5Element | null) {
+                const input = element as StepInput;
+                input.setValue(86400);
+                input.fireChange({ value: "86400" });
+            }
+        });
+        Then.waitFor({
+            id: "workflowRunTimeout",
+            viewName: "WorkflowDetail",
+            success: function (element: UI5Element) {
+                Opa5.assert.strictEqual((element as StepInput).getValueState(), "None", "86400 is no error");
+            }
+        });
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            check: function () { return !!backend.bodies[`PUT workflows/${WORKFLOW_ID}`]; },
+            success: function () {
+                const sent = backend.bodies[`PUT workflows/${WORKFLOW_ID}`] as unknown as { run_timeout_seconds: number };
+                Opa5.assert.strictEqual(sent.run_timeout_seconds, 86400, "the 24 hours reach the server");
+                const saved = backend.workflows.find((w) => w.id === WORKFLOW_ID);
+                Opa5.assert.strictEqual(saved?.run_timeout_seconds, 86400, "the fake server accepted it, as the real one does");
             }
         });
         Then.iStopTheApp();

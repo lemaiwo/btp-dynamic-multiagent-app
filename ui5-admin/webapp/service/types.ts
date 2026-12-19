@@ -228,6 +228,20 @@ export type OAuthClient =
            * `upload_folder`. Only sent as `true`.
            */
           allow_upload?: boolean;
+          /**
+           * `builtin:sharepoint` only. A folder below the library root that
+           * the PDFs an agent stores go into instead of `upload_folder`; sent
+           * exactly as typed; needs `allow_upload`. See
+           * agents/sharepoint_views.py (`documents_folder_of`).
+           */
+          documents_folder?: string;
+          /**
+           * `builtin:sharepoint` only. The one workbook the app keeps up to
+           * date (`path`, `sheet`, `key`, `columns`, `manual_columns`);
+           * edited as JSON, sent in its own key order; needs `allow_upload`.
+           * See agents/sharepoint_views.py (`register_config`).
+           */
+          register?: Record<string, unknown>;
           // --- ariba ---
           /**
            * `builtin:ariba` only. The event types (`eventTypeName`) the

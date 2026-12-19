@@ -910,6 +910,104 @@ QUnit.test("Allow upload needs the folder and is a real boolean", function (asse
     assert.strictEqual(validators.validateSharePoint({ ...SP_UPLOAD, allow_upload: false }, "destination"), "");
 });
 
+// --- sharepoint: documents folder and register ---
+QUnit.module("validators — sharepoint documents folder and register");
+
+const SP_REG_BASE = { ...SP_UPLOAD, allow_upload: true };
+const REGISTER = {
+    path: "General/Register.xlsx", sheet: "Suppliers", key: ["Event id", "Supplier"],
+    columns: ["Event id", "Supplier", "Status"], manual_columns: ["Comment"]
+};
+type Cfg = Record<string, unknown>;
+const sp = (extra: Cfg): string => validators.validateSharePoint({ ...SP_REG_BASE, ...extra } as Cfg, "destination");
+
+QUnit.test("both keys pass with Allow upload, and are refused without it", function (assert) {
+    assert.strictEqual(sp({ documents_folder: "General/Docs", register: REGISTER }), "");
+    assert.strictEqual(sp({ register: { ...REGISTER, manual_columns: [] } }), "", "no manual columns is fine");
+    const { manual_columns: _m, ...noManual } = REGISTER;
+    assert.strictEqual(sp({ register: noManual }), "");
+    const off = (extra: Cfg): string => validators.validateSharePoint(
+        { ...SP_UPLOAD, ...extra } as Cfg, "destination");
+    assert.ok(off({ documents_folder: "Docs" }).indexOf("Documents folder needs Allow upload: clear it, or switch Allow upload back on") > -1);
+    assert.ok(off({ register: REGISTER, allow_upload: false }).indexOf("Register needs Allow upload: clear it, or switch Allow upload back on") > -1);
+});
+
+QUnit.test("the documents folder follows the upload folder's rule, never quoted", function (assert) {
+    const rule = "Documents folder must be the path of a folder below the library root";
+    ["Docs/../Out", "Docs//Out", "Docs\\Out", "Docs?x", "Docs/Book.xlsx", "/Docs", ""].forEach((folder) => {
+        const msg = sp({ documents_folder: folder });
+        assert.ok(msg.indexOf(rule) === 0, `${JSON.stringify(folder)}: ${msg}`);
+    });
+    assert.ok(sp({ documents_folder: " Docs" }).indexOf("Documents folder must have no leading") === 0);
+    assert.ok(sp({ documents_folder: "a".repeat(401) }).indexOf("Documents folder must be at most 400") === 0);
+    assert.strictEqual(sp({ documents_folder: "SECRETDIR/../x" }).indexOf("SECRETDIR"), -1);
+});
+
+QUnit.test("identifier_columns is a register key the client lets through; its rules are the server's", function (assert) {
+    assert.strictEqual(sp({ register: { ...REGISTER, identifier_columns: ["Event id"] } }), "");
+    assert.strictEqual(sp({ register: { ...REGISTER, identifier_columns: [] } }), "");
+    assert.strictEqual(sp({ register: { ...REGISTER, identifier_columns: null } }), "");
+});
+
+QUnit.test("the register's shape is checked as the server checks it, by field and position", function (assert) {
+    const reg = (change: Cfg): string => sp({ register: { ...REGISTER, ...change } });
+    assert.ok(sp({ register: [] }).indexOf("Register must be a JSON object") === 0);
+    assert.ok(reg({ SECRETKEY: 1 }).indexOf("Register: unknown key (allowed: path, sheet, key, columns, manual_columns, identifier_columns)") === 0);
+    assert.ok(reg({ path: "Register.csv" }).indexOf("Register path must be the path of an .xlsx file") === 0);
+    assert.ok(reg({ path: "A/../R.xlsx" }).indexOf("Register path must be the path of an .xlsx file") === 0);
+    assert.ok(reg({ path: " R.xlsx" }).indexOf("Register path must have no leading") === 0);
+    ["Sup[1]", "a:b", "'Sup", "Sup'", "History", "HISTORY", "x".repeat(32), "", 5].forEach((sheet) => {
+        assert.ok(reg({ sheet }).indexOf("Register sheet must be an Excel sheet name") === 0, String(sheet));
+    });
+    assert.ok(reg({ columns: [] }).indexOf("Register columns must be a list of 1 to 30 column names") === 0);
+    assert.ok(reg({ columns: Array.from({ length: 31 }, (_v, i) => `C${i}`), key: ["C0"] })
+        .indexOf("Register columns must be a list of 1 to 30") === 0);
+    assert.ok(reg({ columns: ["Event id", "Supplier", " SECRET"] }).indexOf("Register columns[2] must have no leading") === 0);
+    assert.ok(reg({ columns: ["Event id", "Supplier", "x".repeat(61)] }).indexOf("Register columns[2] must be 1 to 60") === 0);
+    assert.ok(reg({ columns: ["Event id", "Supplier", "event ID"] }).indexOf("Register columns[2] repeats a column name") === 0);
+    assert.ok(reg({ columns: ["Event id", "Supplier", "reviewed at (utc)"] })
+        .indexOf("Register columns[2] is the column the app writes itself") === 0);
+    assert.ok(reg({ manual_columns: ["supplier"] }).indexOf("Register manual_columns[0] repeats a column name") === 0);
+    assert.ok(reg({ manual_columns: Array.from({ length: 11 }, (_v, i) => `M${i}`) })
+        .indexOf("Register manual_columns must be a list of 1 to 10") === 0);
+    assert.ok(reg({ key: [] }).indexOf("Register key must be a list of 1 to 3 column names") === 0);
+    assert.ok(reg({ key: ["Event id", "Supplier", "Status", "Event id"] }).indexOf("Register key must be a list of 1 to 3") === 0);
+    assert.ok(reg({ key: ["Comment"] }).indexOf("Register key[0] must name a column of the register's columns, once") === 0);
+    assert.ok(reg({ key: ["Event id", "Event id"] }).indexOf("Register key[1] must name a column") === 0);
+    const { sheet: _s, ...noSheet } = REGISTER;
+    assert.ok(sp({ register: noSheet }).indexOf("Register sheet must be an Excel sheet name") === 0);
+    assert.strictEqual(reg({ columns: ["Event id", "Supplier", "SECRETCOL\u0007"] }).indexOf("SECRETCOL"), -1,
+        "a value is never quoted");
+});
+
+QUnit.test("register lengths are counted in code points, as the server counts them", function (assert) {
+    const astral = "\u{1F4C4}";  // one code point, two UTF-16 units
+    const reg = (change: Cfg): string => sp({ register: { ...REGISTER, ...change } });
+    const column = astral.repeat(60);
+    assert.strictEqual(reg({ columns: ["Event id", "Supplier", column] }), "", "a column name of 60 code points passes");
+    assert.ok(reg({ columns: ["Event id", "Supplier", column + astral] }).indexOf("Register columns[2] must be 1 to 60") === 0,
+        "one more is refused");
+    assert.strictEqual(reg({ sheet: astral.repeat(31) }), "", "a sheet name of 31 code points passes");
+    assert.ok(reg({ sheet: astral.repeat(32) }).indexOf("Register sheet must be an Excel sheet name") === 0);
+    assert.strictEqual(sp({ documents_folder: astral.repeat(400) }), "", "a folder of 400 code points passes");
+    assert.ok(sp({ documents_folder: astral.repeat(401) }).indexOf("Documents folder must be at most 400") === 0);
+});
+
+QUnit.test("the register is not the entry's own workbook, whatever the case", function (assert) {
+    const own = "Register must not be the workbook";
+    const withBook = (path: string, registerPath: string): string => validators.validateSharePoint(
+        { ...SP_ENTRY, upload_folder: "Out", allow_upload: true, path,
+            register: { ...REGISTER, path: registerPath } } as Cfg, "destination");
+    assert.ok(withBook("General/Register.xlsx", "General/Register.xlsx").indexOf("Register path must not be the workbook in the file path") === 0);
+    assert.ok(withBook("General/register.XLSX", "General/Register.xlsx").indexOf("Register path must not be the workbook") === 0,
+        "a case variant is the same file");
+    assert.strictEqual(withBook("Team/Planning.xlsx", "General/Register.xlsx"), "", "another workbook passes");
+    assert.strictEqual(sp({ register: REGISTER }).indexOf(own), -1, "an entry without a workbook has none to clash with");
+    assert.strictEqual(sp({ register: REGISTER }), "");
+    assert.ok(sp({ register: { ...REGISTER, path: 5 } }).indexOf("Register path must be the path of an .xlsx file") === 0,
+        "a path that is not a string");
+});
+
 // --- ariba: event pins ---
 QUnit.module("validators — ariba event pins");
 

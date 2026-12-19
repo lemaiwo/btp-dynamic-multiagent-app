@@ -91,6 +91,7 @@ from agents.db import (
     RECONCILE_KEYS,
     RECONCILE_MODE_MESSAGE,
     VALID_AUTH_MODES,
+    WORKFLOW_RUN_TIMEOUT_MAX,
     SessionLocal,
     agent_referrers,
     agent_where_used,
@@ -178,7 +179,14 @@ from agents.registry import registry
 from agents.sapnotedetail_tools import BUILTIN_SAPNOTEDETAIL_URL
 from agents.shared import available_models, default_model_name
 from agents.sharepoint_tools import BUILTIN_SHAREPOINT_URL
-from agents.sharepoint_views import check_entry, clean_views, upload_config
+from agents.sharepoint_views import (
+    check_entry,
+    clean_views,
+    documents_folder_of,
+    register_config,
+    register_stored,
+    upload_config,
+)
 from agents.slack_tools import BUILTIN_SLACK_URL
 from agents.smtp_tools import BUILTIN_SMTP_URL, is_address
 from agents.teams_tools import BUILTIN_TEAMS_URL
@@ -390,6 +398,13 @@ class OAuthClientPayload(BaseModel):
     # (`upload_config`) is the gate.
     upload_folder: StrictStr | None = Field(default=None, max_length=400)
     allow_upload: StrictBool | None = None
+    # builtin:sharepoint only, and only with `allow_upload`: the folder stored
+    # supplier documents go to (else the upload folder) and the register the
+    # app keeps up to date. Handed on as sent (`documents_folder` untrimmed);
+    # agents/sharepoint_views.py (`documents_folder_of`, `register_config`)
+    # is the gate.
+    documents_folder: StrictStr | None = Field(default=None, max_length=400)
+    register: dict[str, Any] | None = None
     # builtin:bitbucket only. One workspace, optionally a list of its
     # repositories, the target branch, and the switches that let the agent
     # approve and that require green builds for it. Pinned here, never tool
@@ -585,6 +600,7 @@ class OAuthClientPayload(BaseModel):
             "library": self.library,
             "path": self.path,
             "upload_folder": self.upload_folder,
+            "documents_folder": self.documents_folder,
             "workspace": self.workspace,
             "branch": self.branch,
             "provider": self.provider,
@@ -602,6 +618,10 @@ class OAuthClientPayload(BaseModel):
             config["views"] = copy.deepcopy(self.views)
         if self.allow_upload:
             config["allow_upload"] = True
+        if self.register is not None:
+            # `is not None`: an empty object is handed on and refused by
+            # the gate, not dropped as if it were "not set".
+            config["register"] = copy.deepcopy(self.register)
         if self.allow_send:
             config["allow_send"] = True
         if self.allow_comment:
@@ -918,11 +938,13 @@ class McpServerPayload(BaseModel):
         if not is_sharepoint and self.oauth is not None and (
             self.oauth.site or self.oauth.library or self.oauth.path
             or self.oauth.views is not None or self.oauth.upload_folder
-            or self.oauth.allow_upload
+            or self.oauth.allow_upload or self.oauth.documents_folder
+            or self.oauth.register is not None
         ):
             raise ValueError(
                 "oauth.site, oauth.library, oauth.path, oauth.views, "
-                "oauth.upload_folder and oauth.allow_upload belong to a "
+                "oauth.upload_folder, oauth.allow_upload, oauth.documents_folder "
+                "and oauth.register belong to a "
                 f"{BUILTIN_SHAREPOINT_URL} entry only; no other server reads them"
             )
         if is_sharepoint:
@@ -1574,12 +1596,14 @@ class WorkflowPayload(BaseModel):
     description: str = ""
     api_slug: str = ""
     run_as_principal: str = ""
-    # Bounds mirror AgentPayload.run_timeout_seconds, except for the ceiling:
-    # the BTP scheduler's async timeout defaults to 30 minutes, so a run
-    # allowed to exceed 1800s would be reported failed by the scheduler while
-    # it was still working. 0 (or any value below the floor) would make every
-    # run fail instantly at asyncio.wait_for.
-    run_timeout_seconds: int = Field(default=1800, ge=60, le=1800)
+    # Bounds mirror AgentPayload.run_timeout_seconds: one day at most (2.57.0;
+    # it was 1800 before). The BTP scheduler's async timeout defaults to 30
+    # minutes, so a scheduled run longer than that is reported failed by the
+    # scheduler while it still works unless the job's own async timeout is
+    # raised as well; a Run now is not affected. The step timeout keeps its
+    # 1800s ceiling. 0 (or any value below the floor) would make every run
+    # fail instantly at asyncio.wait_for.
+    run_timeout_seconds: int = Field(default=1800, ge=60, le=WORKFLOW_RUN_TIMEOUT_MAX)
     skip_seen_items: bool = True
     # Each parallel item invokes agents against the same target systems and
     # the same model quota; an unbounded value is a self-inflicted overload.
@@ -1881,10 +1905,10 @@ def _entry_signature(servers: Any, enabled: Any = True) -> list[Any]:
             "" if block.get(k) is None else str(block.get(k))
             for k in ("arc1_server", "target", "batch_size", "mismatch_cap")
         )))
-    # A ``builtin:sharepoint`` entry's upload folder and its switch, read as
-    # the toolset reads them (`agents.sharepoint_views.upload_config`): a
-    # switched-off upload must not stay open until a manual reload. A false
-    # switch is the same as none.
+    # A ``builtin:sharepoint`` entry's upload folder and its switch, the
+    # documents folder and the register, read as the toolset reads them
+    # (`agents.sharepoint_views`): a switched-off upload must not stay open
+    # until a manual reload. A false switch is the same as none.
     sharepoint = []
     for server in servers:
         if not isinstance(server, dict) \
@@ -1892,7 +1916,12 @@ def _entry_signature(servers: Any, enabled: Any = True) -> list[Any]:
             continue
         block = server.get("oauth")
         try:
-            upload: Any = list(upload_config(block if isinstance(block, dict) else {}))
+            cfg = block if isinstance(block, dict) else {}
+            register = register_config(cfg)
+            upload: Any = [
+                *upload_config(cfg), documents_folder_of(cfg),
+                register_stored(register) if register is not None else None,
+            ]
         except ValueError:
             # A fixed marker: the block of an app_only entry holds its
             # client secret, which has no place in a signature.

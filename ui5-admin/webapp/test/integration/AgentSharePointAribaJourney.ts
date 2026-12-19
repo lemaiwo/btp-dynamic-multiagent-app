@@ -12,13 +12,16 @@ import type Input from "sap/m/Input";
 import type Select from "sap/m/Select";
 import type Switch from "sap/m/Switch";
 import type Table from "sap/m/Table";
+import type Text from "sap/m/Text";
+import type TextArea from "sap/m/TextArea";
 import type UI5Element from "sap/ui/core/Element";
 import type { McpServer } from "../../service/types";
 import Common, { backend } from "./pages/Common";
 import { messageOf } from "./pages/ODataList";
 
-// The upload folder of a builtin:sharepoint entry (agents/sharepoint_views.py,
-// `upload_config`) and the event pins of a builtin:ariba entry
+// The upload folder, documents folder and register of a builtin:sharepoint
+// entry (agents/sharepoint_views.py, `upload_config`, `documents_folder_of`,
+// `register_config`) and the event pins of a builtin:ariba entry
 // (agents/ariba_filter.py) in the server dialog. Fixtures (FakeBackend.reset):
 // gmail-agent (101) has two other servers, so a new one is the third.
 // Placeholders only: no tenant, site, folder or destination of a landscape.
@@ -187,6 +190,165 @@ opaTest("Allow upload cannot stay on without a folder", function (Given: Common,
     Then.iStopTheApp();
 });
 
+// --- sharepoint: documents folder and register ---
+// Keys of the register in an order of their own: a stored entry nobody edits
+// goes back in exactly that order.
+const REGISTER = { sheet: "Suppliers", path: "General/Register.xlsx", columns: ["Event id", "Supplier", "Status"],
+    key: ["Event id", "Supplier"], manual_columns: ["Comment"] };
+const SP_REGISTERED: McpServer = {
+    url: "builtin:sharepoint", auth_mode: "destination",
+    oauth: { destination: "GRAPH", site: SITE, library: "Documents", upload_folder: "Team/Out", allow_upload: true,
+        documents_folder: "Team/Documents", register: REGISTER }
+};
+
+function iSeeAMessageBox(Then: Common, part: string, what: string): void {
+    Then.waitFor({
+        controlType: "sap.m.Dialog",
+        searchOpenDialogs: true,
+        matchers: function (dialog: UI5Element) { return (dialog as Dialog).getType() === "Message"; },
+        success: function (dialogs: UI5Element[]) {
+            Opa5.assert.ok(messageOf(dialogs[0]).indexOf(part) > -1, what);
+            new Press().executeOn((dialogs[0] as Dialog).getButtons()[0]);
+        }
+    });
+}
+
+function iSwitchAllowUpload(When: Common, state: boolean): void {
+    When.waitFor({
+        id: "oauthSharePointAllowUpload",
+        viewName: VIEW,
+        searchOpenDialogs: true,
+        actions: function (element: UI5Element | null) {
+            const control = element as Switch;
+            control.setState(state);
+            control.fireChange({ state });
+        }
+    });
+}
+
+opaTest("a stored SharePoint entry with a documents folder and a register round-trips unchanged", function (Given: Common, When: Common, Then: Common) {
+    iOpenAStoredServer(Given, When, SP_REGISTERED);
+    Then.waitFor({
+        id: "oauthSharePointDocumentsFolder",
+        viewName: VIEW,
+        searchOpenDialogs: true,
+        success: function (element: UI5Element) {
+            Opa5.assert.strictEqual((element as Input).getValue(), "Team/Documents", "the documents folder is shown as stored");
+            const register = sibling<TextArea>(element, "oauthSharePointDocumentsFolder", "oauthSharePointRegister");
+            Opa5.assert.deepEqual(JSON.parse(register.getValue()), REGISTER, "the register is shown as JSON");
+            Opa5.assert.ok(register.getEnabled(), "and can be edited while Allow upload is on");
+            const hint = sibling<Text>(element, "oauthSharePointDocumentsFolder", "oauthSharePointRegisterHint").getText(false);
+            Opa5.assert.ok(hint.indexOf("People add comments only in the manual columns. An Excel note or comment, "
+                + "an extra sheet or a changed header stops the updates until it is removed.") > -1,
+            "the hint says where comments go and what stops the updates");
+        }
+    });
+    iPressOkAndSave(When);
+    iSeeTheSentServer(Then, SP_REGISTERED, "the stored entry comes back unchanged");
+    Then.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            const sent = (backend.bodies[PUT_101]?.mcp_servers ?? []) as McpServer[];
+            Opa5.assert.strictEqual(JSON.stringify((sent[2].oauth as { register?: unknown } | undefined)?.register), JSON.stringify(REGISTER),
+                "the register keeps its key order");
+        }
+    });
+    Then.iStopTheApp();
+});
+
+opaTest("the documents folder is sent as typed and the register as the JSON object typed", function (Given: Common, When: Common, Then: Common) {
+    iPickTheToolset(Given, When, "builtin:sharepoint");
+    Then.waitFor({
+        id: "oauthSharePointDocumentsFolder",
+        viewName: VIEW,
+        searchOpenDialogs: true,
+        visible: false,
+        success: function (element: UI5Element) {
+            Opa5.assert.strictEqual((element as Input).getEnabled(), false, "off limits while Allow upload is off");
+            Opa5.assert.strictEqual(sibling<TextArea>(element, "oauthSharePointDocumentsFolder", "oauthSharePointRegister")
+                .getEnabled(), false, "the register likewise");
+        }
+    });
+    iType(When, "oauthDestination", "GRAPH");
+    iType(When, "oauthSharePointSite", SITE);
+    iType(When, "oauthSharePointLibrary", "Documents");
+    iType(When, "oauthSharePointUploadFolder", "Reports/Out");
+    iSwitchAllowUpload(When, true);
+    iType(When, "oauthSharePointDocumentsFolder", "Reports/Documents");
+    iType(When, "oauthSharePointRegister", JSON.stringify(REGISTER));
+    iPressOkAndSave(When);
+    iSeeTheSentServer(Then, {
+        url: "builtin:sharepoint", auth_mode: "destination",
+        oauth: { destination: "GRAPH", site: SITE, library: "Documents", upload_folder: "Reports/Out", allow_upload: true,
+            documents_folder: "Reports/Documents", register: REGISTER }
+    }, "the folder and the register as typed");
+    Then.iStopTheApp();
+});
+
+opaTest("a register text that is no JSON object is refused before the save, without quoting it", function (Given: Common, When: Common, Then: Common) {
+    iOpenAStoredServer(Given, When, SP_REGISTERED);
+    iType(When, "oauthSharePointRegister", "{ path: SECRETVALUE");
+    When.waitFor({ id: "serverConfirm", viewName: VIEW, searchOpenDialogs: true, actions: new Press() });
+    Then.waitFor({
+        id: "oauthSharePointRegister",
+        viewName: VIEW,
+        searchOpenDialogs: true,
+        matchers: function (element: UI5Element) { return (element as TextArea).getValueState() === "Error"; },
+        success: function (element: UI5Element) {
+            const text = (element as TextArea).getValueStateText();
+            Opa5.assert.strictEqual(text, "Register is not valid JSON.", "a fixed text");
+            Opa5.assert.strictEqual(text.indexOf("SECRETVALUE"), -1, "the typed text is not quoted");
+            Opa5.assert.strictEqual(backend.countRequests(PUT_101), 0, "nothing is saved");
+        }
+    });
+    iType(When, "oauthSharePointRegister", "[1]");
+    When.waitFor({ id: "serverConfirm", viewName: VIEW, searchOpenDialogs: true, actions: new Press() });
+    Then.waitFor({
+        id: "oauthSharePointRegister",
+        viewName: VIEW,
+        searchOpenDialogs: true,
+        matchers: function (element: UI5Element) {
+            return (element as TextArea).getValueStateText().indexOf("Register must be a JSON object") === 0;
+        },
+        success: function () {
+            Opa5.assert.ok(true, "an array is no register");
+        }
+    });
+    When.waitFor({ id: "serverCancel", viewName: VIEW, searchOpenDialogs: true, actions: new Press() });
+    Then.iStopTheApp();
+});
+
+opaTest("Allow upload switched off with a documents folder or register says to clear them or switch back", function (Given: Common, When: Common, Then: Common) {
+    iOpenAStoredServer(Given, When, SP_REGISTERED);
+    iSwitchAllowUpload(When, false);
+    Then.waitFor({
+        id: "oauthSharePointDocumentsFolder",
+        viewName: VIEW,
+        searchOpenDialogs: true,
+        success: function (element: UI5Element) {
+            const input = element as Input;
+            Opa5.assert.ok(input.getEnabled(), "a filled field stays editable, so it can be cleared");
+            Opa5.assert.strictEqual(input.getValueState(), "Error", "and says why the save is refused");
+            Opa5.assert.ok(input.getValueStateText().indexOf("switch Allow upload back on") > -1);
+        }
+    });
+    When.waitFor({ id: "serverConfirm", viewName: VIEW, searchOpenDialogs: true, actions: new Press() });
+    iSeeAMessageBox(Then, "Documents folder needs Allow upload: clear it, or switch Allow upload back on",
+        "the documents folder first, in a fixed text");
+    iType(When, "oauthSharePointDocumentsFolder", "");
+    When.waitFor({ id: "serverConfirm", viewName: VIEW, searchOpenDialogs: true, actions: new Press() });
+    iSeeAMessageBox(Then, "Register needs Allow upload: clear it, or switch Allow upload back on",
+        "then the register: nothing is dropped silently");
+    iType(When, "oauthSharePointRegister", "");
+    iPressOkAndSave(When);
+    iSeeTheSentServer(Then, {
+        url: "builtin:sharepoint", auth_mode: "destination",
+        oauth: { destination: "GRAPH", site: SITE, library: "Documents", upload_folder: "Team/Out" }
+    }, "both cleared and the switch off: neither key is sent");
+    Then.iStopTheApp();
+});
+
 // --- ariba ---
 opaTest("Ariba event pins are sent as lists and read back as text", function (Given: Common, When: Common, Then: Common) {
     iPickTheToolset(Given, When, "builtin:ariba");
@@ -238,7 +400,11 @@ opaTest("the fake backend refuses what the server's gate refuses", function (Giv
         { url: "builtin:sharepoint", auth_mode: "destination",
             oauth: { destination: "G", site: SITE, library: "Documents", path: "a.xlsx" } },
         { url: "builtin:sharepoint", auth_mode: "destination",
-            oauth: { destination: "G", site: SITE, library: "Documents" } }
+            oauth: { destination: "G", site: SITE, library: "Documents" } },
+        { url: "builtin:sharepoint", auth_mode: "destination",
+            oauth: { destination: "G", site: SITE, library: "Documents", upload_folder: "Out", documents_folder: "Docs" } },
+        { url: "builtin:sharepoint", auth_mode: "destination",
+            oauth: { destination: "G", site: SITE, library: "Documents", upload_folder: "Out", register: REGISTER } }
     ];
     Given.iStartTheApp("agents");
     When.waitFor({
@@ -263,7 +429,8 @@ opaTest("the fake backend refuses what the server's gate refuses", function (Giv
             const all = answers.map((a) => a.detail).join(" ");
             ["oauth.event_types: a list of 1 to 10 texts", "oauth.event_statuses: the texts must be distinct",
                 "oauth.allow_upload: requires oauth.upload_folder", "oauth.upload_folder: must be the path of a folder",
-                "oauth.views: required with oauth.path", "oauth: needs a workbook (path and views) or an upload_folder"]
+                "oauth.views: required with oauth.path", "oauth: needs a workbook (path and views) or an upload_folder",
+                "oauth.documents_folder: requires oauth.allow_upload", "oauth.register: requires oauth.allow_upload"]
                 .forEach((rule) => Opa5.assert.ok(all.indexOf(rule) > -1, rule));
         }
     });
