@@ -1962,7 +1962,7 @@ function stepConfigEditorHtml(kind, cfg) {
         return `
             <div class="wf-cfg-grid">
                 <label class="full">title <span style="font-weight:normal">(what the approver is asked; one line)</span>
-                    <input type="text" class="wf-ap-title" maxlength="200" placeholder="e.g. Check the invoice before it is booked"
+                    <input type="text" class="wf-ap-title" placeholder="e.g. Check the invoice before it is booked"
                            value="${escapeHtml(cfg.title || '')}"></label>
                 <label>expires after (hours)
                     <input type="number" class="wf-ap-hours" min="1" max="720" step="1"
@@ -1983,7 +1983,9 @@ function approvalStepConfig(row) {
     const titleEl = row.querySelector('.wf-ap-title');
     const hoursEl = row.querySelector('.wf-ap-hours');
     const title = titleEl ? titleEl.value.trim() : '';
-    if (!title || title.length > 200) return {config: null, error: APPROVAL_TITLE_REFUSAL};
+    // Code points, as the server counts (an emoji is one, not two UTF-16
+    // units); no maxlength on the input, which a browser counts in units.
+    if (!title || Array.from(title).length > 200) return {config: null, error: APPROVAL_TITLE_REFUSAL};
     const raw = hoursEl ? hoursEl.value.trim() : '';
     if ((hoursEl && hoursEl.validity && hoursEl.validity.badInput) || !/^[0-9]{1,3}$/.test(raw)) {
         return {config: null, error: APPROVAL_HOURS_REFUSAL};
