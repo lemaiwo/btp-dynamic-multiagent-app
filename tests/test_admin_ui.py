@@ -722,7 +722,7 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
             # JSON rather than silently sending nothing.
             check("step kind selector is rendered per row", "wf-step-kind" in js)
             check("step kinds mirror the server's set",
-                  "['agent', 'condition', 'transform', 'http', 'python']" in js)
+                  "['agent', 'condition', 'transform', 'http', 'python', 'approval']" in js)
             kinds_harness = r"""
 'use strict';
 const assert = require('node:assert');
@@ -1431,6 +1431,37 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
         await asyncio.gather(*[t for t in _wr._tasks if not t.done()],
                              return_exceptions=True)
 
+        # A workflow whose second step is an approval, run until it waits, so
+        # the approval routes the page calls are served for a real id.
+        r = await client.post(
+            "/admin/api/workflows",
+            json={
+                "name": "uiapproval",
+                "description": "UI-flow approval workflow.",
+                "api_slug": "uiapproval",
+                "steps": [
+                    {"branch_key": None, "position": 1, "kind": "transform",
+                     "agent_name": "", "instructions": "", "fan_out": False,
+                     "step_timeout_seconds": 600, "config": {"template": "to check"}},
+                    {"branch_key": None, "position": 2, "kind": "approval",
+                     "agent_name": "", "instructions": "", "fan_out": False,
+                     "step_timeout_seconds": 600,
+                     "config": {"title": "UI check", "expires_after_hours": 24}},
+                ],
+            },
+        )
+        assert r.status_code == 201, r.text
+        r = await client.post(f"/admin/api/workflows/{r.json()['id']}/run")
+        assert r.status_code in (200, 202), r.text
+        uiapproval_run_id = r.json()["run_id"]
+        await asyncio.gather(*[t for t in _wr._tasks if not t.done()],
+                             return_exceptions=True)
+        waiting = (await client.get("/admin/api/workflow-approvals")).json()
+        run_state = (await client.get(f"/admin/api/workflow-runs/{uiapproval_run_id}")).text
+        check("a run of the approval fixture workflow waits for an approval",
+              len(waiting) == 1, run_state[:600])
+        uiapproval_id = waiting[0]["id"] if waiting else "1"
+
         # We need the fixture agent to survive until the DELETE call, so
         # sort with DELETE last -- and the agent DELETE after the workflow
         # DELETE, because an agent a workflow step names cannot be deleted.
@@ -1448,8 +1479,13 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
             test_path = test_path.replace(
                 "/workflow-runs/1", f"/workflow-runs/{uiworkflow_run_id}"
             )
+            test_path = test_path.replace(
+                "/workflow-approvals/1", f"/workflow-approvals/{uiapproval_id}"
+            )
             body = None
-            if method == "POST" and test_path.endswith("/skills"):
+            if method == "POST" and test_path.endswith("/decision"):
+                body = {"decision": "approve"}
+            elif method == "POST" and test_path.endswith("/skills"):
                 body = {
                     "name": "flow-skill",
                     "description": "Created via UI flow test.",
@@ -4686,6 +4722,304 @@ main().catch(err => { console.error(err); process.exitCode = 1; });
                 )
             finally:
                 os.unlink(run_tokens_harness_path)
+
+            # --- approval steps --- the step kind `approval` in the workflow
+            # editor (title and expiry hours sent as exactly the config, two
+            # refusals before the save) and the run detail's approvals: a
+            # waiting one with its text as plain text, a note, Approve and
+            # Reject calling the decision route, a 409 as a toast and a reload.
+            check(
+                "status badges have a colour for waiting and rejected",
+                ".status-badge.status-waiting" in html and ".status-badge.status-rejected" in html,
+            )
+            approval_harness = r"""
+'use strict';
+const assert = require('node:assert');
+const { JSDOM } = require('jsdom');
+
+const dom = new JSDOM(`<!doctype html><html><body>
+  <div id="toast"></div>
+  <div id="workflow-modal"></div>
+  <span id="workflow-modal-title"></span>
+  <input id="workflow-id"><input id="workflow-name">
+  <input id="workflow-description"><input id="workflow-api-slug">
+  <input id="workflow-run-as"><input id="workflow-timeout">
+  <input id="workflow-max-parallel">
+  <select id="workflow-on-unknown-branch">
+    <option value="fail">fail</option><option value="skip">skip</option>
+  </select>
+  <input type="checkbox" id="workflow-skip-seen">
+  <input type="checkbox" id="workflow-enabled">
+  <div id="workflow-branches"></div>
+  <div id="workflow-steps"></div>
+  <div id="text-editor-modal" class="modal-backdrop">
+    <h3 id="text-editor-title"></h3>
+    <textarea id="text-editor-textarea"></textarea>
+    <span id="text-editor-counter"></span>
+  </div>
+  <div id="workflow-run-detail"></div>
+</body></html>`);
+global.window = dom.window;
+global.document = dom.window.document;
+
+""" + js_no_autoinvoke + r"""
+
+const DEF = {
+    id: 3, name: 'approvals', description: '', api_slug: '', run_as_principal: '',
+    run_timeout_seconds: 1200, skip_seen_items: false, max_parallel_items: 1,
+    on_unknown_branch: 'fail', enabled: true, branches: [],
+    steps: [
+        {branch_key: null, position: 1, kind: 'agent', agent_name: 'reader',
+         instructions: 'x', fan_out: true, step_timeout_seconds: 300, config: {}},
+        {branch_key: null, position: 2, kind: 'approval', agent_name: '',
+         instructions: '', fan_out: false, step_timeout_seconds: 600,
+         config: {title: 'Check <b>it</b>', expires_after_hours: 24}},
+    ],
+};
+const TEXT = '<img src=x onerror="globalThis.pwned=1">\n## From brancher\nline & more';
+const RUN = id => ({
+    run: {id, workflow_name: 'wf', status: 'waiting', trigger: 'manual', started_at: null,
+          finished_at: null, summary: null, error: null, usage: null},
+    items: [{id: 'i-1', title: 'Invoice 4711', item_key: 'k', status: 'waiting', branches: [], error: null}],
+    steps: [],
+    approvals: [
+        {id: 'a-1', workflow_run_id: id, workflow_id: 3, item_run_id: 'i-1', step_run_id: 's-1',
+         branch_key: null, position: 2, title: 'Check <b>it</b>', status: 'waiting',
+         resume_status: null, decided_by: null, decided_at: null,
+         created_at: '2026-12-19T01:39:15+00:00', expires_at: '2026-12-26T01:39:15+00:00'},
+        {id: 'a-2', workflow_run_id: id, workflow_id: 3, item_run_id: null, step_run_id: 's-2',
+         branch_key: null, position: 2, title: 'Earlier', status: 'approved',
+         resume_status: 'finished', decided_by: 'boss@example.com',
+         decided_at: '2026-12-18T09:00:00+00:00',
+         created_at: '2026-12-18T08:00:00+00:00', expires_at: '2026-12-25T08:00:00+00:00'},
+    ],
+});
+let saved = null;
+let calls = [];
+let decisionAnswer = {status: 200, body: {}};
+let runStatusAfter = 'waiting';
+let resuming = false;
+let allDecided = false;
+global.fetch = async (url, opts = {}) => {
+    const method = opts.method || 'GET';
+    calls.push(method + ' ' + url);
+    if (url.startsWith('/admin/api/workflows/')) {
+        if (method === 'GET') return {ok: true, json: async () => DEF};
+        saved = JSON.parse(opts.body);
+        return {ok: true, json: async () => ({})};
+    }
+    if (url === '/admin/api/workflow-runs/w-1') {
+        const r = RUN('w-1');
+        r.run.status = runStatusAfter;
+        if (resuming) r.approvals[1].resume_status = 'running';
+        if (allDecided) r.approvals[0] = {...r.approvals[0], status: 'approved', resume_status: 'finished'};
+        return {ok: true, status: 200, json: async () => r};
+    }
+    if (url === '/admin/api/workflow-approvals/a-1' && method === 'GET') {
+        return {ok: true, status: 200, json: async () => ({...RUN('w-1').approvals[0], text: TEXT, note: null})};
+    }
+    if (url === '/admin/api/workflow-approvals/a-1/decision' && method === 'POST') {
+        calls.push('BODY ' + opts.body);
+        const a = decisionAnswer;
+        return {ok: a.status < 300, status: a.status, statusText: 'x', json: async () => a.body};
+    }
+    return {ok: false, status: 404, json: async () => ({detail: 'Not found'})};
+};
+loadWorkflows = async () => {};
+const settle = () => new Promise(r => setTimeout(r, 30));
+const toastEl = document.getElementById('toast');
+const rows = () => Array.from(document.querySelectorAll('#workflow-steps .wf-step-row'));
+
+async function main() {
+    allAgents = [{id: 1, name: 'reader'}];
+
+    // 1. The editor: the kind is offered, a stored approval step loads into
+    //    its two fields, and the save sends exactly its config.
+    await editWorkflow(3);
+    const kinds = [...rows()[0].querySelectorAll('.wf-step-kind option')].map(o => o.value);
+    assert.ok(kinds.includes('approval'), 'approval is a step kind');
+    const ap = rows()[1];
+    assert.strictEqual(ap.querySelector('.wf-step-kind').value, 'approval');
+    assert.strictEqual(ap.querySelector('.wf-step-agent').style.display, 'none', 'no agent field');
+    assert.strictEqual(ap.querySelector('.wf-step-fanout-label').style.display, 'none', 'never a fan-out step');
+    assert.strictEqual(ap.querySelector('.wf-ap-title').value, 'Check <b>it</b>');
+    assert.ok(!ap.querySelector('b'), 'the title is a value, never markup');
+    assert.strictEqual(ap.querySelector('.wf-ap-hours').value, '24');
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[1], {
+        branch_key: null, position: 2, kind: 'approval', agent_name: '', instructions: '',
+        fan_out: false, step_timeout_seconds: 600,
+        config: {title: 'Check <b>it</b>', expires_after_hours: 24},
+    });
+
+    // 2. A new step switched to approval: blank title, 168 hours by default.
+    addWorkflowStepRow();
+    const fresh = rows()[2];
+    const sel = fresh.querySelector('.wf-step-kind');
+    sel.value = 'approval';
+    onWorkflowStepKindChange(sel);
+    assert.strictEqual(fresh.querySelector('.wf-ap-title').value, '');
+    assert.strictEqual(fresh.querySelector('.wf-ap-hours').value, '168');
+    const TITLE_REFUSAL = 'Approval step: a title of 1 to 200 characters is required';
+    const HOURS_REFUSAL = 'Approval step: expires after a whole number of hours from 1 to 720';
+    for (const bad of ['', '   ', 'x'.repeat(201)]) {
+        fresh.querySelector('.wf-ap-title').value = bad;
+        saved = null;
+        toastEl.textContent = '';
+        await saveWorkflow();
+        assert.strictEqual(saved, null, 'title refused before the save');
+        assert.strictEqual(toastEl.textContent, TITLE_REFUSAL);
+    }
+    fresh.querySelector('.wf-ap-title').value = '  Sign off  ';
+    const hours = fresh.querySelector('.wf-ap-hours');
+    for (const bad of ['', '0', '721', '2.5', '-3', '1e2']) {
+        hours.value = bad;
+        saved = null;
+        toastEl.textContent = '';
+        await saveWorkflow();
+        assert.strictEqual(saved, null, 'hours refused before the save: ' + bad);
+        assert.strictEqual(toastEl.textContent, HOURS_REFUSAL);
+    }
+    hours.value = '';
+    Object.defineProperty(hours, 'validity', {value: {badInput: true}, configurable: true});
+    saved = null;
+    await saveWorkflow();
+    assert.strictEqual(saved, null, 'unparsable hours are refused');
+    assert.strictEqual(toastEl.textContent, HOURS_REFUSAL);
+    delete hours.validity;
+    hours.value = '720';
+    saved = null;
+    await saveWorkflow();
+    assert.deepStrictEqual(saved.steps[2].config, {title: 'Sign off', expires_after_hours: 720},
+        'the title is sent trimmed, the hours as a number');
+    assert.strictEqual(saved.steps[2].kind, 'approval');
+    assert.strictEqual(saved.steps[2].fan_out, false);
+
+    // 3. The run detail lists the approvals; the waiting one shows its text
+    //    as plain text, a note and the two buttons; a decided one who and when.
+    calls = [];
+    await openRunDetail('workflow-run', 'w-1');
+    const el = document.getElementById('workflow-run-detail');
+    const trs = [...el.querySelectorAll('table.wf-approvals tbody tr')];
+    assert.strictEqual(trs.length, 2, 'one row per approval');
+    assert.ok(trs[0].textContent.includes('Check <b>it</b>'), 'title as text');
+    assert.ok(trs[0].textContent.includes('Invoice 4711'), 'item title');
+    assert.ok(trs[0].querySelector('.status-badge.status-waiting'), 'waiting badge');
+    assert.ok(trs[1].textContent.includes('main line'));
+    assert.ok(trs[1].textContent.includes('boss@example.com'), 'who decided');
+    assert.ok(trs[1].querySelector('.status-badge.status-approved'));
+    const cards = [...el.querySelectorAll('.wf-approval')];
+    assert.strictEqual(cards.length, 1, 'only the waiting approval can be decided');
+    const pre = cards[0].querySelector('.wf-approval-text');
+    assert.strictEqual(pre.textContent, TEXT, 'the text exactly, as text');
+    assert.ok(!el.querySelector('img'), 'the text is never markup');
+    assert.ok(!el.querySelector('b'), 'nothing of the approval becomes markup');
+    assert.strictEqual(globalThis.pwned, undefined);
+    assert.ok(cards[0].querySelector('textarea.wf-approval-note'), 'a note field');
+    const approveBtn = cards[0].querySelector('button.wf-approval-approve');
+    const rejectBtn = cards[0].querySelector('button.wf-approval-reject');
+    assert.ok(approveBtn && rejectBtn, 'Approve and Reject buttons');
+    assert.strictEqual(approveBtn.textContent, 'Approve');
+    assert.strictEqual(rejectBtn.textContent, 'Reject');
+    assert.strictEqual(calls.filter(c => c.includes('/workflow-approvals/a-2')).length, 0,
+        'a decided approval\'s text is not read');
+
+    // A re-render (the poll of a run that is still running) keeps a typed
+    // note and does not read the text again.
+    cards[0].querySelector('.wf-approval-note').value = 'Checked.\nOK';
+    await showWorkflowRun('w-1');
+    assert.strictEqual(el.querySelector('.wf-approval-note').value, 'Checked.\nOK', 'note kept');
+    assert.strictEqual(calls.filter(c => c === 'GET /admin/api/workflow-approvals/a-1').length, 1,
+        'the text is read once');
+
+    // A `waiting` run whose approved approval is still resuming is live for
+    // the poller (seen in the browser: the reload after Approve read the
+    // run `waiting` and the auto-refresh stopped before it ran on).
+    assert.strictEqual(await showWorkflowRun('w-1'), 'waiting', 'nothing resuming: terminal');
+    resuming = true;
+    assert.strictEqual(await showWorkflowRun('w-1'), 'running', 'a continuation runs: keep polling');
+    runStatusAfter = 'success';
+    assert.strictEqual(await showWorkflowRun('w-1'), 'success', 'only a waiting run is held live');
+    resuming = false;
+    runStatusAfter = 'waiting';
+    // Nothing waits any more but the run is not settled yet (a main-line
+    // approval whose continuation ended at once, also seen in the browser).
+    allDecided = true;
+    assert.strictEqual(await showWorkflowRun('w-1'), 'running', 'about to settle: keep polling');
+    allDecided = false;
+    await showWorkflowRun('w-1');
+    el.querySelector('.wf-approval-note').value = 'Checked.\nOK';
+
+    // 4. Approve: the decision route with the note, a toast, a reload.
+    calls = [];
+    decisionAnswer = {status: 200, body: {...RUN('w-1').approvals[0], status: 'approved', text: TEXT}};
+    runStatusAfter = 'success';
+    el.querySelector('button.wf-approval-approve').click();
+    await settle();
+    assert.ok(calls.includes('POST /admin/api/workflow-approvals/a-1/decision'));
+    assert.deepStrictEqual(JSON.parse(calls.find(c => c.startsWith('BODY ')).slice(5)),
+        {decision: 'approve', note: 'Checked.\nOK'});
+    assert.strictEqual(toastEl.textContent, 'Approved.');
+    assert.ok(calls.includes('GET /admin/api/workflow-runs/w-1'), 'the run is reloaded');
+
+    // 5. Reject without a note: exactly {decision}.
+    runStatusAfter = 'waiting';
+    await openRunDetail('workflow-run', 'w-1');
+    el.querySelector('.wf-approval-note').value = '   ';
+    calls = [];
+    decisionAnswer = {status: 200, body: {...RUN('w-1').approvals[0], status: 'rejected', text: TEXT}};
+    el.querySelector('button.wf-approval-reject').click();
+    await settle();
+    assert.deepStrictEqual(JSON.parse(calls.find(c => c.startsWith('BODY ')).slice(5)),
+        {decision: 'reject'});
+    assert.strictEqual(toastEl.textContent, 'Rejected.');
+    assert.ok(calls.includes('GET /admin/api/workflow-runs/w-1'));
+
+    // 6. A 409: the server's text as an error toast, then the run reloaded.
+    await openRunDetail('workflow-run', 'w-1');
+    calls = [];
+    decisionAnswer = {status: 409, body: {detail: 'This approval was already decided.'}};
+    el.querySelector('button.wf-approval-approve').click();
+    await settle();
+    assert.strictEqual(toastEl.textContent, 'This approval was already decided.');
+    assert.ok(toastEl.className.includes('error'));
+    assert.ok(calls.includes('GET /admin/api/workflow-runs/w-1'), 'reloaded after a 409');
+
+    // 7. Any other refusal: a toast, nothing reloaded.
+    await openRunDetail('workflow-run', 'w-1');
+    calls = [];
+    decisionAnswer = {status: 422, body: {detail: 'note: must be at most 2,000 characters'}};
+    el.querySelector('button.wf-approval-reject').click();
+    await settle();
+    assert.strictEqual(toastEl.textContent, 'Decision failed: note: must be at most 2,000 characters');
+    assert.ok(!calls.includes('GET /admin/api/workflow-runs/w-1'), 'no reload after a 422');
+    assert.strictEqual(el.querySelector('button.wf-approval-reject').disabled, false,
+        'the buttons work again after a refusal');
+
+    console.log('approval step scenarios passed');
+}
+
+main().catch(err => { console.error(err && err.stack || err); process.exitCode = 1; });
+"""
+            with tempfile.NamedTemporaryFile(
+                "w", suffix=".js", delete=False, dir=ROOT, encoding="utf-8"
+            ) as f:
+                f.write(approval_harness)
+                approval_harness_path = f.name
+            try:
+                result = subprocess.run(
+                    ["node", approval_harness_path], capture_output=True, text=True, timeout=30,
+                )
+                check(
+                    "approval steps: editor sends the config, refuses title and hours before "
+                    "the save; run detail shows a waiting approval as text, approve, reject, "
+                    "409 toast and reload",
+                    result.returncode == 0 and "approval step scenarios passed" in result.stdout,
+                    (result.stdout + result.stderr).strip()[:1500],
+                )
+            finally:
+                os.unlink(approval_harness_path)
 
             # --- run detail auto-refresh --- the poller under jsdom with hand
             # driven timers: starts for a live run, stops on a terminal
