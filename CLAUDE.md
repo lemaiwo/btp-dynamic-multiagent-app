@@ -4032,6 +4032,97 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `tests/test_webchat_my_draft.py`, the "agent from one prompt" section of
     `tests/test_webchat_ui.mjs`. Unit-tested only: never run against a real
     model
+  - **Routines** (`routines.py`, `routine_store.py`, `routine_runner.py`,
+    `routine_routes.py`; design `docs/designs/2026-12-19-chat-routines.md`,
+    local): a chat user's prompt that runs by itself, daily or weekly at a time
+    of day, for the orchestrator, an admin agent or one of the user's personal
+    agents (`agent_ref` as a conversation's). Table `chat_routines`
+    (`ChatRoutine` in `agents/db.py`: `principal`, `name` and `name_key`
+    (unique per principal, `uq_chat_routines_name`), `agent_ref`, `prompt`
+    (`Text`, never compared), `kind` `daily` | `weekly`, `weekday` (0 = Monday,
+    weekly only), `minute_of_day` (UTC), `enabled`, `next_run_at` (indexed),
+    `last_run_at`, `last_status` (`running` | `completed` | `failed` |
+    `canceled` | `disabled`), `last_error` (a fixed code, never a text),
+    `last_conversation_id`, `failures`, `created_at`, `updated_at`): **HANA
+    schema generation 17**. **Identity**: a run is unattended, so it runs as its
+    owner and nothing more: `current_principal` the owner, NO bearer token, no
+    claims and access tier `basic` whatever roles the owner holds; every run,
+    scheduled or Run now, is a task started in an EMPTY context
+    (`routine_runner.spawn`, which binds the principal and the public base URL
+    itself), so Run now does not carry the request's token either. Tools that
+    need the user's token refuse as in any run without one, and the turn is not
+    interactive (a sign-in fails fast). **A run** creates a new conversation of
+    the owner (title `<name> · <YYYY-MM-DD HH:MM> UTC`, access `basic`, the
+    routine's `agent_ref`) and runs ONE ordinary web chat turn with the prompt as
+    the user message through `run.prepare_turn` + `run.start_turn` (document
+    tools, parts, usage, the cost ledger and retention as for any conversation;
+    nobody listens to the stream), bounded by `TURN_SECONDS` (600: then
+    cancelled and `failed` with `timeout`). Outcome (`routine_store.finish_run`):
+    a stored turn is `completed` (`failures` back to 0); `failed` carries the
+    turn's fixed code (`agent_unavailable`, `credential_required`, ...) or
+    `run_failed` and adds 1 to `failures`; a turn cancelled at shutdown is
+    `canceled` and counts nothing. **At 5 failures in a row** (`MAX_FAILURES`)
+    the routine is switched off (`enabled` 0, no next run, `last_status`
+    `disabled`); switching it on again resets `failures` and `last_error`.
+    Deleting a personal agent, or an edit that makes it advanced, switches its
+    routines off with `last_error` `agent_unavailable` (`disable_for_agent`).
+    **Limits**: 5 routines per user (`MAX_ROUTINES`), name by the personal
+    agent's name rule, unique per user case-insensitively, prompt 1 to 4,000
+    code points, not blank, no control character other than line feed and tab,
+    `time` exactly `HH:MM` in ASCII digits, `weekday` required for weekly and
+    refused for daily. **The loop** (`routine_runner.start` / `stop`, from the
+    lifespan: `start` before the background tasks, `stop` before the chat turns
+    are cancelled at shutdown, which records `canceled`): every `POLL_SECONDS`
+    (60) it lists up to `DUE_BATCH` (20) due routines and claims each with
+    `claim_due`, ONE conditional UPDATE judged by its rowcount that moves
+    `next_run_at` to the next slot after now (a routine due while the app was
+    down runs once) and sets `running`; at most `MAX_CONCURRENT` (2) runs at a
+    time per process (a semaphore); a row `running` for longer than
+    `STALE_RUNNING` (900 s) counts as dead, and a run waiting for a slot renews
+    its stamp every 300 s. An iteration never raises (logged by class). At
+    start, every row left `running` becomes `failed` / `interrupted`
+    (`sweep_running_at_startup`, `failures` unchanged; assumes ONE app
+    instance, like the app's other startup sweeps). `CHAT_ROUTINES` exactly `0`
+    switches the feature off (no loop, every route 404, `/me` answers
+    `routines: false`); not in the descriptor, default on. **Routes**
+    (`/chat/api/my/routines`, included by `my_routes.router`, `require_user`,
+    owner-scoped: another user's routine is 404 `No such routine`): `GET`
+    (the list), `POST` 201, `PUT /{id}` 200 (a whole replace), `DELETE /{id}`
+    204, `POST /{id}/run` 202 `{started: true}` (`claim_now`: on or off, the
+    schedule does not move; 409 `The routine is running`). The body is exactly
+    `{name, agent_ref, prompt, schedule: {kind, time, weekday?}, enabled}`, the
+    schedule in UTC; a refused body is the app's 422 without the input; 409 `a
+    routine of this name exists`, 422 `You can have at most 5 routines`, 422
+    `Unknown agent`, 422 `Routines run with basic access: pick an agent that
+    does not need advanced access` (the agent is checked AS BASIC when
+    `agent_ref` changes or the routine is or stays on; one switched off can
+    always be saved). An answer adds `id`, `agent_name`, `next_run_at`,
+    `last_run_at`, `last_status`, `last_error`, `last_conversation_id`,
+    `failures`. `/me` answers `routines` and `max_routines`. **Front end**: a
+    "Routines" page next to the agents page (`#/routines`, a sidebar link,
+    shown only when `/me` says `routines: true`; `render/routines.js`,
+    `render/routineEditor.js`, the pure `static/chat/routines.js`): name,
+    agent, schedule and next run in local time, the last run with its status
+    and a fixed text per error code (and for the switch-off after failures),
+    "Open the answer", an on/off switch (a `PUT`), Run now (the row shows
+    running; the list is polled every 5 s only while a routine runs and the
+    page is shown), Delete behind a question, "New routine" disabled with a hint
+    at the limit, and an editor (name, agent among those offered for basic
+    access, prompt, Daily / Weekly, weekday, time, on) with the fixed hint "Runs
+    without you: tools that need your sign-in are not available, and it runs
+    with basic access." and the server's 409 / 422 text in its error line. The
+    local time and weekday are converted to UTC before they are sent and back
+    for display (the weekday shifts when the UTC time crosses midnight).
+    `tests/test_webchat_routines_storage.py`,
+    `tests/test_webchat_routine_routes.py`, `tests/test_webchat_routine_runner.py`,
+    the two routines sections of `tests/test_webchat_ui.mjs`; the fake server
+    (`tests/e2e/webchat_fake_server.py`) serves the routes. **Accepted
+    limits**: the time is stored in UTC, so a routine shifts by an hour in local
+    time at a daylight saving change; the limit of 5 can be passed by
+    simultaneous first creates of one user on Postgres and HANA (no row to lock
+    yet); one loop per app instance, and the startup sweep assumes one instance.
+    Unit-tested only: never run on a landscape; the opt-in Postgres and HANA
+    suites and the HDI deploy of generation 17 were not run
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
     (the `user` scope) and `advanced`, granted by the `developer` OR the
     `admin` scope (`is_developer`; without an XSUAA validator everyone is
@@ -4201,7 +4292,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   attach / drag-and-drop / paste, chips, Stop), `theme.js`. Same-origin
   `/oauth/login` popup handling as `templates/chat.html`. Tests:
   `node tests/test_webchat_ui.mjs` (jsdom); `tests/e2e/webchat_fake_server.py`
-  serves the page on a scripted backend for browser work
+  serves the page on a scripted backend for browser work. `routines.js` (pure:
+  local time and weekday to the API's UTC schedule and back, the wording, the
+  pre-save checks) with `render/routines.js` and `render/routineEditor.js` is
+  the Routines page (see Routines above)
 - `agents/workflow_runner.py` — runs a workflow: the declared main line, a
   fan-out step returning `WorkItem`s, and per-item branches the fan-out step
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
@@ -5641,7 +5735,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   the web chat's default model drafts a personal agent's name, description and
   instructions, which the user checks and saves; nothing is stored by the draft. No new
   resource, environment variable, role, table or column (HANA schema generation
-  unchanged, still 16). Unit-tested only: never run against a real model
+  unchanged, still 16). Unit-tested only: never run against a real model;
+  2.58.0 adds web chat routines (`agents/webchat/routines.py`, `routine_store.py`,
+  `routine_runner.py`, `routine_routes.py`, the Routines page): a user's prompt that runs
+  by itself daily or weekly as that user, without a token and with basic access, each run
+  in a new conversation. One new table, `chat_routines`, HANA schema generation 17 (added
+  by the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource or
+  role. `CHAT_ROUTINES` is not in the descriptor (default on; exactly `0` switches it
+  off). Unit-tested only: never run on a landscape; the opt-in Postgres and HANA suites
+  and the HDI deploy of generation 17 were not run
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
