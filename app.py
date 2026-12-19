@@ -257,13 +257,11 @@ async def _purge_ide_sessions() -> int:
         lambda s: webchat_store.purge_older_than(s, webchat_store.CHAT_RETENTION_DAYS),
     )
     # Workflow approval steps past their expiry are decided `expired` (the
-    # same effect as a rejection). Always on; expire_due opens its own
-    # sessions and never raises.
-    await _pass(
-        "workflow approvals expired",
-        True,
-        lambda _s: workflow_approvals.expire_due(),
-    )
+    # same effect as a rejection). Always on. Not a `_pass`: expire_due opens
+    # a session per approval it decides, and never raises.
+    expired = await workflow_approvals.expire_due()
+    if expired:
+        logger.info("Retention: %d workflow approval(s) expired", expired)
     # The model usage ledger (cost in euros) outlives runs and conversations
     # on purpose (monthly sums); its own clock, 0 keeps it.
     await _pass(
