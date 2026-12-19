@@ -5701,6 +5701,90 @@ async def run_has_open_approvals(session: AsyncSession, run_id: str) -> bool:
     return result.scalars().first() is not None
 
 
+# The item and step statuses that are not an outcome: the part is still in
+# progress, or waits for a person (an approval step). ``finished_at`` stays
+# unset while a part has one of them.
+OPEN_PART_STATUSES: tuple[str, ...] = ("running", "waiting")
+
+
+async def set_item_run_open(
+    session: AsyncSession, item_run_id: str, *, status: str, commit: bool = True
+) -> None:
+    """Put an item run in ``running`` or ``waiting`` without an outcome.
+
+    ``finish_item_run`` stamps ``finished_at``, which an item that waits for
+    an approval, or runs again after one, must not carry. ``error`` and
+    ``finished_at`` are cleared. ``commit=False`` leaves the commit to a
+    caller that writes the approval row in the same transaction.
+    """
+    if status not in OPEN_PART_STATUSES:
+        raise ValueError("status: must be running or waiting")
+    row = await session.get(WorkflowItemRun, item_run_id)
+    if row is None:
+        return
+    row.status = status
+    row.error = None
+    row.finished_at = None
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
+
+
+async def set_step_run_waiting(
+    session: AsyncSession, step_run_id: str, *, commit: bool = True
+) -> None:
+    """Mark an approval step's run ``waiting`` (no ``finished_at``)."""
+    row = await session.get(WorkflowStepRun, step_run_id)
+    if row is None:
+        return
+    row.status = "waiting"
+    row.finished_at = None
+    if commit:
+        await session.commit()
+    else:
+        await session.flush()
+
+
+async def interrupt_open_parts(
+    session: AsyncSession,
+    run_id: str,
+    *,
+    error: str,
+    item_run_id: str | None = None,
+) -> int:
+    """Mark the ``running`` item and step runs of one run ``interrupted``.
+
+    For the startup sweep of approval continuations: their run is
+    ``waiting``, which ``sweep_stale_workflow_runs`` never touches, so a
+    continuation cut off by a restart would leave its rows ``running``.
+    ``item_run_id`` narrows it to one item and its steps. Two conditional
+    UPDATEs (status columns only, never a Text compare); answers how many
+    rows changed. Commits.
+    """
+    now = datetime.now(timezone.utc)
+    items = update(WorkflowItemRun).where(
+        WorkflowItemRun.workflow_run_id == run_id,
+        WorkflowItemRun.status == ACTIVE_RUN_STATUS,
+    )
+    steps = update(WorkflowStepRun).where(
+        WorkflowStepRun.workflow_run_id == run_id,
+        WorkflowStepRun.status == ACTIVE_RUN_STATUS,
+    )
+    if item_run_id is not None:
+        items = items.where(WorkflowItemRun.id == item_run_id)
+        steps = steps.where(WorkflowStepRun.item_run_id == item_run_id)
+    changed = 0
+    for stmt in (items, steps):
+        result = await session.execute(
+            stmt.values(status="interrupted", error=error, finished_at=now)
+            .execution_options(synchronize_session=False)
+        )
+        changed += result.rowcount or 0
+    await session.commit()
+    return changed
+
+
 async def sweep_stale_workflow_runs(
     session: AsyncSession, *, all_running: bool = False
 ) -> int:

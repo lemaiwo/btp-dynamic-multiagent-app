@@ -44,6 +44,7 @@ from agents import (  # noqa: E402
     joule_mcp,
     joule_oauth,
     model_usage_store,  # noqa: E402
+    workflow_approvals,
 )
 from agents.a2a import router as a2a_router  # noqa: E402
 from agents.admin import router as admin_router  # noqa: E402
@@ -255,6 +256,14 @@ async def _purge_ide_sessions() -> int:
         webchat_store.CHAT_RETENTION_DAYS >= 1,
         lambda s: webchat_store.purge_older_than(s, webchat_store.CHAT_RETENTION_DAYS),
     )
+    # Workflow approval steps past their expiry are decided `expired` (the
+    # same effect as a rejection). Always on; expire_due opens its own
+    # sessions and never raises.
+    await _pass(
+        "workflow approvals expired",
+        True,
+        lambda _s: workflow_approvals.expire_due(),
+    )
     # The model usage ledger (cost in euros) outlives runs and conversations
     # on purpose (monthly sums); its own clock, 0 keeps it.
     await _pass(
@@ -402,6 +411,9 @@ async def lifespan(app: FastAPI):
         logger.info("Swept %d stale workflow run(s) at startup", swept_wf)
     if swept_rc:
         logger.info("Marked %d reconciliation run(s) as interrupted", swept_rc)
+    # Approved workflow approvals whose continuation a restart cut off: the
+    # run is `waiting`, which the workflow sweep above never touches.
+    await workflow_approvals.sweep_resuming_at_startup()
     await seed_from_file_if_empty(SEED_FILE)
     await ensure_ide_seed(IDE_SEED_FILE)
     # The admin's direct model provider settings, before the first build.
@@ -444,6 +456,7 @@ async def lifespan(app: FastAPI):
     await cancel_all_runs()
     await cancel_all_invoke_runs()
     await cancel_all_workflow_runs()
+    await workflow_approvals.cancel_all()
     await ide_runner.cancel_all()
     await webchat_run.cancel_all_chat_runs()
     await embedding_run.cancel_all()
