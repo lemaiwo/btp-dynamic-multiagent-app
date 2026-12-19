@@ -9,6 +9,7 @@ type Json = (body: unknown, status?: number, headers?: Record<string, string>) =
 export const APPROVAL_RUN_ID = "wf-run-appr";
 export const WAITING_APPROVAL_ID = "0f3c2a5e-1b7d-4c1e-9a77-2f1d4b9e8c01";
 export const DECIDED_APPROVAL_ID = "1a2b3c4d-0000-4c1e-9a77-2f1d4b9e8c02";
+export const EXPIRED_APPROVAL_ID = "2b3c4d5e-0000-4c1e-9a77-2f1d4b9e8c03";
 
 /** What the approver reads: model output that looks like markup, so a
  * journey can tell plain text from HTML. */
@@ -94,6 +95,15 @@ export default class FakeWorkflowApprovals {
                 created_at: "2026-12-19T08:01:00+00:00", expires_at: "2026-12-26T08:01:00+00:00",
                 workflow_name: "triage-inbox", item_title: "Refund 815", text: "## From btp-agent\nRefund it.",
                 note: "Fine."
+            },
+            {
+                // Nobody decided in time: a decided_at (the expiry), no decided_by.
+                id: EXPIRED_APPROVAL_ID, workflow_run_id: APPROVAL_RUN_ID, workflow_id: 102,
+                item_run_id: null, step_run_id: "step-35", branch_key: null, position: 2,
+                title: "Book the refunds?", status: "expired", resume_status: null,
+                decided_by: null, decided_at: "2026-12-18T08:00:00+00:00",
+                created_at: "2026-12-11T08:00:00+00:00", expires_at: "2026-12-18T08:00:00+00:00",
+                workflow_name: "triage-inbox", item_title: "", text: "## From gmail-agent\nTwo refunds.", note: null
             }
         ];
     }

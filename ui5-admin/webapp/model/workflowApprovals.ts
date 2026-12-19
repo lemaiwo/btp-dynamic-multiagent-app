@@ -90,3 +90,25 @@ export function isRunLive(
     }
     return (approvals ?? []).some((a) => a.resume_status === "running");
 }
+
+/** The "Decided" line of an approval: an i18n key and what fills it. */
+export type DecidedText =
+    | { key: "approvalDecidedBy"; by: string; at: string | null }
+    | { key: "approvalExpiredOn"; at: string | null };
+
+/**
+ * Who decided and when; for an expired approval, which nobody decided, when
+ * it expired (`decided_at`, which the server stamps at expiry, else
+ * `expires_at`). `null` while it waits.
+ */
+export function decidedText(
+    approval: Pick<WorkflowApproval, "status" | "decided_by" | "decided_at" | "expires_at">
+): DecidedText | null {
+    if (approval.decided_by) {
+        return { key: "approvalDecidedBy", by: approval.decided_by, at: approval.decided_at };
+    }
+    if (approval.status === "expired") {
+        return { key: "approvalExpiredOn", at: approval.decided_at ?? approval.expires_at ?? null };
+    }
+    return null;
+}
