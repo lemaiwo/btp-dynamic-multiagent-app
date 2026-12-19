@@ -90,6 +90,8 @@ from agents.ide.store import (  # noqa: E402
     purge_sessions_older_than,
     reset_running_ide_sessions,
 )
+from agents.inbox_routes import page_router as inbox_page_router  # noqa: E402
+from agents.inbox_routes import router as inbox_router  # noqa: E402
 from agents.invoke import cancel_all_invoke_runs  # noqa: E402
 from agents.invoke import router as invoke_router  # noqa: E402
 from agents.job_runner import cancel_all_runs  # noqa: E402
@@ -642,15 +644,17 @@ class JWTBindingMiddleware:
             elif fwd_origin:
                 base_url = fwd_origin
 
-        # CSRF guard for the admin API and the web chat API. The approuter
-        # routes run with csrfProtection off, so a state-changing request
-        # under /admin or /chat/api that the browser attributes to another
-        # site is refused here. Browsers send Origin on every cross-site
-        # POST/PUT/PATCH/DELETE; server-to-server callers (the job scheduler
-        # on /api/*/run) send none and are not affected, and these two are
-        # the only prefixes checked.
+        # CSRF guard for the admin API, the web chat API and the inbox API.
+        # The approuter routes run with csrfProtection off, so a
+        # state-changing request under /admin, /chat/api or /inbox/api that
+        # the browser attributes to another site is refused here. Browsers
+        # send Origin on every cross-site POST/PUT/PATCH/DELETE;
+        # server-to-server callers (the job scheduler on /api/*/run) send
+        # none and are not affected, and these three are the only prefixes
+        # checked.
         is_chat_api = path == "/chat/api" or path.startswith("/chat/api/")
-        if (is_admin or is_chat_api) and method in _STATE_CHANGING:
+        is_inbox_api = path == "/inbox/api" or path.startswith("/inbox/api/")
+        if (is_admin or is_chat_api or is_inbox_api) and method in _STATE_CHANGING:
             fetch_site = (hdrs.get(b"sec-fetch-site") or b"").decode("latin-1").strip().lower()
             origin_h = hdrs.get(b"origin")
             if fetch_site not in ("same-origin", "none") and origin_h:
@@ -749,6 +753,10 @@ app.include_router(invoke_router)
 app.include_router(webchat_page_router)
 app.include_router(webchat_router)
 app.include_router(webchat_my_router)
+# The inbox (GET /inbox and /inbox/api/...), approver or admin scope and a
+# signed-in user; before the chat mount.
+app.include_router(inbox_page_router)
+app.include_router(inbox_router)
 # ABAP IDE API (/ide/api/...), developer scope; before the chat mount.
 # The two routers share no path, so their order does not matter.
 app.include_router(ide_review_router)
