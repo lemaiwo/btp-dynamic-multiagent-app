@@ -57,7 +57,7 @@ from agents.db import (
     get_workflow_approval,
     list_workflow_approvals,
 )
-from agents.step_input import ANSWER_NOT_ALLOWED_TEXT, check_answer
+from agents.step_input import ANSWER_NOT_ALLOWED_TEXT, INPUT_KIND, check_answer
 from agents.workflow_approvals import (
     NOTE_CONTROL_TEXT,
     NOTE_LONG_TEXT,
@@ -96,6 +96,10 @@ NOTE_LONG_REFUSED = NOTE_LONG_TEXT
 NOTE_CONTROL_REFUSED = NOTE_CONTROL_TEXT
 ALREADY_DECIDED = "This approval was already decided."
 EXPIRED = "This approval has expired."
+# The same refusals for an input step: the person was asked a question, not
+# for an approval.
+INPUT_ALREADY_DECIDED = "This request was already answered or declined."
+INPUT_EXPIRED = "This request has expired."
 
 
 def _not_found() -> HTTPException:
@@ -212,7 +216,7 @@ async def decide_or_refuse(approval_id: str, decision: str, note: str | None,
                            answer: str | None) -> None:
     """``workflow_approvals.decide`` as the calling person, its refusals as
     HTTP answers: 404 unknown, 422 a decision that does not fit the kind,
-    409 expired or already decided."""
+    409 expired or already decided (worded for the kind of the step)."""
     try:
         await decide(approval_id, decision, current_principal.get(), note,
                      answer=answer)
@@ -220,10 +224,12 @@ async def decide_or_refuse(approval_id: str, decision: str, note: str | None,
         raise _not_found() from None
     except DecisionNotForKind as e:
         raise HTTPException(status_code=422, detail=str(e)) from None
-    except ApprovalExpired:
-        raise HTTPException(status_code=409, detail=EXPIRED) from None
-    except AlreadyDecided:
-        raise HTTPException(status_code=409, detail=ALREADY_DECIDED) from None
+    except ApprovalExpired as e:
+        detail = INPUT_EXPIRED if e.kind == INPUT_KIND else EXPIRED
+        raise HTTPException(status_code=409, detail=detail) from None
+    except AlreadyDecided as e:
+        detail = INPUT_ALREADY_DECIDED if e.kind == INPUT_KIND else ALREADY_DECIDED
+        raise HTTPException(status_code=409, detail=detail) from None
 
 
 @router.post("/{approval_id}/decision", dependencies=[Depends(require_admin)])

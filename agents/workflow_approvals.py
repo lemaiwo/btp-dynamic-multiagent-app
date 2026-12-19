@@ -190,7 +190,14 @@ class ApprovalNotFound(LookupError):
 
 
 class AlreadyDecided(Exception):
-    """The approval is no longer waiting: somebody (or the expiry) decided."""
+    """The approval is no longer waiting: somebody (or the expiry) decided.
+
+    ``kind`` is the step kind of the row (``approval`` or ``input``), so a
+    route can word its refusal for what the person was asked."""
+
+    def __init__(self, approval_id: str, kind: str = APPROVAL_KIND) -> None:
+        super().__init__(approval_id)
+        self.kind = kind
 
 
 class DecisionNotForKind(ValueError):
@@ -643,8 +650,8 @@ async def decide(
             stored = row.status
     if not won:
         if stored == "expired":
-            raise ApprovalExpired(approval_id)
-        raise AlreadyDecided(approval_id)
+            raise ApprovalExpired(approval_id, kind)
+        raise AlreadyDecided(approval_id, kind)
     if late:
         logger.info("Workflow approval %s expired: a decision by %s came after "
                     "its expiry", approval_id, principal or "-")
@@ -677,7 +684,7 @@ async def decide(
             logger.warning("Approval %s: the rejection could not be applied (%s)",
                            approval_id, exception_class(exc))
     if late:
-        raise ApprovalExpired(approval_id)
+        raise ApprovalExpired(approval_id, kind)
 
     async with SessionLocal() as session:
         row = await get_workflow_approval(session, approval_id)
