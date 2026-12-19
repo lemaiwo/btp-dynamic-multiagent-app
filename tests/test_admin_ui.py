@@ -5224,6 +5224,15 @@ const DETAIL = {
 let saved = null;
 let calls = [];
 let decisionAnswer = {status: 200, body: {}};
+let answeredElsewhere = false;
+const runNow = () => {
+    const r = RUN();
+    if (answeredElsewhere) {
+        r.approvals[0] = {...r.approvals[0], status: 'approved', resume_status: 'finished',
+                          decided_by: 'inbox@example.com', decided_at: '2026-12-19T02:00:00+00:00'};
+    }
+    return r;
+};
 global.fetch = async (url, opts = {}) => {
     const method = opts.method || 'GET';
     calls.push(method + ' ' + url);
@@ -5233,12 +5242,13 @@ global.fetch = async (url, opts = {}) => {
         return {ok: true, json: async () => ({})};
     }
     if (url === '/admin/api/workflow-runs/w-2') {
-        return {ok: true, status: 200, json: async () => RUN()};
+        return {ok: true, status: 200, json: async () => runNow()};
     }
     const m = /^\/admin\/api\/workflow-approvals\/([^/]+)(\/decision)?$/.exec(url);
     if (m && !m[2] && method === 'GET' && DETAIL[m[1]]) {
-        const row = RUN().approvals.find(a => a.id === m[1]);
-        return {ok: true, status: 200, json: async () => ({...row, ...DETAIL[m[1]]})};
+        const row = runNow().approvals.find(a => a.id === m[1]);
+        const extra = (answeredElsewhere && m[1] === 'in-1') ? {answer: 'Given in the inbox'} : {};
+        return {ok: true, status: 200, json: async () => ({...row, ...DETAIL[m[1]], ...extra})};
     }
     if (m && m[2] && method === 'POST') {
         calls.push('BODY ' + opts.body);
@@ -5494,6 +5504,46 @@ async function main() {
     assert.ok(calls.includes('POST /admin/api/workflow-approvals/a-1/decision'));
     assert.deepStrictEqual(bodies()[0], {decision: 'approve'});
     assert.strictEqual(toastEl.textContent, 'Approved.');
+
+    // 11. Notes have no maxlength (a browser counts UTF-16 units); a note is
+    //     checked in code points before anything is sent, on both card kinds.
+    const NOTE_REFUSAL = 'Note: at most 2,000 characters';
+    for (const id of ['in-1', 'a-1']) {
+        const c = () => el.querySelector(`.wf-approval[data-approval-id="${id}"]`);
+        assert.strictEqual(c().querySelector('textarea.wf-approval-note').hasAttribute('maxlength'), false,
+            'no maxlength on the note: ' + id);
+        const yes = id === 'a-1' ? 'button.wf-approval-approve' : 'button.wf-input-send';
+        if (id === 'in-1') c().querySelector('textarea.wf-input-answer').value = 'CC 1';
+        c().querySelector('textarea.wf-approval-note').value = '\u{1F600}'.repeat(2001);
+        calls = [];
+        toastEl.textContent = '';
+        c().querySelector(yes).click();
+        await settle();
+        assert.strictEqual(bodies().length, 0, 'a note of 2,001 code points is refused: ' + id);
+        assert.strictEqual(toastEl.textContent, NOTE_REFUSAL);
+        assert.strictEqual(c().querySelector(yes).disabled, false);
+        const longNote = '\u{1F600}'.repeat(2000);
+        c().querySelector('textarea.wf-approval-note').value = longNote;
+        calls = [];
+        c().querySelector(yes).click();
+        await settle();
+        assert.strictEqual(bodies()[0].note, longNote, 'a note of 2,000 code points is sent: ' + id);
+    }
+
+    // 12. An input answered elsewhere (the inbox) while this detail showed it
+    //     waiting: the next refresh reads it again and shows its answer.
+    answeredElsewhere = true;
+    calls = [];
+    await showWorkflowRun('w-2');
+    assert.strictEqual(calls.filter(c => c === 'GET /admin/api/workflow-approvals/in-1').length, 1,
+        'the item is read again once it is no longer waiting');
+    const now = el.querySelector('.wf-input-decided[data-approval-id="in-1"] .wf-input-answer-text');
+    assert.ok(now, 'the answer given elsewhere is shown');
+    assert.strictEqual(now.textContent, 'Given in the inbox');
+    calls = [];
+    await showWorkflowRun('w-2');
+    assert.strictEqual(calls.filter(c => c === 'GET /admin/api/workflow-approvals/in-1').length, 0,
+        'then it is kept');
 
     console.log('input step scenarios passed');
 }

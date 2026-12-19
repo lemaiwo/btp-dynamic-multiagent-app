@@ -2325,11 +2325,17 @@ function isInputItem(a) {
 
 // What is read per item: every waiting one (its text, an input's question) and
 // an answered input (its answer). A decided item does not change, so its read
-// is kept; a waiting one's is dropped once it is decided here.
+// is kept; a waiting one's is dropped once it is decided here, and a copy read
+// while the item waited is read again once the list says it no longer waits
+// (decided elsewhere, e.g. in the inbox: the copy holds no answer).
 async function loadApprovalTexts(approvals) {
     const wanted = approvals.filter(a => a && typeof a.id === 'string'
         && (a.status === 'waiting' || (isInputItem(a) && a.status === 'approved')));
-    await Promise.all(wanted.filter(a => !_approvalTexts.has(a.id)).map(async a => {
+    const stale = a => {
+        const cached = _approvalTexts.get(a.id);
+        return !cached || (cached.readWhile === 'waiting' && a.status !== 'waiting');
+    };
+    await Promise.all(wanted.filter(stale).map(async a => {
         try {
             const res = await api(`/workflow-approvals/${encodeURIComponent(a.id)}`);
             if (!res.ok) return;
@@ -2339,6 +2345,9 @@ async function loadApprovalTexts(approvals) {
                 text: full.text,
                 question: typeof full.question === 'string' ? full.question : null,
                 answer: typeof full.answer === 'string' ? full.answer : null,
+                // The status the detail answered with (the list's, failing
+                // that): a waiting copy is read again once decided.
+                readWhile: typeof full.status === 'string' ? full.status : a.status,
             });
         } catch (e) { /* shown as "could not be loaded"; read again at the next render */ }
     }));
@@ -2460,7 +2469,8 @@ function renderWorkflowApprovals(section, runId, approvals, itemTitleByRunId, te
         card.appendChild(apNode('label', '', 'Note (optional)'));
         const note = apNode('textarea', 'wf-approval-note');
         note.rows = 3;
-        note.maxLength = 2000;
+        // No maxlength: a browser counts UTF-16 units, the server code
+        // points; decideWorkflowApproval checks the length before sending.
         note.dataset.approvalId = a.id;
         if (typed && Object.prototype.hasOwnProperty.call(typed.notes, a.id)) {
             note.value = typed.notes[a.id];
@@ -2499,6 +2509,8 @@ function renderWorkflowApprovals(section, runId, approvals, itemTitleByRunId, te
 // (the server refuses edge whitespace), 1..20,000 code points, checked before
 // anything is sent; `reject` on an input is "Decline" and sends no answer.
 const INPUT_ANSWER_REFUSAL = 'Answer: 1 to 20,000 characters are required';
+// A note on either kind: at most 2,000 code points, as the server counts.
+const NOTE_REFUSAL = 'Note: at most 2,000 characters';
 const DECISION_TOASTS = {approve: 'Approved.', answer: 'Answer sent.'};
 
 // The status shown for an item: an input's `approved` is "answered", its
@@ -2521,11 +2533,15 @@ async function decideWorkflowApproval(runId, approvalId, decision, card) {
         }
         body.answer = answer;
     }
-    const buttons = Array.from(card.querySelectorAll('button'));
-    buttons.forEach(b => { b.disabled = true; });
     const noteEl = card.querySelector('.wf-approval-note');
     const note = noteEl ? noteEl.value : '';
+    if (Array.from(note).length > 2000) {
+        toast(NOTE_REFUSAL, 'error');
+        return;
+    }
     if (note.trim()) body.note = note;
+    const buttons = Array.from(card.querySelectorAll('button'));
+    buttons.forEach(b => { b.disabled = true; });
     let res;
     try {
         res = await api(`/workflow-approvals/${encodeURIComponent(approvalId)}/decision`,
