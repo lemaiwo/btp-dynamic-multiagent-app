@@ -100,6 +100,7 @@ from agents.odata.audit import ODATA_AUDIT_RETENTION_DAYS  # noqa: E402
 from agents.reconcile import run as reconcile_run  # noqa: E402
 from agents.reconcile import runs_store as reconcile_runs_store  # noqa: E402
 from agents.registry import registry  # noqa: E402
+from agents.webchat import routine_runner  # noqa: E402
 from agents.webchat import run as webchat_run  # noqa: E402
 from agents.webchat import store as webchat_store  # noqa: E402
 from agents.webchat.my_routes import router as webchat_my_router  # noqa: E402
@@ -426,6 +427,15 @@ async def lifespan(app: FastAPI):
         await _nexus_lifecycle().start()
     except Exception as exc:
         logger.warning("agent register start-up failed (%s)", type(exc).__name__)
+    # Web chat routines (agents/webchat/routine_runner.py): after the
+    # registry is built; nothing starts with CHAT_ROUTINES=0. Never raises
+    # for a database error (logged); anything else must not stop the start.
+    # Awaited before the background tasks below are created, so its sweep
+    # does not run beside them.
+    try:
+        await routine_runner.start()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("web chat routines did not start (%s)", type(exc).__name__)
     heartbeat: asyncio.Task | None = None
     if DB_HEARTBEAT_SECONDS > 0:
         heartbeat = asyncio.create_task(_db_heartbeat(DB_HEARTBEAT_SECONDS))
@@ -456,6 +466,8 @@ async def lifespan(app: FastAPI):
     await cancel_all_workflow_runs()
     await workflow_approvals.cancel_all()
     await ide_runner.cancel_all()
+    # Routines first: each cancels its own turn and records `canceled`.
+    await routine_runner.stop()
     await webchat_run.cancel_all_chat_runs()
     await embedding_run.cancel_all()
     await reconcile_run.cancel_all()

@@ -18,7 +18,9 @@ identity rule), so an agent that needs advanced access is refused here
 switched off can always be saved, so a user can switch off a routine whose
 agent went away.
 
-Running a routine (``POST /{id}/run``) and the scheduler are not here.
+``POST /{id}/run`` claims the routine (``routine_store.claim_now``: 409 while
+it runs) and hands it to ``routine_runner.spawn``, the very path of a
+scheduled run; the scheduler loop is ``agents/webchat/routine_runner.py``.
 """
 
 from __future__ import annotations
@@ -30,8 +32,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.access import ADVANCED, BASIC
 from agents.db import SessionLocal
+from agents.webchat import routine_runner, store
 from agents.webchat import routine_store as rs
-from agents.webchat import store
 from agents.webchat import user_agents as ua
 from agents.webchat.routines import MAX_ROUTINES, RoutineIn, routines_enabled
 
@@ -41,6 +43,7 @@ LIMIT = f"You can have at most {MAX_ROUTINES} routines"
 UNKNOWN_AGENT = "Unknown agent"
 NEEDS_BASIC = ("Routines run with basic access: pick an agent that does not need "
                "advanced access")
+IS_RUNNING = "The routine is running"
 
 
 async def _switched_on() -> None:
@@ -127,3 +130,19 @@ async def delete_routine(rid: str) -> Response:
         if not await rs.delete_routine(db, store.caller(), rid):
             raise HTTPException(status_code=404, detail=NOT_FOUND)
     return Response(status_code=204)
+
+
+@router.post("/{rid}/run", status_code=202)
+async def run_routine(rid: str) -> dict[str, bool]:
+    """Run the routine now, exactly as the schedule would: as its owner,
+    without the caller's token or claims, at basic access
+    (``routine_runner.spawn``). Does not move the schedule; 409 while the
+    routine runs (a Run now or a scheduled run)."""
+    principal = store.caller()
+    async with SessionLocal() as db:
+        if await rs.get_routine(db, principal, rid) is None:
+            raise HTTPException(status_code=404, detail=NOT_FOUND)
+        if not await rs.claim_now(db, principal, rid, rs.utcnow()):
+            raise HTTPException(status_code=409, detail=IS_RUNNING)
+    routine_runner.spawn(rid)
+    return {"started": True}
