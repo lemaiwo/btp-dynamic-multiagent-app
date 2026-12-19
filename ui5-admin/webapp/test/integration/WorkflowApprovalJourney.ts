@@ -16,7 +16,9 @@ import type UI5Element from "sap/ui/core/Element";
 import type ProcessFlow from "sap/suite/ui/commons/ProcessFlow";
 import type { WorkflowStep } from "com/agent/admin/service/types";
 import Common, { backend } from "./pages/Common";
-import { APPROVAL_RUN_ID, APPROVAL_TEXT, WAITING_APPROVAL_ID } from "./FakeWorkflowApprovals";
+import {
+    APPROVAL_RUN_ID, APPROVAL_TEXT, INPUT_QUESTION, INPUT_RUN_ID, INPUT_TEXT, WAITING_APPROVAL_ID, WAITING_INPUT_ID
+} from "./FakeWorkflowApprovals";
 
 Opa5.extendConfig({ viewNamespace: "com.agent.admin.view.", autoWait: true });
 
@@ -26,11 +28,12 @@ QUnit.module("Workflow approval journey");
 // fan-out agent step, then two branches.
 const WORKFLOW_ID = 102;
 
-/** Cells of a row of the approvals table: title, item, status, waiting
- * since, expires, decided. */
-const CELL_ITEM = 1;
-const CELL_STATUS = 2;
-const CELL_DECIDED = 5;
+/** Cells of a row of the approvals table: title, kind, item, status,
+ * waiting since, expires, decided. */
+const CELL_KIND = 1;
+const CELL_ITEM = 2;
+const CELL_STATUS = 3;
+const CELL_DECIDED = 6;
 
 /** A control of the approval dialog by the tail of its id: the dialog is a
  * dependent of the run detail view, so its ids carry the view prefix. */
@@ -260,6 +263,7 @@ opaTest(
         });
         iSeeTheApprovalRow(Then, 0, "waiting", "the waiting approval is listed first", function (item) {
             Opa5.assert.strictEqual((item.getCells()[0] as Text).getText(false), "Send the reply to the customer?", "by its title");
+            Opa5.assert.strictEqual((item.getCells()[CELL_KIND] as Text).getText(false), "Approval", "of kind Approval");
             Opa5.assert.strictEqual((item.getCells()[CELL_ITEM] as Text).getText(false), "Invoice 4711", "with its item");
             Opa5.assert.strictEqual((item.getCells()[CELL_DECIDED] as Text).getText(false), "", "not decided yet");
         });
@@ -449,6 +453,285 @@ opaTest(
                 Opa5.assert.notOk((element as Dialog).isOpen(), "the approval dialog was closed");
             }
         });
+
+        Then.iStopTheApp();
+    }
+);
+
+// --- input steps ---
+
+/** The buttons the open dialog shows, by the tail of their ids. An invisible
+ * button is not rendered, so they are read off the dialog. */
+function iSeeTheDialogButtons(Then: Common, expected: string[], what: string): void {
+    Then.waitFor({
+        controlType: "sap.m.Dialog",
+        searchOpenDialogs: true,
+        matchers: inDialog("approvalDialog"),
+        success: function (elements: UI5Element[]) {
+            const shown = (elements[0] as Dialog).getButtons()
+                .filter((b) => b.getVisible()).map((b) => b.getId().split("--").pop());
+            Opa5.assert.deepEqual(shown, expected, what);
+        }
+    });
+}
+
+function iSetTheAnswer(When: Common, answer: string): void {
+    When.waitFor({
+        controlType: "sap.m.TextArea",
+        searchOpenDialogs: true,
+        matchers: inDialog("approvalAnswer"),
+        success: function (elements: UI5Element[]) {
+            ((elements[0] as TextArea).getModel("approval") as JSONModel).setProperty("/answer", answer);
+        }
+    });
+}
+
+function iSeeTheAnswerRefused(Then: Common, needle: string, what: string): void {
+    Then.waitFor({
+        controlType: "sap.m.TextArea",
+        searchOpenDialogs: true,
+        matchers: inDialog("approvalAnswer"),
+        check: function (elements: UI5Element[]) {
+            const area = elements[0] as TextArea;
+            return area.getValueState() === "Error" && area.getValueStateText().indexOf(needle) !== -1;
+        },
+        success: function () {
+            Opa5.assert.ok(true, what);
+            Opa5.assert.strictEqual(backend.workflowApprovals.lastDecision, undefined, "nothing was sent");
+        },
+        errorMessage: `The answer never said "${needle}"`
+    });
+}
+
+opaTest(
+    "an input step is added with a title, a question and an expiry, checked before the save, and sent with exactly those",
+    function (Given: Common, When: Common, Then: Common) {
+        Given.iStartTheApp(`workflows/${WORKFLOW_ID}`);
+
+        Then.waitFor({
+            id: "stepKind",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) {
+                return !!(element as Select).getBindingContext("workflow")?.getProperty("fan_out");
+            },
+            success: function (element: UI5Element) {
+                const item = (element as Select).getItems().filter((i) => i.getKey() === "input")[0];
+                Opa5.assert.ok(item, "the kind list has Input");
+                Opa5.assert.strictEqual(item.getText(), "Input", "worded from the i18n bundle");
+                Opa5.assert.notOk(item.getEnabled(), "but not for the fan-out step");
+            }
+        });
+
+        When.waitFor({ id: "addStepButton", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            id: "stepsTable",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) { return (element as Table).getItems().length === 5; },
+            success: function () {
+                Opa5.assert.ok(true, "the new row is added");
+            }
+        });
+        iSetTheKindOfTheSelectedStep(When, "input");
+        Then.waitFor({
+            id: "stepInputQuestion",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) { return (element as TextArea).getVisible(); },
+            success: function (element: UI5Element) {
+                const model = element.getModel("workflow") as JSONModel;
+                Opa5.assert.strictEqual(model.getProperty("/data/steps/4/kind"), "input", "the row is an input step");
+                Opa5.assert.strictEqual(model.getProperty("/data/steps/4/cfg/input_hours"), 168, "the expiry starts at a week");
+                Opa5.assert.strictEqual(model.getProperty("/data/steps/4/agent_name"), "", "an input step names no agent");
+            }
+        });
+
+        When.waitFor({
+            id: "stepInputTitle",
+            viewName: "WorkflowDetail",
+            actions: new EnterText({ text: "Delivery date", clearTextFirst: true })
+        });
+        // A trailing line feed is refused, as the server refuses it (never trimmed).
+        When.waitFor({
+            id: "stepInputQuestion",
+            viewName: "WorkflowDetail",
+            success: function (element: UI5Element) {
+                (element.getModel("workflow") as JSONModel).setProperty("/data/steps/4/cfg/input_question", "By when?\n");
+            }
+        });
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        iSeeAndCloseTheError(Then, When, "question must not begin or end with whitespace", "a question with edge whitespace is refused in the UI");
+        Then.waitFor({
+            success: function () {
+                Opa5.assert.strictEqual(backend.requests.indexOf(`PUT workflows/${WORKFLOW_ID}`), -1, "nothing was sent");
+            }
+        });
+
+        When.waitFor({
+            id: "stepInputQuestion",
+            viewName: "WorkflowDetail",
+            success: function (element: UI5Element) {
+                const model = element.getModel("workflow") as JSONModel;
+                model.setProperty("/data/steps/4/cfg/input_question", "By when must the parts be delivered?\n\tA date.");
+                model.setProperty("/data/steps/4/cfg/input_hours", 72);
+            }
+        });
+        Then.waitFor({
+            id: "stepsTable",
+            viewName: "WorkflowDetail",
+            check: function (element: UI5Element) {
+                const row = (element as Table).getItems()[4] as ColumnListItem;
+                return (row.getCells()[3] as Text).getText(false) === "Delivery date";
+            },
+            success: function () {
+                Opa5.assert.ok(true, "the step list summarises the input step by its title");
+            }
+        });
+        When.waitFor({ id: "saveWorkflowButton", viewName: "WorkflowDetail", actions: new Press() });
+        Then.waitFor({
+            check: function () { return !!backend.bodies[`PUT workflows/${WORKFLOW_ID}`]; },
+            success: function () {
+                const sent = backend.bodies[`PUT workflows/${WORKFLOW_ID}`] as unknown as { steps: WorkflowStep[] };
+                const input = sent.steps.filter((s) => s.kind === "input")[0];
+                Opa5.assert.deepEqual(
+                    input,
+                    {
+                        branch_key: null, position: 2, agent_name: "", instructions: "",
+                        fan_out: false, step_timeout_seconds: 600, kind: "input",
+                        config: {
+                            title: "Delivery date",
+                            question: "By when must the parts be delivered?\n\tA date.",
+                            expires_after_hours: 72
+                        }
+                    },
+                    "sent with exactly title, question and expiry, the question as typed"
+                );
+            }
+        });
+
+        Then.iStopTheApp();
+    }
+);
+
+opaTest(
+    "a waiting input shows its question and is answered with an answer checked by the server's rules",
+    function (Given: Common, When: Common, Then: Common) {
+        Given.iStartTheApp(`workflow-runs/${INPUT_RUN_ID}`);
+
+        iSeeTheApprovalRow(Then, 0, "waiting", "the waiting input is listed", function (item) {
+            Opa5.assert.strictEqual((item.getCells()[0] as Text).getText(false), "Delivery date", "by its title");
+            Opa5.assert.strictEqual((item.getCells()[CELL_KIND] as Text).getText(false), "Input", "of kind Input");
+            Opa5.assert.strictEqual((item.getCells()[CELL_ITEM] as Text).getText(false), "Order 4711", "with its item");
+        });
+        iSeeTheApprovalRow(Then, 1, "approved", "the answered input on the main line", function (item) {
+            Opa5.assert.strictEqual((item.getCells()[CELL_KIND] as Text).getText(false), "Input");
+            Opa5.assert.strictEqual((item.getCells()[CELL_ITEM] as Text).getText(false), "Main line");
+        });
+
+        iOpenTheApproval(When, 0);
+        Then.waitFor({
+            controlType: "sap.m.TextArea",
+            searchOpenDialogs: true,
+            matchers: inDialog("approvalText"),
+            success: function (elements: UI5Element[]) {
+                const area = elements[0] as TextArea;
+                Opa5.assert.strictEqual(area.getValue(), INPUT_TEXT, "the question and what the step received, as sent");
+                Opa5.assert.strictEqual(area.getValue().indexOf(INPUT_QUESTION), 0, "the question first");
+                Opa5.assert.notOk(area.getEditable(), "read-only");
+                const dialog = document.querySelector("[id$='--approvalDialog']");
+                Opa5.assert.notOk(dialog?.querySelector("b"), "nothing of it was rendered as markup");
+            }
+        });
+        Then.waitFor({
+            controlType: "sap.m.Text",
+            searchOpenDialogs: true,
+            matchers: inDialog("approvalKind"),
+            success: function (elements: UI5Element[]) {
+                Opa5.assert.strictEqual((elements[0] as Text).getText(false), "Input", "the dialog names the kind");
+            }
+        });
+        iSeeTheDialogButtons(Then, ["inputSendAnswer", "inputDecline", "approvalClose"], "Send answer and Decline in place of Approve and Reject");
+        Then.waitFor({
+            controlType: "sap.m.Button",
+            searchOpenDialogs: true,
+            matchers: inDialog("inputSendAnswer"),
+            success: function (elements: UI5Element[]) {
+                const send = elements[0] as Button;
+                Opa5.assert.notStrictEqual(send.getType(), "Emphasized", "Send answer is no default action");
+                Opa5.assert.ok(String((send.getParent() as Dialog).getInitialFocus()).endsWith("--approvalAnswer"),
+                    "the focus starts in the answer");
+            }
+        });
+
+        iPressTheDialogButton(When, "inputSendAnswer");
+        iSeeTheAnswerRefused(Then, "Write an answer", "an empty answer is refused before anything is sent");
+        iSetTheAnswer(When, "2027-01-04 ");
+        iPressTheDialogButton(When, "inputSendAnswer");
+        iSeeTheAnswerRefused(Then, "must not begin or end", "a trailing space is refused, never trimmed");
+
+        When.waitFor({
+            controlType: "sap.m.TextArea",
+            searchOpenDialogs: true,
+            matchers: inDialog("approvalAnswer"),
+            actions: new EnterText({ text: "2027-01-04", clearTextFirst: true })
+        });
+        iPressTheDialogButton(When, "inputSendAnswer");
+        iSeeTheApprovalRow(Then, 0, "approved", "the run was reloaded after the answer", function (item) {
+            Opa5.assert.ok(
+                (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("tester@example.com") === 0,
+                "answered by the signed-in admin"
+            );
+            Opa5.assert.deepEqual(
+                backend.workflowApprovals.lastDecision, { decision: "answer", answer: "2027-01-04" },
+                "exactly decision and answer were sent"
+            );
+            Opa5.assert.strictEqual(
+                backend.countRequests(`POST workflow-approvals/${WAITING_INPUT_ID}/decision`), 1,
+                "one decision call: the refused answers never reached the server"
+            );
+        });
+        Then.waitFor({
+            id: "runStatus",
+            viewName: "WorkflowRunDetail",
+            check: function (element: UI5Element) { return (element as ObjectStatus).getText() === "success"; },
+            success: function () {
+                Opa5.assert.ok(true, "the run went on");
+            }
+        });
+
+        Then.iStopTheApp();
+    }
+);
+
+opaTest(
+    "a waiting input is declined; an answered one opens read-only with its answer and note",
+    function (Given: Common, When: Common, Then: Common) {
+        Given.iStartTheApp(`workflow-runs/${INPUT_RUN_ID}`);
+
+        iSeeTheApprovalRow(Then, 0, "waiting", "the input waits");
+        iOpenTheApproval(When, 0);
+        iPressTheDialogButton(When, "inputDecline");
+        iSeeTheApprovalRow(Then, 0, "rejected", "the decline is shown after the reload", function () {
+            Opa5.assert.deepEqual(backend.workflowApprovals.lastDecision, { decision: "reject" }, "a decline is reject, no answer key");
+        });
+
+        iOpenTheApproval(When, 1);
+        Then.waitFor({
+            controlType: "sap.m.Text",
+            searchOpenDialogs: true,
+            matchers: inDialog("approvalDecidedAnswer"),
+            success: function (elements: UI5Element[]) {
+                Opa5.assert.strictEqual((elements[0] as Text).getText(false), "CC-4711\nplant Gent", "the answer, as given");
+            }
+        });
+        Then.waitFor({
+            controlType: "sap.m.Text",
+            searchOpenDialogs: true,
+            matchers: inDialog("approvalDecidedNote"),
+            success: function (elements: UI5Element[]) {
+                Opa5.assert.strictEqual((elements[0] as Text).getText(false), "From finance.", "and the note");
+            }
+        });
+        iSeeTheDialogButtons(Then, ["approvalClose"], "no decision buttons on an answered input");
+        iPressTheDialogButton(When, "approvalClose");
 
         Then.iStopTheApp();
     }

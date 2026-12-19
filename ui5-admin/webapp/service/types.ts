@@ -681,7 +681,7 @@ export interface WorkflowStep {
 }
 
 // --- step kinds ---
-export type StepKind = "agent" | "condition" | "transform" | "http" | "python" | "approval";
+export type StepKind = "agent" | "condition" | "transform" | "http" | "python" | "approval" | "input";
 
 /** Wire shape of a step's config. Kept loose on purpose: the server owns the
  * schema (agents/step_kinds.py) and rejects what it does not accept; the UI
@@ -734,6 +734,19 @@ export interface PythonConfig {
 export interface ApprovalConfig {
     /** One line, 1..200 characters, no edge whitespace. */
     title: string;
+    /** A whole number 1..720; the server's default is 168 (a week). */
+    expires_after_hours: number;
+}
+
+/** `InputConfig` of agents/step_input.py: exactly these three keys. The
+ * step asks a person a question and waits; its answer goes on as one more
+ * source. It names no agent and is never the fan-out step, but it may be
+ * the first step of the main line. */
+export interface InputConfig {
+    /** One line, 1..200 characters, no edge whitespace (the approval's rule). */
+    title: string;
+    /** 1..2,000 characters; line feeds and tabs allowed, no edge whitespace. */
+    question: string;
     /** A whole number 1..720; the server's default is 168 (a week). */
     expires_after_hours: number;
 }

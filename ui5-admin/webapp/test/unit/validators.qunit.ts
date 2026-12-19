@@ -1089,3 +1089,65 @@ QUnit.test("the expiry: a whole number of hours from 1 to 720", function (assert
         );
     });
 });
+
+QUnit.module("validators.validateWorkflowSteps: input steps");
+
+function inputStep(over: Partial<WorkflowStep>, config: Record<string, unknown> = {}): WorkflowStep {
+    return wfStep({
+        kind: "input", agent_name: "", position: 2,
+        config: { title: "Cost centre", question: "Which cost centre?\n\tThe number only.", expires_after_hours: 168, ...config },
+        ...over
+    });
+}
+
+function inputProblem(over: Partial<WorkflowStep>, config: Record<string, unknown> = {}): string {
+    return validateWorkflowSteps([inputStep(over, config)])[0] || "";
+}
+
+QUnit.test("an input step with a title, a question and an expiry is fine, also as the first main-line step", function (assert) {
+    assert.deepEqual(validateWorkflowSteps([wfStep({}), inputStep({})]), {});
+    assert.strictEqual(inputProblem({ position: 1 }), "", "it may open the main line: it asks, it approves nothing");
+    assert.strictEqual(inputProblem({ branch_key: "billing", position: 1 }), "", "and a branch");
+    assert.strictEqual(inputProblem({}, { question: "x".repeat(2000) }), "", "2,000 characters");
+    assert.strictEqual(inputProblem({}, { question: "😀".repeat(2000) }), "", "counted in characters, not UTF-16 units");
+    assert.strictEqual(inputProblem({}, { expires_after_hours: 1 }), "");
+    assert.strictEqual(inputProblem({}, { expires_after_hours: 720 }), "");
+    assert.strictEqual(inputProblem({}, { title: "😀".repeat(200) }), "");
+});
+
+QUnit.test("an input step is never the fan-out step", function (assert) {
+    assert.ok(inputProblem({ fan_out: true }).indexOf("cannot be the fan-out step") > -1);
+    assert.ok(inputProblem({ fan_out: true }).indexOf("input") > -1, "said of an input step");
+});
+
+QUnit.test("the input title has the approval's rules", function (assert) {
+    assert.ok(inputProblem({}, { title: "" }).indexOf("needs a title") > -1);
+    assert.ok(inputProblem({}, { title: undefined }).indexOf("needs a title") > -1);
+    assert.ok(inputProblem({}, { title: "x".repeat(201) }).indexOf("at most 200") > -1);
+    assert.ok(inputProblem({}, { title: " Cost" }).indexOf("whitespace") > -1);
+    ["Cost\ncentre", "Cost\u0007", "Cost\u200bx", "Cost\u2029x"].forEach((title) => {
+        assert.ok(inputProblem({}, { title }).indexOf("one line") > -1, JSON.stringify(title));
+    });
+});
+
+QUnit.test("the question: required, at most 2,000 characters, line feeds and tabs only, no edge whitespace", function (assert) {
+    assert.ok(inputProblem({}, { question: "" }).indexOf("needs a question") > -1);
+    assert.ok(inputProblem({}, { question: undefined }).indexOf("needs a question") > -1);
+    assert.ok(inputProblem({}, { question: 7 }).indexOf("needs a question") > -1, "not text");
+    assert.ok(inputProblem({}, { question: "x".repeat(2001) }).indexOf("at most 2,000") > -1);
+    assert.ok(inputProblem({}, { question: " Which?" }).indexOf("whitespace") > -1, "a leading space");
+    assert.ok(inputProblem({}, { question: "Which?\n" }).indexOf("whitespace") > -1, "a trailing line feed");
+    ["Which\r?", "Which\u0000?", "Which\u200b?", "Which\u202e?", "Which\u2028?", "Which\ud800?"].forEach((question) => {
+        assert.ok(
+            inputProblem({}, { question }).indexOf("control or format characters other than line feeds and tabs") > -1,
+            JSON.stringify(question)
+        );
+    });
+    assert.strictEqual(inputProblem({}, { question: " Secret?" }).indexOf("Secret"), -1, "the value is never quoted");
+});
+
+QUnit.test("the input expiry: a whole number of hours from 1 to 720", function (assert) {
+    [0, 721, 2.5, NaN, "24", null, undefined].forEach((hours) => {
+        assert.ok(inputProblem({}, { expires_after_hours: hours }).indexOf("from 1 to 720") > -1, String(hours));
+    });
+});

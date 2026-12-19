@@ -11,8 +11,13 @@ export type WorkflowApprovalStatus = "waiting" | "approved" | "rejected" | "expi
 /** What the status filter of `GET workflow-approvals` accepts. */
 export type WorkflowApprovalFilter = WorkflowApprovalStatus | "all";
 
-/** The two decisions the route takes. */
-export type WorkflowApprovalDecision = "approve" | "reject";
+/** The decisions the route takes: an approval step takes `approve` or
+ * `reject`, an input step `answer` (with the answer) or `reject` (decline). */
+export type WorkflowApprovalDecision = "approve" | "reject" | "answer";
+
+/** What waits: an approval step (approve / reject) or an input step (a
+ * question a person answers or declines). */
+export type WorkflowApprovalKind = "approval" | "input";
 
 /**
  * One pause of a workflow run for a person (step kind `approval`).
@@ -31,6 +36,9 @@ export interface WorkflowApproval {
     /** null on the main line and in the join. */
     branch_key: string | null;
     position: number;
+    /** `approval` or `input`; an answer of a version before the input step
+     * carries none and is an approval. */
+    kind?: WorkflowApprovalKind;
     /** The step's configured title, one line. */
     title: string;
     status: WorkflowApprovalStatus;
@@ -48,11 +56,16 @@ export interface WorkflowApproval {
      * only, never as HTML. */
     text?: string | null;
     note?: string | null;
+    /** An input step's answer once answered (single GET and decision answer
+     * only); plain text, never HTML. */
+    answer?: string | null;
 }
 
 /** The body of `POST workflow-approvals/{id}/decision`: exactly these keys,
- * `note` left out when there is none. */
+ * `note` left out when there is none, `answer` only with the decision
+ * `answer`. */
 export interface WorkflowApprovalDecisionBody {
     decision: WorkflowApprovalDecision;
     note?: string;
+    answer?: string;
 }

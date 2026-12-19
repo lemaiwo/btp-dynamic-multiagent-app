@@ -17,7 +17,7 @@ import type { ConditionConfig, HttpConfig, TransformConfig } from "com/agent/adm
 QUnit.module("stepKinds: wire <-> editor config");
 
 QUnit.test("the kind list mirrors the server", function (assert) {
-    assert.deepEqual(STEP_KINDS, ["agent", "condition", "transform", "http", "python", "approval"]);
+    assert.deepEqual(STEP_KINDS, ["agent", "condition", "transform", "http", "python", "approval", "input"]);
     assert.strictEqual(kindOf({}), "agent", "a row without a kind is an agent step");
     assert.strictEqual(kindOf({ kind: "python" }), "python");
 });
@@ -116,6 +116,41 @@ QUnit.test("an approval config round-trips with exactly title and expiry", funct
     );
     assert.strictEqual(stepSummary({ kind: "approval", config: { title: "Send it?" } }), "Send it?", "summarised by its title");
     assert.strictEqual(stepKindIcon("approval"), "sap-icon://approvals");
+});
+
+QUnit.test("an input config round-trips with exactly title, question and expiry", function (assert) {
+    const fresh = emptyUiConfig("input");
+    assert.strictEqual(fresh.input_title, "");
+    assert.strictEqual(fresh.input_question, "");
+    assert.strictEqual(fresh.input_hours, 168, "a new step starts at the server's default, a week");
+    const ui = uiConfigFromWire("input", { title: "Cost centre", question: "Which cost centre?\nGive the number only.", expires_after_hours: 24 });
+    assert.strictEqual(ui.input_title, "Cost centre");
+    assert.strictEqual(ui.input_question, "Which cost centre?\nGive the number only.");
+    assert.strictEqual(ui.input_hours, 24);
+    assert.deepEqual(
+        wireConfigFromUi("input", ui),
+        { title: "Cost centre", question: "Which cost centre?\nGive the number only.", expires_after_hours: 24 },
+        "exactly the three keys"
+    );
+    const bare = uiConfigFromWire("input", {});
+    assert.strictEqual(bare.input_hours, 168, "a stored config without hours opens at the default");
+    assert.strictEqual(bare.input_question, "");
+    ui.input_title = " padded ";
+    ui.input_question = " Which? ";
+    const sent = wireConfigFromUi("input", ui) as { title: string; question: string };
+    assert.strictEqual(sent.title, " padded ", "the title is sent as typed");
+    assert.strictEqual(sent.question, " Which? ", "the question is sent as typed: the server refuses edge whitespace");
+    assert.strictEqual(
+        stepSummary({ kind: "input", config: { title: "Cost centre", question: "Which?" } }), "Cost centre",
+        "summarised by its title"
+    );
+    assert.strictEqual(
+        stepListSummary({ kind: "input", instructions: "", config: {}, cfg: { ...emptyUiConfig("input"), input_title: "Typed" } }),
+        "Typed", "the list row follows the title as it is typed"
+    );
+    assert.strictEqual(stepKindIcon("input"), KIND_ICONS.input);
+    assert.notStrictEqual(KIND_ICONS.input, KIND_ICONS.approval, "an icon of its own");
+    assert.strictEqual(kindOf({ kind: "input" }), "input");
 });
 
 QUnit.test("an agent step maps to an empty config", function (assert) {
