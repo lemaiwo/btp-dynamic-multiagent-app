@@ -1551,7 +1551,7 @@ class WorkflowStepPayload(BaseModel):
     # whole run's budget can only ever be killed by the run timeout.
     step_timeout_seconds: int = Field(default=600, ge=10, le=1800)
     # --- step kinds ---
-    # "agent" or one of agents.step_kinds.DETERMINISTIC_KINDS. Checked by
+    # "agent", "approval" or one of agents.step_kinds.DETERMINISTIC_KINDS. Checked by
     # validate_workflow_parts rather than a Literal here, so the 400/422 names
     # the step position instead of a pydantic location path.
     kind: str = Field(default="agent", max_length=16)
