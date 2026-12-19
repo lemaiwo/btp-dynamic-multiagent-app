@@ -318,6 +318,21 @@ async def claim_now(session: AsyncSession, principal: str, routine_id: str,
     return (result.rowcount or 0) == 1
 
 
+async def stamp_running(session: AsyncSession, routine_id: str, now: datetime) -> bool:
+    """Renew ``last_run_at`` of a routine that is ``running`` (its run left
+    the queue, or still waits for a slot), so the stale rule of
+    :func:`claim_due` / :func:`claim_now` never fires for a run that is
+    alive. True when the row was running."""
+    result = await session.execute(
+        update(ChatRoutine)
+        .where(ChatRoutine.id == routine_id, ChatRoutine.last_status == RUNNING)
+        .values(last_run_at=now)
+        .execution_options(synchronize_session=False)
+    )
+    await session.commit()
+    return (result.rowcount or 0) == 1
+
+
 async def get_for_run(session: AsyncSession, routine_id: str) -> ChatRoutine | None:
     """The routine a claimed run reads (system code: by id, any owner)."""
     return await session.get(ChatRoutine, routine_id)

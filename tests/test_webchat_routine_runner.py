@@ -297,6 +297,132 @@ async def test_at_most_two_routines_run_at_a_time(monkeypatch):
     assert len(script.identity) == 3
 
 
+async def _queued_routine() -> str:
+    """The routine whose run waits for a slot: the one without a conversation."""
+    async with SessionLocal() as s:
+        titles = [c.title for c in (await s.execute(select(ChatConversation))).scalars()]
+        rows = list((await s.execute(select(ChatRoutine))).scalars())
+    waiting = [r.id for r in rows if not any(t.startswith(f"{r.name} · ") for t in titles)]
+    assert len(waiting) == 1
+    return waiting[0]
+
+
+async def _age(rid: str, seconds: float) -> datetime:
+    """Set last_run_at (and next_run_at) ``seconds`` back, as a long queue would."""
+    old = rs.utcnow() - timedelta(seconds=seconds)
+    async with SessionLocal() as s:
+        row = await s.get(ChatRoutine, rid)
+        row.last_run_at = old
+        row.next_run_at = old
+        await s.commit()
+    return old
+
+
+async def _wait_for(predicate, tries: int = 300) -> None:
+    for _ in range(tries):
+        if await predicate():
+            return
+        await asyncio.sleep(0.01)
+    raise AssertionError("condition not reached")
+
+
+async def test_a_queued_routine_is_never_claimed_a_second_time(monkeypatch, client):
+    # A burst: two run, the third waits for a slot longer than the stale age.
+    script = Script()
+    use_model(monkeypatch, script.blocks)
+    for i in range(3):
+        await make_routine(name=f"Routine {i}")
+    assert len(await runner.tick(NOW)) == 3
+
+    async def two_running() -> bool:
+        return len(script.identity) == 2
+
+    await _wait_for(two_running)
+    queued = await _queued_routine()
+    aged = await _age(queued, 1000)
+    assert runner.holds(queued)
+
+    r = await client.post(f"{URL}/{queued}/run")
+    assert r.status_code == 409
+    assert await runner.tick(rs.utcnow()) == []
+
+    script.release.set()
+    await settle()
+    assert len(script.identity) == 3
+    row = await routine_row(queued)
+    assert row.last_status == "completed"
+    # Restamped when the run left the queue.
+    assert as_aware(row.last_run_at) > as_aware(aged) + timedelta(seconds=900)
+    assert not runner.holds(queued)
+
+
+async def test_a_queued_routine_keeps_its_claim_fresh(monkeypatch):
+    # Another app instance judges the row by last_run_at alone: while a run
+    # waits for a slot, the stamp is renewed.
+    script = Script()
+    use_model(monkeypatch, script.blocks)
+    monkeypatch.setattr(runner, "QUEUE_STAMP_SECONDS", 0.05)
+    for i in range(3):
+        await make_routine(name=f"Routine {i}")
+    await runner.tick(NOW)
+
+    async def two_running() -> bool:
+        return len(script.identity) == 2
+
+    await _wait_for(two_running)
+    queued = await _queued_routine()
+    aged = await _age(queued, 1000)
+
+    async def restamped() -> bool:
+        return as_aware((await routine_row(queued)).last_run_at) > as_aware(aged)
+
+    await _wait_for(restamped)
+    async with SessionLocal() as s:
+        assert not await rs.claim_now(s, ALICE, queued, rs.utcnow())
+    script.release.set()
+    await settle()
+    assert len(script.identity) == 3
+
+
+@pytest.mark.parametrize("step", ["claim_run", "prepare_turn"])
+async def test_a_failure_before_the_turn_leaves_no_empty_conversation(monkeypatch, step):
+    use_model(monkeypatch, Script().text)
+    if step == "claim_run":
+        async def refuse(*_a, **_k):
+            return False
+
+        monkeypatch.setattr(runner.store, "claim_run", refuse)
+    else:
+        async def boom(*_a, **_k):
+            raise RuntimeError(f"database said {SECRET}")
+
+        monkeypatch.setattr(runner.run, "prepare_turn", boom)
+    rid = await make_routine()
+    await runner.tick(NOW)
+    await settle()
+    row = await routine_row(rid)
+    assert (row.last_status, row.last_error, row.failures) == ("failed", "run_failed", 1)
+    assert row.last_conversation_id is None
+    async with SessionLocal() as s:
+        assert (await s.execute(select(ChatConversation))).scalars().all() == []
+        assert (await s.execute(select(ChatMessage))).scalars().all() == []
+
+
+async def test_a_routine_deleted_after_its_claim_does_not_run(monkeypatch):
+    script = Script()
+    use_model(monkeypatch, script.text)
+    rid = await make_routine()
+    async with SessionLocal() as s:
+        assert await rs.claim_now(s, ALICE, rid, rs.utcnow())
+        assert await rs.delete_routine(s, ALICE, rid)
+    runner.spawn(rid)
+    await settle()
+    assert script.identity == []
+    async with SessionLocal() as s:
+        assert (await s.execute(select(ChatConversation))).scalars().all() == []
+        assert await s.get(ChatRoutine, rid) is None
+
+
 # ---------------------------------------------------------------------------
 # Failures
 # ---------------------------------------------------------------------------
