@@ -22,6 +22,11 @@ step::
                 "headers": {}, "body": "<template>", "content_type": "application/json",
                 "timeout_seconds": 30, "expect_status": [200, ..., 299]}
     python     {"code": "...", "timeout_seconds": 10}
+    approval   {"title": "one line, 1..200", "expires_after_hours": 168}
+
+``approval`` is a step kind with a config but not a deterministic one: it
+pauses for a person, which only the workflow runner can do, so it is not in
+``DETERMINISTIC_KINDS`` and ``execute_step`` refuses it.
 
 Templates (``transform.template``, ``condition.then.output``, ``http.path``,
 ``http.query`` values and ``http.body``) know four placeholders:
@@ -58,18 +63,27 @@ from pydantic import (
     ConfigDict,
     Field,
     StrictInt,
+    StrictStr,
     ValidationError,
     field_validator,
     model_validator,
 )
 
-from agents.loc_fields import loc_field
+from agents.loc_fields import loc_field, one_line_text
 
 logger = logging.getLogger(__name__)
 
 AGENT_KIND = "agent"
-STEP_KINDS: tuple[str, ...] = ("agent", "condition", "transform", "http", "python")
-DETERMINISTIC_KINDS: tuple[str, ...] = tuple(k for k in STEP_KINDS if k != AGENT_KIND)
+# A step that pauses the item (or the main line) for a person. It has a
+# config (``ApprovalConfig``) but is run by the workflow runner, never by
+# ``execute_step``: what it does is wait, which only the runner can.
+APPROVAL_KIND = "approval"
+STEP_KINDS: tuple[str, ...] = (
+    "agent", "condition", "transform", "http", "python", APPROVAL_KIND,
+)
+DETERMINISTIC_KINDS: tuple[str, ...] = tuple(
+    k for k in STEP_KINDS if k not in (AGENT_KIND, APPROVAL_KIND)
+)
 
 RUNNER_PATH = Path(__file__).resolve().parent / "_python_step_runner.py"
 
@@ -322,11 +336,39 @@ class PythonConfig(BaseModel):
         return v
 
 
+class ApprovalConfig(BaseModel):
+    """The config of an ``approval`` step: exactly ``title`` and the expiry.
+
+    ``title`` is what the approver's list shows: one line, 1 to 200
+    characters, stored exactly as checked (edge whitespace is refused, not
+    trimmed, as the other stored pins of this app). ``expires_after_hours``
+    is how long the approval waits before the retention pass rejects it as
+    ``expired``: 1 to 720 hours (30 days), a week by default. Format
+    characters (a bidi override, a zero-width space) are refused as well:
+    the title is shown to an approver next to a decision, and an invisible
+    character could make it read as something it does not say.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: StrictStr = Field(min_length=1, max_length=200)
+    expires_after_hours: StrictInt = Field(default=168, ge=1, le=720)
+
+    @field_validator("title")
+    @classmethod
+    def _one_line(cls, v: str) -> str:
+        if v != v.strip():
+            raise ValueError("must not begin or end with whitespace")
+        one_line_text(v, refuse_format=True)
+        return v
+
+
 CONFIG_MODELS: dict[str, type[BaseModel]] = {
     "condition": ConditionConfig,
     "transform": TransformConfig,
     "http": HttpConfig,
     "python": PythonConfig,
+    APPROVAL_KIND: ApprovalConfig,
 }
 
 
@@ -399,6 +441,14 @@ class FanOutConfig(BaseModel):
 def fan_out_config(config: Any) -> FanOutConfig:
     """The fan-out step's config; an empty or missing one means no cap."""
     return _validate_model(FanOutConfig, config)  # type: ignore[return-value]
+
+
+def approval_config(config: Any) -> ApprovalConfig:
+    """An approval step's config (a dict or the stored JSON text).
+
+    ValueError naming the field and the rule, never the value.
+    """
+    return _validate_model(ApprovalConfig, config)  # type: ignore[return-value]
 
 
 def validate_step_config(kind: str, config: Any, *, fan_out: bool = False) -> None:
@@ -1108,8 +1158,8 @@ async def execute_step(
     http_transport: httpx.AsyncBaseTransport | None = None,
 ) -> StepOutcome:
     """Run one deterministic step. Raises StepFailed (or ValueError on bad config)."""
-    if kind == AGENT_KIND:
-        raise ValueError("agent steps are run by the workflow runner, not execute_step")
+    if kind in (AGENT_KIND, APPROVAL_KIND):
+        raise ValueError(f"{kind} steps are run by the workflow runner, not execute_step")
     cfg = parse_step_config(kind, config)
     if kind == "condition":
         return await run_condition(cfg, ctx)  # type: ignore[arg-type]
@@ -1154,4 +1204,6 @@ def summarize_config(kind: str, config: Any) -> str:
     if isinstance(cfg, PythonConfig):
         first = next((ln.strip() for ln in cfg.code.splitlines() if ln.strip()), "")
         return _excerpt(first, 40)
+    if isinstance(cfg, ApprovalConfig):
+        return cfg.title
     return kind

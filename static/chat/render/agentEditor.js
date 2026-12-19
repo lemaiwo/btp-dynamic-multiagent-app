@@ -9,11 +9,14 @@
 // an "Advanced" tag; an advanced one is disabled with a hint for a
 // non-developer. Client checks mirror the limits with fixed
 // texts; a server 422 marks the field, a 409 marks the name. Names and
-// descriptions of the catalogue are inserted as text nodes only.
+// descriptions of the catalogue are inserted as text nodes only. Above the
+// fields of an agent, "Describe your agent" and Draft (POST /my/agents/draft)
+// fill name, description and instructions as values, after a question when
+// any of them holds text.
 
 import * as api from '../api.js';
 import { LIMITS, TEXTS, validateAgent, validateSkill, takenNames, fieldErrors, isAdvanced, advancedAgentNames,
-  toolSources, toolSourceLabel, advancedToolNames } from '../myagents.js';
+  toolSources, toolSourceLabel, advancedToolNames, validateDraft } from '../myagents.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -24,8 +27,8 @@ function el(tag, className, text) {
 
 let fieldSeq = 0;
 
-/** A labelled control with an error line; `control` is the input element. */
-function field(label, control, { hint } = {}) {
+/** A labelled control with an error line; `control` is the input element (also used by the routine editor). */
+export function field(label, control, { hint } = {}) {
   const id = `fld-${++fieldSeq}`;
   const wrap = el('div', 'field');
   const lab = el('label', 'field-label', label);
@@ -242,6 +245,61 @@ export function createAgentEditor({ notify, onSaved }) {
     return { body, formError };
   }
 
+  /**
+   * "Describe your agent": a textarea and a Draft button that asks the
+   * server for a name, description and instructions and fills the three
+   * fields with them (as `.value`, never markup). When any of the three
+   * already holds text the user is asked first. A refusal shows the
+   * server's fixed text in the editor's error line.
+   */
+  function draftBox(targets, instrCounter, formError) {
+    const section = el('div', 'panel-section draft-section');
+    const prompt = document.createElement('textarea');
+    prompt.className = 'draft-prompt';
+    prompt.rows = 3;
+    // no maxLength: the browser counts UTF-16 units, the server code points
+    // (validateDraft checks the limit as the server does)
+    prompt.placeholder = 'In a sentence or two: what should this agent do, and what not?';
+    const button = el('button', 'btn draft-btn', 'Draft');
+    button.type = 'button';
+    const hint = el('p', 'section-sub', 'Drafts a name, description and instructions for you to check. Skills, consults, tools and the model stay your choice.');
+    const f = field('Describe your agent', prompt, { hint });
+    const row = el('div', 'draft-actions');
+    row.appendChild(button);
+    section.append(f.wrap, row);
+
+    const showError = (text) => { formError.textContent = text; formError.hidden = false; };
+    button.addEventListener('click', async () => {
+      if (button.disabled) return;
+      const problem = validateDraft(prompt.value);
+      f.setError('');
+      formError.hidden = true;
+      if (problem) { showError(problem); prompt.focus(); return; }
+      const filled = Object.values(targets).some((t) => t.control.value.trim() !== '');
+      if (filled && !window.confirm(TEXTS.draft_replace)) return;
+      button.disabled = true;
+      button.textContent = 'Drafting…';
+      // read-only while the call runs, so nothing typed meanwhile is overwritten
+      const locked = Object.values(targets).map((t) => t.control);
+      for (const c of locked) c.readOnly = true;
+      try {
+        const d = await api.draftMyAgent(prompt.value);
+        targets.name.control.value = typeof d?.name === 'string' ? d.name : '';
+        targets.description.control.value = typeof d?.description === 'string' ? d.description : '';
+        targets.instructions.control.value = typeof d?.instructions === 'string' ? d.instructions : '';
+        for (const t of Object.values(targets)) t.setError('');
+        instrCounter.update();
+      } catch (e) {
+        if (e?.status !== 401) showError(e?.detail || TEXTS.draft_failed);
+      } finally {
+        for (const c of locked) c.readOnly = false;
+        button.disabled = false;
+        button.textContent = 'Draft';
+      }
+    });
+    return section;
+  }
+
   function applyServerError(e, fields, kind, nameField, formError) {
     if (e.status === 409) { nameField.setError(kind === 'agent' ? TEXTS.name_taken_agent : TEXTS.name_taken_skill); nameField.control.focus(); return; }
     if (e.status === 422) {
@@ -279,7 +337,7 @@ export function createAgentEditor({ notify, onSaved }) {
     const fDesc = field('Description', desc);
 
     const instr = document.createElement('textarea');
-    instr.className = 'mono';
+    instr.className = 'mono instructions';
     instr.rows = 12;
     instr.value = src.instructions || '';
     instr.placeholder = 'How the agent should work, what to check, how to answer.';
@@ -343,6 +401,8 @@ export function createAgentEditor({ notify, onSaved }) {
     model.value = src.model && models.some((m) => m.id === src.model) ? src.model : '';
     const fModel = field('Model', model);
 
+    const draftSection = draftBox({ name: fName, description: fDesc, instructions: fInstr }, cnt, formError);
+
     const grid = el('div', 'panel-grid');
     grid.append(fName.wrap, fDesc.wrap, fInstr.wrap);
     const skillsBox = el('div', 'panel-section');
@@ -357,7 +417,7 @@ export function createAgentEditor({ notify, onSaved }) {
     toolsBox.appendChild(el('h3', null, 'Tools'));
     toolsBox.appendChild(el('p', 'section-sub', `MCP servers and built-ins the admin shares; the agent calls them itself, with the admin's connections. At most ${LIMITS.tools}.`));
     toolsBox.appendChild(gTools.wrap);
-    body.append(grid, skillsBox, consultBox, toolsBox);
+    body.append(draftSection, grid, skillsBox, consultBox, toolsBox);
     if (deepSection) body.appendChild(deepSection);
     body.appendChild(fModel.wrap);
 

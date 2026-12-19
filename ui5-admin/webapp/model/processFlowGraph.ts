@@ -61,7 +61,11 @@ const RUN_STATE: Record<string, FlowNodeState> = {
     running: "Critical",
     // Cancelled by a shutdown or a reload rather than by anything the step
     // did — neither a success nor a failure of the workflow.
-    interrupted: "Neutral"
+    interrupted: "Neutral",
+    // An approval step waiting for a person: still in flight, like running.
+    waiting: "Critical",
+    // An approver turned the item down at this step.
+    rejected: "Negative"
 };
 
 function byPosition<T extends { position: number }>(items: T[]): T[] {
@@ -195,6 +199,10 @@ export function buildDefinitionGraph(
  * kind's summary goes in the second text line and `stateText` names it. */
 export const DETERMINISTIC_GLYPH = "⚙";
 export const DETERMINISTIC_STATE_TEXT = "no model";
+/** The same marker for an approval step: it runs no model either, but waits
+ * for a person rather than computing anything. */
+export const APPROVAL_GLYPH = "✋";
+export const APPROVAL_STATE_TEXT = "a person decides";
 
 function makeNode(spec: {
     nodeId: string;
@@ -213,11 +221,11 @@ function makeNode(spec: {
         return {
             nodeId: spec.nodeId,
             laneId: spec.laneId,
-            title: `${DETERMINISTIC_GLYPH} ${kind}`,
+            title: `${kind === "approval" ? APPROVAL_GLYPH : DETERMINISTIC_GLYPH} ${kind}`,
             texts: spec.summary ? [...spec.texts, spec.summary] : spec.texts,
             children: spec.children,
             state: "Neutral",
-            stateText: DETERMINISTIC_STATE_TEXT,
+            stateText: kind === "approval" ? APPROVAL_STATE_TEXT : DETERMINISTIC_STATE_TEXT,
             highlighted: false,
             branchKey: spec.branchKey,
             position: spec.position,

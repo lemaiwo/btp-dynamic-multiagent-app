@@ -31,8 +31,8 @@ from agents.access import ADVANCED, BASIC, agent_allowed, caller_is_developer, t
 from agents.auth import require_user
 from agents.db import SessionLocal, SkillConfig
 from agents.multipart_form import FormRefused, FormSpec, read_multipart
+from agents.webchat import my_draft, my_store, routine_routes, routine_store, run, store
 from agents.webchat import my_models as m
-from agents.webchat import my_store, run, store
 from agents.webchat import user_agents as ua
 
 logger = logging.getLogger(__name__)
@@ -175,6 +175,18 @@ async def create_my_agent(body: m.AgentIn) -> dict[str, Any]:
                                   await ua.tool_sources(db))
 
 
+@router.post("/my/agents/draft")
+async def draft_my_agent(request: Request) -> dict[str, str]:
+    """A drafted name, description and instructions from one sentence
+    (``my_draft``); stores nothing."""
+    try:
+        my_draft.check_content_type(request.headers.get("content-type"))
+        description = my_draft.parse_description(await my_draft.read_body(request))
+        return await my_draft.draft(store.caller(), description)
+    except my_draft.DraftRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.detail) from None
+
+
 async def _my_agent(db: Any, principal: str, aid: str) -> Any:
     row = await my_store.get_agent(db, principal, aid)
     if row is None:
@@ -200,15 +212,25 @@ async def replace_my_agent(aid: str, body: m.AgentIn) -> dict[str, Any]:
             row = await my_store.replace_agent(db, row, body, refs)
         except (my_store.NameTaken, IntegrityError):
             raise HTTPException(status_code=409, detail=AGENT_EXISTS) from None
-        return my_store.agent_out(row, await ua.chat_agents(db),
-                                  await ua.tool_sources(db))
+        usable, sources = await ua.chat_agents(db), await ua.tool_sources(db)
+        if ua.personal_tier(row, usable, sources) != BASIC:
+            # Routines run at basic access: on an agent that is advanced now
+            # every run would fail, so they are switched off, as at a delete.
+            await routine_store.disable_for_agent(db, principal,
+                                                  f"{ua.MINE_PREFIX}{row.id}")
+        return my_store.agent_out(row, usable, sources)
 
 
 @router.delete("/my/agents/{aid}", status_code=204)
 async def delete_my_agent(aid: str) -> Response:
     principal = store.caller()
     async with SessionLocal() as db:
-        await my_store.delete_agent(db, await _my_agent(db, principal, aid))
+        row = await _my_agent(db, principal, aid)
+        # The caller's routines on this agent are switched off in the same
+        # transaction (``last_error`` ``agent_unavailable``).
+        await routine_store.disable_for_agent(db, principal, f"{ua.MINE_PREFIX}{row.id}",
+                                              commit=False)
+        await my_store.delete_agent(db, row)
     return Response(status_code=204)
 
 
@@ -376,3 +398,9 @@ async def import_bundle(
         except IntegrityError:
             await db.rollback()
             raise HTTPException(status_code=409, detail=IMPORT_COLLIDED) from None
+
+
+# ---------------------------------------------------------------------------
+# Routines (``routine_routes``: ``/chat/api/my/routines``)
+# ---------------------------------------------------------------------------
+router.include_router(routine_routes.router)

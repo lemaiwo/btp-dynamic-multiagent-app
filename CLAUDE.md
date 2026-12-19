@@ -82,7 +82,33 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   tables back the workflow engine: `Workflow`, `WorkflowBranch`,
   `WorkflowStep` (the definition), and `WorkflowRun`, `WorkflowItemRun`,
   `WorkflowStepRun` (what happened on a run). `validate_workflow_parts` is
-  the save-time gate that rejects a definition that cannot run. Two more
+  the save-time gate that rejects a definition that cannot run. A seventh,
+  `WorkflowApproval` (`workflow_approvals`, 2.58.0, **HANA schema generation
+  16**: one new table, nothing undeployed, no `HANA_HDI_ALLOW_DROP`), holds one
+  row per approval step an item or run reached: `id` (uuid4 text),
+  `workflow_run_id`, `workflow_id`, `item_run_id` (`NULL` on the main line),
+  `step_run_id`, `branch_key` (`NULL` on the main line and in the join),
+  `position`, `title` (200), `text` (what the approver reads), `state_json`
+  (the continuation, never returned by any route), `status` (`waiting`,
+  `approved`, `rejected`, `expired`; NOT NULL, `server_default` `"waiting"`),
+  `resume_status` (`NULL`, `running`, `finished`: the continuation of an
+  approve), `note`, `decided_by` (255), `decided_at`, `created_at`,
+  `expires_at` (`NULL` = never). Five NOT NULL columns have no
+  `server_default` (`workflow_run_id`, `workflow_id`, `step_run_id`,
+  `position`, `title`) and are pinned in
+  `tests/fixtures/hana/not_null_without_default.json`, as for `reconcile_runs`
+  and `model_usage` (a new table holds no rows). `decide_workflow_approval` is
+  ONE `UPDATE ... WHERE id = :id AND status = 'waiting'` checked by rowcount
+  (no `RETURNING`; an approve sets `resume_status` to `running` in the same
+  statement), `finish_workflow_approval_resume` a conditional `UPDATE ...
+  WHERE resume_status = 'running'`, `run_has_open_approvals` is true for a
+  `waiting` row or a running continuation and `list_unsettled_rejections`
+  lists decided rejections whose step run, item run or main-line run is still
+  `waiting`. **The seen rule** (`ITEM_SEEN_STATUSES`, read by
+  `item_succeeded_before` for `skip_seen_items` and the item cap): an item
+  whose earlier item run is `success`, `waiting` or `rejected` counts as
+  seen; an `expired` approval leaves its item `rejected`, so it counts too.
+  Two more
   tables back `builtin:odata`: `ODataService` (`odata_services`, the
   catalogue: identity columns plus `definition_json`, one `updated_at` per
   row stamped by `update_odata_service`) and `ODataAuditLog`
@@ -4161,6 +4187,170 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     updates the user's agents, deleting an agent resets the conversations
     that pointed at it. `tests/test_webchat_my.py`,
     `tests/test_webchat_user_agents.py`
+  - **Agent from one prompt** (`my_draft.py`, the route in `my_routes.py`):
+    `POST /chat/api/my/agents/draft` (`require_user`) drafts a personal agent's
+    name, description and instructions from one description and stores nothing.
+    The body is read raw, `Content-Type: application/json` (else 415 `Send the
+    description as application/json`), at most 16 KB (else 413 `The request body
+    is larger than 16 KB`), exactly `{"description": <text>}`: anything else is
+    422 `The body must be a JSON object with exactly one key, "description"`; a
+    value that is not a string 422 `description must be text`; a control
+    character other than line feed and tab (a carriage return and a lone
+    surrogate included) 422 `description must not contain control characters
+    other than line feed and tab`; blank after trimming 422 `description must not
+    be empty`; over 2,000 characters after trimming 422 `description is longer
+    than 2,000 characters`. No refusal repeats the input. One draft at a time
+    per principal (409 `A draft is already being written.`) and at most 4 per
+    app instance (`MAX_CONCURRENT`, 429 `Too many drafts are being written right
+    now. Try again in a moment.`), in memory per process (`DraftSlots`, taken
+    after the body passed its checks). One model call: a fresh pydantic-ai
+    `Agent` on the web chat's default model (`get_model` of
+    `run.catalog.default_name()`, the model a conversation without a pick runs
+    on), with no tools and no toolsets (its only way to answer is the output
+    tool of `DraftOut {name, description, instructions}`), a fixed system prompt
+    (instructions in the second person, what the agent does and does not do, no
+    claim of tools or data it does not have, the language of the description),
+    the user's text in the USER prompt inside an `<agent-request>` block whose
+    tags are neutralised in the text (`<` of any `<agent-request` or
+    `</agent-request` spelling becomes `&lt;`), so it is data and never part of
+    the instructions; request limit 3, one `asyncio.timeout` of 60 s
+    (`DRAFT_TIMEOUT_SECONDS`, `expired()` told apart from a callee's
+    `TimeoutError`). Any failure (the model cannot be built, a model error, the
+    output refused until the request limit, the timeout, blank instructions
+    after the repair) is 502 `The draft could not be written. Try again.`, logged
+    by exception class only (or "timed out"). The answer is held to the personal
+    agent's rules (`my_models`): a name that does not match `NAME_RE` has its
+    accents folded, every other character outside the pattern dropped, leading
+    non-alphanumerics removed and is cut to 64, else `My agent`; the description
+    is one line cut to 300, the instructions without control characters cut to
+    20,000. Answers 200 `{name, description, instructions}`. The agent register
+    sees the call as agent `personal-agent` with a fresh run id `draft-<hex>`
+    (`nexus_run`, `calling_agent`), like a personal agent's turn; no usage
+    collector is bound, so the cost ledger gets no row (there is no conversation
+    to attach it to): the draft's tokens are in no estimate. The description goes
+    to the model provider like any chat message. The editor (`render/agentEditor.js`,
+    new and existing agents) has a "Describe your agent" box and a Draft button
+    above the fields: the client checks the same rules (`validateDraft` in
+    `static/chat/myagents.js`, fixed texts; it counts code points, as the
+    server does, and the box has no `maxlength`, which the browser would count
+    in UTF-16 units), asks before replacing when any of the three fields holds
+    text (`window.confirm`), shows "Drafting…" on a disabled button and makes
+    the three fields read-only while the call runs (restored on every outcome,
+    so nothing typed meanwhile is overwritten), fills them as `.value`, and shows the
+    server's text (or a fixed fallback) in the editor's error line. Skills,
+    consults, tools, deep mode and the model stay the user's choice.
+    `tests/test_webchat_my_draft.py`, the "agent from one prompt" section of
+    `tests/test_webchat_ui.mjs`. Unit-tested only: never run against a real
+    model
+  - **Routines** (`routines.py`, `routine_store.py`, `routine_runner.py`,
+    `routine_routes.py`; design `docs/designs/2026-12-19-chat-routines.md`,
+    local): a chat user's prompt that runs by itself, daily or weekly at a time
+    of day, for the orchestrator, an admin agent or one of the user's personal
+    agents (`agent_ref` as a conversation's). Table `chat_routines`
+    (`ChatRoutine` in `agents/db.py`: `principal`, `name` and `name_key`
+    (unique per principal, `uq_chat_routines_name`), `agent_ref`, `prompt`
+    (`Text`, never compared), `kind` `daily` | `weekly`, `weekday` (0 = Monday,
+    weekly only), `minute_of_day` (UTC), `enabled`, `next_run_at` (indexed),
+    `last_run_at`, `last_status` (`running` | `completed` | `failed` |
+    `canceled` | `disabled`), `last_error` (a fixed code, never a text),
+    `last_conversation_id`, `failures`, `created_at`, `updated_at`): **HANA
+    schema generation 17**. **Identity**: a run is unattended, so it runs as its
+    owner and nothing more: `current_principal` the owner, NO bearer token, no
+    claims and access tier `basic` whatever roles the owner holds; every run,
+    scheduled or Run now, is a task started in an EMPTY context
+    (`routine_runner.spawn`, which binds the principal and the public base URL
+    itself), so Run now does not carry the request's token either. Tools that
+    need the user's token refuse as in any run without one, and the turn is not
+    interactive: a routine never waits for a sign-in click. **Known limit**: a
+    specialist reached by delegation whose per-user `oauth2` MCP server needs a
+    new sign-in answers with its static sign-in text
+    (`registry._authorization_prompt`) instead of failing, so the turn is stored
+    as done and the routine counts as `completed`: such a routine is never
+    switched off by the five-failure rule. **A run** creates a new conversation of
+    the owner (title `<name> · <YYYY-MM-DD HH:MM> UTC`, access `basic`, the
+    routine's `agent_ref`) and runs ONE ordinary web chat turn with the prompt as
+    the user message through `run.prepare_turn` + `run.start_turn` (document
+    tools, parts, usage, the cost ledger and retention as for any conversation;
+    nobody listens to the stream), bounded by `TURN_SECONDS` (600: then
+    cancelled and `failed` with `timeout`). When `store.claim_run` or
+    `run.prepare_turn` fails, the new conversation is unused and is discarded
+    (lock released, conversation deleted, best effort) and the routine is
+    recorded `failed` / `run_failed`. The routine is read again when its run
+    starts: one deleted since its claim does not run and nothing is recorded. Outcome (`routine_store.finish_run`):
+    a stored turn is `completed` (`failures` back to 0); `failed` carries the
+    turn's fixed code (`agent_unavailable`, `credential_required`, ...) or
+    `run_failed` and adds 1 to `failures`; a turn cancelled at shutdown is
+    `canceled` and counts nothing. A row that `disable_for_agent` switched off
+    while its run was in flight keeps `last_error` `agent_unavailable`, whatever
+    the run recorded (a `case` in `finish_run`). **At 5 failures in a row** (`MAX_FAILURES`)
+    the routine is switched off (`enabled` 0, no next run, `last_status`
+    `disabled`); switching it on again resets `failures` and `last_error`.
+    Deleting a personal agent, or saving one that becomes advanced, switches
+    its routines off with `last_error` `agent_unavailable` (`disable_for_agent`,
+    called only by those two routes of `my_routes.py`); a bundle import with
+    replace or an admin's tier change does not: those routines fail with
+    `agent_unavailable` until the five-failure switch-off.
+    **Limits**: 5 routines per user (`MAX_ROUTINES`), name by the personal
+    agent's name rule, unique per user case-insensitively, prompt 1 to 4,000
+    code points (a CR or CRLF is made a line feed first, then the checks run),
+    not blank, no control character other than line feed and tab,
+    `time` exactly `HH:MM` in ASCII digits, `weekday` required for weekly and
+    refused for daily. **The loop** (`routine_runner.start` / `stop`, from the
+    lifespan: `start` before the background tasks, `stop` before the chat turns
+    are cancelled at shutdown, which records `canceled`): every `POLL_SECONDS`
+    (60) it lists up to `DUE_BATCH` (20) due routines and claims each with
+    `claim_due`, ONE conditional UPDATE judged by its rowcount that moves
+    `next_run_at` to the next slot after now (a routine due while the app was
+    down runs once) and sets `running`; at most `MAX_CONCURRENT` (2) runs at a
+    time per process (a semaphore); a row `running` for longer than
+    `STALE_RUNNING` (900 s) counts as dead. The process keeps the ids of the
+    routines it holds, queued or running, in memory (`holds`), and the tick and
+    Run now never claim one of those; a run waiting for a slot renews its
+    `last_run_at` every `QUEUE_STAMP_SECONDS` (300) and once more when it takes
+    the slot, so another app instance never reads it as stale. An iteration never raises (logged by class). At
+    start, every row left `running` becomes `failed` / `interrupted`
+    (`sweep_running_at_startup`, `failures` unchanged; assumes ONE app
+    instance, like the app's other startup sweeps). `CHAT_ROUTINES` exactly `0`
+    switches the feature off (no loop, every route 404, `/me` answers
+    `routines: false`); not in the descriptor, default on. **Routes**
+    (`/chat/api/my/routines`, included by `my_routes.router`, `require_user`,
+    owner-scoped: another user's routine is 404 `No such routine`): `GET`
+    (the list), `POST` 201, `PUT /{id}` 200 (a whole replace), `DELETE /{id}`
+    204, `POST /{id}/run` 202 `{started: true}` (`claim_now`: on or off, the
+    schedule does not move; 409 `The routine is running`). The body is exactly
+    `{name, agent_ref, prompt, schedule: {kind, time, weekday?}, enabled}`, the
+    schedule in UTC; a refused body is the app's 422 without the input; 409 `a
+    routine of this name exists`, 422 `You can have at most 5 routines`, 422
+    `Unknown agent`, 422 `Routines run with basic access: pick an agent that
+    does not need advanced access` (the agent is checked AS BASIC when
+    `agent_ref` changes or the routine is or stays on; one switched off can
+    always be saved). An answer adds `id`, `agent_name`, `next_run_at`,
+    `last_run_at`, `last_status`, `last_error`, `last_conversation_id`,
+    `failures`. `/me` answers `routines` and `max_routines`. **Front end**: a
+    "Routines" page next to the agents page (`#/routines`, a sidebar link,
+    shown only when `/me` says `routines: true`; `render/routines.js`,
+    `render/routineEditor.js`, the pure `static/chat/routines.js`): name,
+    agent, schedule and next run in local time, the last run with its status
+    and a fixed text per error code (and for the switch-off after failures),
+    "Open the answer", an on/off switch (a `PUT`), Run now (the row shows
+    running; the list is polled every 5 s only while a routine runs and the
+    page is shown), Delete behind a question, "New routine" disabled with a hint
+    at the limit, and an editor (name, agent among those offered for basic
+    access, prompt, Daily / Weekly, weekday, time, on) with the fixed hint "Runs
+    without you: tools that need your sign-in are not available, and it runs
+    with basic access." and the server's 409 / 422 text in its error line. The
+    local time and weekday are converted to UTC before they are sent and back
+    for display (the weekday shifts when the UTC time crosses midnight).
+    `tests/test_webchat_routines_storage.py`,
+    `tests/test_webchat_routine_routes.py`, `tests/test_webchat_routine_runner.py`,
+    the two routines sections of `tests/test_webchat_ui.mjs`; the fake server
+    (`tests/e2e/webchat_fake_server.py`) serves the routes. **Accepted
+    limits**: the time is stored in UTC, so a routine shifts by an hour in local
+    time at a daylight saving change; the limit of 5 can be passed by
+    simultaneous first creates of one user on Postgres and HANA (no row to lock
+    yet); one loop per app instance, and the startup sweep assumes one instance.
+    Unit-tested only: never run on a landscape; the opt-in Postgres and HANA
+    suites and the HDI deploy of generation 17 were not run
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
     (the `user` scope) and `advanced`, granted by the `developer` OR the
     `admin` scope (`is_developer`; without an XSUAA validator everyone is
@@ -4330,7 +4520,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   attach / drag-and-drop / paste, chips, Stop), `theme.js`. Same-origin
   `/oauth/login` popup handling as `templates/chat.html`. Tests:
   `node tests/test_webchat_ui.mjs` (jsdom); `tests/e2e/webchat_fake_server.py`
-  serves the page on a scripted backend for browser work
+  serves the page on a scripted backend for browser work. `routines.js` (pure:
+  local time and weekday to the API's UTC schedule and back, the wording, the
+  pre-save checks) with `render/routines.js` and `render/routineEditor.js` is
+  the Routines page (see Routines above)
 - `agents/workflow_runner.py` — runs a workflow: the declared main line, a
   fan-out step returning `WorkItem`s, and per-item branches the fan-out step
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
@@ -4365,6 +4558,192 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (fan-out) has an invalid config: <field>: <rule>` (no stored value) and
   nothing runs. See
   `docs/superpowers/specs/2026-08-31-agent-workflows-design.md`
+  An `approval` step is handled through `agents/workflow_approvals.py` (below):
+  the run functions share one code path between a first pass and a
+  continuation (`_drive_item`, `_run_item_rest`, `_run_item_branches`,
+  `_run_main_line`, `_execute_workflow_run(..., resume_after=, previous=)`), and
+  a workflow without such a step runs as before.
+- `agents/workflow_approvals.py` + `agents/workflow_approval_routes.py` — the
+  **approval step** of a workflow (2.58.0; design
+  `docs/designs/2026-12-19-workflow-approval-step.md`, local like the other
+  `docs/` files): a workflow stops an item, or the main line before the
+  fan-out, until an admin approves or rejects what the previous step produced.
+  It is a stored continuation, not a live task, so a wait survives a restart
+  and is not bound by the run timeout.
+  - **What waits.** `wait_here` (called only by
+    `workflow_runner._run_any_step` for the kind `approval`) opens the step
+    run, reads the config with `approval_config` and then, in ONE transaction,
+    sets the step run `waiting`, sets the item run `waiting` (branch and join)
+    and writes the `workflow_approvals` row: the title, the `text` the
+    approver reads (the sources the step received as `## From <name>` blocks,
+    `render_text`; cut at `APPROVAL_TEXT_MAX` = 60,000 characters with a marker
+    line, while `state_json` keeps the full text), `expires_at` = now plus the
+    configured hours and the continuation. It then raises `ApprovalPending`,
+    which is not a failure: in a branch or the join the other items go on, on
+    the main line the main line stops. A stored config that does not validate
+    fails the step with the config's text; a failed second write fails the
+    step run with `Step <n> (approval) could not record its approval
+    (<ExceptionClass>)` (the exception's text is not stored), and the item or
+    run fails like after any step. The continuation (`state_json`) is
+    `{place: main|branch|join, position, branch_key, sources, item,
+    done_sources, fan_agent}`.
+  - **Statuses.** The run status `waiting` is new, and so are the item and step
+    statuses `waiting` and `rejected`. `settle_run(run_id, ...)` is the one
+    place that computes the run from its item rows, under a per-run
+    `asyncio.Lock` (`_settling`, one entry per run, removed only when nobody
+    holds or awaits it and the run has an outcome). An open approval
+    (`run_has_open_approvals`) or a continuation still running makes the run
+    `waiting`: summary `Waiting for approval at step <n>.` on the main line,
+    `Continuing after approval at step <n>.` while a main-line continuation
+    runs, else the item counts (`<total> item(s): s succeeded, f failed, k
+    skipped[, r rejected][, w waiting for approval][, l waiting for a later
+    run].`). Otherwise the existing rule gives `failed`, `partial` or
+    `success` (`failed` and `interrupted` items count as failed, rejected
+    items count in `items_skipped`). `finished_at` is stamped for `waiting`,
+    so the notifications list shows the run and the bell rings
+    (`agents/notifications.py` is unchanged); a settle from `waiting` to
+    `waiting` keeps the stored stamp. `waiting` is not `running`: no overlap
+    lock, no stale sweep, no run timeout, and a later scheduled run of the same
+    workflow may start meanwhile. Only the run task itself settles with
+    `force` while it still runs, so a decision that lands during the first pass
+    does not settle under it. A run left `interrupted` that has item approvals
+    is recomputed from its item rows when the last of them closes (its `error`
+    kept) and becomes `partial` at best, never `success`, since the
+    interruption is not undone; an `interrupted` run without item approvals is
+    never touched. A `waiting` run with nothing open (no waiting approval, no
+    unfinished rejection: `list_waiting_runs_to_settle`) is settled by
+    `settle_waiting_runs`, called by the retention pass and the startup sweep,
+    so a settle that failed after the last approval closed does not leave it
+    `waiting` for good.
+  - **Decide.** `decide(approval_id, decision, principal, note)`: the
+    decision is `approve`, `reject` or `expire` (anything else, a non-string
+    included, is a `ValueError` before the database is read), the note goes
+    through `check_note` (a string of at most `NOTE_MAX` = 2,000 characters; a
+    control character other than line feed and tab, a carriage return and a
+    lone surrogate refused; `null` or `""` is no note), an unknown id is
+    `ApprovalNotFound`. A waiting row whose `expires_at` has passed is expired
+    right there by the same conditional `UPDATE` (note and `decided_by` not
+    stored) and answers `ApprovalExpired` (a subclass of `AlreadyDecided`: the
+    route's 409), logged as one INFO line; any other row that is no longer
+    `waiting` is `AlreadyDecided`. One INFO line names approval id, decision
+    and principal, never the text or the note. `decided_by` is the principal,
+    or `sha256:<hex>` of it when it is over 255 characters
+    (`agents.notifications.principal_key`, the public name of the marker key
+    rule; `_marker_key` stays as an alias). **Approve:** the step run is `success` with
+    the approval text as its output, then `resume` runs in a task created with
+    an EMPTY `contextvars.Context()` and kept in `_tasks`. **Reject and
+    expire:** the step run is `rejected` (expire: error `The approval expired
+    before anybody decided.`); `_apply_rejection` reads the definition as it is
+    now and records `skipped` for what follows (branch: the rest of the
+    branch, the item's later selected branches and the join; join: the rest of
+    the join; main line: every later main-line step); the item run is
+    `rejected`, or on the main line the run is `rejected` with the summary
+    `Step <n> (approval) was rejected.` or `... expired before a decision.`;
+    then the run is settled. A failure inside `_apply_rejection` after the
+    decision is logged by exception class and does not turn the answer into a
+    500; the run stays `waiting` until `finish_rejections` completes it.
+  - **Continuation and identity.** `resume` runs the rest as the agents'
+    run-as principal like any scheduled run (`run_as`), never with the token or
+    principal of the deciding admin (the empty context carries none; the tests
+    assert no JWT is bound in a branch and a main-line continuation). A
+    main-line approval calls
+    `workflow_runner._execute_workflow_run(run_id, workflow_id,
+    resume_after=position, previous=sources)`: the run's own function, so the
+    definition check, a fresh preflight (a refusal fails the run and records
+    the blocked steps), the fan-out with all its items and `_run_bounded` with
+    the workflow's `run_timeout_seconds` are the ones of a first pass. A branch
+    or join approval loads the definition fresh and checks that the step at the
+    stored place is still an `approval` step (else the item fails with
+    `DEFINITION_CHANGED`, `The workflow changed while this approval
+    waited.`), runs a fresh preflight (a refusal fails the item with its text),
+    sets the item run `running` and runs the item's remaining part (the rest of
+    that branch, the later branches, the join) bounded by
+    `run_timeout_seconds`. A further approval step waits again with a new row.
+    Item continuations of one workflow share an `asyncio.Semaphore` of its
+    `max_parallel_items` (`_continuation_slots`, one per workflow id and size,
+    per process and event loop; held around setting the item `running` and
+    running it; a queued item stays `waiting`; a size change makes a new
+    semaphore, so old and new continuations can overlap once). In `finally`,
+    `_close_stalled` runs first: an approved item (or main-line run) whose
+    continuation ended before it set the item `running` (a cancel during the
+    preflight or the wait for a slot) is marked `interrupted` by
+    `db.interrupt_stalled_item`, ONE conditional `UPDATE` that leaves an item
+    with a waiting approval of its own alone; such an item is not "seen", so a
+    later run does not skip it. Then `finish_workflow_approval_resume` and
+    `settle_run` run, also after a failure or a cancel.
+  - **Expiry, restart, shutdown.** `expire_due` is a pass of the daily
+    retention loop in `app.py` (and of its startup pass; one INFO line `Retention:
+    n workflow approval(s) expired`): every waiting approval past `expires_at`
+    is decided `expire` (same effect as a reject, `decided_by` empty). It ends
+    with `finish_rejections`, which completes rejections a failure cut short
+    (`list_unsettled_rejections`: a step, item or main-line run still `waiting`
+    after a rejected or expired decision). The daily pass takes only rows
+    decided at least `SETTLE_GRACE` (10 minutes) earlier, so a decision that is
+    still acting is not picked up twice; the startup call
+    (`sweep_resuming_at_startup`) uses `grace=timedelta(0)`, since no decision
+    of this process is in flight then. `expire_due` also calls
+    `settle_waiting_runs`. So an approval can wait up to about a day
+    past `expires_at`, unless somebody tries to decide it (that expires it at
+    once and answers 409). `sweep_resuming_at_startup` (lifespan, after the
+    existing sweeps) closes every approval whose `resume_status` is `running`:
+    `finished`, its running item (or, on the main line, every running item and
+    step row of the run) `interrupted` with `RESTART_TEXT` (an approved item
+    still `waiting` because its continuation never started is closed the same
+    way by `interrupt_stalled_item`), a main-line run
+    with nothing else open `interrupted` (`RESTART_RUN_TEXT`; with items that
+    still wait the run stays `waiting`), then `settle_run`; a run that only
+    waits is untouched. `cancel_all()` cancels the continuations at shutdown,
+    right after the workflow runs, and each records itself.
+  - **Routes** (`agents/workflow_approval_routes.py`, included by
+    `agents/admin.py` after the notifications router, each route with its own
+    `require_admin`; the CSRF defence of `app.py` covers the POST):
+    `GET /admin/api/workflow-approvals?status=` (`waiting` when absent,
+    `approved`, `rejected`, `expired` or `all`, else 422 `status must be
+    waiting, approved, rejected, expired or all`; newest first, at most 200,
+    each with `workflow_name` and `item_title`, no `text` or `note`),
+    `GET .../{id}` (adds `text` and `note`) and `POST .../{id}/decision` with
+    exactly `{"decision": "approve"|"reject", "note"?}`. In this order: an id
+    that is not 1 to 36 characters of `[0-9a-f-]` (`ID_RE`, `fullmatch`) is 404
+    `Approval not found` before anything is read; a body over 16,384 bytes
+    (counted while reading) is 413 `The request body is larger than 16 KB`;
+    not a JSON object, 422 `The body must be a JSON object`; a missing
+    `decision` or another key, 422 `The body must hold decision and,
+    optionally, note, and nothing else`; another verb, 422 `decision must be
+    approve or reject`; a bad note, 422 `note: ...` with the rule; an unknown
+    id, 404; an expired approval, 409 `This approval has expired.`; a decided
+    one (or a lost race), 409 `This approval was already decided.`. Nothing a
+    caller sent is echoed, and `state_json` is in no answer. `GET
+    /admin/api/workflow-runs/{id}` adds `approvals` (the run's approvals
+    without `text`, `note` and names).
+  - **Logged.** INFO lines for a run that waits, a decision, an expiry, the
+    rejections finished and the startup sweep's count; WARNINGs name the
+    approval or run id and the exception class. Never the text, the note or
+    the title. The approval text is model and SAP output: both admin UIs show
+    it as text, never as HTML.
+  - **Unchanged without the step.** A workflow with no approval step runs
+    exactly as before (the summary of a finished run is byte for byte the old
+    one, pinned by a test). Both UIs word the new statuses.
+  - **Accepted limits.** One app instance is assumed, as for every runner (the
+    per-run settle lock, the continuation slots and the task set are in
+    memory). A later run of the workflow may overlap a continuation on the
+    target system. A continuation carries no bearer token, even when the first
+    pass was a "Run now" that carried the trigger's JWT, so a step on a `jwt`
+    MCP server or a `user_context` destination can work before an approval
+    step and fail after it (decided: not changed). A run that
+    failed on its run timeout stays `failed` after a later approval of one of
+    its items (only `interrupted` runs are recomputed). The expiry is the
+    daily pass, see above. A late decision, also a reject, answers 409.
+  - **Size.** `agents/workflow_runner.py` (about 1,340 lines) and
+    `agents/step_kinds.py` (about 1,210) are over the 1,000-line maximum and are
+    split candidates (by concern: the item and branch drivers, the step kinds).
+  - **Tests.** `tests/test_workflow_approval_storage.py`,
+    `tests/test_workflow_approval_runner.py` (fake specialists, the
+    continuation tasks gathered), `tests/test_workflow_approval_routes.py`,
+    `tests/test_hana_hdi.py` (generation 16), the conftest HANA statement
+    compile check, and for the UIs `tests/test_admin_ui.py` and `ui5-admin`'s
+    `npm test`. **Unit-tested only: never run on a landscape; the opt-in
+    Postgres and HANA suites and the HDI deploy of generation 16 were not
+    run.**
 - `agents/step_kinds.py` — `FanOutConfig` (2.53.0): the only agent step with a
   config, and only the fan-out one: exactly `{"max_new_items": N}`, `N` a whole
   number 1..500 (`StrictInt`, `extra="forbid"`, absent or `null` = no cap);
@@ -4383,6 +4762,25 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   admin). Pydantic config models double as the save-time gate
   (`validate_step_config`, called from `validate_workflow_parts`); the
   runner calls `execute_step` and hands the output on as `<kind>#<position>`.
+  **The `approval` kind** (2.58.0): in `STEP_KINDS` but not in
+  `DETERMINISTIC_KINDS`; `execute_step("approval", ...)` raises `ValueError`
+  ("approval steps are run by the workflow runner, not execute_step"), since
+  the runner waits for a person and runs nothing. `ApprovalConfig`
+  (`extra="forbid"`, strict types) is exactly `{"title": ...,
+  "expires_after_hours": n}`: `title` one line of 1 to 200 characters without
+  edge whitespace and without control or format characters
+  (`one_line_text(..., refuse_format=True)`, so a bidi override or a zero-width
+  space is refused), `expires_after_hours` a whole number 1 to 720, default 168
+  (the stored JSON writes the default out); `approval_config` is the reading,
+  `summarize_config` answers the title. **Placement**, refused by
+  `validate_workflow_parts` with fixed texts that quote no value: not the
+  fan-out step (`Step <n> (approval) cannot be the fan-out step: ...`), not
+  the first step of the main line (`Step 1 (approval) cannot be the first step
+  of the main line: there is nothing to approve yet.`); allowed on the main
+  line before the fan-out, in a branch (position 1 included) and in the join.
+  The step row stores `agent_name` `""` like the deterministic kinds, and its
+  step run's `agent_name` is the kind label `approval`. The step is
+  transparent: the sources it received go on unchanged after an approve.
   **Regexes never run on the event loop**: `re` holds the GIL for the whole
   match, so a thread would not help either; every `condition`
   `matches`/`not_matches` and every `transform` `regex` runs in a
@@ -4848,7 +5246,37 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   and the workflow step rows show the answer's `cost` as an estimate under the token
   counts (`runCost`, `runCostText`, `runCostHtml`: `≈ € 0.04`, `< € 0.01` below a cent,
   `(partly priced)` when `complete` is false, `no price for this model` in place of an
-  amount when `complete` is false and the amount 0; nothing for `null`); `tests/test_admin_ui.py`
+  amount when `complete` is false and the amount 0; nothing for `null`); `tests/test_admin_ui.py`.
+  **Workflow approval steps** (2.58.0): the step editor offers the kind
+  `approval` (`STEP_KINDS`, with a hint) with a title input (no `maxlength`: a browser counts UTF-16 units) and
+  "expires after (hours)" (default 168); `approvalStepConfig` is the one
+  reading: the title is TRIMMED before it is sent (the server refuses edge
+  whitespace; the other pin fields on this page are sent as typed), 1 to 200
+  characters counted in code points (`Array.from(title).length`, as the server
+  counts), and the hours a whole number 1 to 720 (`validity.badInput`
+  refused), each refusal a fixed toast before the save. The config is sent as
+  exactly `{title, expires_after_hours}` with `agent_name` empty, and a row of
+  this kind is never the fan-out step; "not the first main-line step" is left
+  to the server's 422. The run detail has an "Approvals" section before the
+  items when the run has approvals: a table and, per waiting approval, a card
+  with the text (`GET /workflow-approvals/{id}`, read once per approval and
+  cached), a note textarea (maxlength 2000) and Approve and Reject buttons.
+  Titles, item titles, principals and the text are set with `textContent`, so
+  model or SAP output is never markup; a typed note and its focus survive the
+  re-render of a polled run. A decision POSTs `{decision}` plus `note` only
+  when the note is not blank (sent as typed): 2xx is a toast and a reload; 409
+  shows the server's `detail` as an error toast and reloads; another failure
+  shows `Decision failed: <detail>` and enables the buttons again, no reload.
+  `showWorkflowRun` reports a `waiting` run as live while an approval has
+  `resume_status` `running` or none is waiting any more (only when the answer
+  carries `approvals`), so the detail keeps refreshing while a continuation
+  runs: the reload right after an approve can read `waiting` before the run is
+  settled (seen in the browser). New badges `status-waiting`,
+  `status-rejected`, `status-approved`, `status-expired`. Seen in a local
+  browser: a main-line approval, approve with a note and a 409; not seen: an
+  item-level approval (the jsdom harness "approval steps" in
+  `tests/test_admin_ui.py` renders one), and nothing on a landscape.
+  `tests/test_admin_ui.py` needs `PYTHONUTF8=1` on Windows.
 - `ui5-admin/` — SAPUI5 (TypeScript) rebuild of the admin UI (the workflow detail's fan-out step has an "Max new items per run" input, `stepMaxNewItems`: blank = no cap, 1 to 500 checked by `validators.ts`, sent as the step's `config`), deployed to the
   BTP HTML5 Application Repository and served at `/ui5admin`. Runs **alongside**
   `templates/admin.html`, which is still the supported admin at `/admin`. All HTTP goes through `webapp/service/AdminService.ts`, which sends
@@ -5120,6 +5548,49 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     amount that two decimals would show as zero, and no difference against a partly
     priced estimate, which is a floor: `model/costMonths.ts`), are fed by those routes
     (`agents/cost_routes.py`); see the cost entry above
+  - Workflow approval steps (2.58.0): `model/stepKinds.ts` mirrors
+    `ApprovalConfig` and adds no rule (editor fields `approval_title` and
+    `approval_hours`; constants `APPROVAL_HOURS_DEFAULT` 168,
+    `APPROVAL_HOURS_MAX` 720, `APPROVAL_TITLE_MAX` 200; the config is exactly
+    `{title, expires_after_hours}`, the title sent as typed and never trimmed;
+    icon `sap-icon://approvals`). `approvalStepProblem` in `model/validators.ts`
+    refuses, in the server's order, the fan-out step, the first step of the
+    main line, a missing title, one over 200 code points, edge whitespace,
+    Cc, Cf, Zl and Zp characters and an expiry that is not a whole number 1 to
+    720, in messages that never quote a value. The kind `Select` offers
+    Approval, disabled on the fan-out row; the row summary is the title.
+    `UiStep`, `RowOption`, `UiWorkflowData`, `collectBranches`, `collectSteps`
+    and `capText` moved unchanged to `model/workflowSteps.ts`, because
+    `controller/WorkflowDetail.controller.ts` had passed the 1000-line maximum
+    (now 992). The run detail has an "Approvals" panel, shown only when the run
+    has approvals (Title, Item or "Main line", Status, Waiting since, Expires,
+    Decided); a row opens `controller/workflow/ApprovalDialog.ts` with
+    `fragment/WorkflowApprovalDialog.fragment.xml`: it reads `GET
+    workflow-approvals/{id}`, shows the text in a read-only `TextArea` (plain
+    text, never HTML), a note `TextArea` checked by
+    `model/workflowApprovals.noteProblem` like the server's `check_note`, and
+    separate Approve and Reject buttons, neither Emphasized, with the focus in
+    the note so that no action is the default. A decided approval opens
+    read-only with its note and only Close. A 409 or 404 shows the server's
+    `detail` in a `MessageBox`, closes the dialog and reloads the run; another
+    error keeps the dialog open. The dialog hands its outcome back through an
+    `onDone` callback, not a promise (OPA's auto-wait treats a promise pending
+    while a dialog is open as work in progress). `AdminService` has
+    `getWorkflowApprovals`, `getWorkflowApproval` and `decideWorkflowApproval`
+    (types in `service/workflowApprovalTypes.ts`); the list across runs has no
+    page yet. `isRunLive` keeps the poller running while a continuation runs
+    (`resume_status` `running`); a run that only waits for a person is not
+    polled. Colours: `waiting` Information (`sap-icon://pending` in the
+    notifications), `rejected` Warning; in the process flow `waiting` is
+    Critical and `rejected` Negative, and an approval node reads `approval`
+    with the state text "a person decides". Tests: `workflowApprovals.qunit.ts`,
+    `workflowSteps.qunit.ts`, additions to the step kind, validator, formatter,
+    notification and flow graph tests, and `test/integration/WorkflowApprovalJourney.ts`
+    on `FakeWorkflowApprovals.ts` (wired into `FakeBackend`; its settle
+    behaviour is a reading of the server's, not a recording); `npm test` ran
+    1129 of 1129. The first assertion of `ImportJourney.ts` now waits for the
+    import dialog to close (it failed once under load). Seen on the fake
+    backend only, never against `app.py` or a landscape.
   - Karma runs in a fixed desktop window (`karma.conf.js`, launcher
     `ChromeHeadlessDesktop`, 1440x900): at headless Chrome's default 800x600
     what fits in an `OverflowToolbar` depends on the machine's fonts, and on
@@ -5513,7 +5984,37 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   new resource, environment variable, role, table or column (HANA schema generation
   unchanged, still 15); stored entries and workflows are unchanged. A scheduled
   workflow run longer than 30 minutes also needs the scheduler job's async timeout
-  raised
+  raised;
+  2.58.0 adds the workflow approval step (the step kind `approval`,
+  `agents/workflow_approvals.py`, `agents/workflow_approval_routes.py`): an item,
+  or the main line before the fan-out, waits until an admin approves or rejects
+  what the previous step produced, and both admin UIs edit the step and decide
+  on the run detail. New run status `waiting` and new item and step statuses
+  `waiting` and `rejected`. One new table, `workflow_approvals`, HANA schema
+  generation 16 (added by the HDI deploy, nothing undeployed, no
+  `HANA_HDI_ALLOW_DROP`); no new resource, environment variable, role or scope
+  (the decision routes use the existing `admin` scope). A workflow without the
+  step runs as before. Rollback: an older version does not know the step kind
+  and refuses a workflow that holds an approval step (at save and at run), so
+  remove approval steps, and decide or let expire the waiting approvals, before
+  a rollback; an older version ignores the table. Unit-tested only: never run
+  on a landscape; the opt-in Postgres and HANA suites and the HDI deploy of
+  generation 16 were not run (the suite's HANA statement compile check
+  did);
+  2.59.0 adds the web chat's agent from one prompt (`POST /chat/api/my/agents/draft`,
+  `agents/webchat/my_draft.py`, the editor's "Describe your agent" box): one model call on
+  the web chat's default model drafts a personal agent's name, description and
+  instructions, which the user checks and saves; nothing is stored by the draft. No new
+  resource, environment variable, role, table or column (HANA schema generation
+  unchanged, still 16). Unit-tested only: never run against a real model;
+  2.60.0 adds web chat routines (`agents/webchat/routines.py`, `routine_store.py`,
+  `routine_runner.py`, `routine_routes.py`, the Routines page): a user's prompt that runs
+  by itself daily or weekly as that user, without a token and with basic access, each run
+  in a new conversation. One new table, `chat_routines`, HANA schema generation 17 (added
+  by the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource or
+  role. `CHAT_ROUTINES` is not in the descriptor (default on; exactly `0` switches it
+  off). Unit-tested only: never run on a landscape; the opt-in Postgres and HANA suites
+  and the HDI deploy of generation 17 were not run
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -5811,6 +6312,23 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    on) -> the model answers or fails unchanged -> `logResponse` is queued with that
    request's tokens and status -> one worker sends the queue to the register through its
    destination, off the request path; off, the wrapper calls straight through
+11. `POST /admin/api/workflow-approvals/{id}/decision` (an admin, as the admin
+   UIs send it): the id and the body are checked (fixed 404, 413 and 422
+   texts), then `decide` takes the row with ONE conditional `UPDATE` on
+   `status = 'waiting'` (a past `expires_at` expires the approval instead and
+   answers 409; a lost race answers 409). Approve: the step run is `success`,
+   `resume_status` is `running` and a continuation task in an empty context
+   runs the rest of that branch, the item's remaining branches and the join
+   (or the rest of the main line, the fan-out and all items) as the agents'
+   run-as principal, after a fresh preflight and bounded by the workflow's
+   `run_timeout_seconds`; a further approval step waits again. Reject: the step
+   run is `rejected`, the remaining steps are recorded `skipped` and the item
+   run (or, on the main line, the run) is `rejected`. In both cases
+   `settle_run` then computes the run again from its item rows (`waiting`
+   while an approval is open or a continuation runs, else `success`, `partial`
+   or `failed`), and the route answers the approval with its text and note.
+   The daily retention pass expires approvals past `expires_at` the same way
+   as a reject.
 
 ## Running locally
 ```bash

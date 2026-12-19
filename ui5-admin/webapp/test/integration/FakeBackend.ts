@@ -10,6 +10,7 @@ import FakeEmbeddings from "./FakeEmbeddings";
 import FakeIna from "./FakeIna";
 import FakeModelPrices from "./FakeModelPrices";
 import FakeModelProviders from "./FakeModelProviders";
+import FakeWorkflowApprovals from "./FakeWorkflowApprovals";
 
 /** What `FakeBackend#failNext` accepts: the next call to `path` answers with `body`/`status` instead. */
 export interface FailNext {
@@ -62,6 +63,8 @@ export default class FakeBackend {
     public modelPrices = new FakeModelPrices();
     /** The `cost/months` route: the bill and the estimate per month (`usageService` sets the state). */
     public costMonths = new FakeCostMonths();
+    /** The `workflow-approvals` routes and the detail of the one run they belong to. */
+    public workflowApprovals = new FakeWorkflowApprovals();
     /**
      * --- hana --- A refusal of the next agent save at
      * `mcp_servers[server]` naming `oauth.systems[system].<field>`, as
@@ -180,6 +183,7 @@ export default class FakeBackend {
         this.modelProviders.reset();
         this.modelPrices.reset();
         this.costMonths.reset();
+        this.workflowApprovals.reset();
         this.hanaRefuseNext = null;
         this.requests = [];
         this.bodies = {};
@@ -1967,6 +1971,10 @@ export default class FakeBackend {
         const cost = this.costMonths.handle(path, method, query, (b, s, h) => this.json(b, s, h));
         if (cost) {
             return cost;
+        }
+        const approvals = this.workflowApprovals.handle(path, method, body, query, (b, s, h) => this.json(b, s, h));
+        if (approvals) {
+            return approvals;
         }
         const ina = this.ina.handle(path, method, body, (b, s, h) => this.json(b, s, h), this.reloadKeys());
         if (ina) {

@@ -1,0 +1,79 @@
+<core:FragmentDefinition
+    xmlns="sap.m"
+    xmlns:core="sap.ui.core"
+    xmlns:f="sap.ui.layout.form">
+    <!-- One approval of a workflow run (controller/workflow/ApprovalDialog.ts).
+         The text is model and SAP output: a read-only TextArea, plain text,
+         never HTML. Approve and Reject are two separate buttons, neither of
+         them emphasized, and the focus starts in the note: Enter there is a
+         line break, so no key press decides by default. -->
+    <Dialog
+        id="approvalDialog"
+        title="{approval>/data/title}"
+        contentWidth="48rem"
+        resizable="true"
+        draggable="true"
+        busy="{approval>/busy}"
+        busyIndicatorDelay="0">
+        <content>
+            <VBox class="sapUiSmallMargin">
+                <f:SimpleForm layout="ResponsiveGridLayout" editable="false" labelSpanL="3" labelSpanM="4" columnsL="1" columnsM="1">
+                    <Label text="{i18n>colWorkflow}" />
+                    <Text id="approvalWorkflow" text="{approval>/data/workflow_name}" />
+                    <Label text="{i18n>colApprovalItem}" />
+                    <Text id="approvalItem" text="{approval>/itemText}" />
+                    <Label text="{i18n>colStatus}" />
+                    <ObjectStatus
+                        id="approvalStatus"
+                        text="{approval>/data/status}"
+                        state="{ path: 'approval>/data/status', formatter: '.statusState' }" />
+                    <Label text="{i18n>colWaitingSince}" />
+                    <Text text="{ path: 'approval>/data/created_at', formatter: '.timestamp' }" />
+                    <Label text="{i18n>colExpires}" />
+                    <Text text="{ path: 'approval>/data/expires_at', formatter: '.timestamp' }" />
+                    <Label text="{i18n>colDecided}" visible="{= !${approval>/canDecide} }" />
+                    <Text id="approvalDecided" text="{approval>/decidedText}" visible="{= !${approval>/canDecide} }" />
+                    <Label text="{i18n>approvalDecidedNote}" visible="{= !${approval>/canDecide} &amp;&amp; !!${approval>/data/note} }" />
+                    <Text id="approvalDecidedNote" text="{approval>/data/note}" visible="{= !${approval>/canDecide} &amp;&amp; !!${approval>/data/note} }" />
+                </f:SimpleForm>
+                <Label text="{i18n>approvalDialogText}" labelFor="approvalText" class="sapUiSmallMarginTop" />
+                <TextArea
+                    id="approvalText"
+                    value="{approval>/data/text}"
+                    editable="false"
+                    rows="14"
+                    width="100%"
+                    class="stepEditorTextArea" />
+                <Label text="{i18n>approvalDialogNote}" labelFor="approvalNote" class="sapUiSmallMarginTop" visible="{approval>/canDecide}" />
+                <TextArea
+                    id="approvalNote"
+                    value="{approval>/note}"
+                    valueLiveUpdate="true"
+                    liveChange=".onNoteChange"
+                    valueState="{approval>/noteState}"
+                    valueStateText="{approval>/noteStateText}"
+                    placeholder="{i18n>approvalDialogNotePlaceholder}"
+                    visible="{approval>/canDecide}"
+                    rows="3"
+                    width="100%" />
+            </VBox>
+        </content>
+        <buttons>
+            <Button
+                id="approvalApprove"
+                text="{i18n>approvalApprove}"
+                type="Accept"
+                icon="sap-icon://accept"
+                visible="{approval>/canDecide}"
+                press=".onApprove" />
+            <Button
+                id="approvalReject"
+                text="{i18n>approvalReject}"
+                type="Reject"
+                icon="sap-icon://decline"
+                visible="{approval>/canDecide}"
+                press=".onReject" />
+            <Button id="approvalClose" text="{i18n>approvalCloseButton}" press=".onClose" />
+        </buttons>
+    </Dialog>
+</core:FragmentDefinition>

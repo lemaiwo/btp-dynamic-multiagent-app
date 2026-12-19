@@ -225,3 +225,12 @@ QUnit.test("no cost or a malformed one shows nothing", function (assert) {
     }
     assert.strictEqual(formatter.costText("", COST_SMALL, COST_PARTLY, COST_UNPRICED, PRICED), "", "no pattern: nothing");
 });
+
+QUnit.test("an approval's waiting and rejected statuses have their colours", function (assert) {
+    assert.strictEqual(formatter.workflowRunStatusState("waiting"), "Information", "a waiting run is in flight");
+    assert.strictEqual(formatter.workflowRunStatusState("rejected"), "Warning");
+    assert.strictEqual(formatter.workflowItemStatusState("waiting"), "Information");
+    assert.strictEqual(formatter.workflowItemStatusState("rejected"), "Warning", "an approver turned the item down");
+    assert.strictEqual(formatter.runStatusState("waiting" as never), "Information", "a step run waiting for a person");
+    assert.strictEqual(formatter.runStatusState("rejected" as never), "Warning");
+});

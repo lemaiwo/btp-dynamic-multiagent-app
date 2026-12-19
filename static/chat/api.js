@@ -101,11 +101,21 @@ export const createMyAgent = (body) => request('/my/agents', { method: 'POST', b
 export const getMyAgent = (id) => request(`/my/agents/${encodeURIComponent(id)}`);
 export const updateMyAgent = (id, body) => request(`/my/agents/${encodeURIComponent(id)}`, { method: 'PUT', body });
 export const deleteMyAgent = (id) => request(`/my/agents/${encodeURIComponent(id)}`, { method: 'DELETE' });
+/** POST /my/agents/draft {description} -> {name, description, instructions}; stores nothing. */
+export const draftMyAgent = (description) => request('/my/agents/draft', { method: 'POST', body: { description } });
 export const listMySkills = () => request('/my/skills');
 export const createMySkill = (body) => request('/my/skills', { method: 'POST', body });
 export const getMySkill = (id) => request(`/my/skills/${encodeURIComponent(id)}`);
 export const updateMySkill = (id, body) => request(`/my/skills/${encodeURIComponent(id)}`, { method: 'PUT', body });
 export const deleteMySkill = (id) => request(`/my/skills/${encodeURIComponent(id)}`, { method: 'DELETE' });
+
+// ---- routines (a scheduled prompt; the schedule is UTC on the wire) ----
+export const listRoutines = () => request('/my/routines');
+export const createRoutine = (body) => request('/my/routines', { method: 'POST', body });
+export const updateRoutine = (id, body) => request(`/my/routines/${encodeURIComponent(id)}`, { method: 'PUT', body });
+export const deleteRoutine = (id) => request(`/my/routines/${encodeURIComponent(id)}`, { method: 'DELETE' });
+/** POST /my/routines/{id}/run: 202 {started: true}; 409 while it runs. */
+export const runRoutine = (id) => request(`/my/routines/${encodeURIComponent(id)}/run`, { method: 'POST' });
 
 /** The filename of a Content-Disposition header (RFC 5987 form first), or the fallback. */
 export function attachmentFilename(header, fallback = 'webchat-bundle.json') {

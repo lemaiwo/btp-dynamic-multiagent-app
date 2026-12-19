@@ -17,7 +17,7 @@ import type { ConditionConfig, HttpConfig, TransformConfig } from "com/agent/adm
 QUnit.module("stepKinds: wire <-> editor config");
 
 QUnit.test("the kind list mirrors the server", function (assert) {
-    assert.deepEqual(STEP_KINDS, ["agent", "condition", "transform", "http", "python"]);
+    assert.deepEqual(STEP_KINDS, ["agent", "condition", "transform", "http", "python", "approval"]);
     assert.strictEqual(kindOf({}), "agent", "a row without a kind is an agent step");
     assert.strictEqual(kindOf({ kind: "python" }), "python");
 });
@@ -98,6 +98,24 @@ QUnit.test("a python config round-trips", function (assert) {
     assert.strictEqual(ui.code, "output = text.upper()");
     assert.strictEqual(ui.py_timeout, 7);
     assert.deepEqual(wireConfigFromUi("python", ui), { code: "output = text.upper()", timeout_seconds: 7 });
+});
+
+QUnit.test("an approval config round-trips with exactly title and expiry", function (assert) {
+    const fresh = emptyUiConfig("approval");
+    assert.strictEqual(fresh.approval_title, "");
+    assert.strictEqual(fresh.approval_hours, 168, "a new step starts at the server's default, a week");
+    const ui = uiConfigFromWire("approval", { title: "Send it?", expires_after_hours: 24 });
+    assert.strictEqual(ui.approval_title, "Send it?");
+    assert.strictEqual(ui.approval_hours, 24);
+    assert.deepEqual(wireConfigFromUi("approval", ui), { title: "Send it?", expires_after_hours: 24 });
+    assert.strictEqual(uiConfigFromWire("approval", {}).approval_hours, 168, "a stored config without hours opens at the default");
+    ui.approval_title = " padded ";
+    assert.strictEqual(
+        (wireConfigFromUi("approval", ui) as { title: string }).title, " padded ",
+        "sent as typed: the server refuses edge whitespace, nothing is trimmed"
+    );
+    assert.strictEqual(stepSummary({ kind: "approval", config: { title: "Send it?" } }), "Send it?", "summarised by its title");
+    assert.strictEqual(stepKindIcon("approval"), "sap-icon://approvals");
 });
 
 QUnit.test("an agent step maps to an empty config", function (assert) {

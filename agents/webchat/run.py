@@ -13,6 +13,11 @@ progress sink (``agents.progress.current_progress``) that turns specialist
 progress into events, and the :class:`ChatRunContext` the document tools
 write through. Nothing is bound across the SSE generator's ``yield``.
 
+A routine (``agents/webchat/routine_runner.py``) runs the same turn
+(:func:`prepare_turn` + :func:`start_turn`) from a task of its own that
+binds the owner's principal and no token; its turn is not interactive
+(``TurnInput.interactive``), so nothing waits for a sign-in.
+
 A turn is a :class:`Turn`: an event log plus subscribers. The POST stream
 and a re-attach (``GET .../stream``) both subscribe; a subscriber gets the
 events so far, then the live ones. A client that goes away only stops
@@ -713,6 +718,54 @@ class TurnInput:
     agent_ref: str | None = None
     # The conversation's access tier (agents/access.py), bound for the run.
     access: str = BASIC
+    # False for a turn nobody watches (a routine, agents/webchat/routine_runner.py):
+    # a tool that needs a sign-in then fails fast instead of waiting for a click.
+    interactive: bool = True
+
+
+class _Unattended:
+    """The progress sink of a turn nobody watches: it records like the chat's
+    sink, but says ``interactive = False`` (``agents.progress.is_interactive``),
+    so the registry never waits for a sign-in nobody can give."""
+
+    interactive = False
+
+    def __init__(self, sink: Any) -> None:
+        self._sink = sink
+
+    def __call__(self, update: ProgressUpdate) -> None:
+        self._sink(update)
+
+
+async def prepare_turn(db: Any, conv: Any, *, principal: str, text: str,
+                       uploads: list[Upload], model_name: str | None, access: str,
+                       title: str | None, interactive: bool = True,
+                       ) -> tuple[TurnInput, dict[str, Any]]:
+    """Store the user message with its uploads and the ``running`` assistant
+    message, read the history, and answer the run's input plus the ``start``
+    event for :func:`start_turn`. The caller holds the conversation's run
+    lock. Shared by ``POST .../messages`` and a routine's run, so both run the
+    same turn."""
+    rows = await store.start_turn(db, conv, text,
+                                  [(u.name, u.media_type, u.data) for u in uploads])
+    history = load_history(await store.history_json(db, conv.id))
+    data = TurnInput(
+        conversation_id=conv.id,
+        assistant_message_id=rows.assistant_message_id,
+        principal=principal,
+        prompt=build_prompt(text, uploads, [f["id"] for f in rows.files]),
+        history=history,
+        model_name=model_name,
+        agent_ref=conv.agent_ref,
+        access=access,
+        title=title,
+        interactive=interactive,
+    )
+    return data, {
+        "user_message_id": rows.user_message_id,
+        "assistant_message_id": rows.assistant_message_id,
+        "files": rows.files,
+    }
 
 
 @dataclass
@@ -862,7 +915,8 @@ async def _run(turn: Turn, data: TurnInput) -> None:
         save=lambda name, media_type, blob: _save_generated(turn, name, media_type, blob),
     )
     # Bound here, in the run's own task, and reset in it.
-    progress_token = current_progress.set(rec.sink)
+    progress_token = current_progress.set(
+        rec.sink if data.interactive else _Unattended(rec.sink))
     ctx_token = current_chat_run.set(ctx)
     # The orchestrator's (and a personal agent's consults') delegation tools
     # are gated on this (agents/access.py): the conversation decides, not
