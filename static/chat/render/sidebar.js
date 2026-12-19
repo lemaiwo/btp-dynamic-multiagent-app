@@ -69,7 +69,7 @@ export function createSidebar(root, handlers) {
   routinesLink.hidden = true;
   routinesLink.appendChild(svg('M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z', 16));
   routinesLink.appendChild(document.createTextNode('Routines'));
-  routinesLink.addEventListener('click', () => handlers.onAgents?.());
+  routinesLink.addEventListener('click', () => handlers.onRoutines?.());
   const who = document.createElement('span');
   who.className = 'sb-who';
   foot.append(agentsLink, routinesLink, who);

@@ -216,6 +216,7 @@ document.addEventListener('keydown', (e) => {
 const sidebar = createSidebar(sidebarEl, {
   onNew: () => { setSidebar(false); composer.clearFiles(); goTo(null); },
   onAgents: () => setSidebar(false),
+  onRoutines: () => setSidebar(false),
   onSelect: () => setSidebar(false),
   onSearch: (q) => store.set({ query: q }),
   onClose: () => setSidebar(false),

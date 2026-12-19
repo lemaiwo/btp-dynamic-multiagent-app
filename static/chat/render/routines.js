@@ -175,7 +175,8 @@ export function createRoutinesPage(root, { notify, getMax, offset = localOffset,
     main.appendChild(el('span', 'routine-next', next));
     const last = lastRunText(r);
     const lastEl = el('span', `routine-last tone-${last.tone}`);
-    const when = r.last_status && r.last_status !== 'running' ? formatWhen(r.last_run_at, { now: now(), offset }) : '';
+    // a run time without a status (switched on again after a switch-off) still shows when it ran
+    const when = r.last_status !== 'running' && r.last_run_at ? formatWhen(r.last_run_at, { now: now(), offset }) : '';
     lastEl.appendChild(el('span', 'routine-status', `Last run: ${[last.text, when].filter(Boolean).join(' · ')}`));
     if (last.detail) lastEl.appendChild(el('span', 'routine-detail', last.detail));
     if (r.last_conversation_id && r.last_status !== 'running') {
@@ -268,7 +269,12 @@ export function createRoutinesPage(root, { notify, getMax, offset = localOffset,
   return {
     load,
     show() { shown = true; page.hidden = false; refreshLists(); render(); return load(); },
-    hide() { shown = false; page.hidden = true; clearTimeout(timer); timer = null; },
+    hide() {
+      shown = false; page.hidden = true; clearTimeout(timer); timer = null;
+      // leaving the page closes what it opened
+      if (ed.isOpen()) ed.close();
+      if (confirm.open) { pendingDelete = null; confirm.close(); }
+    },
     data: () => data,
   };
 }

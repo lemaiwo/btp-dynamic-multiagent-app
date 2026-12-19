@@ -135,6 +135,16 @@ export function errorText(code) {
 
 /** The last run of a routine: {text, detail, tone: none|running|ok|warn|error|off}. */
 export function lastRunText(r) {
+  const last = statusText(r);
+  // Switched off for its agent: the server keeps that reason whatever the run
+  // that was in flight then recorded (completed, canceled...).
+  if (r?.enabled === false && r.last_error === 'agent_unavailable' && r.last_status !== 'running') {
+    return { ...last, detail: TEXTS.disabled_agent };
+  }
+  return last;
+}
+
+function statusText(r) {
   switch (r?.last_status) {
     case 'running': return { text: 'Running…', detail: '', tone: 'running' };
     case 'completed': return { text: 'Completed', detail: '', tone: 'ok' };

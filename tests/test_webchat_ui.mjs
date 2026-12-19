@@ -1081,6 +1081,10 @@ console.log('\n== routines: time and wording ==');
     R.lastRunText({ last_status: 'disabled', last_error: 'timeout', failures: 5 }).detail === R.TEXTS.disabled_failures
     && R.lastRunText({ last_status: 'disabled', last_error: 'timeout', failures: 5 }).text === 'Switched off');
   check('last run: switched off because the agent is gone', R.lastRunText({ last_status: 'disabled', last_error: 'agent_unavailable', failures: 0 }).detail === R.TEXTS.disabled_agent);
+  check('last run: switched off for its agent while a run ended, whatever the status',
+    ['completed', 'canceled', 'failed', null].every((st) => R.lastRunText({ enabled: false, last_status: st, last_error: 'agent_unavailable', failures: 0 }).detail === R.TEXTS.disabled_agent));
+  check('last run: agent_unavailable on a routine still on is the error text, not the switch-off',
+    R.lastRunText({ enabled: true, last_status: 'failed', last_error: 'agent_unavailable', failures: 1 }).detail === R.ERROR_TEXTS.agent_unavailable);
   // checks with fixed texts
   const good = { name: 'Morning report', agent_ref: null, prompt: 'Summarise the news.', kind: 'daily', weekday: null, time: '07:30', enabled: true };
   check('validateRoutine: a good form passes', eq(R.validateRoutine(good), {}));
@@ -1181,6 +1185,13 @@ console.log('\n== routines: the page ==');
   await page.load();
   check('switched off after failures: worded, no next run', rows()[0].querySelector('.routine-last').textContent.includes(R.TEXTS.disabled_failures)
     && rows()[0].querySelector('.routine-next').textContent === 'Next run: none (switched off)');
+  routines = [routine({ last_status: null, last_error: null, last_conversation_id: null })];
+  await page.load();
+  check('switched on again (no status, a run time): the time of the last run, no status',
+    rows()[0].querySelector('.routine-status').textContent === `Last run: ${R.formatWhen('2026-12-13T22:30:00+00:00', { now: now(), offset })}`);
+  routines = [routine({ enabled: false, next_run_at: null, last_status: 'completed', last_error: 'agent_unavailable' })];
+  await page.load();
+  check('switched off for its agent while a run completed: the agent text', rows()[0].querySelector('.routine-last').textContent.includes(R.TEXTS.disabled_agent));
 
   // the limit
   routines = [1, 2, 3, 4, 5].map((i) => routine({ id: `r${i}`, name: `R ${i}` }));
@@ -1319,8 +1330,29 @@ console.log('\n== routines: the page ==');
   const put2 = calls.find((c) => c.method === 'PUT');
   check('edit: PUT /my/routines/r1 with the form', put2 && put2.path === '/my/routines/r1' && put2.body.enabled === false && eq(put2.body.schedule, { kind: 'weekly', time: '22:30', weekday: 6 }));
   delete answers['PUT /my/routines/r1'];
+  // hide() closes an open editor or delete question
+  rows()[0].querySelector('button.routine-edit').click();
+  await tick();
+  page.hide();
+  check('hide: an open editor is closed', !dlg().open);
+  page.show();
+  await tick();
+  rows()[0].querySelector('button.routine-delete-btn').click();
+  page.hide();
+  check('hide: an open delete question is closed', !confirmDlg.open);
   page.hide();
   root.remove();
+
+  // the sidebar's Routines link has its own handler
+  const { createSidebar } = await import('../static/chat/render/sidebar.js');
+  const sbRoot = document.createElement('nav');
+  document.body.appendChild(sbRoot);
+  const hits = [];
+  createSidebar(sbRoot, { onAgents: () => hits.push('agents'), onRoutines: () => hits.push('routines') });
+  sbRoot.querySelector('a.sb-link[href="#/routines"]').click();
+  sbRoot.querySelector('a.sb-link[href="#/agents"]').click();
+  check('sidebar: Routines calls onRoutines, Agents calls onAgents', eq(hits, ['routines', 'agents']));
+  sbRoot.remove();
 }
 
 console.log('\n== themes ==');
