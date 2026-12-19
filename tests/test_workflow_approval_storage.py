@@ -105,6 +105,8 @@ def test_approval_expiry_refused_without_echoing_the_value(bad):
 @pytest.mark.parametrize("bad", [
     "", " leak-me", "leak-me ", "   ", "leak\nme", "leak\rme", "leak\x00me",
     "x" * 201, 5, None, ["leak-me"],
+    # Unicode format characters: a bidi override, a zero-width space, a BOM.
+    "leak\u202eme", "leak\u200bme", "leak\ufeffme",
 ])
 def test_approval_title_refused_without_echoing_the_value(bad):
     with pytest.raises(ValueError) as e:

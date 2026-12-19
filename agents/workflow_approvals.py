@@ -37,6 +37,7 @@ import asyncio
 import contextvars
 import json
 import logging
+import unicodedata
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from typing import Any, NoReturn
@@ -76,6 +77,17 @@ TEXT_CUT_MARKER = (
 )
 
 DECISIONS = ("approve", "reject", "expire")
+
+# An admin's note on a decision: at most this long, one or more lines of text
+# (line feeds and tabs allowed, any other control character refused, and a
+# lone surrogate, which no database column can store).
+NOTE_MAX = 2_000
+NOTE_TYPE_TEXT = "note: must be text"
+NOTE_LONG_TEXT = "note: must be at most 2,000 characters"
+NOTE_CONTROL_TEXT = (
+    "note: must not hold control characters other than line feeds and tabs"
+)
+_NOTE_ALLOWED_CONTROLS = frozenset("\n\t")
 
 # Fixed texts written to rows (never a value a caller sent).
 EXPIRED_STEP_TEXT = "The approval expired before anybody decided."
@@ -118,6 +130,42 @@ class ApprovalNotFound(LookupError):
 
 class AlreadyDecided(Exception):
     """The approval is no longer waiting: somebody (or the expiry) decided."""
+
+
+class ApprovalExpired(AlreadyDecided):
+    """The approval is (now) ``expired``: past its ``expires_at`` before a
+    decision. A subclass, so a caller that only knows ``AlreadyDecided``
+    still refuses; the admin route tells the two apart."""
+
+
+def check_note(note: Any) -> str | None:
+    """The note of a decision, or a ``ValueError`` naming the field and the
+    rule, never the value. ``None`` and ``""`` are no note.
+
+    ``decide`` applies it, so a caller other than the admin route (which
+    gives the same rules as its 422 texts) cannot store a note the route
+    would refuse.
+    """
+    if note is None or note == "":
+        return None
+    if not isinstance(note, str):
+        raise ValueError(NOTE_TYPE_TEXT)
+    if len(note) > NOTE_MAX:
+        raise ValueError(NOTE_LONG_TEXT)
+    for ch in note:
+        category = unicodedata.category(ch)
+        if (category == "Cc" and ch not in _NOTE_ALLOWED_CONTROLS) or category == "Cs":
+            raise ValueError(NOTE_CONTROL_TEXT)
+    return note
+
+
+def _is_past(expires_at: datetime | None, now: datetime) -> bool:
+    if expires_at is None:
+        return False
+    if expires_at.tzinfo is None:
+        # SQLite and SAP HANA hand a timestamp back naive; it was written UTC.
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    return expires_at <= now
 
 
 def render_text(sources: list[tuple[str, str]]) -> str:
@@ -351,22 +399,47 @@ async def decide(
     text as its output, then ``resume`` in a task of its own, in an empty
     context: the continuation never carries the deciding admin's token.
     Answers the approval's ``to_dict()`` (without text) after the decision.
+
+    ``note`` goes through ``check_note`` (``ValueError("note: ...")``).
+
+    A late decision: an approve or reject of an approval whose
+    ``expires_at`` has passed (the retention pass runs once a day, so a
+    waiting row can be overdue) expires it right here, exactly as the pass
+    would (no ``decided_by``, no note), and raises ``ApprovalExpired``; an
+    approval already ``expired`` raises it too.
     """
-    if decision not in DECISIONS:
+    if not isinstance(decision, str) or decision not in DECISIONS:
         raise ValueError("decision: must be approve, reject or expire")
+    note = check_note(note)
     async with SessionLocal() as session:
         row = await get_workflow_approval(session, approval_id)
         if row is None:
             raise ApprovalNotFound(approval_id)
         snap = _snap(row)
-        won = await decide_workflow_approval(
-            session, approval_id, decision=decision,
-            decided_by=principal, note=note,
+        late = (decision != "expire" and snap.status == "waiting"
+                and _is_past(snap.expires_at, datetime.now(timezone.utc)))
+        effective = "expire" if late else decision
+        won = snap.status == "waiting" and await decide_workflow_approval(
+            session, approval_id, decision=effective,
+            decided_by=None if late else principal,
+            note=None if late else note,
         )
+        if not won:
+            # Who won is told by what is stored now (one read, after the
+            # conditional UPDATE that did not reach the row).
+            await session.refresh(row)
+            stored = row.status
     if not won:
+        if stored == "expired":
+            raise ApprovalExpired(approval_id)
         raise AlreadyDecided(approval_id)
-    logger.info("Workflow approval %s decided: %s by %s",
-                approval_id, decision, principal or "-")
+    if late:
+        logger.info("Workflow approval %s expired: a decision by %s came after "
+                    "its expiry", approval_id, principal or "-")
+    else:
+        logger.info("Workflow approval %s decided: %s by %s",
+                    approval_id, decision, principal or "-")
+    decision = effective
 
     if decision == "approve":
         try:
@@ -381,6 +454,8 @@ async def decide(
         _spawn(resume(approval_id))
     else:
         await _apply_rejection(snap, expired=decision == "expire")
+    if late:
+        raise ApprovalExpired(approval_id)
 
     async with SessionLocal() as session:
         row = await get_workflow_approval(session, approval_id)

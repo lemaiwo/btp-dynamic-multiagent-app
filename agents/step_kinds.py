@@ -343,7 +343,10 @@ class ApprovalConfig(BaseModel):
     characters, stored exactly as checked (edge whitespace is refused, not
     trimmed, as the other stored pins of this app). ``expires_after_hours``
     is how long the approval waits before the retention pass rejects it as
-    ``expired``: 1 to 720 hours (30 days), a week by default.
+    ``expired``: 1 to 720 hours (30 days), a week by default. Format
+    characters (a bidi override, a zero-width space) are refused as well:
+    the title is shown to an approver next to a decision, and an invisible
+    character could make it read as something it does not say.
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -356,7 +359,7 @@ class ApprovalConfig(BaseModel):
     def _one_line(cls, v: str) -> str:
         if v != v.strip():
             raise ValueError("must not begin or end with whitespace")
-        one_line_text(v)
+        one_line_text(v, refuse_format=True)
         return v
 
 
