@@ -8,14 +8,16 @@ import { AdminError } from "../service/AdminService";
 import { buildDefinitionGraph } from "../model/processFlowGraph";
 import { canMoveWithinGroup, groupSteps, swap } from "../model/workflowOrder";
 import {
-    emptyRule, emptyUiConfig, kindOf, stepKindIcon, stepListSummary, uiConfigFromWire, wireConfigFromUi
+    emptyRule, emptyUiConfig, kindOf, stepKindIcon, stepListSummary, uiConfigFromWire
 } from "../model/stepKinds";
 import type { UiStepConfig } from "../model/stepKinds";
 import { counterText } from "../model/textStats";
 import formatter from "../model/formatter";
 import { LAST_RUNS_LIMIT, RUN_REFRESH_DELAYS_MS, canonical, isDirty, runsCountLabel } from "../model/runsPanel";
 import { MAIN_LINE_KEY } from "../model/NullableKey";
-import { parseMaxNewItems, validateWorkflowSteps } from "../model/validators";
+import { capText, collectBranches, collectSteps } from "../model/workflowSteps";
+import type { RowOption, UiStep, UiWorkflowData } from "../model/workflowSteps";
+import { validateWorkflowSteps } from "../model/validators";
 import type Event from "sap/ui/base/Event";
 import type { Route$PatternMatchedEvent } from "sap/ui/core/routing/Route";
 import type Control from "sap/ui/core/Control";
@@ -44,48 +46,6 @@ const EMPTY_WORKFLOW: WorkflowInput = {
     branches: [],
     steps: []
 };
-
-/** One entry of a row `<Select>`'s items: a real choice, or a disabled
- * placeholder carrying a stored value the row's own list no longer offers. */
-interface RowOption {
-    key: string;
-    text: string;
-    enabled: boolean;
-}
-
-/** A step as held in the `/data/steps` model array: the wire shape plus the
- * two per-row option lists its Selects bind to. Recomputed by
- * `refreshStepOptions()` whenever the agent list is fetched or the branch
- * rows change, so a step whose stored agent/branch is no longer valid stays
- * visible and selected -- never silently swapped for whatever a `<Select>`
- * with no matching key would otherwise fall back to. Stripped back out to a
- * plain `WorkflowStep` by `collectSteps()` before every save. */
-interface UiStep extends WorkflowStep {
-    agentOptions: RowOption[];
-    branchOptions: RowOption[];
-    // --- step kinds ---
-    /** Flat editor copy of `config` for the per-kind forms; see
-     * model/stepKinds.ts. Mapped back to `config` by `collectSteps()`. */
-    cfg?: UiStepConfig;
-    /** Editor copy of the fan-out step's `config.max_new_items` ("" = no
-     * cap), as the number field holds it; mapped back by `collectSteps()`. */
-    max_new_items_text?: string;
-    /** Set when the save refused `max_new_items_text`; shows the field's
-     * error state until the field is edited again. Not part of the payload. */
-    max_new_items_invalid?: boolean;
-    /** Whether the move buttons are live for this row; see `workflowOrder`.
-     * Precomputed per row because the table binding has no row index to
-     * hand a formatter. */
-    canUp?: boolean;
-    canDown?: boolean;
-    /** 1-based row number shown in the step list; also what the
-     * validation messages call "Step N". Set by `applyMoveFlags`. */
-    rowNo?: number;
-}
-
-interface UiWorkflowData extends Omit<WorkflowInput, "steps"> {
-    steps: UiStep[];
-}
 
 /**
  * @namespace com.agent.admin.controller
@@ -143,8 +103,8 @@ export default class WorkflowDetail extends BaseController {
         // on save (1..n within each group), so the preview shows the order the
         // rows are actually in rather than whatever positions were loaded.
         const graph = buildDefinitionGraph(
-            WorkflowDetail.collectBranches(data.branches),
-            WorkflowDetail.collectSteps(data.steps)
+            collectBranches(data.branches),
+            collectSteps(data.steps)
         );
         (this.getModel("flow") as JSONModel).setData(graph);
     }
@@ -222,7 +182,7 @@ export default class WorkflowDetail extends BaseController {
                 // stored config, built once here and mapped back on save.
                 steps: (workflow.steps ?? []).map((s) => ({
                     ...s, kind: kindOf(s), cfg: uiConfigFromWire(kindOf(s), s.config),
-                    max_new_items_text: WorkflowDetail.capText(s)
+                    max_new_items_text: capText(s)
                 }))
             } as UiWorkflowData);
             model.setProperty("/title", workflow.name);
@@ -558,7 +518,7 @@ export default class WorkflowDetail extends BaseController {
     public stepKindText(kind: string | undefined): string {
         const key: Record<string, string> = {
             agent: "stepKindAgent", condition: "stepKindCondition", transform: "stepKindTransform",
-            http: "stepKindHttp", python: "stepKindPython"
+            http: "stepKindHttp", python: "stepKindPython", approval: "stepKindApproval"
         };
         return this.text(key[kindOf({ kind: kind as UiStep["kind"] })]);
     }
@@ -570,7 +530,8 @@ export default class WorkflowDetail extends BaseController {
     public stepRowSummary(
         kind: UiStep["kind"], instructions: string, rules: UiStepConfig["rules"] | undefined,
         extractJson: string, regexPattern: string, template: string, truncate: string,
-        method: UiStepConfig["method"], destination: string, path: string, code: string
+        method: UiStepConfig["method"], destination: string, path: string, code: string,
+        approvalTitle?: string
     ): string {
         const k = kindOf({ kind });
         const cfg: UiStepConfig = {
@@ -583,7 +544,8 @@ export default class WorkflowDetail extends BaseController {
             method: method || "GET",
             destination: destination || "",
             path: path || "/",
-            code: code || ""
+            code: code || "",
+            approval_title: approvalTitle || ""
         };
         return stepListSummary({ kind: k, instructions: instructions || "", cfg });
     }
@@ -724,90 +686,6 @@ export default class WorkflowDetail extends BaseController {
 
     // --- Save -------------------------------------------------------------
 
-    /** Branch rows in table order, positioned 1..n within that one group --
-     * never globally: `validate_workflow_parts` requires branch positions to
-     * be contiguous from 1 on their own.
-     *
-     * Blank-keyed rows (added, then abandoned before being named) are dropped
-     * rather than submitted, matching the classic admin's collect step. Left
-     * in, one would reach `validate_workflow_parts`, which 400s on "A branch
-     * key must not be empty." -- an operator who adds a row and changes their
-     * mind would have to find and delete it themselves instead of the save
-     * just working. That server-side rule stays as the backstop for a blank
-     * key that reaches it some other way. */
-    private static collectBranches(branches: WorkflowBranch[]): WorkflowBranch[] {
-        return branches
-            .filter((b) => (b.key || "").trim())
-            .map((b, index) => ({
-                key: b.key.trim(),
-                description: b.description || "",
-                position: index + 1
-            }));
-    }
-
-    /**
-     * Step rows in table order, positioned 1..n *within each group* -- the
-     * main line and each branch counted separately. This is the single most
-     * important rule in `validate_workflow_parts`: computing a position
-     * globally instead of per group rejects every save for a reason the
-     * operator did nothing to cause.
-     */
-    private static collectSteps(steps: UiStep[], strict = false, capInvalid = ""): WorkflowStep[] {
-        const counters: Record<string, number> = {};
-        return steps.map((s, index) => {
-            const branchKey = (s.branch_key || "").trim() || null;
-            const groupKey = branchKey ?? "";
-            counters[groupKey] = (counters[groupKey] || 0) + 1;
-            // --- step kinds --- a non-agent step names no agent and cannot
-            // be the fan-out step; its settings travel in `config`, mapped
-            // back from the flat editor copy. In lenient mode (the preview)
-            // a JSON field that does not parse yet is simply left empty; the
-            // save is strict and reports it with the row number.
-            const kind = kindOf(s);
-            let config: WorkflowStep["config"] = {};
-            if (kind === "agent" && s.fan_out) {
-                // The fan-out step's item cap: blank is no cap ({}), a whole
-                // number 1..500 goes out as a JSON number. Anything else
-                // stops a strict collection; the lenient one keeps the text
-                // so the dirty check still sees the edit.
-                const cap = parseMaxNewItems(s.max_new_items_text);
-                if (cap === null) {
-                    if (strict) {
-                        throw new Error(`${index + 1}\u0000${capInvalid}`);
-                    }
-                    config = { max_new_items_text: s.max_new_items_text };
-                } else if (cap !== undefined) {
-                    config = { max_new_items: cap };
-                }
-            } else if (kind !== "agent") {
-                try {
-                    config = wireConfigFromUi(kind, s.cfg);
-                } catch (error) {
-                    if (strict) {
-                        throw new Error(`${index + 1}\u0000${(error as Error).message}`);
-                    }
-                }
-            }
-            return {
-                branch_key: branchKey,
-                position: counters[groupKey],
-                agent_name: kind === "agent" ? s.agent_name : "",
-                instructions: kind === "agent" ? s.instructions : "",
-                fan_out: kind === "agent" && s.fan_out,
-                step_timeout_seconds: s.step_timeout_seconds,
-                kind,
-                config
-            };
-        });
-    }
-
-    /** The fan-out step's stored cap as the number field's text; "" for
-     * none, or for any step that is not the fan-out agent step. */
-    private static capText(step: WorkflowStep): string {
-        const cap = kindOf(step) === "agent" && step.fan_out ? step.config?.max_new_items : undefined;
-        return cap === undefined || cap === null ? "" : String(cap);
-    }
-
     /** The wire shape of the form. `steps` defaults to the lenient
      * collection (the preview's), which is what the dirty check compares;
      * onSave passes the strictly collected ones. */
@@ -823,8 +701,8 @@ export default class WorkflowDetail extends BaseController {
             max_parallel_items: data.max_parallel_items,
             on_unknown_branch: data.on_unknown_branch,
             enabled: data.enabled,
-            branches: WorkflowDetail.collectBranches(data.branches),
-            steps: steps ?? WorkflowDetail.collectSteps(data.steps)
+            branches: collectBranches(data.branches),
+            steps: steps ?? collectSteps(data.steps)
         };
     }
 
@@ -839,7 +717,7 @@ export default class WorkflowDetail extends BaseController {
         let steps: WorkflowStep[];
         const capInvalid = this.text("stepMaxNewItemsInvalid");
         try {
-            steps = WorkflowDetail.collectSteps(data.steps, true, capInvalid);
+            steps = collectSteps(data.steps, true, capInvalid);
         } catch (error) {
             const [row, message] = String((error as Error).message).split("\u0000");
             if (message === capInvalid) {
@@ -951,7 +829,7 @@ export default class WorkflowDetail extends BaseController {
             return;
         }
         const data = (this.getModel("workflow") as JSONModel).getProperty("/data") as UiWorkflowData;
-        const step = WorkflowDetail.collectSteps(data.steps).find(
+        const step = collectSteps(data.steps).find(
             (s) => s.branch_key === flowNode.branchKey && s.position === flowNode.position
         );
         void this.openAgentByName(step?.agent_name ?? "");

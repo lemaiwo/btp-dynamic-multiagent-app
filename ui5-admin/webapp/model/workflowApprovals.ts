@@ -1,0 +1,92 @@
+import { ValueState } from "sap/ui/core/library";
+import { isLiveStatus } from "./autoRefresh";
+import type { WorkflowItemRun } from "../service/types";
+import type {
+    WorkflowApproval, WorkflowApprovalDecision, WorkflowApprovalDecisionBody, WorkflowApprovalStatus
+} from "../service/workflowApprovalTypes";
+
+/**
+ * The approvals of a workflow run, as the run detail shows and decides them.
+ *
+ * The note rules mirror `check_note` in agents/workflow_approvals.py and add
+ * none: at most 2,000 characters (code points, as Python counts them), no
+ * control character other than a line feed or a tab, no lone surrogate. An
+ * empty note is no note. Pure, so it is unit-testable without a view.
+ */
+
+/** The longest note the server stores. */
+export const NOTE_MAX = 2000;
+
+/** The i18n key of what is wrong with `note`, "" when the server would take it. */
+export type NoteProblem = "" | "approvalNoteTooLong" | "approvalNoteControl";
+
+export function noteProblem(note: string | null | undefined): NoteProblem {
+    const text = note ?? "";
+    const chars = Array.from(text);
+    if (chars.length > NOTE_MAX) {
+        return "approvalNoteTooLong";
+    }
+    const refused = chars.some((ch) =>
+        /\p{Cs}/u.test(ch) || (/\p{Cc}/u.test(ch) && ch !== "\n" && ch !== "\t"));
+    return refused ? "approvalNoteControl" : "";
+}
+
+/** The decision route's body: exactly `decision`, plus `note` when one was
+ * written. The note goes as typed: the server stores it as given. */
+export function decisionBody(decision: WorkflowApprovalDecision, note: string | null | undefined): WorkflowApprovalDecisionBody {
+    const text = note ?? "";
+    return text === "" ? { decision } : { decision, note: text };
+}
+
+const APPROVAL_STATES: Record<WorkflowApprovalStatus, ValueState> = {
+    // Somebody has to act: the same colour as a run in flight.
+    waiting: ValueState.Information,
+    approved: ValueState.Success,
+    // A decision, not a failure: the item stopped on purpose.
+    rejected: ValueState.Warning,
+    // Nobody decided in time; the item stopped as if rejected.
+    expired: ValueState.Warning
+};
+
+export function approvalStatusState(status: string | null | undefined): ValueState {
+    return APPROVAL_STATES[status as WorkflowApprovalStatus] ?? ValueState.None;
+}
+
+/** Only a waiting approval takes a decision. */
+export function canDecide(approval: Pick<WorkflowApproval, "status"> | null | undefined): boolean {
+    return !!approval && approval.status === "waiting";
+}
+
+/**
+ * The item an approval belongs to: its title (else its key) from the run's
+ * items, else the title the approval list carries; `null` for a main-line
+ * approval (no item), which the view words as "Main line".
+ */
+export function itemLabel(
+    approval: Pick<WorkflowApproval, "item_run_id" | "item_title">,
+    items: Pick<WorkflowItemRun, "id" | "title" | "item_key">[]
+): string | null {
+    if (!approval.item_run_id) {
+        return null;
+    }
+    const item = items.find((i) => i.id === approval.item_run_id);
+    if (item) {
+        return item.title || item.item_key;
+    }
+    return approval.item_title || "";
+}
+
+/**
+ * Whether the run detail keeps polling: a run in flight, or a waiting run
+ * whose approved continuation is still running (the run stays `waiting`
+ * until the continuation settles it).
+ */
+export function isRunLive(
+    status: string | null | undefined,
+    approvals: Pick<WorkflowApproval, "resume_status">[] | null | undefined
+): boolean {
+    if (isLiveStatus(status)) {
+        return true;
+    }
+    return (approvals ?? []).some((a) => a.resume_status === "running");
+}

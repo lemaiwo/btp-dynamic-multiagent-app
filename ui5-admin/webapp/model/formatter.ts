@@ -14,6 +14,10 @@ const STATUS_STATES: Record<string, ValueState> = {
     failed: ValueState.Error,
     interrupted: ValueState.Warning,
     running: ValueState.Information,
+    // A workflow's approval step waiting for a person, and one an approver
+    // turned down: neither is a failure of the step.
+    waiting: ValueState.Information,
+    rejected: ValueState.Warning,
     // Legacy: no current code writes it, but stored rows still carry it —
     // it meant "finished, but something needs attention", so Warning.
     degraded: ValueState.Warning
@@ -27,7 +31,12 @@ const WORKFLOW_RUN_STATUS_STATES: Record<WorkflowRunStatus, ValueState> = {
     // Some items succeeded while at least one other failed -- the most
     // common real outcome. Warning rather than Error keeps it from reading
     // as a generic failure.
-    partial: ValueState.Warning
+    partial: ValueState.Warning,
+    // An approval step waits for a person (or a decision is being resumed):
+    // still in flight, like running.
+    waiting: ValueState.Information,
+    // An approver turned an item down: the workflow did what it was told.
+    rejected: ValueState.Warning
 };
 
 const TOKEN_STATES: Record<TokenState, ValueState> = {
@@ -48,7 +57,9 @@ const WORKFLOW_ITEM_STATUS_STATES: Record<WorkflowItemStatus, ValueState> = {
     running: ValueState.Information,
     // skip_seen_items refusing an item already completed by an earlier run
     // -- not a failure, so neither Error nor Warning.
-    skipped: ValueState.None
+    skipped: ValueState.None,
+    waiting: ValueState.Information,
+    rejected: ValueState.Warning
 };
 
 /** A job run's activity entry: `agents/run_activity.py` writes these. */

@@ -59,6 +59,8 @@ QUnit.test("statusState maps the terminal statuses", function (assert) {
     assert.strictEqual(statusState("partial"), "Warning");
     assert.strictEqual(statusState("interrupted"), "Warning");
     assert.strictEqual(statusState("failed"), "Error");
+    assert.strictEqual(statusState("waiting"), "Information", "an approval waits for a person");
+    assert.strictEqual(statusState("rejected"), "Warning", "an approver turned it down");
     assert.strictEqual(statusState("something-new"), "None");
 });
 
@@ -66,5 +68,7 @@ QUnit.test("statusIcon gives each look its own icon", function (assert) {
     const icons = ["success", "partial", "failed", "other"].map(statusIcon);
     assert.strictEqual(new Set(icons).size, 4, "four distinct icons");
     assert.strictEqual(statusIcon("interrupted"), statusIcon("partial"));
+    assert.strictEqual(statusIcon("rejected"), statusIcon("partial"));
+    assert.strictEqual(statusIcon("waiting"), "sap-icon://pending");
     icons.forEach((i) => assert.ok(i.indexOf("sap-icon://") === 0, i));
 });

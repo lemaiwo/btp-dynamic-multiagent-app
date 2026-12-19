@@ -1,5 +1,5 @@
 import type {
-    ConditionConfig, ConditionOp, ConditionRule, ConditionSource, HttpConfig,
+    ApprovalConfig, ConditionConfig, ConditionOp, ConditionRule, ConditionSource, HttpConfig,
     PythonConfig, StepAction, StepConfig, StepKind, TransformConfig, WorkflowStep
 } from "../service/types";
 
@@ -17,7 +17,13 @@ import type {
  * Pure functions, so the round trip is unit-testable without a view.
  */
 
-export const STEP_KINDS: StepKind[] = ["agent", "condition", "transform", "http", "python"];
+export const STEP_KINDS: StepKind[] = ["agent", "condition", "transform", "http", "python", "approval"];
+
+/** `ApprovalConfig.expires_after_hours`: its default (a week) and range. */
+export const APPROVAL_HOURS_DEFAULT = 168;
+export const APPROVAL_HOURS_MAX = 720;
+/** `ApprovalConfig.title`: at most this many characters. */
+export const APPROVAL_TITLE_MAX = 200;
 
 export const CONDITION_SOURCES: ConditionSource[] = ["text", "item", "json"];
 
@@ -72,6 +78,10 @@ export interface UiStepConfig {
     // python
     code: string;
     py_timeout: number;
+    // approval
+    approval_title: string;
+    /** A number from the StepInput; checked by validators.ts, sent as is. */
+    approval_hours: number;
 }
 
 export function emptyRule(): UiRule {
@@ -103,7 +113,9 @@ export function emptyUiConfig(kind: StepKind): UiStepConfig {
         http_timeout: 30,
         expect_status_text: "",
         code: "",
-        py_timeout: 10
+        py_timeout: 10,
+        approval_title: "",
+        approval_hours: APPROVAL_HOURS_DEFAULT
     };
 }
 
@@ -164,6 +176,11 @@ export function uiConfigFromWire(kind: StepKind, config: StepConfig | undefined)
         const p = c as Partial<PythonConfig>;
         cfg.code = asString(p.code);
         cfg.py_timeout = Number(p.timeout_seconds) || 10;
+    } else if (kind === "approval") {
+        const a = c as Partial<ApprovalConfig>;
+        cfg.approval_title = asString(a.title);
+        cfg.approval_hours = typeof a.expires_after_hours === "number"
+            ? a.expires_after_hours : APPROVAL_HOURS_DEFAULT;
     }
     return cfg;
 }
@@ -243,6 +260,15 @@ export function wireConfigFromUi(kind: StepKind, cfg: UiStepConfig | undefined):
         const config: PythonConfig = { code: c.code || "", timeout_seconds: Number(c.py_timeout) || 10 };
         return config as unknown as StepConfig;
     }
+    if (kind === "approval") {
+        // Sent exactly as typed: the server refuses edge whitespace instead
+        // of trimming it, and so does validators.ts before the save.
+        const config: ApprovalConfig = {
+            title: c.approval_title ?? "",
+            expires_after_hours: c.approval_hours
+        };
+        return config as unknown as StepConfig;
+    }
     return {};
 }
 
@@ -275,6 +301,9 @@ export function stepSummary(step: Pick<WorkflowStep, "kind" | "config">): string
         const first = asString(c.code).split("\n").map((l) => l.trim()).filter(Boolean)[0] || "";
         return first.length > 40 ? first.slice(0, 40) + "…" : first;
     }
+    if (kind === "approval") {
+        return asString(c.title);
+    }
     return "";
 }
 
@@ -285,7 +314,8 @@ export const KIND_ICONS: Record<StepKind, string> = {
     condition: "sap-icon://decision",
     transform: "sap-icon://edit",
     http: "sap-icon://cloud",
-    python: "sap-icon://source-code"
+    python: "sap-icon://source-code",
+    approval: "sap-icon://approvals"
 };
 
 export function stepKindIcon(kind: string | undefined): string {

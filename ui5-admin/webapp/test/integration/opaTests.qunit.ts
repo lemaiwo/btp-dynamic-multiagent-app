@@ -39,5 +39,6 @@ import "./SessionExpiredJourney";
 import "./WorkflowJourney";
 import "./WorkflowDetailJourney";
 import "./WorkflowRunJourney";
+import "./WorkflowApprovalJourney";
 import "./UserMenuJourney";
 import "./NotificationJourney";

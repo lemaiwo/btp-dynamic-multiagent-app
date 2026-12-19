@@ -7,6 +7,7 @@ import gitEntry from "./gitEntry";
 import inaEntry, { INA_TEXTS } from "./inaEntry";
 import hanaEntry, { HANA_TEXTS } from "./hanaEntry";
 import reconcileEntry from "./reconcileEntry";
+import { APPROVAL_HOURS_MAX, APPROVAL_TITLE_MAX } from "./stepKinds";
 
 // --- odata ---
 /** `SERVICE_NAME_RE` in agents/odata/models.py: the slug of a catalogue service. */
@@ -723,6 +724,49 @@ export function parseMaxNewItems(value: string | number | null | undefined): num
     return n >= 1 && n <= MAX_NEW_ITEMS_CEILING ? n : null;
 }
 
+/** `one_line_text(..., refuse_format=True)` of agents/loc_fields.py: control,
+ * format, line and paragraph separator characters (the rule of
+ * `model/inaQueries.ts`). */
+const APPROVAL_TITLE_REFUSED_RE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
+/** Python's `str.isspace()` at either end, as `ApprovalConfig` judges it. */
+const EDGE_WHITESPACE_RE = /^\s|\s$/u;
+
+/**
+ * What the server refuses in an approval step (agents/step_kinds.py
+ * `ApprovalConfig`, agents/db.py `validate_workflow_parts`): it is never the
+ * fan-out step and never the first step of the main line; its title is one
+ * line of 1..200 characters without edge whitespace; it expires after a
+ * whole number of 1..720 hours. `step.position` is the per-group position
+ * `collectSteps` computed. "" when the server would take it.
+ */
+export function approvalStepProblem(step: WorkflowStep): string {
+    if (step.fan_out) {
+        return "An approval cannot be the fan-out step: an approval waits for a person and lists no items.";
+    }
+    if (!step.branch_key && step.position === 1) {
+        return "An approval cannot be the first step of the main line: there is nothing to approve yet.";
+    }
+    const c = (step.config || {}) as Record<string, unknown>;
+    const title = c.title;
+    if (typeof title !== "string" || !title.length) {
+        return "An approval step needs a title.";
+    }
+    if (Array.from(title).length > APPROVAL_TITLE_MAX) {
+        return `An approval step's title must be at most ${APPROVAL_TITLE_MAX} characters.`;
+    }
+    if (EDGE_WHITESPACE_RE.test(title)) {
+        return "An approval step's title must not begin or end with whitespace.";
+    }
+    if (APPROVAL_TITLE_REFUSED_RE.test(title)) {
+        return "An approval step's title must be one line without control or format characters.";
+    }
+    const hours = c.expires_after_hours;
+    if (!(typeof hours === "number" && Number.isInteger(hours) && hours >= 1 && hours <= APPROVAL_HOURS_MAX)) {
+        return `An approval step's expiry must be a whole number of hours from 1 to ${APPROVAL_HOURS_MAX}.`;
+    }
+    return "";
+}
+
 /**
  * Client-side mirror of the per-step rules in `validate_workflow_parts`
  * (agents/db.py) and the config models in agents/step_kinds.py, for the
@@ -736,7 +780,7 @@ export function parseMaxNewItems(value: string | number | null | undefined): num
  */
 export function validateWorkflowSteps(steps: WorkflowStep[]): Record<number, string> {
     const errors: Record<number, string> = {};
-    const kinds: string[] = ["agent", "condition", "transform", "http", "python"];
+    const kinds: string[] = ["agent", "condition", "transform", "http", "python", "approval"];
     const ops: string[] = [
         "contains", "not_contains", "equals", "not_equals", "matches",
         "not_matches", "gt", "lt", "is_empty", "not_empty"
@@ -764,6 +808,13 @@ export function validateWorkflowSteps(steps: WorkflowStep[]): Record<number, str
                 typeof cap === "number" && Number.isInteger(cap) && cap >= 1 && cap <= MAX_NEW_ITEMS_CEILING
             )) {
                 errors[index] = `The fan-out step has an invalid config: max_new_items must be a whole number from 1 to ${MAX_NEW_ITEMS_CEILING}.`;
+            }
+            return;
+        }
+        if (kind === "approval") {
+            const problem = approvalStepProblem(step);
+            if (problem) {
+                errors[index] = problem;
             }
             return;
         }
