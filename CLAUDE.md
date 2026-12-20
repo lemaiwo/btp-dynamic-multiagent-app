@@ -4569,7 +4569,59 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `sap.f.FlexibleColumnLayout` opening with two columns, the detail wider than
   the list. The web chat's fake backend (`tests/e2e/webchat_fake_server.py`)
   keeps only the badge's `GET /inbox/api/count` (403 with `--not-approver`) and
-  a stand-in `/inbox` page. Layout and tests: see the ui5-inbox section
+  a stand-in `/inbox` page. `/ui5inbox` without the slash goes to the backend's
+  `/inbox` (a redirect to `/ui5inbox/`): served there, the page's relative
+  `resources/` would fall to the catch-all (`user`) and show an approver-only
+  user a blank page.
+  - **Layout.** Root view a `sap.f.FlexibleColumnLayout` (`sap.f.routing.Router`;
+    `model/layout.ts`, `FlexibleColumnLayoutSemanticHelper` with
+    maxColumnsCount 2): on a desktop always `TwoColumnsMidExpanded` (the list a
+    third, the detail two thirds), also with nothing selected (the `NoItem`
+    page); on a phone, or where one column fits, the list alone (`OneColumn`)
+    and the detail `MidColumnFullScreen` with Back. Routes `""` (list) and
+    `items/{id}` (the detail; a deep link opens it selected, a decided item on
+    the Decided tab, read-only); `/inbox?item=<id>` lands there through the
+    backend's redirect. `index.html` sets `height: 100%` on `html` and `body`
+    (an FCL root does not, unlike `sap.m.App`).
+  - **List** (begin column, a `DynamicPage` "Inbox"): a `SegmentedButton`
+    Waiting (n) / Decided, a search on title and workflow, a Refresh button in
+    the title (no pull to refresh: a `DynamicPage` is no PullToRefresh
+    container), `ObjectListItem`s with title, kind (Approval / Input), workflow
+    and item or "Main line", waiting since / expires, or for a decided item the
+    outcome (Approved, Rejected, Answered, Declined, Expired), by whom and when;
+    "Nothing is waiting for you." when empty.
+  - **Detail** (mid column): header attributes (kind, workflow, item, waiting
+    since, expires); the text, the question and what was received as plain text
+    (bound, never HTML); a note `TextArea` and, for an input, an answer
+    `TextArea`. The client checks mirror the server's and add none
+    (`model/inbox.ts`: note at most 2,000 code points, the answer trimmed, then
+    1 to 20,000). Footer: Approve / Reject, or Send answer / Decline; no button
+    Emphasized, all disabled while a decision is sent. After a decision a toast,
+    the list refreshed and the next waiting item opened (or the empty page). A
+    server 422 at `note` / `answer` marks the field, another goes to a
+    `MessageStrip`; 409 and 404 show the server's text in a `MessageBox`, then
+    the item read-only; 401 a "session expired" box with Reload; 403 the "Agent
+    Approver role" strip. Both 401 and 403 stop polling for good.
+  - **Polling** (`model/Poller.ts`): the list and count every 15 s while the
+    page is visible AND had pointer or key input in the last 10 minutes (the
+    ui5-admin bell's rule, so an open tab does not keep the approuter session
+    alive); a beat while a decision is sent is skipped; a stopped chain starts
+    again with one poll on the next input or when the tab becomes visible with
+    recent input. A typed note or answer and the selection survive a refresh.
+  - **HTTP**: `service/InboxService.ts`, relative `backend/`,
+    `X-Requested-With: XMLHttpRequest` on every call, `redirect: manual` (an
+    expired session is a 401, never a followed redirect); `InboxError(status,
+    detail)` with the server's `detail`.
+  - **Tests and build**: `npm test` (tsc + karma, QUnit for the model code and
+    OPA5 journeys on `test/integration/FakeBackend.ts`, a reading of
+    `agents/inbox_routes.py` over `window.fetch`, not a recording);
+    `npm run build:ui5` (`dist/ui5-inbox-content.zip`); `npx @ui5/linter`
+    holds the four problems of `.linter-baseline.txt` (the same as
+    `ui5-ide`'s). Locally `npm start` (`ui5 serve --config ui5-local.yaml`,
+    `/backend` proxied to `http://127.0.0.1:7932/inbox/api`), or
+    `/test/fakeBackend.html` on the fake. Seen in a browser on the fake backend
+    only (desktop and a narrow window), never against `app.py`, an approuter or
+    a landscape; a real phone not tried
 - `agents/workflow_runner.py` — runs a workflow: the declared main line, a
   fan-out step returning `WorkItem`s, and per-item branches the fan-out step
   selects. Mirrors `job_runner.py` (task set, start lock, the stale sweep at
@@ -4755,8 +4807,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `GET .../{id}` (adds `text` and `note`) and `POST .../{id}/decision` with
     exactly `{"decision": "approve"|"reject", "note"?}`. In this order: an id
     that is not 1 to 36 characters of `[0-9a-f-]` (`ID_RE`, `fullmatch`) is 404
-    `Approval not found` before anything is read; a body over 16,384 bytes
-    (counted while reading) is 413 `The request body is larger than 16 KB`;
+    `Approval not found` before anything is read; a body over 98,304 bytes
+    (`BODY_MAX`, counted while reading; 16 KB before 2.62.0, which refused a
+    valid input answer: 20,000 plus 2,000 code points of up to four bytes) is
+    413 `The request body is larger than 96 KB`;
     not a JSON object, 422 `The body must be a JSON object`; a missing
     `decision` or another key, 422 `The body must hold decision and,
     optionally, note, and nothing else`; another verb, 422 `decision must be
@@ -4844,7 +4898,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     the admin route's, in its order, through the same helpers
     (`workflow_approval_routes.read_decision_body`, `decide_or_refuse`,
     `names_for`) and the one `workflow_approvals.decide`: 404 (id form), 413
-    `The request body is larger than 16 KB`, 422 `The body must be a JSON
+    `The request body is larger than 96 KB`, 422 `The body must be a JSON
     object`, 422 `The body must hold decision and, optionally, note and answer,
     and nothing else`, 422 `decision must be approve, reject or answer`, 422
     the note's rule, 422 the answer's rule, 404 unknown id, 422 the kind's
@@ -6318,11 +6372,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   2.62.0 replaces the inbox page by the SAPUI5 app ui5-inbox (`ui5-inbox/`, app id
   `com.agent.inbox`, served at `/ui5inbox`): a new `html5` module `ui5-inbox` whose
   `ui5-inbox-content.zip` the existing `ui5-admin-deployer` uploads to the HTML5
-  Application Repository, four approuter routes `/ui5inbox/...` (approver or admin),
+  Application Repository, five approuter routes `/ui5inbox...` (`/ui5inbox/resources`
+  without authentication, like `/ui5ide`'s; the others approver or admin;
+  `/ui5inbox` without the slash to the backend's redirect),
   `GET /inbox` a redirect to `/ui5inbox/`, and the vanilla page (`templates/inbox.html`,
   `static/inbox/`) and the approuter's `/static/...` route removed. No new resource,
   scope, role, environment variable, table or column (HANA schema generation
-  unchanged, still 18); `/inbox/api` is unchanged. Not run on a landscape
+  unchanged, still 18); `/inbox/api` is unchanged except the decision body limit
+  of both decision routes (`/inbox/api` and the admin's), raised from 16 KB to 96 KB:
+  16 KB refused a valid 20,000-character answer (413). Not run on a landscape
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -6560,7 +6618,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Since 2.62.0 the SAPUI5 inbox, mirroring the `/ui5ide` routes and before
   the catch-all: `^/ui5inbox/resources/(.*)$` (the `ui5` destination, no
   auth), `^/ui5inbox/backend/(.*)$` -> `/inbox/api/$1` (backend, csrf off),
-  `^/ui5inbox/?(\\?.*)?$` -> `/comagentinbox/index.html` and
+  `^/ui5inbox(\\?.*)?$` (no slash) -> the backend's `/inbox$1` (its redirect to
+  `/ui5inbox/`), `^/ui5inbox/(\\?.*)?$` -> `/comagentinbox/index.html` and
   `^/ui5inbox/(.*)$` -> `/comagentinbox/$1` (`html5-apps-repo-rt`,
   `cacheControl` as `/ui5ide`), every one but `resources` approver OR admin.
   2.62.0 removed 2.61.0's `^/static/(.*)$` route (user, approver or admin):
@@ -6677,7 +6736,9 @@ python app.py         # listens on 127.0.0.1; HOST=0.0.0.0 to open it up
 # Chat:  http://127.0.0.1:7932/       (stock pydantic-ai UI)
 # Web chat: http://127.0.0.1:7932/chat  (agents/webchat; conversations, uploads, Word/PDF/Excel)
 # Admin: http://127.0.0.1:7932/admin  (no XSUAA locally → open access)
-# Inbox: http://127.0.0.1:7932/inbox  (waiting approvals and input steps; open locally too)
+# Inbox: http://127.0.0.1:7932/inbox redirects to /ui5inbox/, which app.py does
+#        not serve: run the SAPUI5 app instead (its /backend is proxied to app.py)
+cd ui5-inbox && npm ci && npm start   # ui5 serve on http://localhost:8080/index.html
 ```
 
 Local falls back to SQLite if no `DATABASE_URL` is set. A `hana://` URL
