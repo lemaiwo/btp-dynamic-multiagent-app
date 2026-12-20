@@ -4896,7 +4896,7 @@ const RUN = id => ({
         {id: 'a-2', workflow_run_id: id, workflow_id: 3, item_run_id: null, step_run_id: 's-2',
          branch_key: null, position: 2, title: 'Earlier', status: 'approved',
          resume_status: 'finished', decided_by: 'boss@example.com',
-         decided_at: '2026-12-18T09:00:00+00:00',
+         decided_by_name: ' Boss <b>Peeters</b> ', decided_at: '2026-12-18T09:00:00+00:00',
          created_at: '2026-12-18T08:00:00+00:00', expires_at: '2026-12-25T08:00:00+00:00'},
     ],
 });
@@ -5030,6 +5030,9 @@ async function main() {
     assert.ok(trs[0].querySelector('.status-badge.status-waiting'), 'waiting badge');
     assert.ok(trs[1].textContent.includes('main line'));
     assert.ok(trs[1].textContent.includes('boss@example.com'), 'who decided');
+    // 2.63.0: the stored name next to the user id, as text.
+    assert.ok(trs[1].lastElementChild.textContent.startsWith('Boss <b>Peeters</b> (boss@example.com) · '),
+              'name (user id) · when');
     assert.ok(trs[1].querySelector('.status-badge.status-approved'));
     const cards = [...el.querySelectorAll('.wf-approval')];
     assert.strictEqual(cards.length, 1, 'only the waiting approval can be decided');
@@ -5213,7 +5216,8 @@ const RUN = () => ({
                      decided_at: '2026-12-18T09:00:00+00:00'}),
         ROW('a-1', {kind: 'approval', title: 'Sign off', status: 'waiting'}),
         ROW('in-3', {kind: 'input', title: 'Declined one', status: 'rejected',
-                     decided_by: 'clerk@example.com', decided_at: '2026-12-18T10:00:00+00:00'}),
+                     decided_by: 'clerk@example.com', decided_by_name: '   ',
+                     decided_at: '2026-12-18T10:00:00+00:00'}),
     ],
 });
 const DETAIL = {
@@ -5375,6 +5379,12 @@ async function main() {
     assert.ok(trs[1].textContent.includes('clerk@example.com'));
     assert.ok(trs[2].textContent.includes('approval'), 'the kind of an approval');
     assert.ok(trs[3].textContent.includes('declined'), 'a declined input reads declined');
+    // 2.63.0: no stored name (absent or blank): the user id alone.
+    for (const tr of [trs[1], trs[3]]) {
+        const cell = tr.lastElementChild.textContent;
+        assert.ok(cell.startsWith('clerk@example.com · '), 'the user id alone: ' + cell);
+        assert.ok(!cell.includes('('), 'no empty name in front of the id');
+    }
     const inCard = el.querySelector('.wf-approval[data-approval-id="in-1"]');
     const apCard = el.querySelector('.wf-approval[data-approval-id="a-1"]');
     assert.ok(inCard && apCard, 'a card per waiting item');

@@ -171,8 +171,20 @@ def test_generation_18_appends_kind_and_answer_to_workflow_approvals():
     assert GEN >= 18
     lines = [line.strip().rstrip(",")
              for line in FILES["src/workflow_approvals.hdbtable"].splitlines()[1:-1]]
-    assert lines[-3:] == ["kind NVARCHAR(16) DEFAULT 'approval' NOT NULL",
-                          "answer NCLOB", "PRIMARY KEY (id)"]
+    assert lines[-4:-2] == ["kind NVARCHAR(16) DEFAULT 'approval' NOT NULL",
+                            "answer NCLOB"]
+    assert lines[-1] == "PRIMARY KEY (id)"
+
+
+def test_generation_19_appends_decided_by_name_to_workflow_approvals():
+    """The decider's name (2.63.0): one nullable column appended to
+    ``workflow_approvals`` (HDI alters the table in place); nothing undeployed."""
+    assert GEN == 19
+    assert 19 in hana_hdi.load_history()
+    lines = [line.strip().rstrip(",")
+             for line in FILES["src/workflow_approvals.hdbtable"].splitlines()[1:-1]]
+    assert lines[-3:] == ["answer NCLOB", "decided_by_name NVARCHAR(255)",
+                          "PRIMARY KEY (id)"]
 
 
 def test_a_unique_constraint_and_a_partial_index_are_plain_unique_indexes():

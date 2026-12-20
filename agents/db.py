@@ -95,6 +95,7 @@ from agents.reconcile.config import (  # noqa: F401  (the two names in capitals 
     check_reconcile_entries,
 )
 from agents.reconcile.config import validate_reconcile_block as _validate_reconcile_block
+from agents.text_units import cut_utf16
 
 # Supported MCP auth modes
 AUTH_MODE_JWT = "jwt"
@@ -1774,7 +1775,9 @@ class WorkflowApproval(Base):
     ``kind`` is ``approval`` or ``input`` (the step kind that waits; an
     input step asks ``text``'s question and stores the person's ``answer``;
     an answered input is ``approved``). Both columns were added in HANA
-    schema generation 18, in place.
+    schema generation 18, in place. ``decided_by_name`` (generation 19, in
+    place) is the decider's name from their token, shown next to
+    ``decided_by``; null for an expiry and for rows decided before 2.63.0.
 
     A new table of HANA schema generation 16; no ``Text`` column is ever
     compared, ordered or grouped (HANA's NCLOB).
@@ -1813,6 +1816,9 @@ class WorkflowApproval(Base):
         String(16), nullable=False, default="approval", server_default="approval"
     )
     answer: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Generation 19: the decider's name from their token, next to
+    # ``decided_by`` (the user id) for display; null without one.
+    decided_by_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     def to_dict(self, *, with_text: bool = False) -> dict[str, Any]:
         """The approval as the admin API answers it; never ``state_json``.
@@ -1833,6 +1839,7 @@ class WorkflowApproval(Base):
             "status": self.status,
             "resume_status": self.resume_status,
             "decided_by": self.decided_by,
+            "decided_by_name": self.decided_by_name,
             "decided_at": _aware_utc_iso(self.decided_at),
             "created_at": _aware_utc_iso(self.created_at),
             "expires_at": _aware_utc_iso(self.expires_at),
@@ -2566,6 +2573,8 @@ async def _create_and_migrate() -> None:
             conn, "workflow_approvals", "kind", "VARCHAR(16) NOT NULL DEFAULT 'approval'"
         )
         await _ensure_column(conn, "workflow_approvals", "answer", "TEXT")
+        # The decider's name (2.63.0).
+        await _ensure_column(conn, "workflow_approvals", "decided_by_name", "VARCHAR(255)")
         await _backfill_ide_revisions(conn)
         await _resync_ide_revisions(conn)
         # create_all only creates indexes together with a new table; an
@@ -5733,6 +5742,7 @@ async def decide_workflow_approval(
     decided_by: str | None,
     note: str | None,
     answer: str | None = None,
+    decided_by_name: str | None = None,
 ) -> bool:
     """Record a decision; True only for the one call that made it.
 
@@ -5744,7 +5754,10 @@ async def decide_workflow_approval(
     decisions at once all leave exactly one stored. An approve also sets
     ``resume_status = 'running'`` in the same statement: the continuation is
     claimed by the decision itself. ``answer`` (an input step's) is stored
-    by the same statement; the caller checked it. Commits.
+    by the same statement; the caller checked it. So is ``decided_by_name``
+    (the decider's name for display, cut to 255 UTF-16 code units as HANA's
+    NVARCHAR(255) counts them, ``cut_utf16``; the caller passes None for
+    an expiry). Commits.
     """
     status = APPROVAL_DECISIONS.get(decision) if isinstance(decision, str) else None
     if status is None:
@@ -5752,6 +5765,8 @@ async def decide_workflow_approval(
     values: dict[str, Any] = {
         "status": status,
         "decided_by": (decided_by[:255] if decided_by else None),
+        "decided_by_name": ((cut_utf16(decided_by_name, 255) or None)
+                            if decided_by_name else None),
         "decided_at": datetime.now(timezone.utc),
         "note": note,
     }

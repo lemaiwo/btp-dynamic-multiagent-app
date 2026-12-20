@@ -2382,6 +2382,13 @@ function apNode(tag, cls, text) {
     return node;
 }
 
+// Who decided (2.63.0): "Name (user id)" when the server stored the decider's
+// name, the user id alone otherwise. Set as text by apNode, never as markup.
+function deciderLabel(a) {
+    const name = typeof a.decided_by_name === 'string' ? a.decided_by_name.trim() : '';
+    return name ? `${name} (${a.decided_by})` : String(a.decided_by);
+}
+
 function apWhen(iso) {
     return iso ? new Date(iso).toLocaleString() : '';
 }
@@ -2408,7 +2415,7 @@ function renderWorkflowApprovals(section, runId, approvals, itemTitleByRunId, te
         tr.appendChild(apNode('td', '', apWhen(a.created_at)));
         tr.appendChild(apNode('td', '', apWhen(a.expires_at)));
         const decided = a.decided_by
-            ? `${a.decided_by} · ${apWhen(a.decided_at)}`
+            ? `${deciderLabel(a)} · ${apWhen(a.decided_at)}`
             : (a.decided_at ? apWhen(a.decided_at) : '—');
         tr.appendChild(apNode('td', '', decided));
         tbody.appendChild(tr);

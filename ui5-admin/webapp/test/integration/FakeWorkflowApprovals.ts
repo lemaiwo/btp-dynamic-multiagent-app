@@ -106,7 +106,7 @@ export default class FakeWorkflowApprovals {
                 id: WAITING_APPROVAL_ID, workflow_run_id: APPROVAL_RUN_ID, workflow_id: 102,
                 item_run_id: "item-31", step_run_id: "step-33", branch_key: "support", position: 2,
                 kind: "approval", title: "Send the reply to the customer?", status: "waiting", resume_status: null,
-                decided_by: null, decided_at: null,
+                decided_by: null, decided_by_name: null, decided_at: null,
                 created_at: "2026-12-19T08:01:00+00:00", expires_at: "2026-12-26T08:01:00+00:00",
                 workflow_name: "triage-inbox", item_title: "Invoice 4711", text: APPROVAL_TEXT, note: null
             },
@@ -114,7 +114,7 @@ export default class FakeWorkflowApprovals {
                 id: DECIDED_APPROVAL_ID, workflow_run_id: APPROVAL_RUN_ID, workflow_id: 102,
                 item_run_id: "item-32", step_run_id: "step-34", branch_key: "support", position: 2,
                 kind: "approval", title: "Send the reply to the customer?", status: "approved", resume_status: "finished",
-                decided_by: "other-admin@example.com", decided_at: "2026-12-19T08:01:30+00:00",
+                decided_by: "other-admin@example.com", decided_by_name: "Other Admin", decided_at: "2026-12-19T08:01:30+00:00",
                 created_at: "2026-12-19T08:01:00+00:00", expires_at: "2026-12-26T08:01:00+00:00",
                 workflow_name: "triage-inbox", item_title: "Refund 815", text: "## From btp-agent\nRefund it.",
                 note: "Fine."
@@ -124,7 +124,7 @@ export default class FakeWorkflowApprovals {
                 id: EXPIRED_APPROVAL_ID, workflow_run_id: APPROVAL_RUN_ID, workflow_id: 102,
                 item_run_id: null, step_run_id: "step-35", branch_key: null, position: 2,
                 kind: "approval", title: "Book the refunds?", status: "expired", resume_status: null,
-                decided_by: null, decided_at: "2026-12-18T08:00:00+00:00",
+                decided_by: null, decided_by_name: null, decided_at: "2026-12-18T08:00:00+00:00",
                 created_at: "2026-12-11T08:00:00+00:00", expires_at: "2026-12-18T08:00:00+00:00",
                 workflow_name: "triage-inbox", item_title: "", text: "## From gmail-agent\nTwo refunds.", note: null
             },
@@ -132,7 +132,7 @@ export default class FakeWorkflowApprovals {
                 id: WAITING_INPUT_ID, workflow_run_id: INPUT_RUN_ID, workflow_id: 102,
                 item_run_id: "item-41", step_run_id: "step-43", branch_key: "support", position: 2,
                 kind: "input", title: "Delivery date", status: "waiting", resume_status: null,
-                decided_by: null, decided_at: null,
+                decided_by: null, decided_by_name: null, decided_at: null,
                 created_at: "2026-12-19T10:01:00+00:00", expires_at: "2026-12-26T10:01:00+00:00",
                 workflow_name: "order-parts", item_title: "Order 4711", text: INPUT_TEXT, note: null, answer: null
             },
@@ -140,7 +140,8 @@ export default class FakeWorkflowApprovals {
                 id: ANSWERED_INPUT_ID, workflow_run_id: INPUT_RUN_ID, workflow_id: 102,
                 item_run_id: null, step_run_id: "step-41", branch_key: null, position: 1,
                 kind: "input", title: "Cost centre", status: "approved", resume_status: "finished",
-                decided_by: "other-admin@example.com", decided_at: "2026-12-19T09:59:00+00:00",
+                // Decided before 2.63.0 (or a token without a name): no name stored.
+                decided_by: "other-admin@example.com", decided_by_name: null, decided_at: "2026-12-19T09:59:00+00:00",
                 created_at: "2026-12-19T09:00:00+00:00", expires_at: "2026-12-26T09:00:00+00:00",
                 workflow_name: "order-parts", item_title: null, text: "Which cost centre?",
                 note: "From finance.", answer: "CC-4711\nplant Gent"
@@ -320,6 +321,7 @@ export default class FakeWorkflowApprovals {
                 approval.status = "approved";
                 approval.resume_status = "finished";
                 approval.decided_by = "other-admin@example.com";
+                approval.decided_by_name = null; // a token without a name: the user id alone
                 approval.decided_at = "2026-12-19T09:00:00+00:00";
                 this.settle(approval);
             }
@@ -337,7 +339,9 @@ export default class FakeWorkflowApprovals {
             if (body.decision === "answer") {
                 approval.answer = body.answer as string;
             }
+            // As the server: the user id and the name the deciding token gives.
             approval.decided_by = "tester@example.com";
+            approval.decided_by_name = "Tess Tester";
             approval.decided_at = "2026-12-19T09:12:03+00:00";
             approval.note = typeof body.note === "string" && body.note !== "" ? body.note : null;
             this.settle(approval);

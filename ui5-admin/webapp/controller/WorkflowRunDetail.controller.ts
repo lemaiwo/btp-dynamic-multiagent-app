@@ -6,7 +6,7 @@ import { buildDefinitionGraph, decorateWithRun, FlowGraph } from "../model/proce
 import Poller, { clockText, isLiveStatus, statusLine } from "../model/autoRefresh";
 import type { PollOutcome } from "../model/autoRefresh";
 import {
-    approvalStatusState, decidedText, isRunLive, itemLabel, kindTextKey, statusTextKey
+    approvalStatusState, decidedText, deciderText, isRunLive, itemLabel, kindTextKey, statusTextKey
 } from "../model/workflowApprovals";
 import ApprovalDialog from "./workflow/ApprovalDialog";
 import type ColumnListItem from "sap/m/ColumnListItem";
@@ -279,15 +279,18 @@ export default class WorkflowRunDetail extends BaseController {
 
     /** Who decided and when, or when it expired; empty while it waits. */
     public approvalDecidedText(
-        status: WorkflowApproval["status"], decidedBy: string | null, decidedAt: string | null, expiresAt: string | null
+        status: WorkflowApproval["status"], decidedBy: string | null, decidedByName: string | null,
+        decidedAt: string | null, expiresAt: string | null
     ): string {
-        const line = decidedText({ status, decided_by: decidedBy, decided_at: decidedAt, expires_at: expiresAt });
+        const line = decidedText({
+            status, decided_by: decidedBy, decided_by_name: decidedByName, decided_at: decidedAt, expires_at: expiresAt
+        });
         if (!line) {
             return "";
         }
         const at = formatter.timestamp(line.at);
         return line.key === "approvalDecidedBy"
-            ? this.text(line.key, [line.by, at])
+            ? this.text(line.key, [deciderText(line.by, line.name, (key, args) => this.text(key, args)), at])
             : this.text(line.key, [at]);
     }
 
@@ -306,7 +309,8 @@ export default class WorkflowRunDetail extends BaseController {
             text: (key, args) => this.text(key, args),
             itemText: this.approvalItemText(approval.item_run_id, approval.item_title),
             decidedText: this.approvalDecidedText(
-                approval.status, approval.decided_by, approval.decided_at, approval.expires_at
+                approval.status, approval.decided_by, approval.decided_by_name ?? null, approval.decided_at,
+                approval.expires_at
             ),
             onDone: (outcome) => {
                 if (outcome !== "closed") {

@@ -67,7 +67,7 @@
                             id="decidedAttr"
                             title="{i18n>headerDecided}"
                             visible="{= !!${detail>/item} &amp;&amp; !${detail>/waiting} }"
-                            text="{parts: ['detail>/item/status', 'detail>/item/kind', 'detail>/item/decided_by', 'detail>/item/decided_at'], formatter: '.fmtDecided'}" />
+                            text="{parts: ['detail>/item/status', 'detail>/item/kind', 'detail>/item/decided_by', 'detail>/item/decided_by_name', 'detail>/item/decided_at'], formatter: '.fmtDecided'}" />
                     </layout:VerticalLayout>
                 </layout:HorizontalLayout>
             </f:DynamicPageHeader>
