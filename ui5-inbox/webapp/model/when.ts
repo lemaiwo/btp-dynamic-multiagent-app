@@ -61,12 +61,28 @@ export function expiresPhrase(item: { expires_at: string | null }, now: Date): P
     return { key: past ? "expiredWhen" : "expiresWhen", args: [when] };
 }
 
-/** "Answered by ann · today at 10:00": the status, by whom when known, when when known. */
+/**
+ * Who decided: "Name (user id)" when a name is stored, else the user id alone
+ * (a name without a user id: the name). Text only, never markup.
+ */
+export function deciderPhrase(by: string | null | undefined, name: string | null | undefined): string | Phrase {
+    const id = typeof by === "string" ? by : "";
+    const shown = typeof name === "string" ? name.trim() : "";
+    if (id && shown) {
+        return { key: "deciderNamed", args: [shown, id] };
+    }
+    return id || shown;
+}
+
+/** "Answered by Ann (ann) · today at 10:00": the status, by whom when known, when when known. */
 export function decidedPhrase(
-    item: { status: string; kind: string; decided_by: string | null; decided_at: string | null }, now: Date
+    item: {
+        status: string; kind: string; decided_by: string | null; decided_by_name?: string | null;
+        decided_at: string | null;
+    }, now: Date
 ): Phrase {
     const status: Phrase = { key: statusKey(item.status, item.kind), args: [] };
-    const by = typeof item.decided_by === "string" && item.decided_by ? item.decided_by : "";
+    const by = deciderPhrase(item.decided_by, item.decided_by_name);
     const when = whenPhrase(item.decided_at, now);
     if (by && when) {
         return { key: "decidedByWhen", args: [status, by, when] };
