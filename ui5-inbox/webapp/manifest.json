@@ -1,0 +1,65 @@
+{
+  "_version": "1.59.0",
+  "sap.app": {
+    "id": "com.agent.inbox",
+    "type": "application",
+    "title": "{{appTitle}}",
+    "description": "{{appDescription}}",
+    "i18n": {
+      "bundleUrl": "i18n/i18n.properties",
+      "supportedLocales": [""],
+      "fallbackLocale": ""
+    },
+    "applicationVersion": { "version": "1.0.0" }
+  },
+  "sap.ui": {
+    "technology": "UI5",
+    "deviceTypes": { "desktop": true, "tablet": true, "phone": true }
+  },
+  "sap.ui5": {
+    "dependencies": {
+      "minUI5Version": "1.120.0",
+      "libs": {
+        "sap.m": {},
+        "sap.ui.core": {},
+        "sap.f": {},
+        "sap.ui.layout": {}
+      }
+    },
+    "rootView": {
+      "viewName": "com.agent.inbox.view.App",
+      "type": "XML",
+      "id": "app"
+    },
+    "routing": {
+      "config": {
+        "routerClass": "sap.f.routing.Router",
+        "type": "View",
+        "viewType": "XML",
+        "path": "com.agent.inbox.view",
+        "controlId": "fcl",
+        "transition": "slide"
+      },
+      "routes": [
+        { "pattern": "", "name": "list", "target": ["list", "noItem"] },
+        { "pattern": "items/{id}", "name": "item", "target": ["list", "detail"] }
+      ],
+      "targets": {
+        "list": { "id": "list", "name": "List", "controlAggregation": "beginColumnPages" },
+        "noItem": { "id": "noItem", "name": "NoItem", "controlAggregation": "midColumnPages" },
+        "detail": { "id": "detail", "name": "Detail", "controlAggregation": "midColumnPages" }
+      }
+    },
+    "models": {
+      "i18n": {
+        "type": "sap.ui.model.resource.ResourceModel",
+        "settings": {
+          "bundleName": "com.agent.inbox.i18n.i18n",
+          "supportedLocales": [""],
+          "fallbackLocale": ""
+        }
+      }
+    },
+    "resources": { "css": [{ "uri": "css/style.css" }] }
+  }
+}

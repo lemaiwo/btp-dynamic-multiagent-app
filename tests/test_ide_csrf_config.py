@@ -36,11 +36,17 @@ BASELINE = {
         "^/ui5ide/resources/(.*)$": False,
         "^/ui5ide/?$": False,
         "^/ui5ide/(.*)$": False,
-        # The inbox (agents/inbox_routes.py) and the static files its page
-        # loads: csrf off like /chat; the app's Origin check covers /inbox/api.
+        # The SAPUI5 inbox (ui5-inbox/) and its backend route: csrf off like
+        # /inbox/api; the app's Origin check covers /inbox/api.
+        "^/ui5inbox/resources/(.*)$": False,
+        "^/ui5inbox/backend/(.*)$": False,
+        "^/ui5inbox(\\?.*)?$": False,
+        "^/ui5inbox/(\\?.*)?$": False,
+        "^/ui5inbox/(.*)$": False,
+        # The inbox API (agents/inbox_routes.py) and the address /inbox, which
+        # redirects to /ui5inbox/: csrf off like /chat.
         "^/inbox/api/(.*)$": False,
         "^/inbox/?(\\?.*)?$": False,
-        "^/static/(.*)$": False,
         "^(.*)$": False,
     },
     "ui5-ide/xs-app.json": {

@@ -70,8 +70,56 @@ def test_the_approver_scope_role_template_and_collection():
 INBOX_ROUTES = {
     "^/inbox/api/(.*)$": "/inbox/api/$1",
     "^/inbox/?(\\?.*)?$": "/inbox$1",
-    "^/static/(.*)$": "/static/$1",
 }
+
+# The SAPUI5 inbox (ui5-inbox/), wired like ui5-ide: whole routes, in order
+# (the approuter takes the first match, so ``^/ui5inbox/(.*)$`` stays last).
+UI5_INBOX_ROUTES = [
+    {
+        "source": "^/ui5inbox/resources/(.*)$",
+        "target": "/1.120.50/resources/$1",
+        "destination": "ui5",
+        "authenticationType": "none",
+        "csrfProtection": False,
+    },
+    {
+        "source": "^/ui5inbox/backend/(.*)$",
+        "target": "/inbox/api/$1",
+        "destination": "pydantic-agent-backend",
+        "authenticationType": "xsuaa",
+        "scope": [APPROVER, ADMIN],
+        "csrfProtection": False,
+    },
+    # Without the slash the page's relative "resources/" would resolve to
+    # /resources/ (the catch-all, user scope): the backend's /inbox redirects
+    # to /ui5inbox/ instead.
+    {
+        "source": "^/ui5inbox(\\?.*)?$",
+        "target": "/inbox$1",
+        "destination": "pydantic-agent-backend",
+        "authenticationType": "xsuaa",
+        "scope": [APPROVER, ADMIN],
+        "csrfProtection": False,
+    },
+    {
+        "source": "^/ui5inbox/(\\?.*)?$",
+        "target": "/comagentinbox/index.html",
+        "service": "html5-apps-repo-rt",
+        "authenticationType": "xsuaa",
+        "scope": [APPROVER, ADMIN],
+        "cacheControl": "no-cache, must-revalidate",
+        "csrfProtection": False,
+    },
+    {
+        "source": "^/ui5inbox/(.*)$",
+        "target": "/comagentinbox/$1",
+        "service": "html5-apps-repo-rt",
+        "authenticationType": "xsuaa",
+        "scope": [APPROVER, ADMIN],
+        "cacheControl": "no-cache, must-revalidate",
+        "csrfProtection": False,
+    },
+]
 
 
 def test_the_inbox_routes_need_approver_or_admin_before_the_catch_all():
@@ -88,11 +136,55 @@ def test_the_inbox_routes_need_approver_or_admin_before_the_catch_all():
         == sorted([ADMIN, APPROVER])
     assert sorted(next(r for r in routes if r["source"] == "^/inbox/?(\\?.*)?$")["scope"]) \
         == sorted([ADMIN, APPROVER])
-    # The page's scripts and styles: an approver without the user role reads them too.
-    assert sorted(next(r for r in routes if r["source"] == "^/static/(.*)$")["scope"]) \
-        == sorted([ADMIN, APPROVER, "$XSAPPNAME.user"])
     # The catch-all is unchanged.
     assert routes[-1]["source"] == "^(.*)$" and routes[-1]["scope"] == "$XSAPPNAME.user"
+
+
+def test_the_ui5_inbox_routes_snapshot_before_the_catch_all():
+    routes = _routes()
+    ui5 = [r for r in routes if r["source"].startswith("^/ui5inbox")]
+    assert ui5 == UI5_INBOX_ROUTES
+    sources = [r["source"] for r in routes]
+    positions = [sources.index(r["source"]) for r in UI5_INBOX_ROUTES]
+    assert positions == sorted(positions)
+    assert positions[-1] < sources.index("^(.*)$")
+
+
+def test_no_static_route_for_approvers():
+    """The vanilla page is gone, and nothing an approver-only user loads
+    (the redirect, the UI5 app from the HTML5 repository, UI5 from the ui5
+    destination, /ui5inbox/backend) is under /static: /static is the web
+    chat's and the admin's, behind the catch-all's user scope again."""
+    assert not [r for r in _routes() if r["source"].startswith("^/static")]
+
+
+def _mta() -> dict:
+    import yaml
+    return yaml.safe_load((ROOT / "mta.yaml").read_text())
+
+
+def test_the_ui5_inbox_module_is_built_and_deployed_like_ui5_ide():
+    modules = {m["name"]: m for m in _mta()["modules"]}
+    inbox, ide = modules["ui5-inbox"], modules["ui5-ide"]
+    assert inbox["type"] == "html5" and inbox["path"] == "ui5-inbox"
+    assert inbox["build-parameters"] == ide["build-parameters"]
+    deployer = modules["ui5-admin-deployer"]["build-parameters"]["requires"]
+    entry = next(r for r in deployer if r["name"] == "ui5-inbox")
+    assert entry == {"name": "ui5-inbox", "artifacts": ["ui5-inbox-content.zip"],
+                     "target-path": "resources/"}
+    app = next(m for m in modules.values() if m["type"] == "python")
+    assert "ui5-inbox/" in app["build-parameters"]["ignore"]
+
+
+def test_ci_runs_the_ui5_inbox_and_not_the_removed_page_test():
+    import yaml
+    text = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    jobs = yaml.safe_load(text)["jobs"]
+    job = jobs["ui5-inbox"]
+    assert job["defaults"]["run"]["working-directory"] == "ui5-inbox"
+    runs = [s.get("run") for s in job["steps"]]
+    assert runs == [s.get("run") for s in jobs["ui5-ide"]["steps"]]
+    assert "test_inbox_ui" not in text and "inbox_fake" not in text
 
 
 def _forwarded(url: str) -> tuple[str, str | None]:
@@ -121,7 +213,23 @@ def _forwarded(url: str) -> tuple[str, str | None]:
      "/inbox/api/items?status=decided"),
     ("/inbox/api/items/0f3a-1/decision", "^/inbox/api/(.*)$",
      "/inbox/api/items/0f3a-1/decision"),
-    ("/static/inbox/inbox.js?v=2", "^/static/(.*)$", "/static/inbox/inbox.js?v=2"),
+    # The SAPUI5 app.
+    ("/ui5inbox", "^/ui5inbox(\\?.*)?$", "/inbox"),
+    ("/ui5inbox?item=0f3a-1", "^/ui5inbox(\\?.*)?$", "/inbox?item=0f3a-1"),
+    ("/ui5inbox/", "^/ui5inbox/(\\?.*)?$", "/comagentinbox/index.html"),
+    ("/ui5inbox/?sap-ui-language=en", "^/ui5inbox/(\\?.*)?$",
+     "/comagentinbox/index.html"),
+    ("/ui5inboxes", "^(.*)$", "/ui5inboxes"),
+    ("/ui5inbox/Component-preload.js", "^/ui5inbox/(.*)$",
+     "/comagentinbox/Component-preload.js"),
+    ("/ui5inbox/resources/sap-ui-core.js", "^/ui5inbox/resources/(.*)$",
+     "/1.120.50/resources/sap-ui-core.js"),
+    ("/ui5inbox/backend/items?status=all", "^/ui5inbox/backend/(.*)$",
+     "/inbox/api/items?status=all"),
+    ("/ui5inbox/backend/items/0f3a-1/decision", "^/ui5inbox/backend/(.*)$",
+     "/inbox/api/items/0f3a-1/decision"),
+    # /static is the catch-all's again (user scope).
+    ("/static/chat/styles.css", "^(.*)$", "/static/chat/styles.css"),
     # Not the inbox: the catch-all (user scope), untouched.
     ("/inboxes", "^(.*)$", "/inboxes"),
 ])

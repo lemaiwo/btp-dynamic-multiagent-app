@@ -1,0 +1,31 @@
+<!DOCTYPE html>
+<html lang="en" style="height: 100%">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- No favicon: without this the browser asks for /favicon.ico, a route an
+         approver-only user cannot reach. -->
+    <link rel="icon" href="data:,">
+    <title>Inbox</title>
+    <script
+        id="sap-ui-bootstrap"
+        src="resources/sap-ui-core.js"
+        data-sap-ui-theme="sap_horizon"
+        data-sap-ui-async="true"
+        data-sap-ui-compat-version="edge"
+        data-sap-ui-resource-roots='{"com.agent.inbox": "./"}'
+        data-sap-ui-on-init="module:sap/ui/core/ComponentSupport"
+        data-sap-ui-frame-options="trusted">
+    </script>
+</head>
+<!-- A FlexibleColumnLayout fills its parent: the page must be full height. -->
+<body class="sapUiBody" style="height: 100%; margin: 0">
+    <div
+        data-sap-ui-component
+        data-name="com.agent.inbox"
+        data-id="container"
+        data-settings='{"id": "agentinbox"}'
+        style="height: 100%">
+    </div>
+</body>
+</html>
