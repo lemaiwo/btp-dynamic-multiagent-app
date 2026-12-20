@@ -1,0 +1,15 @@
+<mvc:View
+    controllerName="com.agent.inbox.controller.App"
+    xmlns:mvc="sap.ui.core.mvc"
+    xmlns:f="sap.f"
+    displayBlock="true"
+    height="100%">
+    <!-- The router places the list in the begin column and the detail (or
+         the empty "Select an item" page) in the mid column; the layout comes
+         from appView>/layout (controller/App.controller.ts). -->
+    <f:FlexibleColumnLayout
+        id="fcl"
+        layout="{appView>/layout}"
+        backgroundDesign="Solid"
+        stateChange=".onStateChange" />
+</mvc:View>

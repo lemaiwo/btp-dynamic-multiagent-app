@@ -1,0 +1,7 @@
+/* The text to decide on keeps its line breaks and scrolls inside its block. */
+.inboxTextBlock textarea {
+    font-family: var(--sapFontFamily);
+}
+.inboxReadOnlyText {
+    white-space: pre-wrap;
+}
