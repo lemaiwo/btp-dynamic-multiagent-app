@@ -1,0 +1,214 @@
+<mvc:View
+    controllerName="com.agent.inbox.controller.Detail"
+    xmlns="sap.m"
+    xmlns:mvc="sap.ui.core.mvc"
+    xmlns:f="sap.f"
+    xmlns:layout="sap.ui.layout">
+    <!-- Every server value (title, text, question, note, answer, names) is
+         bound as plain text: a Title, a Text or a read-only TextArea, never HTML. -->
+    <f:DynamicPage
+        id="detailPage"
+        toggleHeaderOnTitleClick="false"
+        busy="{detail>/loading}"
+        busyIndicatorDelay="0"
+        showFooter="{= ${detail>/waiting} &amp;&amp; !${detail>/error} }">
+        <f:title>
+            <f:DynamicPageTitle>
+                <f:heading>
+                    <Title id="detailTitle" text="{detail>/item/title}" level="H2" wrapping="true" />
+                </f:heading>
+                <f:navigationActions>
+                    <Button
+                        id="backButton"
+                        icon="sap-icon://nav-back"
+                        type="Transparent"
+                        tooltip="{i18n>detailBack}"
+                        visible="{appView>/single}"
+                        press=".onClose" />
+                    <Button
+                        id="closeButton"
+                        icon="sap-icon://decline"
+                        type="Transparent"
+                        tooltip="{i18n>detailClose}"
+                        visible="{= !${appView>/single} }"
+                        press=".onClose" />
+                </f:navigationActions>
+            </f:DynamicPageTitle>
+        </f:title>
+        <f:header>
+            <f:DynamicPageHeader pinnable="false" visible="{= !!${detail>/item} }">
+                <layout:HorizontalLayout allowWrapping="true">
+                    <layout:VerticalLayout class="sapUiMediumMarginEnd">
+                        <ObjectStatus
+                            id="kindStatus"
+                            title="{i18n>headerKind}"
+                            text="{path: 'detail>/item/kind', formatter: '.fmtKind'}"
+                            icon="{path: 'detail>/item/kind', formatter: '.fmtKindIcon'}"
+                            state="Information" />
+                        <ObjectAttribute id="workflowAttr" title="{i18n>headerWorkflow}" text="{detail>/item/workflow_name}" />
+                        <ObjectAttribute id="itemAttr" title="{i18n>headerItem}" text="{path: 'detail>/item/item_title', formatter: '.fmtPlace'}" />
+                    </layout:VerticalLayout>
+                    <layout:VerticalLayout>
+                        <ObjectAttribute
+                            id="waitingAttr"
+                            visible="{detail>/waiting}"
+                            text="{path: 'detail>/item/created_at', formatter: '.fmtWaiting'}" />
+                        <ObjectAttribute
+                            id="expiresAttr"
+                            visible="{detail>/waiting}"
+                            text="{path: 'detail>/item/expires_at', formatter: '.fmtExpires'}" />
+                        <ObjectStatus
+                            id="statusAttr"
+                            title="{i18n>headerStatus}"
+                            visible="{= !!${detail>/item} &amp;&amp; !${detail>/waiting} }"
+                            text="{parts: ['detail>/item/status', 'detail>/item/kind'], formatter: '.fmtStatus'}"
+                            state="{path: 'detail>/item/status', formatter: '.fmtStatusState'}" />
+                        <ObjectAttribute
+                            id="decidedAttr"
+                            title="{i18n>headerDecided}"
+                            visible="{= !!${detail>/item} &amp;&amp; !${detail>/waiting} }"
+                            text="{parts: ['detail>/item/status', 'detail>/item/kind', 'detail>/item/decided_by', 'detail>/item/decided_at'], formatter: '.fmtDecided'}" />
+                    </layout:VerticalLayout>
+                </layout:HorizontalLayout>
+            </f:DynamicPageHeader>
+        </f:header>
+        <f:content>
+            <VBox id="detailContent">
+                <MessageStrip
+                    id="detailError"
+                    type="Error"
+                    showIcon="true"
+                    class="sapUiSmallMarginBottom"
+                    text="{detail>/error}"
+                    visible="{= !!${detail>/error} }" />
+                <VBox id="itemBody" visible="{= !!${detail>/item} }">
+                    <Title id="questionTitle" text="{i18n>sectionQuestion}" level="H3" visible="{detail>/isInput}" />
+                    <TextArea
+                        id="questionText"
+                        class="inboxTextBlock sapUiSmallMarginBottom"
+                        value="{detail>/item/question}"
+                        editable="false"
+                        width="100%"
+                        growing="true"
+                        growingMaxLines="10"
+                        ariaLabelledBy="questionTitle"
+                        visible="{detail>/isInput}" />
+                    <Title
+                        id="textTitle"
+                        level="H3"
+                        text="{= ${detail>/isInput} ? ${i18n>sectionReceived} : ${i18n>sectionToApprove} }"
+                        visible="{= !${detail>/isInput} || !!${detail>/context} }" />
+                    <TextArea
+                        id="contextText"
+                        class="inboxTextBlock sapUiSmallMarginBottom"
+                        value="{detail>/context}"
+                        editable="false"
+                        width="100%"
+                        growing="true"
+                        growingMaxLines="20"
+                        ariaLabelledBy="textTitle"
+                        visible="{= !${detail>/isInput} || !!${detail>/context} }" />
+
+                    <!-- A decided item: what was answered and noted, read-only. -->
+                    <Title
+                        id="answerViewTitle"
+                        text="{i18n>sectionAnswer}"
+                        level="H3"
+                        visible="{= !${detail>/waiting} &amp;&amp; !!${detail>/item/answer} }" />
+                    <Text
+                        id="answerView"
+                        class="inboxReadOnlyText sapUiSmallMarginBottom"
+                        renderWhitespace="true"
+                        text="{detail>/item/answer}"
+                        visible="{= !${detail>/waiting} &amp;&amp; !!${detail>/item/answer} }" />
+                    <Title
+                        id="noteViewTitle"
+                        text="{i18n>sectionNote}"
+                        level="H3"
+                        visible="{= !${detail>/waiting} &amp;&amp; !!${detail>/item/note} }" />
+                    <Text
+                        id="noteView"
+                        class="inboxReadOnlyText sapUiSmallMarginBottom"
+                        renderWhitespace="true"
+                        text="{detail>/item/note}"
+                        visible="{= !${detail>/waiting} &amp;&amp; !!${detail>/item/note} }" />
+
+                    <!-- A waiting item: the answer (input only) and the note. -->
+                    <VBox id="decideForm" visible="{detail>/waiting}">
+                        <Label id="answerLabel" text="{i18n>answerLabel}" labelFor="answerInput" required="true" visible="{detail>/isInput}" />
+                        <TextArea
+                            id="answerInput"
+                            value="{detail>/answer}"
+                            valueLiveUpdate="true"
+                            valueState="{detail>/answerState}"
+                            valueStateText="{detail>/answerStateText}"
+                            placeholder="{i18n>answerPlaceholder}"
+                            required="true"
+                            rows="5"
+                            width="100%"
+                            growing="true"
+                            growingMaxLines="15"
+                            editable="{= !${detail>/sending} }"
+                            visible="{detail>/isInput}"
+                            liveChange=".onAnswerChange" />
+                        <Label id="noteLabel" text="{i18n>noteLabel}" labelFor="noteInput" />
+                        <TextArea
+                            id="noteInput"
+                            value="{detail>/note}"
+                            valueLiveUpdate="true"
+                            valueState="{detail>/noteState}"
+                            valueStateText="{detail>/noteStateText}"
+                            placeholder="{i18n>notePlaceholder}"
+                            rows="3"
+                            width="100%"
+                            growing="true"
+                            growingMaxLines="10"
+                            editable="{= !${detail>/sending} }"
+                            liveChange=".onNoteChange" />
+                        <MessageStrip
+                            id="formError"
+                            type="Error"
+                            showIcon="true"
+                            class="sapUiSmallMarginTop"
+                            text="{detail>/formError}"
+                            visible="{= !!${detail>/formError} }" />
+                    </VBox>
+                </VBox>
+            </VBox>
+        </f:content>
+        <!-- No action is the default: none is Emphasized, and each is disabled while a decision is sent. -->
+        <f:footer>
+            <OverflowToolbar id="detailFooter">
+                <ToolbarSpacer />
+                <Button
+                    id="approveButton"
+                    text="{i18n>approve}"
+                    type="Accept"
+                    visible="{= !${detail>/isInput} }"
+                    enabled="{= !${detail>/sending} }"
+                    press=".onApprove" />
+                <Button
+                    id="rejectButton"
+                    text="{i18n>reject}"
+                    type="Reject"
+                    visible="{= !${detail>/isInput} }"
+                    enabled="{= !${detail>/sending} }"
+                    press=".onReject" />
+                <Button
+                    id="answerButton"
+                    text="{i18n>sendAnswer}"
+                    type="Accept"
+                    visible="{detail>/isInput}"
+                    enabled="{= !${detail>/sending} }"
+                    press=".onAnswer" />
+                <Button
+                    id="declineButton"
+                    text="{i18n>decline}"
+                    type="Reject"
+                    visible="{detail>/isInput}"
+                    enabled="{= !${detail>/sending} }"
+                    press=".onDecline" />
+            </OverflowToolbar>
+        </f:footer>
+    </f:DynamicPage>
+</mvc:View>
