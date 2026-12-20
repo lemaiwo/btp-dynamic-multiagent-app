@@ -4600,8 +4600,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     the list refreshed and the next waiting item opened (or the empty page). A
     server 422 at `note` / `answer` marks the field, another goes to a
     `MessageStrip`; 409 and 404 show the server's text in a `MessageBox`, then
-    the item read-only; 401 a "session expired" box with Reload; 403 the "Agent
-    Approver role" strip. Both 401 and 403 stop polling for good.
+    the item read-only; any other refusal of a decision (a 403 of the
+    backend's Origin check, a 413, a 5xx) shows the server's text, or a fixed
+    one, in the form's strip and polling goes on (`decisionFailure` in
+    `model/inbox.ts`); only a 401 on a decision opens the "session expired"
+    box with Reload. A 401 or 403 on a READ (the list, the count, an item;
+    `InboxStore.handleAuth`) is the session box or the "Agent Approver role"
+    strip and stops polling for good.
   - **Polling** (`model/Poller.ts`): the list and count every 15 s while the
     page is visible AND had pointer or key input in the last 10 minutes (the
     ui5-admin bell's rule, so an open tab does not keep the approuter session
