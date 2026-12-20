@@ -1,0 +1,3 @@
+# node_modules/ and dist/ are covered by the root .gitignore
+.ui5/
+coverage/

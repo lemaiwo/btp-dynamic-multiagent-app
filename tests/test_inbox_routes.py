@@ -1,5 +1,6 @@
-"""The inbox API (``agents/inbox_routes.py``, ``/inbox/api``), the page
-``GET /inbox`` and what the admin approval routes answer for an input step.
+"""The inbox API (``agents/inbox_routes.py``, ``/inbox/api``), the redirect
+``GET /inbox`` to the SAPUI5 app and what the admin approval routes answer
+for an input step.
 
 Runs are driven with the fakes of ``tests/test_workflow_approval_runner.py``;
 the routes are called through the real app (local: no validator, principal
@@ -12,6 +13,7 @@ Run:  .venv/Scripts/python -m pytest tests/test_inbox_routes.py -q
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -159,11 +161,28 @@ async def test_count_counts_the_waiting_items_of_both_kinds(client):
     assert (await client.get(f"{API}/count")).json() == {"waiting": 2}
 
 
-async def test_the_page_is_served(client):
-    r = await client.get("/inbox")
-    assert r.status_code == 200
-    assert r.headers["content-type"].startswith("text/html")
-    assert '<main id="inbox">' in r.text
+@pytest.mark.parametrize("url, location", [
+    ("/inbox", "/ui5inbox/"),
+    ("/inbox/", "/ui5inbox/"),
+    ("/inbox?item=0f3a-1", "/ui5inbox/#/items/0f3a-1"),
+    ("/inbox?item=6f1c2a9e-0b7d-4e55-9a51-3c2b8d4e7f10",
+     "/ui5inbox/#/items/6f1c2a9e-0b7d-4e55-9a51-3c2b8d4e7f10"),
+    # An id that is not of the API's form gets no fragment (and is not echoed).
+    ("/inbox?item=../admin", "/ui5inbox/"),
+    ("/inbox?item=ABC", "/ui5inbox/"),
+    ("/inbox?item=", "/ui5inbox/"),
+    ("/inbox?item=" + "a" * 37, "/ui5inbox/"),
+    ("/inbox?item=0f3a%0d%0aSet-Cookie:x", "/ui5inbox/"),
+    # Two item parameters: ambiguous, no fragment.
+    ("/inbox?item=0f3a&item=0f3b", "/ui5inbox/"),
+    # Any other query is not carried over.
+    ("/inbox?next=https://evil.example", "/ui5inbox/"),
+])
+async def test_the_inbox_address_redirects_to_the_ui5_app(client, url, location):
+    r = await client.get(url, follow_redirects=False)
+    assert r.status_code == 307, url
+    assert r.headers["location"] == location
+    assert r.text == ""
 
 
 # ---------------------------------------------------------------------------
@@ -292,11 +311,44 @@ async def test_a_refused_body_is_one_fixed_text(client, body, status, detail):
     assert (await client.get(f"{API}/items/{input_id}")).json()["status"] == "waiting"
 
 
-async def test_a_body_over_16_kb_is_413(client):
+FOUR_BYTES = "\U0001F600"  # one code point, four bytes in UTF-8
+
+
+def _raw(body: dict, pad: int = 0) -> bytes:
+    """The body as a browser's JSON.stringify sends it: UTF-8, not escaped."""
+    return (json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            + " " * pad).encode("utf-8")
+
+
+async def test_the_longest_answer_and_note_in_four_byte_characters_pass(client):
     _, input_id, _ = await waiting_input()
-    r = await post(client, f"{API}/items/{input_id}/decision",
-                   {"decision": "answer", "answer": "x" * 17_000})
+    body = _raw({"decision": "answer", "answer": FOUR_BYTES * step_input.ANSWER_MAX,
+                 "note": FOUR_BYTES * approvals.NOTE_MAX})
+    assert len(body) > 16 * 1024 * 5  # far over the old 16 KB limit
+    r = await post(client, f"{API}/items/{input_id}/decision", body)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "approved"
+    assert r.json()["answer"] == FOUR_BYTES * step_input.ANSWER_MAX
+
+
+async def test_a_body_of_exactly_the_limit_is_read(client):
+    _, input_id, _ = await waiting_input()
+    body = _raw({"decision": "answer", "answer": "x"})
+    body = _raw({"decision": "answer", "answer": "x"}, admin_routes.BODY_MAX - len(body))
+    assert len(body) == admin_routes.BODY_MAX
+    r = await post(client, f"{API}/items/{input_id}/decision", body)
+    assert r.status_code == 200, r.text
+
+
+async def test_a_body_one_byte_over_the_limit_is_413(client):
+    _, input_id, _ = await waiting_input()
+    body = _raw({"decision": "answer", "answer": "x"})
+    body = _raw({"decision": "answer", "answer": "x"}, admin_routes.BODY_MAX + 1 - len(body))
+    assert len(body) == admin_routes.BODY_MAX + 1
+    r = await post(client, f"{API}/items/{input_id}/decision", body)
     assert (r.status_code, r.json()) == (413, {"detail": admin_routes.TOO_LARGE})
+    assert admin_routes.TOO_LARGE == "The request body is larger than 96 KB"
+    assert (await client.get(f"{API}/items/{input_id}")).json()["status"] == "waiting"
 
 
 async def test_unknown_id_is_404_and_a_second_decision_409(client):
@@ -422,9 +474,16 @@ async def test_every_route_needs_an_approver(monkeypatch, token, expected):
         for r in (await c.get(f"{API}/me", headers=headers),
                   await c.get(f"{API}/count", headers=headers),
                   await c.get(f"{API}/items", headers=headers),
-                  await c.get(f"{API}/items/{input_id}", headers=headers),
-                  await c.get("/inbox", headers=headers)):
+                  await c.get(f"{API}/items/{input_id}", headers=headers)):
             assert r.status_code == expected, r.url
+        # The address people use redirects to the UI5 app, approvers only.
+        r = await c.get(f"/inbox?item={input_id}", headers=headers,
+                        follow_redirects=False)
+        assert r.status_code == (307 if expected == 200 else expected)
+        if expected == 200:
+            assert r.headers["location"] == f"/ui5inbox/#/items/{input_id}"
+        else:
+            assert "location" not in r.headers
         r = await c.post(f"{API}/items/{input_id}/decision", headers=headers,
                          json={"decision": "reject"})
         await drain()

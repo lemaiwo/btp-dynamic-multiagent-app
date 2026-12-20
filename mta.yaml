@@ -3,7 +3,7 @@
 _schema-version: "3.2"
 ID: pydantic-agent
 description: Dynamic multi-agent Pydantic AI application for SAP BTP management
-version: 2.61.0
+version: 2.62.0
 
 parameters:
   # Sequential on purpose. xs-security.json grants the JOBSCHEDULER scope with
@@ -49,6 +49,7 @@ modules:
         - "approuter/"
         - "ui5-admin/"
         - "ui5-ide/"
+        - "ui5-inbox/"
         # Local-only material: landscape/customer specific or dev tooling.
         # Nothing here is read by app.py, agents/ or the before-start hook.
         - ".sdd/"
@@ -245,6 +246,17 @@ modules:
       supported-platforms: []
       build-result: dist
 
+  - name: ui5-inbox
+    type: html5
+    path: ui5-inbox
+    build-parameters:
+      builder: custom
+      commands:
+        - npm ci
+        - npm run build:ui5
+      supported-platforms: []
+      build-result: dist
+
   - name: ui5-admin-deployer
     type: com.sap.application.content
     path: .
@@ -262,6 +274,10 @@ modules:
         - name: ui5-ide
           artifacts:
             - ui5-ide-content.zip
+          target-path: resources/
+        - name: ui5-inbox
+          artifacts:
+            - ui5-inbox-content.zip
           target-path: resources/
 
 resources:

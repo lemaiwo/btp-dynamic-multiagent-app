@@ -59,7 +59,7 @@ function unauthorized(res) {
 }
 
 /**
- * JSON request to a same-origin URL (the inbox page uses it for /inbox/api).
+ * JSON request to a same-origin URL (the Inbox badge uses it for /inbox/api/count).
  * Returns parsed JSON, or null for 204. Throws ApiError.
  */
 export async function requestUrl(url, { method = 'GET', body, headers, signal } = {}) {

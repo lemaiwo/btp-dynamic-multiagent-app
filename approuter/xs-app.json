@@ -156,6 +156,47 @@
       "csrfProtection": false
     },
     {
+      "source": "^/ui5inbox/resources/(.*)$",
+      "target": "/1.120.50/resources/$1",
+      "destination": "ui5",
+      "authenticationType": "none",
+      "csrfProtection": false
+    },
+    {
+      "source": "^/ui5inbox/backend/(.*)$",
+      "target": "/inbox/api/$1",
+      "destination": "pydantic-agent-backend",
+      "authenticationType": "xsuaa",
+      "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"],
+      "csrfProtection": false
+    },
+    {
+      "source": "^/ui5inbox(\\?.*)?$",
+      "target": "/inbox$1",
+      "destination": "pydantic-agent-backend",
+      "authenticationType": "xsuaa",
+      "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"],
+      "csrfProtection": false
+    },
+    {
+      "source": "^/ui5inbox/(\\?.*)?$",
+      "target": "/comagentinbox/index.html",
+      "service": "html5-apps-repo-rt",
+      "authenticationType": "xsuaa",
+      "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"],
+      "cacheControl": "no-cache, must-revalidate",
+      "csrfProtection": false
+    },
+    {
+      "source": "^/ui5inbox/(.*)$",
+      "target": "/comagentinbox/$1",
+      "service": "html5-apps-repo-rt",
+      "authenticationType": "xsuaa",
+      "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"],
+      "cacheControl": "no-cache, must-revalidate",
+      "csrfProtection": false
+    },
+    {
       "source": "^/inbox/api/(.*)$",
       "target": "/inbox/api/$1",
       "destination": "pydantic-agent-backend",
@@ -170,14 +211,6 @@
       "authenticationType": "xsuaa",
       "csrfProtection": false,
       "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"]
-    },
-    {
-      "source": "^/static/(.*)$",
-      "target": "/static/$1",
-      "destination": "pydantic-agent-backend",
-      "authenticationType": "xsuaa",
-      "csrfProtection": false,
-      "scope": ["$XSAPPNAME.user", "$XSAPPNAME.approver", "$XSAPPNAME.admin"]
     },
     {
       "source": "^(.*)$",
