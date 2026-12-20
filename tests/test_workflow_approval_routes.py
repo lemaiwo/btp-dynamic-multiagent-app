@@ -84,6 +84,8 @@ LIST_KEYS = {
     "decided_at", "created_at", "expires_at", "workflow_name", "item_title",
     # 2.61.0: the waiting step's kind (approval | input); an input's answer.
     "kind",
+    # 2.63.0: the decider's name from their token, or null.
+    "decided_by_name",
 }
 ONE_KEYS = LIST_KEYS | {"text", "note", "answer"}
 

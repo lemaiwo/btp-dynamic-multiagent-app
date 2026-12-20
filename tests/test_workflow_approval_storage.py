@@ -265,9 +265,12 @@ def test_the_model_columns():
         "resume_status", "note", "decided_by", "decided_at", "created_at", "expires_at",
         # Generation 18 (the input step).
         "kind", "answer",
+        # Generation 19 (the decider's name).
+        "decided_by_name",
     }
     for name in ("item_run_id", "branch_key", "text", "state_json", "resume_status",
-                 "note", "decided_by", "decided_at", "expires_at", "answer"):
+                 "note", "decided_by", "decided_at", "expires_at", "answer",
+                 "decided_by_name"):
         assert cols[name].nullable, name
     # NOT NULL with a server default: HDI and _ensure_column add it to a
     # table that holds rows.
