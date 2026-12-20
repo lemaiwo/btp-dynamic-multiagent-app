@@ -78,14 +78,18 @@ STATUS_ALL = "all"
 # An approval id is a uuid4 string; anything else cannot name a row. Always
 # `fullmatch`: `$` would also match before a trailing newline.
 ID_RE = re.compile(r"[0-9a-f-]{1,36}")
-BODY_MAX = 16 * 1024
+# The body of a decision: an input's answer (``step_input.ANSWER_MAX``, 20,000
+# code points) and a note (``NOTE_MAX``, 2,000), each up to four UTF-8 bytes
+# a code point as a browser's JSON.stringify sends them (88,000 bytes), plus
+# the keys and the decision. 16 KB refused a valid answer.
+BODY_MAX = 96 * 1024
 DECISIONS = ("approve", "reject", "answer")
 _BODY_KEYS = {"decision", "note", "answer"}
 
 # The fixed answers. A refusal names the field and the rule, never a value.
 STATUS_REFUSED = "status must be waiting, approved, rejected, expired or all"
 NOT_FOUND = "Approval not found"
-TOO_LARGE = "The request body is larger than 16 KB"
+TOO_LARGE = "The request body is larger than 96 KB"
 BODY_REFUSED = "The body must be a JSON object"
 KEYS_REFUSED = (
     "The body must hold decision and, optionally, note and answer, and nothing else"

@@ -171,7 +171,15 @@
       "csrfProtection": false
     },
     {
-      "source": "^/ui5inbox/?(\\?.*)?$",
+      "source": "^/ui5inbox(\\?.*)?$",
+      "target": "/inbox$1",
+      "destination": "pydantic-agent-backend",
+      "authenticationType": "xsuaa",
+      "scope": ["$XSAPPNAME.approver", "$XSAPPNAME.admin"],
+      "csrfProtection": false
+    },
+    {
+      "source": "^/ui5inbox/(\\?.*)?$",
       "target": "/comagentinbox/index.html",
       "service": "html5-apps-repo-rt",
       "authenticationType": "xsuaa",

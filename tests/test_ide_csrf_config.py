@@ -40,7 +40,8 @@ BASELINE = {
         # /inbox/api; the app's Origin check covers /inbox/api.
         "^/ui5inbox/resources/(.*)$": False,
         "^/ui5inbox/backend/(.*)$": False,
-        "^/ui5inbox/?(\\?.*)?$": False,
+        "^/ui5inbox(\\?.*)?$": False,
+        "^/ui5inbox/(\\?.*)?$": False,
         "^/ui5inbox/(.*)$": False,
         # The inbox API (agents/inbox_routes.py) and the address /inbox, which
         # redirects to /ui5inbox/: csrf off like /chat.

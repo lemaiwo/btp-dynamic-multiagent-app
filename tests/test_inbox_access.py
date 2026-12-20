@@ -90,8 +90,19 @@ UI5_INBOX_ROUTES = [
         "scope": [APPROVER, ADMIN],
         "csrfProtection": False,
     },
+    # Without the slash the page's relative "resources/" would resolve to
+    # /resources/ (the catch-all, user scope): the backend's /inbox redirects
+    # to /ui5inbox/ instead.
     {
-        "source": "^/ui5inbox/?(\\?.*)?$",
+        "source": "^/ui5inbox(\\?.*)?$",
+        "target": "/inbox$1",
+        "destination": "pydantic-agent-backend",
+        "authenticationType": "xsuaa",
+        "scope": [APPROVER, ADMIN],
+        "csrfProtection": False,
+    },
+    {
+        "source": "^/ui5inbox/(\\?.*)?$",
         "target": "/comagentinbox/index.html",
         "service": "html5-apps-repo-rt",
         "authenticationType": "xsuaa",
@@ -203,10 +214,12 @@ def _forwarded(url: str) -> tuple[str, str | None]:
     ("/inbox/api/items/0f3a-1/decision", "^/inbox/api/(.*)$",
      "/inbox/api/items/0f3a-1/decision"),
     # The SAPUI5 app.
-    ("/ui5inbox", "^/ui5inbox/?(\\?.*)?$", "/comagentinbox/index.html"),
-    ("/ui5inbox/", "^/ui5inbox/?(\\?.*)?$", "/comagentinbox/index.html"),
-    ("/ui5inbox/?sap-ui-language=en", "^/ui5inbox/?(\\?.*)?$",
+    ("/ui5inbox", "^/ui5inbox(\\?.*)?$", "/inbox"),
+    ("/ui5inbox?item=0f3a-1", "^/ui5inbox(\\?.*)?$", "/inbox?item=0f3a-1"),
+    ("/ui5inbox/", "^/ui5inbox/(\\?.*)?$", "/comagentinbox/index.html"),
+    ("/ui5inbox/?sap-ui-language=en", "^/ui5inbox/(\\?.*)?$",
      "/comagentinbox/index.html"),
+    ("/ui5inboxes", "^(.*)$", "/ui5inboxes"),
     ("/ui5inbox/Component-preload.js", "^/ui5inbox/(.*)$",
      "/comagentinbox/Component-preload.js"),
     ("/ui5inbox/resources/sap-ui-core.js", "^/ui5inbox/resources/(.*)$",

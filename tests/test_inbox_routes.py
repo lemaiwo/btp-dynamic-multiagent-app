@@ -13,6 +13,7 @@ Run:  .venv/Scripts/python -m pytest tests/test_inbox_routes.py -q
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import sys
 from datetime import datetime, timedelta, timezone
@@ -310,11 +311,44 @@ async def test_a_refused_body_is_one_fixed_text(client, body, status, detail):
     assert (await client.get(f"{API}/items/{input_id}")).json()["status"] == "waiting"
 
 
-async def test_a_body_over_16_kb_is_413(client):
+FOUR_BYTES = "\U0001F600"  # one code point, four bytes in UTF-8
+
+
+def _raw(body: dict, pad: int = 0) -> bytes:
+    """The body as a browser's JSON.stringify sends it: UTF-8, not escaped."""
+    return (json.dumps(body, ensure_ascii=False, separators=(",", ":"))
+            + " " * pad).encode("utf-8")
+
+
+async def test_the_longest_answer_and_note_in_four_byte_characters_pass(client):
     _, input_id, _ = await waiting_input()
-    r = await post(client, f"{API}/items/{input_id}/decision",
-                   {"decision": "answer", "answer": "x" * 17_000})
+    body = _raw({"decision": "answer", "answer": FOUR_BYTES * step_input.ANSWER_MAX,
+                 "note": FOUR_BYTES * approvals.NOTE_MAX})
+    assert len(body) > 16 * 1024 * 5  # far over the old 16 KB limit
+    r = await post(client, f"{API}/items/{input_id}/decision", body)
+    assert r.status_code == 200, r.text
+    assert r.json()["status"] == "approved"
+    assert r.json()["answer"] == FOUR_BYTES * step_input.ANSWER_MAX
+
+
+async def test_a_body_of_exactly_the_limit_is_read(client):
+    _, input_id, _ = await waiting_input()
+    body = _raw({"decision": "answer", "answer": "x"})
+    body = _raw({"decision": "answer", "answer": "x"}, admin_routes.BODY_MAX - len(body))
+    assert len(body) == admin_routes.BODY_MAX
+    r = await post(client, f"{API}/items/{input_id}/decision", body)
+    assert r.status_code == 200, r.text
+
+
+async def test_a_body_one_byte_over_the_limit_is_413(client):
+    _, input_id, _ = await waiting_input()
+    body = _raw({"decision": "answer", "answer": "x"})
+    body = _raw({"decision": "answer", "answer": "x"}, admin_routes.BODY_MAX + 1 - len(body))
+    assert len(body) == admin_routes.BODY_MAX + 1
+    r = await post(client, f"{API}/items/{input_id}/decision", body)
     assert (r.status_code, r.json()) == (413, {"detail": admin_routes.TOO_LARGE})
+    assert admin_routes.TOO_LARGE == "The request body is larger than 96 KB"
+    assert (await client.get(f"{API}/items/{input_id}")).json()["status"] == "waiting"
 
 
 async def test_unknown_id_is_404_and_a_second_decision_409(client):

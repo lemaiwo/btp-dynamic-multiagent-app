@@ -407,15 +407,28 @@ async def test_a_refused_body_is_one_fixed_text_and_decides_nothing(client, body
     assert fakes["first"].prompts == []
 
 
-async def test_a_body_over_16_kb_is_refused_unread(client):
+async def test_a_body_over_96_kb_is_refused_unread(client):
     run_id, _ = await waiting_branch()
     (only,) = await approval_rows(run_id)
-    body = json.dumps({"decision": "approve", "note": SECRET * 2000})
+    body = json.dumps({"decision": "approve", "note": SECRET * 8000})
+    assert len(body.encode()) > routes.BODY_MAX
     r = await decide_route(client, only.id, body)
     assert r.status_code == 413
-    assert r.json() == {"detail": routes.TOO_LARGE}
+    assert r.json() == {"detail": "The request body is larger than 96 KB"}
     assert SECRET not in r.text
     assert (await get_one(only.id)).status == "waiting"
+
+
+async def test_a_long_note_in_four_byte_characters_is_not_refused_for_its_size(client):
+    """2,000 code points of four bytes each (8 KB) and more over 16 KB in
+    whitespace: the size is no reason to refuse it (the old limit was 16 KB)."""
+    run_id, _ = await waiting_branch()
+    (only,) = await approval_rows(run_id)
+    body = json.dumps({"decision": "reject", "note": "\U0001F600" * 2000},
+                      ensure_ascii=False) + " " * 20_000
+    r = await decide_route(client, only.id, body.encode("utf-8"))
+    assert r.status_code == 200, r.text
+    assert (await get_one(only.id)).status == "rejected"
 
 
 async def test_a_null_note_is_no_note(client):
