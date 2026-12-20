@@ -65,7 +65,7 @@ export default class FakeBackend {
 
     /** Ids are hex and dashes, as the server's uuids (`ID_RE`). */
     public static seed(): InboxItemDetail[] {
-        const base = { decided_by: null, decided_at: null, resume_status: null, note: null, answer: null };
+        const base = { decided_by: null, decided_by_name: null, decided_at: null, resume_status: null, note: null, answer: null };
         return [
             {
                 ...base, id: "a1", kind: "approval", title: "Approve the invoice batch", workflow_name: "Invoice run",
@@ -86,7 +86,7 @@ export default class FakeBackend {
             {
                 ...base, id: "d1", kind: "input", title: "Delivery date", workflow_name: "Onboarding",
                 item_title: "Laptop", status: "approved", created_at: iso(-30), expires_at: iso(100),
-                decided_by: "ann@example.com", decided_at: iso(-20), resume_status: "finished",
+                decided_by: "ann@example.com", decided_by_name: "Ann Peeters", decided_at: iso(-20), resume_status: "finished",
                 question: "When?", text: "When?", answer: "Monday", note: "Checked with IT"
             },
             {
@@ -100,7 +100,7 @@ export default class FakeBackend {
     public add(item: Partial<InboxItemDetail> & { id: string; title: string }): void {
         this.items.unshift({
             kind: "approval", workflow_name: "Late run", item_title: null, status: "waiting", created_at: iso(0),
-            expires_at: null, decided_by: null, decided_at: null, resume_status: null, text: "late",
+            expires_at: null, decided_by: null, decided_by_name: null, decided_at: null, resume_status: null, text: "late",
             question: null, note: null, answer: null, ...item
         });
     }
@@ -110,6 +110,7 @@ export default class FakeBackend {
         const item = this.find(id)!;
         item.status = "approved";
         item.decided_by = "someone@example.com";
+        item.decided_by_name = "Some One";
         item.decided_at = iso(0);
         if (item.kind === "input") {
             item.answer = "Given elsewhere";
@@ -207,10 +208,10 @@ export default class FakeBackend {
     }
 
     private static row(item: InboxItemDetail): InboxItem {
-        const { id, kind, title, workflow_name, item_title, status, created_at, expires_at, decided_by, decided_at,
-            resume_status } = item;
-        return { id, kind, title, workflow_name, item_title, status, created_at, expires_at, decided_by, decided_at,
-            resume_status };
+        const { id, kind, title, workflow_name, item_title, status, created_at, expires_at, decided_by,
+            decided_by_name, decided_at, resume_status } = item;
+        return { id, kind, title, workflow_name, item_title, status, created_at, expires_at, decided_by,
+            decided_by_name, decided_at, resume_status };
     }
 
     /** The refusal order of read_decision_body and decide_or_refuse. */
@@ -285,7 +286,9 @@ export default class FakeBackend {
             });
         }
         item.status = decision === "reject" ? "rejected" : "approved";
+        // As the server: the user id, and the name its token gives (local dev: none).
         item.decided_by = "local-dev";
+        item.decided_by_name = null;
         item.decided_at = iso(0);
         item.note = typeof note === "string" && note ? note : null;
         item.answer = decision === "answer" ? String(answer) : null;

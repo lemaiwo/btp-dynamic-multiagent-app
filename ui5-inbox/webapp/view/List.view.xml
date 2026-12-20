@@ -94,7 +94,7 @@
                         </secondStatus>
                         <attributes>
                             <ObjectAttribute text="{parts: ['inbox>workflow_name', 'inbox>item_title'], formatter: '.fmtWhere'}" />
-                            <ObjectAttribute text="{parts: ['inbox>status', 'inbox>kind', 'inbox>created_at', 'inbox>decided_by', 'inbox>decided_at'], formatter: '.fmtListWhen'}" />
+                            <ObjectAttribute text="{parts: ['inbox>status', 'inbox>kind', 'inbox>created_at', 'inbox>decided_by', 'inbox>decided_by_name', 'inbox>decided_at'], formatter: '.fmtListWhen'}" />
                         </attributes>
                     </ObjectListItem>
                 </List>

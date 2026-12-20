@@ -90,10 +90,13 @@ export default abstract class BaseController extends Controller {
         return this.say(expiresPhrase({ expires_at: expiresAt }, new Date()));
     }
 
-    public fmtDecided(status: string, kind: string, decidedBy: string | null, decidedAt: string | null): string {
+    public fmtDecided(status: string, kind: string, decidedBy: string | null, decidedByName: string | null,
+        decidedAt: string | null): string {
         if (!status) {
             return "";
         }
-        return this.say(decidedPhrase({ status, kind, decided_by: decidedBy, decided_at: decidedAt }, new Date()));
+        return this.say(decidedPhrase({
+            status, kind, decided_by: decidedBy, decided_by_name: decidedByName, decided_at: decidedAt
+        }, new Date()));
     }
 }
