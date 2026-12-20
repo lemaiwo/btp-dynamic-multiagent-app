@@ -7,7 +7,8 @@ import type TextArea from "sap/m/TextArea";
 import type Common from "./pages/Common";
 import { backend } from "./pages/Common";
 import {
-    DETAIL, LIST, iPress, iSearch, iSelect, iShowTab, theControlIsVisible, theDetailShows, theHashIs, theLayoutIs, theListShows
+    DETAIL, LIST, iPress, iSearch, iSelect, iShowTab, theControlIsVisible, theDetailShows, theFieldIs, theHashIs,
+    theLayoutIs, theListShows
 } from "./pages/Inbox";
 
 QUnit.module("List journey");
@@ -219,6 +220,39 @@ opaTest("an empty inbox says nothing is waiting", function (Given: Common, When:
             Opa5.assert.strictEqual(tabs.getItems()[0].getText(), "Waiting (0)");
         }
     });
+
+    Then.iStopTheApp();
+});
+
+opaTest("closed, then pressed again: the item is read again (it may be decided elsewhere)", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("items/a2");
+
+    theDetailShows(Then, "Cost centre");
+    iPress(When, "closeButton");
+    theHashIs(Then, "");
+    When.waitFor({ success: function () { backend.decideElsewhere("a2"); } });
+    iSelect(When, "Cost centre");
+    theHashIs(Then, "items/a2");
+    theFieldIs(Then, "statusAttr", "text", "Answered", "the item as it is now, not as it was");
+    theControlIsVisible(Then, "answerView", true);
+
+    Then.iStopTheApp();
+});
+
+opaTest("an item without a workflow shows no dangling \"Main line\"", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("", {
+        setup: (fake) => {
+            fake.add({ id: "n1", title: "No workflow", workflow_name: null, item_title: null });
+            fake.add({ id: "n2", title: "No workflow, an item", workflow_name: null, item_title: "Batch 9" });
+        }
+    });
+
+    theListShows(Then, ["No workflow, an item", "No workflow", ...["Approve the invoice batch", "Cost centre", "Release the purchase order"]],
+        (rows) => {
+            Opa5.assert.strictEqual(rows[0].where, "Batch 9", "the item alone");
+            Opa5.assert.strictEqual(rows[1].where, "", "nothing at all");
+            Opa5.assert.strictEqual(rows[3].where, "Onboarding \u00b7 Main line", "a workflow's main line as before");
+        });
 
     Then.iStopTheApp();
 });

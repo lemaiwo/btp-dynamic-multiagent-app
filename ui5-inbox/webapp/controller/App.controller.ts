@@ -21,9 +21,11 @@ import type { InboxError } from "../service/InboxService";
  * alone and the detail in full screen (`appView>/single` shows its back
  * button). Re-decided at every state change of the layout (its width known or changed).
  *
- * Polling (model/Poller): the list every 15 s while the page is visible and
- * no decision is sent, started after the first load, stopped for good after a
- * 401 or 403. A 401 is a "session expired" box with Reload; a 403 the role
+ * Polling (model/Poller): the list every 15 s while the page is visible, in
+ * use (pointer or key input in the last 10 minutes, as the ui5-admin bell)
+ * and no decision is sent; started after the first load; a chain stopped by
+ * idleness starts again on the next input; stopped for good after a 401 or a
+ * 403 of the list. A 401 is a "session expired" box with Reload; a 403 the role
  * strip on the list page (the store's `/forbidden`).
  *
  * @namespace com.agent.inbox.controller
@@ -32,6 +34,9 @@ export default class App extends BaseController {
 
     /** The refresh interval; a static so a test could shorten it. */
     public static pollMs = 15000;
+
+    /** No input for this long: the poll stops until the next input. */
+    public static pollIdleMs = 600000;
 
     private helper?: FlexibleColumnLayoutSemanticHelper;
     private poller?: Poller;
@@ -60,13 +65,25 @@ export default class App extends BaseController {
             visible: () => document.visibilityState !== "hidden",
             busy: () => store.getModel().getProperty("/sending") === true,
             tick: () => store.refresh(),
+            now: () => Date.now(),
             setTimer: (fn, ms) => setTimeout(fn, ms),
             clearTimer: (id) => clearTimeout(id as ReturnType<typeof setTimeout>),
             onVisibilityChange: (fn) => {
                 document.addEventListener("visibilitychange", fn);
                 return () => document.removeEventListener("visibilitychange", fn);
+            },
+            onInput: (fn) => {
+                // Capturing and passive: only the time of the input is noted,
+                // and a control that stops the event must not hide it.
+                const options = { capture: true, passive: true };
+                document.addEventListener("pointerdown", fn, options);
+                document.addEventListener("keydown", fn, options);
+                return () => {
+                    document.removeEventListener("pointerdown", fn, true);
+                    document.removeEventListener("keydown", fn, true);
+                };
             }
-        }, App.pollMs);
+        }, App.pollMs, App.pollIdleMs);
         void store.refresh().then(() => this.poller?.start());
     }
 

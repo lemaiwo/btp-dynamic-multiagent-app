@@ -5,7 +5,7 @@ import type Model from "sap/ui/model/Model";
 import type Component from "../Component";
 import type InboxService from "../service/InboxService";
 import type InboxStore from "../model/InboxStore";
-import { kindKey, statusKey, statusState } from "../model/inbox";
+import { kindKey, statusKey, statusState, wherePhrase } from "../model/inbox";
 import { decidedPhrase, expiresPhrase, waitingPhrase, type Phrase } from "../model/when";
 
 /**
@@ -70,7 +70,8 @@ export default abstract class BaseController extends Controller {
     }
 
     public fmtWhere(workflow: unknown, itemTitle: unknown): string {
-        return this.text("whereText", [typeof workflow === "string" ? workflow : "", this.fmtPlace(itemTitle)]);
+        const phrase = wherePhrase(workflow, itemTitle);
+        return phrase ? this.text(phrase.key, phrase.args) : "";
     }
 
     public fmtStatus(status: unknown, kind: unknown): string {

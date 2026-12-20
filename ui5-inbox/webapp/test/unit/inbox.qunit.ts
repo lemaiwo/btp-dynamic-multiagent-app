@@ -1,6 +1,6 @@
 import {
-    LIMITS, checkAnswer, checkNote, contextOf, decisionBody, doneKey, kindKey, nextSelection, refusedField,
-    statusKey, statusState, type InboxItemDetail
+    LIMITS, checkAnswer, checkNote, contextOf, decisionBody, decisionFailure, doneKey, kindKey, nextSelection,
+    refusedField, statusKey, statusState, wherePhrase, type InboxItemDetail
 } from "com/agent/inbox/model/inbox";
 
 QUnit.module("inbox: wording");
@@ -79,6 +79,56 @@ QUnit.test("a 422 names the field it refused", function (assert) {
     assert.strictEqual(refusedField("answer: must be 1 to 20,000 characters"), "answer");
     assert.strictEqual(refusedField("An input step takes the decision answer or reject"), null);
     assert.strictEqual(refusedField(""), null);
+});
+
+QUnit.module("inbox: a refused decision");
+
+QUnit.test("a 401 is the expired session, for the app shell", function (assert) {
+    assert.deepEqual(decisionFailure(401, ""), { action: "session" });
+});
+
+QUnit.test("a 409 or 404 is shown with the server's text, then the item is read again", function (assert) {
+    assert.deepEqual(decisionFailure(409, "This approval was already decided."),
+        { action: "reread", text: "This approval was already decided." });
+    assert.deepEqual(decisionFailure(404, "Approval not found"), { action: "reread", text: "Approval not found" });
+});
+
+QUnit.test("a 422 that names a field goes to that field", function (assert) {
+    assert.deepEqual(decisionFailure(422, "note: must be at most 2,000 characters"),
+        { action: "field", field: "note", text: "note: must be at most 2,000 characters" });
+    assert.deepEqual(decisionFailure(422, "answer: must not contain control characters"),
+        { action: "field", field: "answer", text: "answer: must not contain control characters" });
+});
+
+QUnit.test("a 403 of a decision is a form error with the server's text, not the role message", function (assert) {
+    assert.deepEqual(decisionFailure(403, "Cross-site request refused"),
+        { action: "form", text: "Cross-site request refused" });
+});
+
+QUnit.test("a 413 and a 422 of the whole decision show the server's text in the form", function (assert) {
+    assert.deepEqual(decisionFailure(413, "The request body is larger than 64 KB"),
+        { action: "form", text: "The request body is larger than 64 KB" });
+    assert.deepEqual(decisionFailure(422, "The body must hold decision and nothing else"),
+        { action: "form", text: "The body must hold decision and nothing else" });
+});
+
+QUnit.test("no server text: the form says the decision could not be sent", function (assert) {
+    assert.deepEqual(decisionFailure(0, ""), { action: "form", text: "" });
+    assert.deepEqual(decisionFailure(500, ""), { action: "form", text: "" });
+    assert.deepEqual(decisionFailure(403, ""), { action: "form", text: "" });
+});
+
+QUnit.module("inbox: where an item comes from");
+
+QUnit.test("workflow and item, or the main line", function (assert) {
+    assert.deepEqual(wherePhrase("Invoice run", "Batch 7"), { key: "whereText", args: ["Invoice run", "Batch 7"] });
+    assert.deepEqual(wherePhrase("Onboarding", null), { key: "whereMainLine", args: ["Onboarding"] });
+});
+
+QUnit.test("no workflow: never a dangling \" \u00b7 Main line\"", function (assert) {
+    assert.deepEqual(wherePhrase(null, "Batch 7"), { key: "plainText", args: ["Batch 7"] });
+    assert.strictEqual(wherePhrase(null, null), null);
+    assert.strictEqual(wherePhrase("", ""), null);
 });
 
 QUnit.module("inbox: the text block");

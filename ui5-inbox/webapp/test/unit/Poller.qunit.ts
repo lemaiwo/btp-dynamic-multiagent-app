@@ -7,8 +7,11 @@ class FakeHost implements PollerHost {
     public ticks = 0;
     public timers = new Map<number, () => void>();
     public lastMs = 0;
+    /** The clock; `elapse` moves it by the pending timer's delay. */
+    public t = 1000000;
     private nextId = 1;
     private listener?: () => void;
+    private inputListener?: () => void;
 
     public visible(): boolean { return this.shown; }
     public busy(): boolean { return this.sending; }
@@ -28,6 +31,7 @@ class FakeHost implements PollerHost {
     public async elapse(): Promise<void> {
         const due = [...this.timers.entries()];
         this.timers.clear();
+        this.t += this.lastMs;
         for (const [, fn] of due) {
             fn();
         }
@@ -40,7 +44,18 @@ class FakeHost implements PollerHost {
         await Promise.resolve();
         await Promise.resolve();
     }
-    public get subscribed(): boolean { return this.listener !== undefined; }
+    public now(): number { return this.t; }
+    public onInput(fn: () => void): () => void {
+        this.inputListener = fn;
+        return () => { this.inputListener = undefined; };
+    }
+    /** Pointer or key input. */
+    public async input(): Promise<void> {
+        this.inputListener?.();
+        await Promise.resolve();
+        await Promise.resolve();
+    }
+    public get subscribed(): boolean { return this.listener !== undefined || this.inputListener !== undefined; }
 }
 
 QUnit.module("Poller");
@@ -101,4 +116,90 @@ QUnit.test("a stop during a refresh schedules nothing after it", async function 
     await host.elapse();
     assert.strictEqual(host.ticks, 1);
     assert.strictEqual(host.timers.size, 0);
+});
+
+const TEN_MINUTES = 600000;
+
+QUnit.test("no input for the idle time: the chain stops, no poll and no timer", async function (assert) {
+    const host = new FakeHost();
+    new Poller(host, 15000, TEN_MINUTES).start();
+    host.t += TEN_MINUTES - 15000;
+    await host.elapse();
+    assert.strictEqual(host.ticks, 0, "the beat that falls after the idle time does not poll");
+    assert.strictEqual(host.timers.size, 0, "and arms no timer: nothing keeps the session alive");
+});
+
+QUnit.test("input within the idle time keeps the chain going", async function (assert) {
+    const host = new FakeHost();
+    new Poller(host, 15000, TEN_MINUTES).start();
+    host.t += TEN_MINUTES - 20000;
+    await host.input();
+    assert.strictEqual(host.ticks, 0, "input on a running chain adds no poll");
+    assert.strictEqual(host.timers.size, 1, "and no second timer");
+    await host.elapse();
+    assert.strictEqual(host.ticks, 1, "the beat polls: the input was recent");
+});
+
+QUnit.test("input restarts a stopped chain with one poll, then the timer", async function (assert) {
+    const host = new FakeHost();
+    new Poller(host, 15000, TEN_MINUTES).start();
+    host.t += TEN_MINUTES;
+    await host.elapse();
+    assert.strictEqual(host.timers.size, 0, "idle: stopped");
+    await host.input();
+    assert.strictEqual(host.ticks, 1, "one poll at once");
+    assert.strictEqual(host.timers.size, 1, "then the timer again");
+    await host.input();
+    assert.strictEqual(host.ticks, 1, "a second input polls nothing more");
+});
+
+QUnit.test("visible again restarts the chain only while the page is in use", async function (assert) {
+    const host = new FakeHost();
+    new Poller(host, 15000, TEN_MINUTES).start();
+    await host.change(false);
+    host.t += TEN_MINUTES;
+    await host.change(true);
+    assert.strictEqual(host.ticks, 0, "idle while hidden: showing the tab does not poll");
+    assert.strictEqual(host.timers.size, 0);
+    await host.input();
+    assert.strictEqual(host.ticks, 1, "the next input does");
+    await host.change(false);
+    await host.change(true);
+    assert.strictEqual(host.ticks, 2, "visible again with recent input: one poll at once");
+    assert.strictEqual(host.timers.size, 1);
+});
+
+QUnit.test("input while hidden does not poll", async function (assert) {
+    const host = new FakeHost();
+    new Poller(host, 15000, TEN_MINUTES).start();
+    await host.change(false);
+    await host.input();
+    assert.strictEqual(host.ticks, 0);
+    assert.strictEqual(host.timers.size, 0);
+});
+
+QUnit.test("input after a stop (401 / 403) polls nothing", async function (assert) {
+    const host = new FakeHost();
+    const poller = new Poller(host, 15000, TEN_MINUTES);
+    poller.start();
+    poller.stop();
+    await host.input();
+    assert.strictEqual(host.ticks, 0);
+    assert.strictEqual(host.timers.size, 0);
+});
+
+QUnit.test("input during a poll does not start a second one", async function (assert) {
+    const host = new FakeHost();
+    let release: () => void = () => undefined;
+    host.tick = (): Promise<void> => { host.ticks++; return new Promise((r) => { release = r; }); };
+    new Poller(host, 15000, TEN_MINUTES).start();
+    host.t += TEN_MINUTES;
+    await host.elapse();
+    await host.input();
+    assert.strictEqual(host.ticks, 1, "the restart poll is out");
+    await host.input();
+    assert.strictEqual(host.ticks, 1, "no second poll while it is out");
+    release();
+    await Promise.resolve(); await Promise.resolve();
+    assert.strictEqual(host.timers.size, 1, "the timer once it answered");
 });

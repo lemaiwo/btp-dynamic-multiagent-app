@@ -3,6 +3,9 @@
 <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <!-- No favicon: without this the browser asks for /favicon.ico, a route an
+         approver-only user cannot reach. -->
+    <link rel="icon" href="data:,">
     <title>Inbox on the fake backend</title>
     <!--
         The app on test/integration/FakeBackend (no server needed), for a look
