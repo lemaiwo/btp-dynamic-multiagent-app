@@ -47,6 +47,8 @@ import jwt
 from fastapi import HTTPException, Request, status
 from jwt import PyJWKClient
 
+from agents.text_units import cut_utf16
+
 logger = logging.getLogger(__name__)
 
 
@@ -576,7 +578,9 @@ def display_name(claims: dict[str, Any] | None) -> str | None:
     ``given_name`` and ``family_name`` (either may be missing), else
     ``name``; never the e-mail address or the user name, which are ids, not
     names. Characters of ``_NAME_DROPPED`` are removed, edge whitespace
-    trimmed, cut to ``NAME_MAX`` (255) characters. Shown next to the user id
+    trimmed, cut to ``NAME_MAX`` (255) UTF-16 code units (``cut_utf16``: HANA's
+    ``NVARCHAR(255)`` counts a character outside the BMP as two; never half a
+    surrogate pair), trimmed again after the cut. Shown next to the user id
     (a workflow approval's ``decided_by_name``): it identifies nobody on its
     own, so it is read from the token only, never from a request body.
     """
@@ -584,7 +588,7 @@ def display_name(claims: dict[str, Any] | None) -> str | None:
         return None
     parts = (_name_part(claims.get("given_name")), _name_part(claims.get("family_name")))
     name = " ".join(p for p in parts if p) or _name_part(claims.get("name"))
-    return name[:NAME_MAX].strip() or None
+    return cut_utf16(name, NAME_MAX).strip() or None
 
 
 def require_joule_user(request: Request) -> dict[str, Any]:

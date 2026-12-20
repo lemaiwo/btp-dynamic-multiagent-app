@@ -56,6 +56,7 @@ from agents.db import (  # noqa: E402
     upsert_agent,
 )
 from agents.registry import registry  # noqa: E402
+from agents.text_units import cut_utf16, utf16_units  # noqa: E402
 from tests.test_workflow_approval_runner import (  # noqa: E402
     PRINCIPAL,
     SERVERS,
@@ -185,8 +186,39 @@ def test_display_name_is_cut_to_255_and_trimmed_after_the_cut():
     # A cut that ends on the space between the parts leaves no trailing space.
     edge = display_name({"given_name": "b" * 254, "family_name": "Peeters"})
     assert edge == "b" * 254
-    four_byte = display_name({"name": "\U0001f600" * 300})
-    assert four_byte == "\U0001f600" * 255
+
+
+# HANA's NVARCHAR(255) counts UTF-16 code units: a character outside the BMP
+# (an emoji, CJK Extension B) is two of them. 255 code points of those would
+# make the decision's UPDATE fail on HANA every time.
+EMOJI = "\U0001f600"
+EXT_B = "\U00020000"
+
+
+def test_display_name_cuts_at_255_utf16_units():
+    assert display_name({"name": EMOJI * 200}) == EMOJI * 127
+    assert display_name({"given_name": EXT_B * 300}) == EXT_B * 127
+    assert display_name({"name": "\u00e9" * 300}) == "\u00e9" * 255  # BMP: one unit each
+    assert display_name({"name": "a" * 254 + EMOJI}) == "a" * 254  # never half a pair
+    assert display_name({"name": "a" * 253 + EMOJI + "z"}) == "a" * 253 + EMOJI
+    # Trimmed after the cut: a cut that ends on the space between the parts.
+    assert display_name({"given_name": EMOJI * 127, "family_name": "Peeters"}) == EMOJI * 127
+    for name in (EMOJI * 200, "x" * 300, "a" * 254 + EMOJI):
+        assert utf16_units(display_name({"name": name})) <= 255
+
+
+@pytest.mark.parametrize("text, units, expected", [
+    ("", 5, ""),
+    ("abc", 5, "abc"),
+    ("abcdef", 3, "abc"),
+    (EMOJI * 3, 5, EMOJI * 2),
+    (EMOJI * 3, 6, EMOJI * 3),
+    ("a" + EMOJI, 2, "a"),
+    ("a" + EMOJI, 0, ""),
+])
+def test_cut_utf16(text, units, expected):
+    assert cut_utf16(text, units) == expected
+    assert utf16_units(cut_utf16(text, units)) <= units
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +257,16 @@ async def test_the_storage_cuts_a_long_name_and_stores_none_without_one():
                                               note=None)
     assert (await stored(one)).decided_by_name == "n" * 255
     assert (await stored(two)).decided_by_name is None
+
+
+async def test_the_storage_cuts_at_255_utf16_units_too():
+    """The last gate: a caller that did not use display_name still fits HANA."""
+    _, approval_id = await waiting_approval()
+    async with SessionLocal() as s:
+        assert await decide_workflow_approval(
+            s, approval_id, decision="rejected", decided_by="u",
+            decided_by_name=EMOJI * 200, note=None)
+    assert (await stored(approval_id)).decided_by_name == EMOJI * 127
 
 
 async def test_an_older_table_gets_the_column_at_start():
