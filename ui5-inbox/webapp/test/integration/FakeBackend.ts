@@ -22,6 +22,16 @@ const NOT_FOUND = "Approval not found";
 const KEYS_REFUSED = "The body must hold decision and, optionally, note and answer, and nothing else";
 const DECISION_REFUSED = "decision must be approve, reject or answer";
 const ID_RE = /^[0-9a-f-]{1,36}$/;
+// agents/workflow_approval_routes.py BODY_MAX / TOO_LARGE (raised to fit a 20,000-character answer).
+const BODY_MAX = 96 * 1024;
+const TOO_LARGE = "The request body is larger than 96 KB";
+// check_note: Cc other than line feed and tab, and lone surrogates.
+const NOTE_BAD = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]|\p{Cs}/u;
+const NOTE_CONTROL = "note: must not hold control characters other than line feeds and tabs";
+// step_input.check_answer: Cc (but line feed and tab), Cf, Cs, Zl, Zp; 1 to 20,000 characters.
+const ANSWER_BAD = /[\u0000-\u0008\u000B-\u001F\u007F-\u009F]|\p{Cf}|\p{Cs}|\p{Zl}|\p{Zp}/u;
+const ANSWER_CONTROL = "answer: must not hold control or format characters other than line feeds and tabs";
+const ANSWER_LENGTH = "answer: must be 1 to 20,000 characters";
 
 function iso(hoursFromNow: number): string {
     return new Date(Date.now() + hoursFromNow * 3600000).toISOString().replace("Z", "+00:00");
@@ -208,6 +218,9 @@ export default class FakeBackend {
         if (!ID_RE.test(id)) {
             return json(404, { detail: NOT_FOUND });
         }
+        if (new TextEncoder().encode(String(raw)).length > BODY_MAX) {
+            return json(413, { detail: TOO_LARGE });
+        }
         let body: Record<string, unknown>;
         try {
             body = JSON.parse(String(raw)) as Record<string, unknown>;
@@ -231,6 +244,9 @@ export default class FakeBackend {
         if (typeof note === "string" && [...note].length > 2000) {
             return json(422, { detail: "note: must be at most 2,000 characters" });
         }
+        if (typeof note === "string" && NOTE_BAD.test(note)) {
+            return json(422, { detail: NOTE_CONTROL });
+        }
         const answer = body.answer ?? null;
         if (decision === "answer" && answer === null) {
             return json(422, { detail: "answer: required with the decision answer" });
@@ -238,8 +254,17 @@ export default class FakeBackend {
         if (decision !== "answer" && answer !== null) {
             return json(422, { detail: "answer: only with the decision answer" });
         }
+        if (answer !== null && typeof answer !== "string") {
+            return json(422, { detail: "answer: must be text" });
+        }
+        if (typeof answer === "string" && (answer === "" || [...answer].length > 20000)) {
+            return json(422, { detail: ANSWER_LENGTH });
+        }
         if (typeof answer === "string" && answer !== answer.trim()) {
             return json(422, { detail: "answer: must not begin or end with whitespace" });
+        }
+        if (typeof answer === "string" && ANSWER_BAD.test(answer)) {
+            return json(422, { detail: ANSWER_CONTROL });
         }
         const item = this.find(id);
         if (!item) {

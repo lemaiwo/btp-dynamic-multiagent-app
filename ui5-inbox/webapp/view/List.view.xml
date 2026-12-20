@@ -84,7 +84,11 @@
                                 state="Information" />
                         </firstStatus>
                         <secondStatus>
+                            <!-- inboxRowStatus (css/style.css): the line wraps on a narrow
+                                 column instead of being cut ("Expires tomorrow at 04:5"). -->
                             <ObjectStatus
+                                id="rowStatus"
+                                class="inboxRowStatus"
                                 text="{parts: ['inbox>status', 'inbox>kind', 'inbox>expires_at'], formatter: '.fmtListStatus'}"
                                 state="{parts: ['inbox>status', 'inbox>expires_at'], formatter: '.fmtListState'}" />
                         </secondStatus>

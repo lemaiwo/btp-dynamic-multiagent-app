@@ -5,3 +5,10 @@
 .inboxReadOnlyText {
     white-space: pre-wrap;
 }
+/* The second status of a list row ("Expires ..."): wraps between words on a
+   narrow column instead of being cut. Not UI5's sapMObjectStatusLongText,
+   which breaks inside a word ("05:2" / "9"). */
+.sapMObjLAttrRow .inboxRowStatus.sapMObjStatus,
+.sapMObjLAttrRow .inboxRowStatus.sapMObjStatus .sapMObjStatusText {
+    white-space: normal;
+}

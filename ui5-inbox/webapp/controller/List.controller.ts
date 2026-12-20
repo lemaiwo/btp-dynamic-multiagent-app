@@ -30,10 +30,21 @@ export default class ListController extends BaseController {
         // The route sets inbox>/selectedId (also before the rows arrive): follow it.
         this.selection = this.store().getModel().bindProperty("/selectedId");
         this.selection.attachChange(() => this.syncSelection());
+        // The detail picks the next item among the rows shown (a search hides some).
+        this.store().visibleIds = () => this.visibleIds();
     }
 
     public onExit(): void {
         this.selection?.destroy();
+        this.store().visibleIds = undefined;
+    }
+
+    /** The ids of the rows the list shows, in its order, after the search. */
+    private visibleIds(): string[] {
+        const binding = (this.byId("itemList") as List | undefined)?.getBinding("items") as ListBinding | undefined;
+        return (binding?.getCurrentContexts() ?? [])
+            .map((context) => context?.getProperty("id") as unknown)
+            .filter((id): id is string => typeof id === "string");
     }
 
     /**

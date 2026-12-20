@@ -35,8 +35,19 @@ export default class InboxStore {
         return this.model;
     }
 
+    /**
+     * The rows the list shows, in its order, when the list says so (a search
+     * hides rows); set by the list page.
+     */
+    public visibleIds?: () => string[];
+
     public ids(): string[] {
         return (this.model.getProperty("/items") as InboxItem[]).map((i) => i.id);
+    }
+
+    /** The ids the user sees: the list's filtered rows, else every row. */
+    public shownIds(): string[] {
+        return this.visibleIds?.() ?? this.ids();
     }
 
     public setTab(tab: Tab): Promise<void> {

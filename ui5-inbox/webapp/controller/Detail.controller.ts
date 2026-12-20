@@ -6,7 +6,7 @@ import type { Route$PatternMatchedEvent } from "sap/ui/core/routing/Route";
 import BaseController from "./BaseController";
 import { InboxError } from "../service/InboxService";
 import {
-    checkAnswer, checkNote, contextOf, decisionBody, doneKey, nextSelection, refusedField,
+    checkAnswer, checkNote, contextOf, decisionBody, decisionFailure, doneKey, nextSelection,
     type Decision, type InboxItemDetail
 } from "../model/inbox";
 
@@ -46,11 +46,15 @@ const EMPTY: DetailState = {
  * decided one's place selected, or the empty "Select an item" page. A 409 or
  * 404 is a message box with the server's text, then the list and the item
  * are read again (a decided item shows read-only). A 422 goes to the field it
- * names, else to the strip under the form. A 401 / 403 goes to the store
- * (the app shell handles it).
+ * names; anything else (a 403 of the backend's origin check, a 413, a 5xx)
+ * goes to the strip under the form with the server's text (model/inbox
+ * `decisionFailure`). Only a 401 goes to the store (the session box).
  *
- * The same item matched again (a list refresh, pressing it again) keeps what
- * was typed: only another id resets the form.
+ * The next item comes from the rows the list shows (a search hides some).
+ *
+ * The same item matched again while it is open (a list refresh) keeps what
+ * was typed. Once the detail was closed (the list route), pressing the item
+ * again reads it again: it may have been decided elsewhere.
  *
  * @namespace com.agent.inbox.controller
  */
@@ -62,6 +66,13 @@ export default class Detail extends BaseController {
     public onInit(): void {
         this.setModel(new JSONModel({ ...EMPTY }), "detail");
         this.getRouter().getRoute("item")?.attachPatternMatched(this.onItemMatched, this);
+        this.getRouter().getRoute("list")?.attachPatternMatched(this.onListMatched, this);
+    }
+
+    /** The detail was closed (Close, Back, the browser's back): forget the item. */
+    private onListMatched(): void {
+        this.currentId = null;
+        this.seq++;
     }
 
     private model(): JSONModel {
@@ -174,14 +185,14 @@ export default class Detail extends BaseController {
             return;
         }
         const store = this.store();
-        const before = store.ids();
+        const before = store.shownIds();
         this.setSending(true);
         try {
             await this.service().decide(item.id, decisionBody(decision, { note, answer }));
             MessageToast.show(this.text(doneKey(decision, item.kind)));
             await store.refresh();
             const next = store.getModel().getProperty("/tab") === "waiting"
-                ? nextSelection(before, item.id, store.ids()) : null;
+                ? nextSelection(before, item.id, store.shownIds()) : null;
             this.currentId = null;
             if (next) {
                 this.getRouter().navTo("item", { id: next });
@@ -196,22 +207,23 @@ export default class Detail extends BaseController {
     }
 
     private refused(e: unknown, id: string): void {
-        if (this.store().handleAuth(e)) {
-            return;
-        }
         const err = e instanceof InboxError ? e : new InboxError(0, "");
-        if (err.status === 409 || err.status === 404) {
-            // Decided elsewhere, expired or gone: say so, then show it as it is now.
-            MessageBox.error(err.detail || this.text("sendFailed"), { title: this.text("decisionRefusedTitle") });
-            void this.store().refresh();
-            void this.load(id, false);
-            return;
+        const failure = decisionFailure(err.status, err.detail);
+        switch (failure.action) {
+            case "session":
+                this.store().handleAuth(err);
+                return;
+            case "reread":
+                // Decided elsewhere, expired or gone: say so, then show it as it is now.
+                MessageBox.error(failure.text || this.text("sendFailed"), { title: this.text("decisionRefusedTitle") });
+                void this.store().refresh();
+                void this.load(id, false);
+                return;
+            case "field":
+                this.setField(failure.field, failure.text);
+                return;
+            default:
+                this.model().setProperty("/formError", failure.text || this.text("sendFailed"));
         }
-        const field = err.status === 422 && err.detail ? refusedField(err.detail) : null;
-        if (field) {
-            this.setField(field, err.detail);
-            return;
-        }
-        this.model().setProperty("/formError", err.status === 422 && err.detail ? err.detail : this.text("sendFailed"));
     }
 }

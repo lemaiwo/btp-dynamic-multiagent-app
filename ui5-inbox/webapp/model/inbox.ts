@@ -135,6 +135,50 @@ export function refusedField(detail: string): "note" | "answer" | null {
     return detail.startsWith("answer:") ? "answer" : null;
 }
 
+/** What a refused decision leads to. */
+export type DecisionFailure =
+    | { action: "session" }
+    | { action: "reread"; text: string }
+    | { action: "field"; field: "note" | "answer"; text: string }
+    | { action: "form"; text: string };
+
+/**
+ * The one reading of a refused decision. A 401 is the expired session (the
+ * app shell's box). A 409 or 404 (decided elsewhere, expired, gone) is shown
+ * with the server's text and the item read again. A 422 that names `note:` or
+ * `answer:` goes to that field. Everything else (a 403 of the backend's
+ * origin check, a 413, a 422 of the whole body, a 5xx) is a form error with
+ * the server's text; `text` empty means "could not be sent". A 403 here is
+ * NOT the missing role: the list and `me` answer that one.
+ */
+export function decisionFailure(status: number, detail: string): DecisionFailure {
+    if (status === 401) {
+        return { action: "session" };
+    }
+    if (status === 409 || status === 404) {
+        return { action: "reread", text: detail };
+    }
+    const field = status === 422 && detail ? refusedField(detail) : null;
+    if (field) {
+        return { action: "field", field, text: detail };
+    }
+    return { action: "form", text: detail };
+}
+
+/**
+ * Where an item comes from, as an i18n phrase: "workflow · item", the
+ * workflow's main line, or the item alone. Without a workflow there is no
+ * " · Main line" (null: nothing to show).
+ */
+export function wherePhrase(workflow: unknown, itemTitle: unknown): { key: string; args: string[] } | null {
+    const wf = typeof workflow === "string" ? workflow : "";
+    const item = typeof itemTitle === "string" ? itemTitle : "";
+    if (wf) {
+        return item ? { key: "whereText", args: [wf, item] } : { key: "whereMainLine", args: [wf] };
+    }
+    return item ? { key: "plainText", args: [item] } : null;
+}
+
 /** What an input item received after its question, or an approval's whole text. */
 export function contextOf(item: Pick<InboxItemDetail, "kind" | "text" | "question">): string {
     const text = typeof item.text === "string" ? item.text : "";

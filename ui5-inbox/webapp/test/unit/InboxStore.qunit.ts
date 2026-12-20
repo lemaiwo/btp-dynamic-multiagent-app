@@ -98,3 +98,12 @@ QUnit.test("rows that are not objects are dropped", async function (assert) {
     await s.refresh();
     assert.deepEqual(s.ids(), ["a"]);
 });
+
+QUnit.test("shownIds: the rows the list shows when it says so, else every row", async function (assert) {
+    const service = new FakeService();
+    const store = new InboxStore(service as unknown as InboxService);
+    await store.refresh();
+    assert.deepEqual(store.shownIds(), store.ids(), "no list yet: every row");
+    store.visibleIds = (): string[] => ["b"];
+    assert.deepEqual(store.shownIds(), ["b"], "a filtered list: only what it shows");
+});

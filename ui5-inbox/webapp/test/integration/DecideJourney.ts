@@ -4,8 +4,8 @@ import PropertyStrictEquals from "sap/ui/test/matchers/PropertyStrictEquals";
 import type Common from "./pages/Common";
 import { backend } from "./pages/Common";
 import {
-    DETAIL, iPress, iType, theButtonsAre, theControlIsVisible, theDetailShows, theFieldIs, theHashIs,
-    theListShows, theMessageBoxSays
+    DETAIL, LIST, iPress, iSearch, iType, theButtonsAre, theControlIsVisible, theDetailShows, theFieldIs,
+    theHashIs, theListShows, theMessageBoxSays
 } from "./pages/Inbox";
 
 QUnit.module("Decide journey");
@@ -209,6 +209,60 @@ opaTest("the buttons are disabled while a decision is sent", function (Given: Co
     When.waitFor({ success: function () { release(); } });
     theDetailShows(Then, "Cost centre");
     theButtonsAre(Then, ["answerButton", "declineButton"], true);
+
+    Then.iStopTheApp();
+});
+
+opaTest("a 403 of a decision is a form error with the server's text; polling goes on", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("items/a1", {
+        pollMs: 1500,
+        setup: (fake) => {
+            fake.failNext = { key: "POST items/a1/decision", status: 403, body: { detail: "Cross-site request refused" } };
+        }
+    });
+
+    theDetailShows(Then, "Approve the invoice batch");
+    iType(When, "noteInput", "fine");
+    iPress(When, "approveButton");
+    theFieldIs(Then, "formError", "text", "Cross-site request refused", "the server's text under the form");
+    theControlIsVisible(Then, "formError", true);
+    theControlIsVisible(Then, "forbiddenStrip", false, LIST);
+    theFieldIs(Then, "noteInput", "value", "fine", "the note is kept for another try");
+    theButtonsAre(Then, ["approveButton", "rejectButton"], true);
+    When.waitFor({ success: function () { backend.add({ id: "b3", title: "Still polled" }); } });
+    theListShows(Then, ["Still polled", "Approve the invoice batch", "Cost centre", "Release the purchase order"], undefined,
+        "the poll still runs: a 403 of a decision is not the missing role");
+
+    Then.iStopTheApp();
+});
+
+opaTest("a 413 of a decision shows the server's text under the form", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("items/a2", {
+        setup: (fake) => {
+            fake.failNext = { key: "POST items/a2/decision", status: 413, body: { detail: "The request body is larger than 96 KB" } };
+        }
+    });
+
+    theDetailShows(Then, "Cost centre");
+    iType(When, "answerInput", "4711");
+    iPress(When, "answerButton");
+    theFieldIs(Then, "formError", "text", "The request body is larger than 96 KB", "the server's text, not a retry hint");
+    theControlIsVisible(Then, "formError", true);
+
+    Then.iStopTheApp();
+});
+
+opaTest("with a search, the next item comes from the rows the search shows", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("items/a1");
+
+    theDetailShows(Then, "Approve the invoice batch");
+    iSearch(When, "the");
+    theListShows(Then, ["Approve the invoice batch", "Release the purchase order"], undefined,
+        "the search hides Cost centre, which comes next in the whole list");
+    iPress(When, "approveButton");
+    theLastBodyIs(Then, "POST items/a1/decision", { decision: "approve" }, "approved");
+    theDetailShows(Then, "Release the purchase order");
+    theHashIs(Then, "items/a3");
 
     Then.iStopTheApp();
 });
