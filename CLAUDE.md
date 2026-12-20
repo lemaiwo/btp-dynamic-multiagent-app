@@ -99,7 +99,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `decide_workflow_approval(..., answer=)` stores it in the same statement, the
   decision `answer` sets status `approved`; `APPROVAL_DECIDED`,
   `list_workflow_approvals(statuses=)` and `count_waiting_workflow_approvals`
-  serve the inbox). Five NOT NULL columns have no
+  serve the inbox), and since 2.63.0 (HANA schema generation 19, added in
+  place) `decided_by_name` (`String(255)`, nullable, the last column: the
+  decider's name from their validated token, `auth.display_name`, stored by
+  `decide_workflow_approval(..., decided_by_name=)` in the same statement and
+  shown next to `decided_by`; null for an expiry, a late decision and rows
+  decided before 2.63.0). Five NOT NULL columns have no
   `server_default` (`workflow_run_id`, `workflow_id`, `step_run_id`,
   `position`, `title`) and are pinned in
   `tests/fixtures/hana/not_null_without_default.json`, as for `reconcile_runs`
@@ -393,6 +398,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   contextvars, `principal_from_token`, `XsuaaValidator`,
   `require_user`/`require_admin`/`require_developer` FastAPI dependencies
   (`require_developer` = the `$XSAPPNAME.developer` scope, for the ABAP Assistant),
+  `display_name(claims)` (2.63.0: `given_name` + `family_name`, either may be
+  missing, else `name`, else None; never the e-mail or user name; control,
+  format, surrogate and line / paragraph separator characters removed, trimmed,
+  cut to `NAME_MAX` 255; a workflow approval's `decided_by_name`),
   `require_approver` (2.61.0, the inbox: the `approver` OR the `admin` scope,
   403 `Approver scope required` otherwise, then a signed-in user by
   `is_user_token`, 403 "A signed-in user is required" for a client token;
@@ -4730,14 +4739,17 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     control character other than line feed and tab, a carriage return and a
     lone surrogate refused; `null` or `""` is no note), an unknown id is
     `ApprovalNotFound`. A waiting row whose `expires_at` has passed is expired
-    right there by the same conditional `UPDATE` (note and `decided_by` not
+    right there by the same conditional `UPDATE` (note, `decided_by` and `decided_by_name` not
     stored) and answers `ApprovalExpired` (a subclass of `AlreadyDecided`: the
     route's 409), logged as one INFO line; any other row that is no longer
     `waiting` is `AlreadyDecided`. One INFO line names approval id, decision
     and principal, never the text or the note. `decided_by` is the principal,
     or `sha256:<hex>` of it when it is over 255 characters
     (`agents.notifications.principal_key`, the public name of the marker key
-    rule; `_marker_key` stays as an alias). **Approve:** the step run is `success` with
+    rule; `_marker_key` stays as an alias). `decided_by_name` (2.63.0) is
+    `agents.auth.display_name` of the bound `current_claims`, stored by the same
+    `UPDATE`: never from the body and never logged (the INFO line names the
+    principal); none without a principal. **Approve:** the step run is `success` with
     the approval text as its output, then `resume` runs in a task created with
     an EMPTY `contextvars.Context()` and kept in `_tasks`. **Reject and
     expire:** the step run is `rejected` (expire: error `The approval expired
@@ -4831,7 +4843,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     one-item answer adds `answer` (the next entry). Nothing a
     caller sent is echoed, and `state_json` is in no answer. `GET
     /admin/api/workflow-runs/{id}` adds `approvals` (the run's approvals
-    without `text`, `note` and names).
+    without `text`, `note` and names). Since 2.63.0 every one of these
+    answers, the run detail's `approvals` included, carries `decided_by_name`
+    (string or null) next to `decided_by`.
   - **Logged.** INFO lines for a run that waits, a decision, an expiry, the
     rejections finished and the startup sweep's count; WARNINGs name the
     approval or run id and the exception class. Never the text, the note or
@@ -4858,6 +4872,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   - **Tests.** `tests/test_workflow_approval_storage.py`,
     `tests/test_workflow_approval_runner.py` (fake specialists, the
     continuation tasks gathered), `tests/test_workflow_approval_routes.py`,
+    `tests/test_workflow_approval_decider_name.py` (2.63.0: `display_name`, the
+    column, the claims, expiry, the routes),
     `tests/test_hana_hdi.py` (generation 16), the conftest HANA statement
     compile check, and for the UIs `tests/test_admin_ui.py` and `ui5-admin`'s
     `npm test`. **Unit-tested only: never run on a landscape; the opt-in
@@ -4893,7 +4909,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     else 422 `status must be waiting, decided or all`: newest first by
     `created_at` (also on the Decided tab), at most 200, each exactly `{id,
     kind, title, workflow_name, item_title` (null on the main line)`, status,
-    created_at, expires_at, decided_by, decided_at, resume_status}` (no run,
+    created_at, expires_at, decided_by, decided_by_name` (2.63.0, the
+    decider's name or null)`, decided_at, resume_status}` (no run,
     step or workflow ids, no text, note or answer); `GET /items/{id}` adds
     `text`, `question` (an input step's, from the continuation, else null),
     `note` and `answer`, 404 `Approval not found` for an id that is not
@@ -5532,7 +5549,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   items when the run has approvals: a table and, per waiting approval, a card
   with the text (`GET /workflow-approvals/{id}`, read once per approval and
   cached), a note textarea (maxlength 2000; since 2.61.0 no `maxlength`, see
-  below) and Approve and Reject buttons.
+  below) and Approve and Reject buttons. The Decided column shows who decided
+  as "Name (user id)" when the answer carries a `decided_by_name`, the user id
+  alone otherwise (`deciderLabel`, 2.63.0; set as text).
   Titles, item titles, principals and the text are set with `textContent`, so
   model or SAP output is never markup; a typed note and its focus survive the
   re-render of a polled run. A decision POSTs `{decision}` plus `note` only
@@ -6385,7 +6404,16 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   scope, role, environment variable, table or column (HANA schema generation
   unchanged, still 18); `/inbox/api` is unchanged except the decision body limit
   of both decision routes (`/inbox/api` and the admin's), raised from 16 KB to 96 KB:
-  16 KB refused a valid 20,000-character answer (413). Not run on a landscape
+  16 KB refused a valid 20,000-character answer (413). Not run on a landscape;
+  2.63.0 stores and answers the decider's name next to the user id: the column
+  `workflow_approvals.decided_by_name` (from the deciding user's token claims,
+  never the request body; null for an expiry and for rows decided before),
+  answered as `decided_by_name` by the inbox and admin approval routes and the run
+  detail, and shown as "Name (user id)" by the inbox and both admin UIs: HANA
+  schema generation 19, added in place by the HDI deploy, nothing undeployed, no
+  `HANA_HDI_ALLOW_DROP`; no new resource, scope, role or environment variable.
+  Rollback: an older version ignores the column. Not run on a landscape; the
+  opt-in Postgres and HANA suites and the HDI deploy of generation 19 were not run
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
