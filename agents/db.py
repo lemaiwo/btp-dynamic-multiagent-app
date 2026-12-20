@@ -95,6 +95,7 @@ from agents.reconcile.config import (  # noqa: F401  (the two names in capitals 
     check_reconcile_entries,
 )
 from agents.reconcile.config import validate_reconcile_block as _validate_reconcile_block
+from agents.text_units import cut_utf16
 
 # Supported MCP auth modes
 AUTH_MODE_JWT = "jwt"
@@ -5754,7 +5755,8 @@ async def decide_workflow_approval(
     ``resume_status = 'running'`` in the same statement: the continuation is
     claimed by the decision itself. ``answer`` (an input step's) is stored
     by the same statement; the caller checked it. So is ``decided_by_name``
-    (the decider's name for display, cut to 255; the caller passes None for
+    (the decider's name for display, cut to 255 UTF-16 code units as HANA's
+    NVARCHAR(255) counts them, ``cut_utf16``; the caller passes None for
     an expiry). Commits.
     """
     status = APPROVAL_DECISIONS.get(decision) if isinstance(decision, str) else None
@@ -5763,7 +5765,8 @@ async def decide_workflow_approval(
     values: dict[str, Any] = {
         "status": status,
         "decided_by": (decided_by[:255] if decided_by else None),
-        "decided_by_name": (decided_by_name[:255] if decided_by_name else None),
+        "decided_by_name": ((cut_utf16(decided_by_name, 255) or None)
+                            if decided_by_name else None),
         "decided_at": datetime.now(timezone.utc),
         "note": note,
     }
