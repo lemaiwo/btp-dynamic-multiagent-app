@@ -269,8 +269,9 @@ opaTest(
         });
         iSeeTheApprovalRow(Then, 1, "approved", "the earlier decision is listed too", function (item) {
             const decided = (item.getCells()[CELL_DECIDED] as Text).getText(false);
-            Opa5.assert.ok(decided.indexOf("other-admin@example.com") === 0, "with who decided");
-            Opa5.assert.ok(decided.length > "other-admin@example.com".length, "and when");
+            Opa5.assert.ok(decided.indexOf("Other Admin (other-admin@example.com), ") === 0,
+                `with who decided, name and user id: ${decided}`);
+            Opa5.assert.ok(decided.length > "Other Admin (other-admin@example.com), ".length, "and when");
         });
         Then.waitFor({
             id: "runFlow",
@@ -342,7 +343,7 @@ opaTest(
         iPressTheDialogButton(When, "approvalApprove");
         iSeeTheApprovalRow(Then, 0, "approved", "the run was reloaded after the decision", function (item) {
             Opa5.assert.ok(
-                (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("tester@example.com") === 0,
+                (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("Tess Tester (tester@example.com), ") === 0,
                 "decided by the signed-in admin"
             );
             Opa5.assert.deepEqual(
@@ -398,6 +399,16 @@ opaTest(
 
         // A decided approval: who decided and the note, no decision buttons.
         iOpenTheApproval(When, 1);
+        Then.waitFor({
+            controlType: "sap.m.Text",
+            searchOpenDialogs: true,
+            matchers: inDialog("approvalDecided"),
+            success: function (elements: UI5Element[]) {
+                const decided = (elements[0] as Text).getText(false);
+                Opa5.assert.ok(decided.indexOf("Other Admin (other-admin@example.com), ") === 0,
+                    `the dialog names the decider and the user id: ${decided}`);
+            }
+        });
         Then.waitFor({
             controlType: "sap.m.Text",
             searchOpenDialogs: true,
@@ -676,7 +687,7 @@ opaTest(
         iPressTheDialogButton(When, "inputSendAnswer");
         iSeeTheApprovalRow(Then, 0, "Answered", "the run was reloaded after the answer", function (item) {
             Opa5.assert.ok(
-                (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("tester@example.com") === 0,
+                (item.getCells()[CELL_DECIDED] as Text).getText(false).indexOf("Tess Tester (tester@example.com), ") === 0,
                 "answered by the signed-in admin"
             );
             Opa5.assert.deepEqual(

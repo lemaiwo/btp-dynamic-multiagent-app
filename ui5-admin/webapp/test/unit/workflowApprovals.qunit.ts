@@ -1,5 +1,5 @@
 import {
-    ANSWER_MAX, NOTE_MAX, answerProblem, approvalStatusState, canDecide, decidedText, decisionBody, isInput,
+    ANSWER_MAX, NOTE_MAX, answerProblem, approvalStatusState, canDecide, decidedText, deciderText, decisionBody, isInput,
     isRunLive, itemLabel, kindTextKey, noteProblem, statusTextKey
 } from "com/agent/admin/model/workflowApprovals";
 
@@ -80,11 +80,11 @@ QUnit.module("workflowApprovals: the decided text");
 QUnit.test("who decided and when, or when it expired, or nothing while it waits", function (assert) {
     assert.deepEqual(
         decidedText({ status: "approved", decided_by: "a@example.com", decided_at: "2026-12-19T09:00:00Z", expires_at: "x" }),
-        { key: "approvalDecidedBy", by: "a@example.com", at: "2026-12-19T09:00:00Z" }
+        { key: "approvalDecidedBy", by: "a@example.com", name: null, at: "2026-12-19T09:00:00Z" }
     );
     assert.deepEqual(
         decidedText({ status: "rejected", decided_by: "b@example.com", decided_at: "2026-12-19T10:00:00Z", expires_at: "x" }),
-        { key: "approvalDecidedBy", by: "b@example.com", at: "2026-12-19T10:00:00Z" }
+        { key: "approvalDecidedBy", by: "b@example.com", name: null, at: "2026-12-19T10:00:00Z" }
     );
     assert.deepEqual(
         decidedText({ status: "expired", decided_by: null, decided_at: "2026-12-26T08:01:00Z", expires_at: "2026-12-26T08:00:00Z" }),
@@ -99,6 +99,31 @@ QUnit.test("who decided and when, or when it expired, or nothing while it waits"
     assert.strictEqual(
         decidedText({ status: "waiting", decided_by: null, decided_at: null, expires_at: "2026-12-26T08:00:00Z" }), null
     );
+});
+
+QUnit.test("the decider's name goes with the user id when one is stored", function (assert) {
+    const decided = { status: "approved" as const, decided_by: "a@example.com", decided_at: "2026-12-19T09:00:00Z", expires_at: null };
+    const nameOf = (line: ReturnType<typeof decidedText>): string | null =>
+        line?.key === "approvalDecidedBy" ? line.name : "not a decision";
+    assert.deepEqual(decidedText({ ...decided, decided_by_name: "Ann Peeters" }),
+        { key: "approvalDecidedBy", by: "a@example.com", name: "Ann Peeters", at: "2026-12-19T09:00:00Z" });
+    assert.strictEqual(nameOf(decidedText({ ...decided, decided_by_name: null })), null,
+        "no name stored (before 2.63.0, a token without a name)");
+    assert.strictEqual(nameOf(decidedText({ ...decided, decided_by_name: "   " })), null,
+        "a blank name is no name");
+    assert.strictEqual(nameOf(decidedText({ ...decided, decided_by_name: 7 as unknown as string })), null,
+        "not text: no name");
+    assert.strictEqual(nameOf(decidedText({ ...decided, decided_by_name: " Ann Peeters " })), "Ann Peeters", "trimmed");
+    assert.deepEqual(
+        decidedText({ status: "expired", decided_by: null, decided_by_name: null, decided_at: "2026-12-26T08:01:00Z", expires_at: null }),
+        { key: "approvalExpiredOn", at: "2026-12-26T08:01:00Z" }, "an expiry names nobody"
+    );
+});
+
+QUnit.test("the decider as shown: Name (user id), else the user id", function (assert) {
+    const text = (key: string, args?: string[]): string => `${key}:${(args ?? []).join("|")}`;
+    assert.strictEqual(deciderText("a@example.com", "Ann Peeters", text), "approvalDeciderNamed:Ann Peeters|a@example.com");
+    assert.strictEqual(deciderText("a@example.com", null, text), "a@example.com");
 });
 
 QUnit.module("workflowApprovals: input steps");
