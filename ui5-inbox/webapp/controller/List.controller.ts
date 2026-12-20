@@ -130,7 +130,9 @@ export default class ListController extends BaseController {
 
     /** Waiting: since when; decided: by whom and when. */
     public fmtListWhen(status: string, kind: string, createdAt: string | null, decidedBy: string | null,
-        decidedAt: string | null): string {
-        return status === "waiting" ? this.fmtWaiting(createdAt) : this.fmtDecided(status, kind, decidedBy, decidedAt);
+        decidedByName: string | null, decidedAt: string | null): string {
+        return status === "waiting"
+            ? this.fmtWaiting(createdAt)
+            : this.fmtDecided(status, kind, decidedBy, decidedByName, decidedAt);
     }
 }

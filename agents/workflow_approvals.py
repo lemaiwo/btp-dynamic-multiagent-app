@@ -50,6 +50,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, NoReturn
 
+from agents.auth import current_claims, display_name
 from agents.db import (
     OPEN_PART_STATUSES,
     RESUME_RUNNING,
@@ -612,7 +613,9 @@ async def decide(
     approval already ``expired`` raises it too.
 
     ``decided_by`` is ``principal_key(principal)``: a principal over 255
-    characters is stored as its ``sha256:<hex>`` digest. A rejection whose
+    characters is stored as its ``sha256:<hex>`` digest; ``decided_by_name``
+    is ``auth.display_name`` of the bound ``current_claims`` (never the
+    body, never logged; none for an expiry). A rejection whose
     writes fail after the decision is stored is logged by exception class and
     the decision still answered (or ``ApprovalExpired`` raised): the stored
     decision stands, and ``finish_rejections`` completes the rest.
@@ -640,6 +643,8 @@ async def decide(
         won = snap.status == "waiting" and await decide_workflow_approval(
             session, approval_id, decision=effective,
             decided_by=None if late or not principal else principal_key(principal),
+            decided_by_name=None if late or not principal else display_name(
+                current_claims.get()),
             note=None if late else note,
             answer=None if late else answer,
         )

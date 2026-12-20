@@ -26,7 +26,8 @@ An item answers fewer keys than the admin route's (no run, step or workflow
 ids): an approver needs what to decide, not where it sits in the run.
 
 The decider is ``current_principal`` (bound by the middleware from the
-validated token), never anything of the request. The text, the question and
+validated token), never anything of the request; so is ``decided_by_name``
+(``auth.display_name`` of the token's claims, null without one). The text, the question and
 the answer are model, SAP and people's output: a client renders them as
 text, never as HTML. The app's Origin check (``app.py``) covers
 ``/inbox/api``.
@@ -109,6 +110,7 @@ def _item(row: WorkflowApproval, names: tuple[dict[str, str], dict[str, str]],
         "created_at": base["created_at"],
         "expires_at": base["expires_at"],
         "decided_by": base["decided_by"],
+        "decided_by_name": base["decided_by_name"],
         "decided_at": base["decided_at"],
         "resume_status": base["resume_status"],
     }

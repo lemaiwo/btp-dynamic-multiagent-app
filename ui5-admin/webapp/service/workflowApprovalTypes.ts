@@ -46,6 +46,9 @@ export interface WorkflowApproval {
     resume_status: "running" | "finished" | null;
     /** The principal who decided; null while waiting and for `expired`. */
     decided_by: string | null;
+    /** The decider's name, from their token at decision time (2.63.0); null
+     * when none was given, for `expired` and for rows decided before. */
+    decided_by_name?: string | null;
     decided_at: string | null;
     /** "Waiting since". */
     created_at: string;

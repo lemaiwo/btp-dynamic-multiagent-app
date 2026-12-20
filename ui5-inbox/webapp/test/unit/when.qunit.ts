@@ -1,4 +1,4 @@
-import { decidedPhrase, expiresPhrase, waitingPhrase, whenPhrase } from "com/agent/inbox/model/when";
+import { decidedPhrase, deciderPhrase, expiresPhrase, waitingPhrase, whenPhrase } from "com/agent/inbox/model/when";
 
 // Local times, so the tests hold in every time zone.
 const NOW = new Date(2026, 11, 19, 10, 30);
@@ -45,5 +45,34 @@ QUnit.test("decided: the status, by whom when known, when", function (assert) {
     });
     assert.deepEqual(decidedPhrase({ status: "rejected", kind: "approval", decided_by: "", decided_at: null }, NOW), {
         key: "statusRejected", args: []
+    });
+});
+
+QUnit.test("the decider: name and user id when a name is stored, else the user id", function (assert) {
+    assert.deepEqual(deciderPhrase("ann@example.com", "Ann Peeters"),
+        { key: "deciderNamed", args: ["Ann Peeters", "ann@example.com"] }, "Name (user id)");
+    assert.strictEqual(deciderPhrase("bob@example.com", null), "bob@example.com", "no name: the user id alone");
+    assert.strictEqual(deciderPhrase("bob@example.com", undefined), "bob@example.com", "an answer without the key");
+    assert.strictEqual(deciderPhrase("bob@example.com", "  "), "bob@example.com", "a blank name is no name");
+    assert.strictEqual(deciderPhrase("bob@example.com", 42 as unknown as string), "bob@example.com", "not text: no name");
+    assert.strictEqual(deciderPhrase(null, "Ann Peeters"), "Ann Peeters", "a name without a user id: the name");
+    assert.strictEqual(deciderPhrase(null, null), "", "nobody (an expiry)");
+    assert.strictEqual(deciderPhrase("", null), "");
+});
+
+QUnit.test("decided: the decider's name goes with the user id", function (assert) {
+    const at = iso(2026, 11, 19, 10, 0);
+    assert.deepEqual(decidedPhrase({
+        status: "rejected", kind: "approval", decided_by: "ann@example.com", decided_by_name: "Ann Peeters", decided_at: at
+    }, NOW), {
+        key: "decidedByWhen",
+        args: [{ key: "statusRejected", args: [] }, { key: "deciderNamed", args: ["Ann Peeters", "ann@example.com"] },
+            { key: "whenToday", args: ["10:00"] }]
+    });
+    assert.deepEqual(decidedPhrase({
+        status: "approved", kind: "approval", decided_by: "ann@example.com", decided_by_name: "Ann Peeters", decided_at: null
+    }, NOW), {
+        key: "decidedBy",
+        args: [{ key: "statusApproved", args: [] }, { key: "deciderNamed", args: ["Ann Peeters", "ann@example.com"] }]
     });
 });

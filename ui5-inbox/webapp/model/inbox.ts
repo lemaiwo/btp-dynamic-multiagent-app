@@ -24,6 +24,8 @@ export interface InboxItem {
     created_at: string | null;
     expires_at: string | null;
     decided_by: string | null;
+    /** The decider's name from their token at decision time; null before 2.63.0 and on expiry. */
+    decided_by_name?: string | null;
     decided_at: string | null;
     resume_status: string | null;
 }

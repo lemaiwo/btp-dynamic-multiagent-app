@@ -2,6 +2,7 @@ import opaTest from "sap/ui/test/opaQunit";
 import Opa5 from "sap/ui/test/Opa5";
 import type UI5Element from "sap/ui/core/Element";
 import PropertyStrictEquals from "sap/ui/test/matchers/PropertyStrictEquals";
+import type ObjectAttribute from "sap/m/ObjectAttribute";
 import type SegmentedButton from "sap/m/SegmentedButton";
 import type TextArea from "sap/m/TextArea";
 import type Common from "./pages/Common";
@@ -131,6 +132,16 @@ opaTest("a deep link to a decided item shows it read-only on the Decided tab", f
         }
     });
     Then.waitFor({
+        id: "decidedAttr",
+        ...DETAIL,
+        check: function (attr: UI5Element | UI5Element[]) {
+            return /^Answered by Ann Peeters \(ann@example\.com\) \u00b7 /.test((attr as ObjectAttribute).getText());
+        },
+        success: function () {
+            Opa5.assert.ok(true, "the Decided line names the decider and the user id");
+        }
+    });
+    Then.waitFor({
         id: "answerView",
         ...DETAIL,
         matchers: new PropertyStrictEquals({ name: "text", value: "Monday" }),
@@ -156,7 +167,10 @@ opaTest("a deep link to a decided item shows it read-only on the Decided tab", f
     });
     theControlIsVisible(Then, "decideForm", false);
     theListShows(Then, ["Delivery date", "Approve the refund"], (rows) => {
-        Opa5.assert.ok(/^Answered by ann@example\.com \u00b7 /.test(rows[0].when), `decided by and when: ${rows[0].when}`);
+        Opa5.assert.ok(/^Answered by Ann Peeters \(ann@example\.com\) \u00b7 /.test(rows[0].when),
+            `decided by name and user id, and when: ${rows[0].when}`);
+        Opa5.assert.ok(/^Rejected by bob@example\.com \u00b7 /.test(rows[1].when),
+            `no name stored: the user id alone: ${rows[1].when}`);
         Opa5.assert.strictEqual(rows[0].status, "Answered");
         Opa5.assert.strictEqual(rows[1].status, "Rejected");
         Opa5.assert.ok(rows[0].selected, "the linked item is selected");

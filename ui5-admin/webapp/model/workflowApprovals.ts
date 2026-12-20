@@ -132,9 +132,10 @@ export function isRunLive(
     return (approvals ?? []).some((a) => a.resume_status === "running");
 }
 
-/** The "Decided" line of an approval: an i18n key and what fills it. */
+/** The "Decided" line of an approval: an i18n key and what fills it.
+ * `name` is the decider's name when one is stored, else null. */
 export type DecidedText =
-    | { key: "approvalDecidedBy"; by: string; at: string | null }
+    | { key: "approvalDecidedBy"; by: string; name: string | null; at: string | null }
     | { key: "approvalExpiredOn"; at: string | null };
 
 /**
@@ -143,15 +144,24 @@ export type DecidedText =
  * `expires_at`). `null` while it waits.
  */
 export function decidedText(
-    approval: Pick<WorkflowApproval, "status" | "decided_by" | "decided_at" | "expires_at">
+    approval: Pick<WorkflowApproval, "status" | "decided_by" | "decided_by_name" | "decided_at" | "expires_at">
 ): DecidedText | null {
     if (approval.decided_by) {
-        return { key: "approvalDecidedBy", by: approval.decided_by, at: approval.decided_at };
+        const name = typeof approval.decided_by_name === "string" ? approval.decided_by_name.trim() : "";
+        return { key: "approvalDecidedBy", by: approval.decided_by, name: name || null, at: approval.decided_at };
     }
     if (approval.status === "expired") {
         return { key: "approvalExpiredOn", at: approval.decided_at ?? approval.expires_at ?? null };
     }
     return null;
+}
+
+/** Who decided as shown: "Name (user id)" when a name is stored, else the
+ * user id alone. Text only, never markup. */
+export function deciderText(
+    by: string, name: string | null, text: (key: string, args?: string[]) => string
+): string {
+    return name ? text("approvalDeciderNamed", [name, by]) : by;
 }
 
 /**
