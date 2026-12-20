@@ -77,7 +77,9 @@ ADMIN = "/admin/api/workflow-approvals"
 QUESTION = "Which cost centre?"
 SECRET = "S3cr3t_Zx9!tok"
 LIST_KEYS = {"id", "kind", "title", "workflow_name", "item_title", "status",
-             "created_at", "expires_at", "decided_by", "decided_at", "resume_status"}
+             "created_at", "expires_at", "decided_by", "decided_at", "resume_status",
+             # 2.63.0: the decider's name from their token, or null.
+             "decided_by_name"}
 ONE_KEYS = LIST_KEYS | {"text", "question", "note", "answer"}
 
 

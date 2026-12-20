@@ -37,6 +37,7 @@ import asyncio
 import json
 import logging
 import os
+import unicodedata
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from functools import lru_cache
@@ -553,6 +554,37 @@ def is_user_token(claims: dict[str, Any]) -> bool:
     return claims.get("grant_type") != "client_credentials" and (
         _names_a_user(claims.get("user_name")) or _names_a_user(claims.get("user_uuid"))
     )
+
+
+# What a display name drops: control, format, surrogate and line / paragraph
+# separator characters (a bidi override or a zero-width space would make one
+# person's name look like another's; a surrogate cannot be stored).
+_NAME_DROPPED = frozenset({"Cc", "Cf", "Cs", "Zl", "Zp"})
+NAME_MAX = 255
+
+
+def _name_part(value: Any) -> str:
+    if not isinstance(value, str):
+        return ""
+    kept = "".join(ch for ch in value if unicodedata.category(ch) not in _NAME_DROPPED)
+    return kept.strip()
+
+
+def display_name(claims: dict[str, Any] | None) -> str | None:
+    """The person's name as the validated ``claims`` state it, or None.
+
+    ``given_name`` and ``family_name`` (either may be missing), else
+    ``name``; never the e-mail address or the user name, which are ids, not
+    names. Characters of ``_NAME_DROPPED`` are removed, edge whitespace
+    trimmed, cut to ``NAME_MAX`` (255) characters. Shown next to the user id
+    (a workflow approval's ``decided_by_name``): it identifies nobody on its
+    own, so it is read from the token only, never from a request body.
+    """
+    if not isinstance(claims, dict):
+        return None
+    parts = (_name_part(claims.get("given_name")), _name_part(claims.get("family_name")))
+    name = " ".join(p for p in parts if p) or _name_part(claims.get("name"))
+    return name[:NAME_MAX].strip() or None
 
 
 def require_joule_user(request: Request) -> dict[str, Any]:
