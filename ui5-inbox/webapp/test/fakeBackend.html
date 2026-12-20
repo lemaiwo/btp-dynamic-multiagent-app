@@ -23,8 +23,17 @@
     </script>
     <script src="fakeBackend.js"></script>
 </head>
-<!-- A FlexibleColumnLayout fills its parent: the page must be full height. -->
+<!-- Started as index.html starts the app: ComponentSupport on the same
+     component div (fakeBackend.js requires it once the fake is installed), so
+     the local look is the deployed one. -->
 <body class="sapUiBody" style="height: 100%; margin: 0">
-    <div id="content" style="height: 100%"></div>
+    <div
+        data-sap-ui-component
+        data-name="com.agent.inbox"
+        data-id="container"
+        data-settings='{"id": "agentinbox"}'
+        data-height="100%"
+        style="height: 100%">
+    </div>
 </body>
 </html>
