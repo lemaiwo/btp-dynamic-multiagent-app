@@ -18,13 +18,16 @@
         data-sap-ui-frame-options="trusted">
     </script>
 </head>
-<!-- A FlexibleColumnLayout fills its parent: the page must be full height. -->
+<!-- A FlexibleColumnLayout fills its parent: the page must be full height,
+     and so must the ComponentContainer that ComponentSupport builds from the
+     div below (data-height; the div's own style does not reach it). -->
 <body class="sapUiBody" style="height: 100%; margin: 0">
     <div
         data-sap-ui-component
         data-name="com.agent.inbox"
         data-id="container"
         data-settings='{"id": "agentinbox"}'
+        data-height="100%"
         style="height: 100%">
     </div>
 </body>
