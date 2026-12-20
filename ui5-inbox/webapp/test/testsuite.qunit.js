@@ -17,6 +17,7 @@ sap.ui.define(function () {
             "unit/InboxService": { title: "Unit: InboxService" },
             "unit/InboxStore": { title: "Unit: InboxStore" },
             "unit/FakeBackend": { title: "Unit: FakeBackend (the server's decision refusals)" },
+            "unit/pages": { title: "Unit: the HTML pages that start the app" },
             "integration/opaTests": { title: "Integration: OPA5 journeys" }
         }
     };
