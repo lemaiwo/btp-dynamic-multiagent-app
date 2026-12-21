@@ -46,6 +46,8 @@ logger = logging.getLogger(__name__)
 
 SIGNED_IN_REQUIRED = "A signed-in user is required"
 EMPTY_NAME = "name must not be empty"
+NAME_MAX = store.MAX_TITLE_CHARS
+NAME_TOO_LONG = f"name must be at most {NAME_MAX} characters"
 BAD_QUERY = (f"q must be {cs.SEARCH_MIN} to {cs.SEARCH_MAX} characters")
 AFTER_OR_BEFORE = "give after or before, not both"
 
@@ -107,9 +109,13 @@ def _refused(refused: cs.ChannelRefused) -> HTTPException:
 
 
 def _name(value: str) -> str:
-    name = store.one_line(value)
+    """The name made one line, refused (never cut) when it is blank or longer
+    than :data:`NAME_MAX` code points once made one line."""
+    name = store.one_line(value, len(value))
     if not name:
         raise HTTPException(status_code=422, detail=EMPTY_NAME)
+    if len(name) > NAME_MAX:
+        raise HTTPException(status_code=422, detail=NAME_TOO_LONG)
     return name
 
 

@@ -4618,8 +4618,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     newest activity first: `{id, name, owner, role, unread, updated_at,
     members, agents, status}`, `unread` the messages after the caller's
     `last_read_position`), `POST /channels` 201 `{name}` (`name` at most 1,000
-    characters, made one line and cut to 120; blank 422 `name must not be
-    empty`), `GET /channels/{cid}` (`{id, name, owner, role, access, members:
+    characters, made one line; blank 422 `name must not be empty`, over 120
+    code points 422 `name must be at most 120 characters`, never cut; the same
+    for `PATCH`), `GET /channels/{cid}` (`{id, name, owner, role, access, members:
     [{principal, name, role}], agents: [{name, description, tier,
     channel_safe, answering}], invite: {active}, notice}`; `answering` is
     `chat_usable` and allowed at the channel's access; `notice` the fixed
