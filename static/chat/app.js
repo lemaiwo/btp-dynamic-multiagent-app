@@ -13,6 +13,7 @@ import { createAgentEditor } from './render/agentEditor.js';
 import { createRoutinesPage } from './render/routines.js';
 import { createChannelView } from './render/channelView.js';
 import { parseChannelHash, channelHash } from './channels.js';
+import { createIdleWatch, createIdlePoll } from './idle.js';
 import { createContextDrawer } from './render/contextDrawer.js';
 import { createViewer } from './render/viewer.js';
 import { pickerGroups, agentNameOf, refOffered, isAdvanced } from './myagents.js';
@@ -179,7 +180,9 @@ const viewer = createViewer({
   onToggle: (open) => mainEl.classList.toggle('with-viewer', open),
   onClose: (byUser) => {
     // focus was inside the panel that is now hidden: hand it to the composer
-    if (byUser && (!document.activeElement || document.activeElement === document.body || viewer.el.contains(document.activeElement))) composer.focus();
+    if (byUser && (!document.activeElement || document.activeElement === document.body || viewer.el.contains(document.activeElement))) {
+      if (store.get().view === 'channel') channelView.focusComposer(); else composer.focus();
+    }
   },
 });
 mainEl.insertBefore(viewer.el, pageEl);
@@ -187,8 +190,12 @@ mainEl.insertBefore(viewer.el, pageEl);
 // ---------- team channels (shown only when /me says `channels: true`) ----------
 function channelsOn() { return store.get().me?.channels === true; }
 const sameId = (a, b) => a != null && b != null && String(a) === String(b);
+const idleWatch = createIdleWatch();
 const channelView = createChannelView(mainEl, {
   notify,
+  idle: idleWatch, // the live stream closes while the page is idle or hidden
+  onOpenFile: (f) => viewer.open({ key: `chfile:${f.id}`, type: 'file', id: String(f.id), name: f.name || 'file', media_type: f.media_type || '', size: f.size,
+    ...(typeof f.url === 'string' ? { url: f.url } : {}), ...(f.title ? { title: f.title } : {}) }, { focus: true }),
   getMe: () => store.get().me,
   getLimits: () => store.get().me?.limits || {},
   // a detail (name, role...) or a patch {id, unread | status}: the sidebar and the title follow
@@ -219,12 +226,11 @@ async function refreshChannels() {
     store.set({ channels: (Array.isArray(items) ? items : []).filter((c) => c && c.id != null).map((c) => (sameId(c.id, open) ? { ...c, unread: 0 } : c)) });
   } catch { /* the sidebar keeps its last list */ }
 }
-let channelPoll = null;
+// every 20 s, only while the page is visible and had input in the last 10 minutes (idle.js)
+const channelPoll = createIdlePoll(() => refreshChannels(), 20000, idleWatch);
 function pollChannels() {
-  clearInterval(channelPoll);
-  if (!channelsOn()) return;
-  channelPoll = setInterval(() => { if (document.visibilityState !== 'hidden') refreshChannels(); }, 20000);
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'hidden') refreshChannels(); });
+  channelPoll.stop();
+  if (channelsOn()) channelPoll.start();
 }
 
 // ---------- messages + composer ----------

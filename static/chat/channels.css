@@ -25,7 +25,7 @@
   margin: 0; padding: 7px 12px; font-size: 13px; color: var(--ink-2);
   background: var(--accent-tint); border-left: 3px solid var(--accent); border-radius: 0 var(--radius-s) var(--radius-s) 0;
 }
-.ch-bar { display: flex; align-items: center; gap: 10px; }
+.ch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
 .ch-queue {
   flex: 1; min-width: 0; font-size: 13px; color: var(--ink-2); font-variant-numeric: tabular-nums;
   overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
@@ -33,6 +33,20 @@
 .ch-queue::before { content: ""; display: inline-block; width: 8px; height: 8px; margin-right: 8px; border-radius: 50%; background: var(--accent); vertical-align: 1px; animation: pulse 1.2s ease-in-out infinite; }
 .ch-queue[hidden] { display: block; visibility: hidden; }
 .ch-members-btn { margin-left: auto; flex: none; }
+/* Stop: on the bar for each open mention the person may stop, and on a running answer */
+.ch-stops { order: 3; flex: 1 1 100%; display: flex; flex-wrap: wrap; gap: 6px; } /* a row of its own under the strip */
+.ch-stops[hidden] { display: none; }
+.btn.ch-stop-mention, .btn.ch-stop { border-color: var(--line-strong); color: var(--ink-2); }
+.btn.ch-stop-mention:hover, .btn.ch-stop:hover { border-color: var(--danger, var(--warn)); color: var(--danger, var(--warn)); }
+.ch-head .ch-stop { margin-left: auto; align-self: center; padding-top: 1px; padding-bottom: 1px; }
+.ch-head .ch-stop[hidden] { display: none; }
+.ch-outcome { margin: 0; font-size: 13px; color: var(--muted); }
+.ch-outcome::before { content: "\25A0"; margin-right: 6px; font-size: 10px; color: var(--faint); vertical-align: 1px; }
+.ch-outcome[hidden] { display: none; }
+
+/* earlier messages: above the oldest loaded one */
+.ch-earlier { display: flex; justify-content: center; padding-bottom: 0; }
+.ch-earlier[hidden] { display: none; }
 
 .ch-log .column { gap: 18px; }
 .ch-empty { margin: 32px auto; color: var(--muted); text-align: center; max-width: 46ch; }
@@ -109,6 +123,11 @@
 .field-hint:empty { display: none; }
 .channel-create input { width: 100%; padding: 8px 10px; border: 1px solid var(--line-strong); border-radius: var(--radius-s); background: var(--surface); color: var(--ink); }
 .channel-create .field { margin: 10px 0 4px; }
+
+/* the viewer beside a channel: the channel view takes the log and composer rows */
+@media (min-width: 1100px) {
+  .main.with-viewer > .channel-view { grid-column: 1; grid-row: 3 / 5; min-height: 0; }
+}
 
 @media (max-width: 760px) {
   .ch-top .column { padding-top: 8px; padding-bottom: 8px; }

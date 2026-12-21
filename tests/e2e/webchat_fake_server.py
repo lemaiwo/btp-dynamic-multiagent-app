@@ -1840,7 +1840,7 @@ CHANNELS: ChannelFake | None = None
 
 def make_channels() -> ChannelFake:
     return ChannelFake(principal=PRINCIPAL, me_name="Wouter", developer=DEVELOPER, admin_agents=ADMIN_AGENTS,
-                       nap=nap, parse_multipart=parse_multipart)
+                       nap=nap, parse_multipart=parse_multipart, preview=preview_of)
 
 
 def main(argv=None) -> int:
