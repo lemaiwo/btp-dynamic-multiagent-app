@@ -6,7 +6,7 @@
 // `detail`. Everything of the server is inserted as text.
 
 import * as api from '../api.js';
-import { TEXTS, validateChannelName } from '../channels.js';
+import { TEXTS, validateChannelName, absoluteInviteUrl } from '../channels.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -336,7 +336,7 @@ export function createMembersPanel({ notify, getMe, onChanged, onGone, searchDel
   async function resetLink() {
     try {
       const answer = await api.resetInvite(channel.id);
-      inviteUrl = typeof answer?.url === 'string' ? answer.url : null;
+      inviteUrl = typeof answer?.url === 'string' && answer.url ? absoluteInviteUrl(answer.url, document.defaultView?.location?.origin) : null;
       channel = { ...channel, invite: { active: true } };
       render();
       body.querySelector('.ch-invite-copy')?.focus();

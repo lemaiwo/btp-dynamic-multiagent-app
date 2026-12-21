@@ -38,7 +38,8 @@ USER_IDENTITY = {"entitlement-analyst"}  # reads SAP as the signed-in user
 MAX_DEPTH = 5
 NOTICE = "Everything in this channel is visible to all its members, the agents\u2019 answers included. An agent runs as the person who mentioned it."
 ADVANCED_PEOPLE = "This channel has advanced agents: add only people with advanced access"
-ADVANCED_AGENT = "This agent needs advanced access: every member must have it"
+ADVANCED_AGENT = "An advanced agent needs every member to have advanced access"
+NO_CHANNEL = "No such channel"
 
 BTP_ANSWER = """**Destination** in `b-fdn-dev`: 8 of 20 instances used, none created since July.
 
@@ -266,7 +267,7 @@ class ChannelFake:
                 return h.detail(422, "q must be 3 to 100 characters")
             with self.lock:
                 hits = [{"principal": u["principal"], "name": u["name"], "email": u["email"]} for u in self.users.values()
-                        if q in u["name"].lower() or q in u["email"].lower() or q in u["principal"].lower()]
+                        if u["principal"] != self.me and (q in u["name"].lower() or q in u["email"].lower() or q in u["principal"].lower())]
             return h.send_json(200, hits[:10])
         if parts == ["channels"]:
             if method == "GET":
@@ -277,7 +278,7 @@ class ChannelFake:
             if method == "POST":
                 name = h.json_body().get("name")
                 if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120 or re.search(r"[\x00-\x1f\x7f]", name):
-                    return h.detail(422, "name must be 1 to 120 characters on one line")
+                    return h.detail(422, "name must not be empty")
                 with self.lock:
                     ch = self.new_channel(name.strip(), self.me)
                     return h.send_json(201, self.detail(ch))
@@ -293,12 +294,12 @@ class ChannelFake:
                 ch["members"].setdefault(self.me, {"role": "member", "last_read": 0})
                 return h.send_json(200, self.detail(ch))
         if parts[:1] != ["channels"] or len(parts) < 2:
-            return h.detail(404, "Not Found")
+            return h.detail(404, NO_CHANNEL)
         cid = parts[1]
         with self.lock:
             ch = self.member(cid)
         if ch is None:
-            return h.detail(404, "Not Found")
+            return h.detail(404, NO_CHANNEL)
         owner = ch["members"][self.me]["role"] == "owner"
         rest = parts[2:]
         if not rest:
@@ -306,18 +307,18 @@ class ChannelFake:
                 with self.lock:
                     return h.send_json(200, self.detail(ch))
             if not owner:
-                return h.detail(404, "Not Found")
+                return h.detail(404, NO_CHANNEL)
             if method == "PATCH":
                 name = h.json_body().get("name")
                 if not isinstance(name, str) or not name.strip() or len(name.strip()) > 120:
-                    return h.detail(422, "name must be 1 to 120 characters on one line")
+                    return h.detail(422, "name must not be empty")
                 with self.lock:
                     ch["name"] = name.strip()
                     return h.send_json(200, self.detail(ch))
             if method == "DELETE":
                 with self.lock:
                     if ch["status"] == "running":
-                        return h.detail(409, "An agent is answering in this channel; try again when it has finished.")
+                        return h.detail(409, "an agent is answering")
                     self.channels.pop(cid, None)
                     self.wake[cid].set()
                 return self.no_content(h)
@@ -325,7 +326,7 @@ class ChannelFake:
         what = rest[0]
         if what == "members":
             if not owner:
-                return h.detail(404, "Not Found")
+                return h.detail(404, NO_CHANNEL)
             if method == "POST" and len(rest) == 1:
                 p = h.json_body().get("principal")
                 with self.lock:
@@ -333,23 +334,27 @@ class ChannelFake:
                         return h.detail(422, "Unknown user")
                     if any(self.agents.get(a, {}).get("tier") == "advanced" for a in ch["agents"]) and not self.users[p]["advanced"]:
                         return h.detail(422, ADVANCED_PEOPLE)
-                    ch["members"].setdefault(p, {"role": "member", "last_read": 0})
-                    return h.send_json(201, self.detail(ch))
+                    if p in ch["members"]:
+                        return h.detail(409, "This person is already a member")
+                    if len(ch["members"]) >= 50:
+                        return h.detail(422, "A channel has at most 50 people")
+                    ch["members"][p] = {"role": "member", "last_read": 0}
+                    return h.send_json(200, self.detail(ch))
             if method == "DELETE" and len(rest) == 2:
                 with self.lock:
                     if rest[1] == ch["owner"]:
-                        return h.detail(409, "The owner cannot be removed.")
+                        return h.detail(409, "The owner cannot be removed")
                     ch["members"].pop(rest[1], None)
                 return self.no_content(h)
         if what == "leave" and method == "POST":
             if owner:
-                return h.detail(409, "The owner cannot leave the channel; delete it instead.")
+                return h.detail(409, "The owner cannot leave the channel")
             with self.lock:
                 ch["members"].pop(self.me, None)
-            return h.send_json(200, {"left": True})
+            return self.no_content(h)
         if what == "agents":
             if not owner:
-                return h.detail(404, "Not Found")
+                return h.detail(404, NO_CHANNEL)
             if method == "POST" and len(rest) == 1:
                 name = h.json_body().get("name")
                 with self.lock:
@@ -358,9 +363,12 @@ class ChannelFake:
                         return h.detail(422, "Unknown agent")
                     if a.get("tier") == "advanced" and not self.all_advanced(ch):
                         return h.detail(422, ADVANCED_AGENT)
-                    if name not in ch["agents"]:
-                        ch["agents"].append(name)
-                    return h.send_json(201, self.detail(ch))
+                    if name in ch["agents"]:
+                        return h.detail(409, "This agent is already in the channel")
+                    if len(ch["agents"]) >= 10:
+                        return h.detail(422, "A channel has at most 10 agents")
+                    ch["agents"].append(name)
+                    return h.send_json(200, self.detail(ch))
             if method == "DELETE" and len(rest) == 2:
                 with self.lock:
                     if rest[1] in ch["agents"]:
@@ -368,12 +376,12 @@ class ChannelFake:
                 return self.no_content(h)
         if what == "invite":
             if not owner:
-                return h.detail(404, "Not Found")
+                return h.detail(404, NO_CHANNEL)
             if method == "POST":
                 with self.lock:
                     ch["invite"] = secrets.token_urlsafe(32)
-                    host = h.headers.get("Host") or "127.0.0.1:7935"
-                    return h.send_json(201, {"url": f"http://{host}/chat#/join/{ch['invite']}"})
+                    # relative, the token in the fragment (it never reaches a server log)
+                    return h.send_json(201, {"url": f"/chat#join={ch['invite']}"})
             if method == "DELETE":
                 with self.lock:
                     ch["invite"] = None
@@ -396,7 +404,7 @@ class ChannelFake:
                 with self.lock:
                     mt = next((m for m in self.mentions[cid] if m["id"] == rest[1] and m["requested_by"] == self.me), None)
                     if mt is None:
-                        return h.detail(404, "Not Found")
+                        return h.detail(404, NO_CHANNEL)
                     if mt["status"] != "awaiting_confirm":
                         return h.detail(409, "This mention is not waiting for a confirmation.")
                     mt["status"], mt["confirmed"] = ("queued", True) if run else ("declined", False)
@@ -413,7 +421,7 @@ class ChannelFake:
             return h.send_json(200, {"position": me["last_read"]})
         if what == "stream" and method == "GET":
             return self.stream(h, cid)
-        return h.detail(404, "Not Found")
+        return h.detail(404, NO_CHANNEL)
 
     def post_message(self, h, ch: dict) -> None:
         ctype = h.headers.get("Content-Type", "")

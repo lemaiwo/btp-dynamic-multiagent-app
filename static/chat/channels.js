@@ -32,14 +32,22 @@ export const TEXTS = {
 
 const STATUS_WORDS = { queued: 'queued', awaiting_confirm: 'waiting for confirmation', running: 'running' };
 
-/** The channel routes: '#/ch/<id>' and '#/join/<token>' (the invite link). */
+/** The channel routes: '#/ch/<id>', and the invite link '#join=<token>' (the server's form; the
+ * token stays in the fragment, so it never reaches a server log) or '#/join/<token>'. */
 export function parseChannelHash(hash) {
   const h = String(hash || '');
   let m = /^#\/ch\/([^/?#]+)/.exec(h);
   if (m) return { view: 'channel', id: safeDecode(m[1]) };
-  m = /^#\/join\/([^/?#]+)/.exec(h);
+  m = /^#join=([^&#]+)/.exec(h) || /^#\/join\/([^/?#]+)/.exec(h);
   if (m) return { view: 'join', token: safeDecode(m[1]) };
   return null;
+}
+
+/** The invite link as a person can paste it: the server answers it relative ('/chat#join=...'). */
+export function absoluteInviteUrl(url, origin) {
+  const u = String(url || '');
+  if (!u) return '';
+  try { return new URL(u, origin).href; } catch { return u; }
 }
 function safeDecode(s) { try { return decodeURIComponent(s); } catch { return s; } }
 export const channelHash = (id) => `#/ch/${encodeURIComponent(id)}`;
