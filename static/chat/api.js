@@ -205,9 +205,20 @@ export const fileUrl = (id, inline = false) =>
  */
 export const filePreview = (id) => request(`/files/${encodeURIComponent(id)}/preview`);
 
-/** Fetch a file as a Blob (for image thumbnails). */
-export async function fetchFileBlob(id) {
-  const res = await fetchImpl(fileUrl(id, true), { headers: baseHeaders(), credentials: 'same-origin' });
+/**
+ * Where a file card points: a channel's file carries `url`
+ * (/chat/api/channels/{cid}/files/{fid}: the chat's /files/{id} serves only
+ * the uploader); taken only in exactly that form, else the chat's route.
+ */
+const CHANNEL_FILE = /^\/chat\/api\/channels\/[^/?#]+\/files\/[^/?#]+$/;
+export function fileHref(file, inline = false) {
+  if (typeof file?.url === 'string' && CHANNEL_FILE.test(file.url)) return `${file.url}${inline ? '?inline=1' : ''}`;
+  return fileUrl(file?.id || file?.file_id, inline);
+}
+
+/** Fetch a file as a Blob (for image thumbnails); `href` the inline URL when not the chat's own. */
+export async function fetchFileBlob(id, href = null) {
+  const res = await fetchImpl(href || fileUrl(id, true), { headers: baseHeaders(), credentials: 'same-origin' });
   if (!res.ok) throw await fail(res);
   return res.blob();
 }

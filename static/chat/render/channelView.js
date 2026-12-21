@@ -188,14 +188,17 @@ export function createChannelView(mount, {
   }
 
   function items() {
-    const liveAgents = new Set([...st.live.values()].filter((t) => !t.replaced).map((t) => t.agent));
+    // The runner writes an agent's row when its turn starts (its place in the
+    // thread); while the turn streams, its live copy is shown in that place.
     const out = [];
+    const placed = new Set();
     for (const m of st.messages) {
-      // a stored answer still running is shown through its live turn
-      if (m.author_kind === 'agent' && m.status === 'running' && liveAgents.has(m.author)) continue;
+      const mid = m.mention_id != null ? String(m.mention_id) : null;
+      const t = m.author_kind === 'agent' && m.status === 'running' && mid ? st.live.get(mid) : null;
+      if (t && !t.replaced) { out.push({ key: `l:${mid}`, kind: 'live', t }); placed.add(mid); continue; }
       out.push({ key: `m:${m.id}`, kind: m.author_kind === 'agent' ? 'agent' : 'person', m });
     }
-    for (const [mid, t] of st.live) if (!t.replaced) out.push({ key: `l:${mid}`, kind: 'live', t });
+    for (const [mid, t] of st.live) if (!t.replaced && !placed.has(mid)) out.push({ key: `l:${mid}`, kind: 'live', t });
     return out;
   }
 
@@ -326,13 +329,15 @@ export function createChannelView(mount, {
     let t = st.live.get(mid);
     if (!t) {
       const mention = st.mentions.find((x) => String(x.id) === mid);
-      t = { agent: String(mention?.agent || 'Agent'), message: { ...newAssistantMessage(), id: `live-${mid}` }, doneId: null, replaced: false };
+      const row = st.messages.find((m) => m.mention_id != null && String(m.mention_id) === mid);
+      t = { agent: String(mention?.agent || row?.author_name || row?.author || 'Agent'), message: { ...newAssistantMessage(), id: `live-${mid}` }, doneId: null, replaced: false };
       st.live.set(mid, t);
     }
     return t;
   }
 
   function dropLiveFor(message) {
+    if (message.status === 'running') return; // the turn's own row at its start: the live copy stays
     for (const [mid, t] of st.live) {
       if ((message.mention_id != null && String(message.mention_id) === mid) || (t.doneId != null && String(t.doneId) === String(message.id))) st.live.delete(mid);
     }
@@ -356,8 +361,8 @@ export function createChannelView(mount, {
     } else if (TURN_EVENTS.has(ev.type) && data.mention_id != null) {
       const mid = String(data.mention_id);
       // the answer is already stored (its `message` event came first): no live copy again
-      const stored = st.messages.some((m) => (m.mention_id != null && String(m.mention_id) === mid)
-        || (data.message_id != null && String(m.id) === String(data.message_id)));
+      const stored = st.messages.some((m) => m.status !== 'running' && ((m.mention_id != null && String(m.mention_id) === mid)
+        || (data.message_id != null && String(m.id) === String(data.message_id))));
       if (!st.live.has(mid) && (stored || ev.type === 'done')) {
         if (ev.type === 'done' || ev.type === 'error') catchUp(mySeq);
         return;

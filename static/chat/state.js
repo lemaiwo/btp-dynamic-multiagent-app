@@ -176,6 +176,8 @@ export function applyEvent(message, event) {
         // a dashboard's file event carries its title and widget count (addendum i)
         ...(typeof data.title === 'string' ? { title: data.title } : {}),
         ...(Number.isInteger(data.widgets) ? { widgets: data.widgets } : {}),
+        // a channel's file is served by the channel's own route (team channels)
+        ...(typeof data.url === 'string' ? { url: data.url } : {}),
       });
       return msg;
     }
