@@ -1,4 +1,4 @@
-// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines), store wiring, streaming
+// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines, #/ch/<id>, #/join/<token>), store wiring, streaming
 // turns; the Basic | Advanced access switch of addendum (d) (developers only:
 // it PATCHes the open conversation, is the default of the next one and is
 // remembered per principal), the catalogue per access and the picker.
@@ -11,6 +11,8 @@ import { createComposer } from './composer.js';
 import { createAgentsPage } from './render/agents.js';
 import { createAgentEditor } from './render/agentEditor.js';
 import { createRoutinesPage } from './render/routines.js';
+import { createChannelView } from './render/channelView.js';
+import { parseChannelHash, channelHash } from './channels.js';
 import { createContextDrawer } from './render/contextDrawer.js';
 import { createViewer } from './render/viewer.js';
 import { pickerGroups, agentNameOf, refOffered, isAdvanced } from './myagents.js';
@@ -19,7 +21,7 @@ import { watchInboxCount } from './inboxCount.js';
 import { titleFromText, formatTokens, usageChipTitle, formatPct, fillLevel, contextIndicatorText, normalizeAccess, rememberedAccess, rememberAccess } from './util.js';
 import { excludedFileIds } from './state.js';
 
-const store = createStore({ ...initialState, catalog: null, myAgents: [], draftAgentRef: null, view: 'chat' });
+const store = createStore({ ...initialState, catalog: null, myAgents: [], draftAgentRef: null, view: 'chat', channels: [], currentChannelId: null, channelTitle: '' });
 const root = document.getElementById('app');
 
 // ---------- layout (static, trusted markup: nothing of the model in here) ----------
@@ -143,6 +145,13 @@ const sidebar = createSidebar(sidebarEl, {
   onNew: () => { setSidebar(false); composer.clearFiles(); goTo(null); },
   onAgents: () => setSidebar(false),
   onRoutines: () => setSidebar(false),
+  onNewChannel: () => {
+    setSidebar(false);
+    channelView.newChannel((ch) => {
+      refreshChannels();
+      if (ch?.id != null) location.hash = channelHash(ch.id);
+    });
+  },
   onSelect: () => setSidebar(false),
   onSearch: (q) => store.set({ query: q }),
   onClose: () => setSidebar(false),
@@ -174,6 +183,49 @@ const viewer = createViewer({
   },
 });
 mainEl.insertBefore(viewer.el, pageEl);
+
+// ---------- team channels (shown only when /me says `channels: true`) ----------
+function channelsOn() { return store.get().me?.channels === true; }
+const sameId = (a, b) => a != null && b != null && String(a) === String(b);
+const channelView = createChannelView(mainEl, {
+  notify,
+  getMe: () => store.get().me,
+  getLimits: () => store.get().me?.limits || {},
+  // a detail (name, role...) or a patch {id, unread | status}: the sidebar and the title follow
+  onChannel: (d) => {
+    if (!d || d.id == null) return;
+    store.set((s) => {
+      const patch = {};
+      for (const k of ['name', 'unread', 'status', 'role']) if (k in d) patch[k] = d[k];
+      return {
+        channels: s.channels.map((c) => (sameId(c.id, d.id) ? { ...c, ...patch } : c)),
+        channelTitle: sameId(s.currentChannelId, d.id) && typeof d.name === 'string' ? d.name : s.channelTitle,
+      };
+    });
+  },
+  onGone: (id) => {
+    store.set((s) => ({ channels: s.channels.filter((c) => !sameId(c.id, id)) }));
+    refreshChannels();
+    goTo(null);
+  },
+});
+mainEl.insertBefore(channelView.el, pageEl);
+async function refreshChannels() {
+  if (!channelsOn()) return;
+  try {
+    const items = await api.listChannels();
+    const open = store.get().view === 'channel' ? store.get().currentChannelId : null;
+    // the open channel is read as it arrives: its badge stays at zero
+    store.set({ channels: (Array.isArray(items) ? items : []).filter((c) => c && c.id != null).map((c) => (sameId(c.id, open) ? { ...c, unread: 0 } : c)) });
+  } catch { /* the sidebar keeps its last list */ }
+}
+let channelPoll = null;
+function pollChannels() {
+  clearInterval(channelPoll);
+  if (!channelsOn()) return;
+  channelPoll = setInterval(() => { if (document.visibilityState !== 'hidden') refreshChannels(); }, 20000);
+  document.addEventListener('visibilitychange', () => { if (document.visibilityState !== 'hidden') refreshChannels(); });
+}
 
 // ---------- messages + composer ----------
 const list = createMessageList(messagesEl, {
@@ -491,14 +543,15 @@ const routinesPage = createRoutinesPage(pageEl, {
 });
 function routinesOn() { return store.get().me?.routines === true; }
 
-/** 'chat' | 'agents' | 'routines': a page view hides the log, the composer and the pickers. */
+/** 'chat' | 'agents' | 'routines' | 'channel': any other view hides the log, the composer and the pickers. */
 function showView(view) {
   const page = view !== 'chat';
   store.set({ view });
   if (page) viewer.close(false);
+  if (view !== 'channel') channelView.close();
   logEl.hidden = page;
   composerWrap.hidden = page;
-  pageEl.hidden = !page;
+  pageEl.hidden = !page || view === 'channel';
   pageEl.setAttribute('aria-label', view === 'routines' ? 'Routines' : 'Agents and skills');
   agentSel.parentElement.hidden = page;
   modelSel.parentElement.hidden = page;
@@ -537,6 +590,28 @@ function renderEmptyFor(ref, storedName = '') {
 }
 function renderDraftEmpty() { renderEmptyFor(store.get().draftAgentRef || null); }
 async function route() {
+  const ch = parseChannelHash(location.hash);
+  if (ch) {
+    if (!channelsOn()) { goTo(null); return; }
+    routeSeq++;
+    store.set({ currentId: null, conversation: null, context: null, contextError: false });
+    if (ch.view === 'join') {
+      // the invite link: join, then open the channel (the token does not stay in the history)
+      const seq = routeSeq;
+      const joined = await channelView.join(ch.token);
+      if (seq !== routeSeq) return;
+      if (joined?.id == null) { goTo(null); return; }
+      await refreshChannels();
+      history.replaceState(null, '', channelHash(joined.id));
+      route();
+      return;
+    }
+    store.set((s) => ({ currentChannelId: ch.id, channelTitle: s.channels.find((c) => sameId(c.id, ch.id))?.name || '' }));
+    showView('channel');
+    store.set((s) => ({ channels: s.channels.map((c) => (sameId(c.id, ch.id) ? { ...c, unread: 0 } : c)) }));
+    channelView.open(ch.id);
+    return;
+  }
   if (isAgentsHash()) {
     routeSeq++;
     store.set({ currentId: null, conversation: null, context: null, contextError: false });
@@ -736,8 +811,11 @@ store.subscribe((s) => {
     conversations: s.conversations, query: s.query, currentId: s.currentId,
     principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true,
     approver: s.me?.approver === true, inboxCount: s.inboxCount ?? null,
+    channelsOn: s.me?.channels === true, channels: s.channels, currentChannelId: s.currentChannelId,
   });
-  const title = s.view === 'agents' ? 'Agents & skills' : s.view === 'routines' ? 'Routines' : (s.conversation?.title || s.me?.app_name || 'SAP BTP Multi-Agent');
+  const title = s.view === 'agents' ? 'Agents & skills' : s.view === 'routines' ? 'Routines'
+    : s.view === 'channel' ? `# ${s.channelTitle || 'Channel'}`
+      : (s.conversation?.title || s.me?.app_name || 'SAP BTP Multi-Agent');
   if (titleEl.textContent !== title) {
     titleEl.textContent = title;
     document.title = s.conversation?.title ? `${s.conversation.title} · ${s.me?.app_name || 'SAP BTP Multi-Agent'}` : (s.me?.app_name || 'SAP BTP Multi-Agent');
@@ -811,7 +889,8 @@ async function boot() {
     if (e.status !== 401) notify('The chat service did not answer. Reload to try again.', 'error');
     fillModels([]);
   }
-  await Promise.all([refreshList(), loadAgentLists(store.get().draftAccess)]);
+  await Promise.all([refreshList(), loadAgentLists(store.get().draftAccess), refreshChannels()]);
+  pollChannels();
   await route();
 }
 boot();

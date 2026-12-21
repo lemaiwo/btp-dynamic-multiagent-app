@@ -3,6 +3,7 @@
 // name / size / remove, client-side limit checks, Stop while a run is live.
 
 import { checkAttachments, describeRejections, formatSize, fileKind, isImageType, EXTENSION_TYPES } from './util.js';
+import { attachMentionPicker } from './mentionPicker.js';
 
 function svg(d, size = 20) {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -18,7 +19,12 @@ function svg(d, size = 20) {
 
 const MAX_TEXT = 64 * 1024;
 
-export function createComposer(root, { getLimits, onSend, onStop, notify, dropZone }) {
+/**
+ * `mentions` (optional, the channel composer): a function answering the
+ * channel's agents [{name, description}] for the @mention autocomplete;
+ * `placeholder` and `hint` replace the fixed texts.
+ */
+export function createComposer(root, { getLimits, onSend, onStop, notify, dropZone, mentions = null, placeholder = null, hint: hintOverride = null }) {
   let files = [];
   let running = false;
   let stopping = false;
@@ -55,9 +61,11 @@ export function createComposer(root, { getLimits, onSend, onStop, notify, dropZo
   const textarea = document.createElement('textarea');
   textarea.className = 'composer-input';
   textarea.rows = 1;
-  textarea.placeholder = 'Message the agents…';
+  textarea.placeholder = placeholder || 'Message the agents…';
   textarea.setAttribute('aria-label', 'Message');
   textarea.maxLength = MAX_TEXT;
+  // registered before the Enter handler below, which leaves a key the picker used
+  const mentionPicker = typeof mentions === 'function' ? attachMentionPicker(textarea, { getAgents: mentions }) : null;
 
   const send = document.createElement('button');
   send.type = 'submit';
@@ -86,7 +94,7 @@ export function createComposer(root, { getLimits, onSend, onStop, notify, dropZo
   hint.className = 'composer-hint';
   const hintText = document.createElement('span');
   hintText.className = 'composer-hint-text';
-  hintText.textContent = 'Enter to send, Shift+Enter for a new line. The agents can make mistakes; check what matters.';
+  hintText.textContent = hintOverride || 'Enter to send, Shift+Enter for a new line. The agents can make mistakes; check what matters.';
   // the context indicator (addendum e): "~12.4k / 128k", from the last context answer
   const indicator = document.createElement('span');
   indicator.className = 'context-indicator';
@@ -94,6 +102,7 @@ export function createComposer(root, { getLimits, onSend, onStop, notify, dropZo
   indicator.setAttribute('role', 'status');
   hint.append(hintText, indicator);
   form.append(chips, row, picker, hint);
+  if (mentionPicker) form.appendChild(mentionPicker.el);
   root.appendChild(form);
 
   function grow() {
@@ -104,6 +113,7 @@ export function createComposer(root, { getLimits, onSend, onStop, notify, dropZo
   }
   textarea.addEventListener('input', () => { grow(); refresh(); });
   textarea.addEventListener('keydown', (e) => {
+    if (e.defaultPrevented) return; // the mention list took the key
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
       form.requestSubmit();

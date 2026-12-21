@@ -129,6 +129,15 @@ export function usageLine(usage) {
   return el;
 }
 
+/**
+ * Fill an answer element (an element holding `.from`, `.activity-slot`,
+ * `.body`, `.files-slot`, `.error-slot` and `.usage-slot`) from a message;
+ * only the parts that changed are rebuilt. Also used by the channel view.
+ */
+export function updateAnswer(el, message, live, agentName = 'Agents', opts = {}) {
+  updateAssistant(el, message, live, agentName, opts);
+}
+
 function updateAssistant(el, message, live, agentName = 'Agents', { onOpenFile = null, onOpenCode = null } = {}) {
   el.dataset.id = message.id;
   const running = message.status === 'running';
