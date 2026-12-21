@@ -75,6 +75,7 @@ class ChannelFake:
         self.messages: dict[str, list[dict]] = {}
         self.mentions: dict[str, list[dict]] = {}
         self.subscribers: dict[str, list[queue.Queue]] = {}
+        self.files: dict[str, tuple[str, str, bytes]] = {}  # file id -> (channel, media type, bytes)
         self.seq = 0
         self.seed()
 
@@ -95,12 +96,13 @@ class ChannelFake:
         threading.Thread(target=self.runner, args=(cid,), daemon=True).start()
         return ch
 
-    def add_message(self, cid: str, kind: str, author: str, content: str, *, parts=None, at=None, mention_id=None) -> dict:
+    def add_message(self, cid: str, kind: str, author: str, content: str, *, parts=None, at=None, mention_id=None,
+                    status: str = "done", files=None) -> dict:
         msgs = self.messages[cid]
         name = self.users.get(author, {}).get("name", author) if kind == "person" else author
         m = {"id": self.nid("m"), "position": (msgs[-1]["position"] + 1) if msgs else 1,
              "role": "user" if kind == "person" else "assistant", "author_kind": kind, "author": author,
-             "author_name": name, "content": content, "parts": parts or [], "status": "done", "files": [],
+             "author_name": name, "content": content, "parts": parts or [], "status": status, "files": files or [],
              "created_at": iso(at or datetime.now(timezone.utc))}
         if mention_id:
             m["mention_id"] = mention_id
@@ -229,6 +231,8 @@ class ChannelFake:
         agent = mt["agent"]
         send = lambda ev, data: self.broadcast(cid, ev, {"mention_id": mid, **data})  # noqa: E731
         started = time.monotonic()
+        with self.lock:  # the runner writes the agent's row when the turn starts (its place)
+            row = self.add_message(cid, "agent", agent, "", mention_id=mid, status="running")
         send("note", {"text": f"{agent} is reading the thread"})
         self.nap(0.8)
         tool = "list_entitlements" if agent == "btp-admin" else "usage_history"
@@ -245,8 +249,9 @@ class ChannelFake:
                  "duration_ms": int((time.monotonic() - started) * 1000), "agents": []}
         send("usage", usage)
         with self.lock:
-            msg = self.add_message(cid, "agent", agent, text, mention_id=mid, parts=[
+            row.update(content=text, status="done", parts=[
                 {"type": "tool", "id": f"{mid}-t", "name": tool, "status": "done", "output": "12 services", "duration_ms": 1400}, {"type": "usage", **usage}])
+            msg = row
             mt["status"] = "done"
             self.broadcast(cid, "message", msg)
             send("done", {"message_id": msg["id"], "status": "done", "duration_ms": usage["duration_ms"]})
@@ -406,7 +411,7 @@ class ChannelFake:
                 with self.lock:
                     mt = next((m for m in self.mentions[cid] if m["id"] == rest[1] and m["requested_by"] == self.me), None)
                     if mt is None:
-                        return h.detail(404, NO_CHANNEL)
+                        return h.detail(404, "No such mention")
                     if mt["status"] != "awaiting_confirm":
                         return h.detail(409, "This mention is not waiting for a confirmation.")
                     mt["status"], mt["confirmed"] = ("queued", True) if run else ("declined", False)
@@ -419,8 +424,15 @@ class ChannelFake:
                 return h.detail(422, "position must be a whole number")
             with self.lock:
                 me = ch["members"][self.me]
-                me["last_read"] = max(me["last_read"], pos)
+                last = self.messages[cid][-1]["position"] if self.messages[cid] else 0
+                me["last_read"] = max(me["last_read"], min(pos, last))
             return h.send_json(200, {"position": me["last_read"]})
+        if what == "files" and method == "GET" and len(rest) == 2:
+            with self.lock:
+                f = self.files.get(rest[1])
+            if f is None or f[0] != cid:
+                return h.detail(404, "No such file")
+            return h.send_bytes(200, f[2], f[1])
         if what == "stream" and method == "GET":
             return self.stream(h, cid)
         return h.detail(404, NO_CHANNEL)
@@ -429,13 +441,19 @@ class ChannelFake:
         ctype = h.headers.get("Content-Type", "")
         if not ctype.startswith("multipart/form-data"):
             return h.detail(415, "multipart/form-data expected")
-        fields, _files = self.parse_multipart(ctype, h.body())
+        fields, uploads = self.parse_multipart(ctype, h.body())
         text = (fields.get("text") or "").strip()
         if not text:
             return h.detail(422, "text is required")
         cid = ch["id"]
         with self.lock:
-            msg = self.add_message(cid, "person", self.me, text)
+            files = []
+            for name, mtype, data in uploads[:5]:
+                fid = self.nid("f")
+                self.files[fid] = (cid, mtype or "application/octet-stream", data)
+                files.append({"id": fid, "name": name, "media_type": mtype or "application/octet-stream", "size": len(data),
+                              "kind": "upload", "url": f"/chat/api/channels/{cid}/files/{fid}"})
+            msg = self.add_message(cid, "person", self.me, text, files=files)
             ch["members"][self.me]["last_read"] = msg["position"]
             chain = self.nid("k")
             made = [self.enqueue(cid, msg["id"], a, self.me, 0, chain) for a in self.mentions_in(cid, text)]

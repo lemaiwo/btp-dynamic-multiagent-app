@@ -335,6 +335,35 @@ export async function runChannelSections({ check, eq, dom }) {
     check('a refused message: the server\'s detail, the text back in the composer', notes.some(([t]) => t === 'text is required') && view.el.querySelector('textarea').value === 'x');
     view.el.querySelector('textarea').value = '';
 
+    // files of a channel: the channel's own route (another member gets 404 on /chat/api/files/{id})
+    hub.push('message', { id: 'm8', position: 8, role: 'user', author_kind: 'person', author: 'ann@example.org', author_name: 'Ann', content: 'The export', parts: [], status: 'done', created_at: '2026-12-20T08:08:00Z',
+      files: [{ id: 'f1', name: 'quota.xlsx', media_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet', size: 2048, kind: 'upload', url: '/chat/api/channels/c1/files/f1' }] });
+    // a turn whose row the runner wrote at its start: the live copy takes that place
+    hub.push('message', { id: 'm9', position: 9, role: 'assistant', author_kind: 'agent', author: 'btp-admin', author_name: 'btp-admin', mention_id: 'n7', content: '', parts: [], status: 'running', created_at: '2026-12-20T08:09:00Z' });
+    hub.push('message', { id: 'm10', position: 10, role: 'user', author_kind: 'person', author: 'bram@example.org', author_name: 'Bram', content: 'While it runs', parts: [], status: 'done', created_at: '2026-12-20T08:09:10Z' });
+    hub.push('note', { mention_id: 'n7', text: 'Sign in to the BTP connector' });
+    hub.push('file', { mention_id: 'n7', file_id: 'f2', name: 'report.pdf', media_type: 'application/pdf', size: 900, url: '/chat/api/channels/c1/files/f2' });
+    hub.push('text', { mention_id: 'n7', delta: 'Here is the report.' });
+    await tick(40);
+    const order = $$('article.ch-msg').slice(-3).map((a) => a.querySelector('.ch-author').textContent);
+    check('a live answer streams in its row\'s place (before a later post)', eq(order, ['Ann', 'btp-admin', 'Bram'])
+      && $$('article.ch-agent').at(-1).querySelector('.body').textContent.includes('Here is the report.') && !!$$('article.ch-agent').at(-1).querySelector('.ch-main.running'));
+    const hrefs = $$('a.file-download').map((a) => a.getAttribute('href'));
+    check('file cards in a channel use the channel\'s url (uploads and the live file event)',
+      hrefs.includes('/chat/api/channels/c1/files/f1') && hrefs.includes('/chat/api/channels/c1/files/f2') && !hrefs.some((h) => h.startsWith('/chat/api/files/')));
+    check('the turn\'s notice arrives as a note', $$('article.ch-agent').at(-1).textContent.includes('Sign in to the BTP connector'));
+    hub.push('message', { id: 'm9', position: 9, role: 'assistant', author_kind: 'agent', author: 'btp-admin', author_name: 'btp-admin', mention_id: 'n7', content: 'Here is the report.', status: 'done', created_at: '2026-12-20T08:09:00Z',
+      parts: [{ type: 'file', file_id: 'f2', name: 'report.pdf', media_type: 'application/pdf', size: 900, url: '/chat/api/channels/c1/files/f2' }] });
+    hub.push('done', { mention_id: 'n7', message_id: 'm9', status: 'done' });
+    await tick(60);
+    const order2 = $$('article.ch-msg').slice(-3).map((a) => a.querySelector('.ch-author').textContent);
+    check('done: the stored answer stays in its place, once, with the channel file url', eq(order2, ['Ann', 'btp-admin', 'Bram'])
+      && $$('article.ch-agent').filter((a) => a.querySelector('.body').textContent.includes('Here is the report.')).length === 1
+      && $$('a.file-download').some((a) => a.getAttribute('href') === '/chat/api/channels/c1/files/f2'));
+    const api2 = await import('../static/chat/api.js');
+    check('fileHref: only a channel file path is taken, else the chat route', api2.fileHref({ id: 'x', url: '/chat/api/channels/c1/files/x' }, true) === '/chat/api/channels/c1/files/x?inline=1'
+      && api2.fileHref({ id: 'x', url: 'https://evil.example/x' }) === '/chat/api/files/x' && api2.fileHref({ id: 'y' }) === '/chat/api/files/y');
+
     // the stream ends: it reconnects and catches up
     const before = hub.opened();
     hub.end();
