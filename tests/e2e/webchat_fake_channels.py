@@ -442,7 +442,7 @@ class ChannelFake:
             self.broadcast(cid, "message", msg)
             for mt in made:
                 self.broadcast(cid, "mention", self.mention_out(mt))
-            return h.send_json(201, {"message": msg, "mentions": [{"id": m["id"], "agent": m["agent"], "status": m["status"]} for m in made]})
+            return h.send_json(201, {"message": msg, "mentions": [self.mention_out(m) for m in made]})
 
     def stream(self, h, cid: str) -> None:
         q: queue.Queue = queue.Queue()

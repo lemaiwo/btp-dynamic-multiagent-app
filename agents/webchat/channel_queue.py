@@ -1,0 +1,373 @@
+"""Persistence of what is said in a team channel: messages, the mention queue
+and read markers (design 2026-12-20, ``docs/designs`` local).
+
+Every message, a person's or an agent's, is written under the channel lock
+(``channels_store._lock``), so positions stay unique while people post during
+an agent's turn, and every one moves the channel's ``updated_at`` (the
+retention purge reads it). A person's message and the mentions it makes are
+one transaction. The mention queue is ``chat_channel_mentions``; a status
+change is a conditional ``UPDATE`` judged by its rowcount (no ``RETURNING``:
+SAP HANA). No token is ever written here.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import func, select, update
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from agents.db import (
+    ChatChannelAgent,
+    ChatChannelMember,
+    ChatChannelMention,
+    ChatConversation,
+    ChatFile,
+    ChatKnownUser,
+    ChatMessage,
+)
+from agents.ide.store import _chunks
+from agents.webchat import channels_store as cs
+from agents.webchat import store
+from agents.webchat.channel_rules import THREAD_MESSAGES, ThreadMessage, parse_mentions
+
+PERSON = "person"
+AGENT = "agent"
+
+QUEUED = "queued"
+AWAITING = "awaiting_confirm"
+RUNNING = "running"
+DONE = "done"
+FAILED = "failed"
+DECLINED = "declined"
+SKIPPED = "skipped"
+OPEN = (QUEUED, AWAITING, RUNNING)
+
+INTERRUPTED = "interrupted"
+MAX_MENTIONS_LISTED = 200
+
+
+def file_url(cid: str, fid: str) -> str:
+    """Where a member downloads a channel file (member-checked)."""
+    return f"/chat/api/channels/{cid}/files/{fid}"
+
+
+@dataclass
+class Posted:
+    message: dict[str, Any]
+    mentions: list[dict[str, Any]]
+    file_ids: list[str]
+
+
+# ---------------------------------------------------------------------------
+# Reading
+# ---------------------------------------------------------------------------
+async def _names(db: AsyncSession, principals: list[str]) -> dict[str, str | None]:
+    out: dict[str, str | None] = {}
+    for chunk in _chunks(sorted(set(principals))):
+        rows = await db.execute(select(ChatKnownUser.principal, ChatKnownUser.name)
+                                .where(ChatKnownUser.principal.in_(chunk)))
+        out.update({p: n for p, n in rows.all()})
+    return out
+
+
+def mention_out(row: ChatChannelMention, name: str | None) -> dict[str, Any]:
+    return {"id": row.id, "message_id": row.message_id, "agent": row.agent_name,
+            "requested_by": row.requested_by, "requested_by_name": name or row.requested_by,
+            "depth": row.depth, "status": row.status}
+
+
+async def mentions_out(db: AsyncSession, rows: list[ChatChannelMention]) -> list[dict[str, Any]]:
+    names = await _names(db, [r.requested_by for r in rows])
+    return [mention_out(r, names.get(r.requested_by)) for r in rows]
+
+
+async def get_mention(db: AsyncSession, cid: str, mid: str) -> ChatChannelMention | None:
+    return (await db.execute(
+        select(ChatChannelMention)
+        .where(ChatChannelMention.id == mid, ChatChannelMention.conversation_id == cid)
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+
+
+async def list_mentions(db: AsyncSession, cid: str) -> list[dict[str, Any]]:
+    """The channel's newest :data:`MAX_MENTIONS_LISTED` mentions, oldest first."""
+    rows = list((await db.execute(
+        select(ChatChannelMention).where(ChatChannelMention.conversation_id == cid)
+        .order_by(ChatChannelMention.created_at.desc(), ChatChannelMention.id.desc())
+        .limit(MAX_MENTIONS_LISTED)
+    )).scalars().all())
+    return await mentions_out(db, list(reversed(rows)))
+
+
+async def next_queued(db: AsyncSession, cid: str) -> ChatChannelMention | None:
+    """The oldest ``queued`` mention of the channel."""
+    return (await db.execute(
+        select(ChatChannelMention)
+        .where(ChatChannelMention.conversation_id == cid, ChatChannelMention.status == QUEUED)
+        .order_by(ChatChannelMention.created_at, ChatChannelMention.id).limit(1)
+        .execution_options(populate_existing=True)
+    )).scalar_one_or_none()
+
+
+async def open_in_chain(db: AsyncSession, chain_id: str) -> int:
+    return (await db.execute(
+        select(func.count()).select_from(ChatChannelMention)
+        .where(ChatChannelMention.chain_id == chain_id, ChatChannelMention.status.in_(OPEN))
+    )).scalar_one()
+
+
+async def message_files(db: AsyncSession, cid: str,
+                        message_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+    """The file metadata of these messages (never the bytes), each with its
+    member-checked download ``url``."""
+    out: dict[str, list[dict[str, Any]]] = {}
+    for chunk in _chunks(message_ids):
+        rows = await db.execute(
+            select(ChatFile.id, ChatFile.message_id, ChatFile.name, ChatFile.media_type,
+                   ChatFile.size, ChatFile.kind)
+            .where(ChatFile.conversation_id == cid, ChatFile.message_id.in_(chunk))
+            .order_by(ChatFile.created_at, ChatFile.id))
+        for row in rows.all():
+            out.setdefault(row.message_id, []).append(
+                {**store.file_out(row), "url": file_url(cid, row.id)})
+    return out
+
+
+def with_file_urls(cid: str, parts: list[Any]) -> list[Any]:
+    """``parts`` with a channel download ``url`` on every ``file`` part."""
+    return [{**p, "url": file_url(cid, p["file_id"])}
+            if isinstance(p, dict) and p.get("type") == "file" and p.get("file_id") else p
+            for p in parts]
+
+
+async def message_out(db: AsyncSession, cid: str, mid: str) -> dict[str, Any] | None:
+    """One stored message as ``GET .../messages`` answers it."""
+    row = await db.get(ChatMessage, mid, populate_existing=True)
+    if row is None or row.conversation_id != cid:
+        return None
+    files = await message_files(db, cid, [mid])
+    return cs.message_dict(row, files.get(mid, []))
+
+
+async def thread_before(db: AsyncSession, cid: str, position: int) -> list[ThreadMessage]:
+    """The finished messages before ``position`` that a prompt may show,
+    oldest first (at most the window's message count)."""
+    rows = (await db.execute(
+        select(ChatMessage.author_kind, ChatMessage.author, ChatMessage.author_name,
+               ChatMessage.content)
+        .where(ChatMessage.conversation_id == cid, ChatMessage.position < position,
+               ChatMessage.status == DONE, ChatMessage.content.is_not(None))
+        .order_by(ChatMessage.position.desc()).limit(THREAD_MESSAGES)
+    )).all()
+    return [_thread(r.author_kind, r.author, r.author_name, r.content) for r in reversed(rows)]
+
+
+def _thread(kind: str | None, author: str | None, name: str | None,
+            content: str | None) -> ThreadMessage:
+    return ThreadMessage(author_name=name or author or "Someone",
+                         kind=AGENT if kind == AGENT else PERSON, content=content or "")
+
+
+async def thread_message(db: AsyncSession, mid: str) -> tuple[ThreadMessage, int] | None:
+    """A message as the prompt shows it, with its position."""
+    row = await db.get(ChatMessage, mid)
+    if row is None:
+        return None
+    return _thread(row.author_kind, row.author, row.author_name, row.content), row.position
+
+
+async def agent_names(db: AsyncSession, cid: str) -> list[str]:
+    return await cs._agent_names(db, cid)
+
+
+# ---------------------------------------------------------------------------
+# Writing messages
+# ---------------------------------------------------------------------------
+async def _next_position(db: AsyncSession, cid: str) -> int:
+    last = (await db.execute(
+        select(func.max(ChatMessage.position)).where(ChatMessage.conversation_id == cid)
+    )).scalar_one()
+    return (last or 0) + 1
+
+
+async def _touch(db: AsyncSession, cid: str) -> None:
+    await db.execute(
+        update(ChatConversation).where(ChatConversation.id == cid)
+        .values(updated_at=store.utcnow()).execution_options(synchronize_session=False))
+
+
+def _enqueue(db: AsyncSession, cid: str, message_id: str, agents: list[str], *,
+             requested_by: str, chain_id: str, depth: int) -> list[ChatChannelMention]:
+    now = store.utcnow()
+    rows = [ChatChannelMention(conversation_id=cid, message_id=message_id, agent_name=name,
+                               requested_by=requested_by, chain_id=chain_id, depth=depth,
+                               status=QUEUED, created_at=now + timedelta(microseconds=i))
+            for i, name in enumerate(agents)]
+    db.add_all(rows)
+    return rows
+
+
+async def post_person_message(db: AsyncSession, cid: str, principal: str, text: str,
+                              uploads: list[tuple[str, str, bytes]], *,
+                              chain_id: str) -> Posted:
+    """A person's message with its uploads and one ``queued`` mention per
+    channel agent it mentions (depth 0 of ``chain_id``); the poster has read
+    up to it. One transaction under the channel lock (404 when it is gone)."""
+    await cs._lock(db, cid)
+    if await cs.membership(db, cid, principal) is None:
+        raise await cs._refuse(db, 404, cs.NOT_FOUND)
+    known = await db.get(ChatKnownUser, principal)
+    now = store.utcnow()
+    position = await _next_position(db, cid)
+    msg = ChatMessage(conversation_id=cid, position=position, role="user", content=text,
+                      status=DONE, created_at=now, author_kind=PERSON, author=principal,
+                      author_name=(known.name if known is not None else None) or principal)
+    db.add(msg)
+    await db.flush()
+    files = [ChatFile(conversation_id=cid, message_id=msg.id, principal=principal,
+                      kind="upload", name=name, media_type=media_type, size=len(data),
+                      data=data, created_at=now) for name, media_type, data in uploads]
+    db.add_all(files)
+    names = await cs._agent_names(db, cid)
+    mentions = _enqueue(db, cid, msg.id, parse_mentions(text, names), requested_by=principal,
+                        chain_id=chain_id, depth=0)
+    await _touch(db, cid)
+    await db.execute(
+        update(ChatChannelMember)
+        .where(ChatChannelMember.conversation_id == cid, ChatChannelMember.principal == principal,
+               ChatChannelMember.last_read_position < position)
+        .values(last_read_position=position, last_read_at=now)
+        .execution_options(synchronize_session=False))
+    await db.commit()
+    out = await message_out(db, cid, msg.id)
+    return Posted(message=out or {}, mentions=await mentions_out(db, mentions),
+                  file_ids=[f.id for f in files])
+
+
+async def post_agent_note(db: AsyncSession, cid: str, agent: str, mention_id: str | None,
+                          text: str) -> dict[str, Any] | None:
+    """A fixed note in the thread, written as the agent's (no turn ran)."""
+    try:
+        await cs._lock(db, cid)
+    except cs.ChannelRefused:
+        return None
+    msg = ChatMessage(conversation_id=cid, position=await _next_position(db, cid),
+                      role="assistant", content=text, status=DONE, created_at=store.utcnow(),
+                      parts_json=json.dumps([{"type": "note", "text": text}]),
+                      author_kind=AGENT, author=agent, author_name=agent, mention_id=mention_id)
+    db.add(msg)
+    await _touch(db, cid)
+    await db.commit()
+    return await message_out(db, cid, msg.id)
+
+
+async def start_agent_message(db: AsyncSession, cid: str, agent: str,
+                              mention_id: str) -> tuple[str, int] | None:
+    """Take the channel's run lock (``idle`` -> ``running``) and write the
+    agent's ``running`` message; its id and position, or ``None`` when the
+    channel is gone or a turn holds the lock."""
+    try:
+        await cs._lock(db, cid)
+    except cs.ChannelRefused:
+        return None
+    claimed = await db.execute(
+        update(ChatConversation)
+        .where(ChatConversation.id == cid, ChatConversation.kind == cs.CHANNEL,
+               ChatConversation.status == "idle")
+        .values(status="running", updated_at=store.utcnow())
+        .execution_options(synchronize_session=False))
+    if not claimed.rowcount:
+        await db.rollback()
+        return None
+    position = await _next_position(db, cid)
+    msg = ChatMessage(conversation_id=cid, position=position, role="assistant",
+                      status=RUNNING, created_at=store.utcnow(), author_kind=AGENT,
+                      author=agent, author_name=agent, mention_id=mention_id)
+    db.add(msg)
+    await db.commit()
+    return msg.id, position
+
+
+async def enqueue_handoffs(db: AsyncSession, cid: str, message_id: str, agents: list[str], *,
+                           requested_by: str, chain_id: str,
+                           depth: int) -> list[dict[str, Any]]:
+    """Hand-offs of an agent's answer (``depth`` of the new mentions); only
+    agents that are still in the channel."""
+    try:
+        await cs._lock(db, cid)
+    except cs.ChannelRefused:
+        return []
+    current = set(await cs._agent_names(db, cid))
+    rows = _enqueue(db, cid, message_id, [a for a in agents if a in current],
+                    requested_by=requested_by, chain_id=chain_id, depth=depth)
+    await db.commit()
+    return await mentions_out(db, rows)
+
+
+# ---------------------------------------------------------------------------
+# The mention queue
+# ---------------------------------------------------------------------------
+async def move_mention(db: AsyncSession, mid: str, frm: tuple[str, ...], to: str, *,
+                       error: str | None = None) -> bool:
+    """``frm`` -> ``to`` in one conditional ``UPDATE``; whether it moved. A
+    final status stamps ``finished_at``."""
+    values: dict[str, Any] = {"status": to}
+    if to not in OPEN:
+        values.update(finished_at=store.utcnow(), error=error)
+    result = await db.execute(
+        update(ChatChannelMention)
+        .where(ChatChannelMention.id == mid, ChatChannelMention.status.in_(frm))
+        .values(**values).execution_options(synchronize_session=False))
+    await db.commit()
+    return bool(result.rowcount)
+
+
+async def is_channel_agent(db: AsyncSession, cid: str, name: str) -> bool:
+    return (await db.execute(
+        select(ChatChannelAgent.id)
+        .where(ChatChannelAgent.conversation_id == cid, ChatChannelAgent.agent_name == name)
+    )).first() is not None
+
+
+async def sweep_at_startup(db: AsyncSession) -> int:
+    """Startup only: no chain survives a restart (its token was in memory),
+    so every open mention fails as ``interrupted``. Assumes ONE app
+    instance, like the other startup sweeps."""
+    result = await db.execute(
+        update(ChatChannelMention).where(ChatChannelMention.status.in_(OPEN))
+        .values(status=FAILED, error=INTERRUPTED, finished_at=store.utcnow())
+        .execution_options(synchronize_session=False))
+    await db.commit()
+    return max(result.rowcount or 0, 0)
+
+
+# ---------------------------------------------------------------------------
+# Read markers and files
+# ---------------------------------------------------------------------------
+async def mark_read(db: AsyncSession, cid: str, principal: str, position: int) -> int:
+    """Move the member's read marker forward to ``position`` (at most the
+    channel's last message); the marker as it is now."""
+    last = (await db.execute(
+        select(func.max(ChatMessage.position)).where(ChatMessage.conversation_id == cid)
+    )).scalar_one() or 0
+    target = min(position, last)
+    await db.execute(
+        update(ChatChannelMember)
+        .where(ChatChannelMember.conversation_id == cid, ChatChannelMember.principal == principal,
+               ChatChannelMember.last_read_position < target)
+        .values(last_read_position=target, last_read_at=store.utcnow())
+        .execution_options(synchronize_session=False))
+    await db.commit()
+    member = await cs.membership(db, cid, principal)
+    return member.last_read_position if member is not None else target
+
+
+async def channel_file(db: AsyncSession, cid: str, fid: str) -> ChatFile | None:
+    """A file of the channel with its bytes (the caller checked membership)."""
+    return (await db.execute(
+        select(ChatFile).where(ChatFile.id == fid, ChatFile.conversation_id == cid)
+    )).scalar_one_or_none()

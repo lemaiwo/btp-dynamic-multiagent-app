@@ -352,21 +352,30 @@ def _parts(raw: str | None) -> list[Any]:
     return value if isinstance(value, list) else []
 
 
+def message_dict(m: ChatMessage, files: list[dict[str, Any]]) -> dict[str, Any]:
+    """A channel message as members read it; its files and file parts carry
+    the member-checked channel download ``url``."""
+    from agents.webchat.channel_queue import with_file_urls
+
+    return {"id": m.id, "position": m.position, "role": m.role, "author_kind": m.author_kind,
+            "author": m.author, "author_name": m.author_name, "content": m.content,
+            "parts": with_file_urls(m.conversation_id, _parts(m.parts_json)),
+            "status": m.status, "created_at": iso_utc(m.created_at),
+            "mention_id": m.mention_id, "files": files}
+
+
 async def list_messages(db: AsyncSession, cid: str, *, after: int = 0) -> list[dict[str, Any]]:
     """The channel's messages after position ``after``, oldest first, at
-    most :data:`MAX_MESSAGES_LISTED`, each with its author."""
+    most :data:`MAX_MESSAGES_LISTED`, each with its author and files."""
+    from agents.webchat.channel_queue import message_files
+
     rows = (await db.execute(
         select(ChatMessage)
         .where(ChatMessage.conversation_id == cid, ChatMessage.position > after)
         .order_by(ChatMessage.position).limit(MAX_MESSAGES_LISTED)
     )).scalars().all()
-    return [
-        {"id": m.id, "position": m.position, "role": m.role, "author_kind": m.author_kind,
-         "author": m.author, "author_name": m.author_name, "content": m.content,
-         "parts": _parts(m.parts_json), "status": m.status,
-         "created_at": iso_utc(m.created_at), "mention_id": m.mention_id}
-        for m in rows
-    ]
+    files = await message_files(db, cid, [m.id for m in rows])
+    return [message_dict(m, files.get(m.id, [])) for m in rows]
 
 
 # ---------------------------------------------------------------------------

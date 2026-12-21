@@ -11,22 +11,33 @@ State-changing requests under ``/chat/api`` are covered by the app
 middleware's Origin check (``app.py``).
 
 This module holds request handling only; persistence and the membership
-rules are ``channels_store``. Posting, mentions, the confirmation, the live
-stream and read markers are the channel runner's (a later part).
+rules are ``channels_store`` and ``channel_queue``, the mentions, the
+confirmation and the live stream ``channel_runner``.
 """
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
+from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response
-from pydantic import BaseModel, ConfigDict, Field
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, StrictInt
 
 from agents.access import caller_is_developer
 from agents.auth import current_claims, require_user
 from agents.db import SessionLocal
+from agents.multipart_form import FormRefused
+from agents.webchat import channel_queue as cq
+from agents.webchat import channel_runner, run, store, uploads
 from agents.webchat import channels_store as cs
-from agents.webchat import store
+from agents.webchat.routes import (
+    FILE_NOT_FOUND,
+    INLINE_TYPES,
+    UPLOAD_TIMEOUT,
+    UPLOAD_TIMEOUT_SECONDS,
+)
 
 SIGNED_IN_REQUIRED = "A signed-in user is required"
 EMPTY_NAME = "name must not be empty"
@@ -61,6 +72,18 @@ class AgentIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str = Field(max_length=64)
+
+
+class ConfirmIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    run: StrictBool
+
+
+class ReadIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    position: StrictInt = Field(ge=0)
 
 
 class TokenIn(BaseModel):
@@ -279,10 +302,97 @@ async def revoke_invite(cid: str) -> Response:
 
 
 # ---------------------------------------------------------------------------
-# Messages (read-only here; posting is the channel runner's)
+# Messages
 # ---------------------------------------------------------------------------
 @router.get("/channels/{cid}/messages")
 async def list_messages(cid: str, after: int = Query(default=0, ge=0)) -> list[dict[str, Any]]:
     await _member(cid, store.caller())
     async with SessionLocal() as db:
         return await cs.list_messages(db, cid, after=after)
+
+
+@router.post("/channels/{cid}/messages", status_code=201)
+async def post_message(cid: str, request: Request) -> dict[str, Any]:
+    """A person's message (multipart ``text`` + ``files``, as the chat's):
+    stored with its mentions, answered at once; the agents answer on the
+    channel's stream."""
+    principal = store.caller()
+    await _member(cid, principal)
+    try:
+        async with asyncio.timeout(UPLOAD_TIMEOUT_SECONDS):
+            form = await uploads.read_chat_form(request)
+    except FormRefused as refused:
+        raise HTTPException(status_code=refused.status, detail=refused.detail) from None
+    except TimeoutError:
+        raise HTTPException(status_code=408, detail=UPLOAD_TIMEOUT) from None
+    try:
+        posted = await channel_runner.post(cid, principal, form.text, form.uploads)
+    except cs.ChannelRefused as refused:
+        raise _refused(refused) from None
+    return {"message": posted.message, "mentions": posted.mentions}
+
+
+# ---------------------------------------------------------------------------
+# Mentions
+# ---------------------------------------------------------------------------
+@router.get("/channels/{cid}/mentions")
+async def list_mentions(cid: str) -> list[dict[str, Any]]:
+    await _member(cid, store.caller())
+    async with SessionLocal() as db:
+        return await cq.list_mentions(db, cid)
+
+
+@router.post("/channels/{cid}/mentions/{mid}/confirm")
+async def confirm_mention(cid: str, mid: str, body: ConfirmIn) -> dict[str, Any]:
+    """Only the person who asked answers: run the agent as them, or not."""
+    principal = store.caller()
+    await _member(cid, principal)
+    try:
+        return await channel_runner.confirm(cid, mid, principal, body.run)
+    except cs.ChannelRefused as refused:
+        raise _refused(refused) from None
+
+
+# ---------------------------------------------------------------------------
+# Live stream and read marker
+# ---------------------------------------------------------------------------
+@router.get("/channels/{cid}/stream")
+async def channel_stream(cid: str) -> Response:
+    principal = store.caller()
+    await _member(cid, principal)
+    queue = channel_runner.subscribe(cid)
+    return StreamingResponse(channel_runner.stream(cid, principal, queue),
+                             media_type="text/event-stream", headers=run.SSE_HEADERS)
+
+
+@router.post("/channels/{cid}/read")
+async def mark_read(cid: str, body: ReadIn) -> dict[str, int]:
+    principal = store.caller()
+    await _member(cid, principal)
+    async with SessionLocal() as db:
+        return {"position": await cq.mark_read(db, cid, principal, body.position)}
+
+
+# ---------------------------------------------------------------------------
+# Files
+# ---------------------------------------------------------------------------
+@router.get("/channels/{cid}/files/{fid}")
+async def download(cid: str, fid: str,
+                   inline: int = Query(default=0, ge=0, le=1)) -> Response:
+    """A file of the channel for any member (the chat's own route serves
+    only the uploader's files); the chat route's headers."""
+    await _member(cid, store.caller())
+    async with SessionLocal() as db:
+        row = await cq.channel_file(db, cid, fid)
+    if row is None:
+        raise HTTPException(status_code=404, detail=FILE_NOT_FOUND)
+    disposition = "inline" if inline and row.media_type in INLINE_TYPES else "attachment"
+    return Response(
+        content=row.data,
+        media_type=row.media_type,
+        headers={
+            "Content-Disposition": f"{disposition}; filename*=UTF-8''{quote(row.name, safe='')}",
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
