@@ -162,14 +162,18 @@ export const listMentions = (id) => request(ch(id, '/mentions'));
 export const confirmMention = (id, mentionId, run) =>
   request(ch(id, `/mentions/${encodeURIComponent(mentionId)}/confirm`), { method: 'POST', body: { run: run === true } });
 export const markChannelRead = (id, position) => request(ch(id, '/read'), { method: 'POST', body: { position } });
-/** GET .../stream: the channel's live events until the connection ends (or `signal` aborts). */
-export async function streamChannel(id, { onEvent, signal } = {}) {
+/**
+ * GET .../stream: the channel's live events until the connection ends (or `signal` aborts).
+ * `onOpen()` is called once the subscription is answered, before its first event.
+ */
+export async function streamChannel(id, { onEvent, onOpen, signal } = {}) {
   const res = await fetchImpl(BASE + ch(id, '/stream'), {
     headers: baseHeaders({ Accept: 'text/event-stream' }),
     credentials: 'same-origin',
     signal,
   });
   if (!res.ok) throw await fail(res);
+  onOpen?.();
   await consumeStream(res.body, onEvent);
 }
 

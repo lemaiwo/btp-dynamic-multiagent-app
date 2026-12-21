@@ -15,6 +15,7 @@ import * as api from '../api.js';
 import {
   TEXTS, queueText, confirmText, awaitingFor, handOffText, mergeMessages, mergeMentions, lastPosition,
   mentionSegments, initials, timeOf, validateChannelName, hasEarlier, firstPosition, canStop, stoppedText,
+  CHANNEL_PAGE,
 } from '../channels.js';
 import { createComposer } from '../composer.js';
 import { createMembersPanel } from './channelMembers.js';
@@ -37,6 +38,10 @@ function button(label, className, onClick) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const TURN_EVENTS = new Set(['text', 'tool', 'agent', 'file', 'note', 'usage', 'done', 'error']);
 const FINISHED = new Set(['done', 'failed', 'declined', 'skipped']);
+/** A catch-up reads at most this many pages of `?after=`; beyond it the newest page is read afresh. */
+export const CATCH_UP_PAGES = 10;
+/** A stored row that only carries a note (a timeout note, a file that is gone): not the answer itself. */
+const noteOnly = (m) => !m.content && Array.isArray(m.parts) && m.parts.length > 0 && m.parts.every((p) => p?.type === 'note');
 
 /**
  * createChannelView(mount, {notify, getMe, getLimits, onChannel, onGone, onOpenFile, idle, reconnectMs, readDelay})
@@ -256,6 +261,7 @@ export function createChannelView(mount, {
     }
     list.querySelector(':scope > .ch-empty')?.remove();
     const keep = new Set();
+    const stoppedShown = new Set(); // the stopped line once per mention, on its answer
     let cursor = null;
     for (const it of all) {
       keep.add(it.key);
@@ -282,8 +288,10 @@ export function createChannelView(mount, {
         updateAnswer(main, model, it.kind === 'live' && !stopped, name, { onOpenFile });
         main.setAttribute('aria-label', `${name} (agent)`);
         const outcome = node.querySelector('.ch-outcome');
-        if (outcome.textContent !== stopped) outcome.textContent = stopped;
-        outcome.hidden = !stopped;
+        const line = stopped && !stoppedShown.has(mid) && (it.kind === 'live' || !noteOnly(it.m)) ? stopped : '';
+        if (line) stoppedShown.add(mid);
+        if (outcome.textContent !== line) outcome.textContent = line;
+        outcome.hidden = !line;
         const mention = mid != null ? st.mentions.find((x) => String(x.id) === mid) : null;
         const stopBtn = node.querySelector('.ch-stop');
         stopBtn.hidden = !(mention && mention.status === 'running' && canStop(mention, me(), st.channel));
@@ -560,13 +568,31 @@ export function createChannelView(mount, {
     render();
   }
 
+  /**
+   * GET ?after=<newest loaded> page by page until a short page; after CATCH_UP_PAGES full
+   * pages the gap is too long to fill: the newest page is read afresh instead (no hole, and
+   * the read marker never passes messages that were not shown).
+   */
   async function catchUp(mySeq) {
     try {
-      const fresh = await api.listChannelMessages(st.id, lastPosition(st.messages));
-      if (mySeq !== st.seq) return;
-      const incoming = Array.isArray(fresh) ? fresh : [];
-      st.messages = mergeMessages(st.messages, incoming);
-      for (const m of incoming) dropLiveFor(m);
+      let full = true;
+      for (let i = 0; i < CATCH_UP_PAGES && full; i++) {
+        const fresh = await api.listChannelMessages(st.id, lastPosition(st.messages));
+        if (mySeq !== st.seq) return;
+        const incoming = (Array.isArray(fresh) ? fresh : []).filter((m) => m && m.id != null);
+        full = incoming.length >= CHANNEL_PAGE;
+        st.messages = mergeMessages(st.messages, incoming);
+        for (const m of incoming) dropLiveFor(m);
+      }
+      if (full) {
+        const newest = await api.listChannelMessages(st.id);
+        if (mySeq !== st.seq) return;
+        const page = (Array.isArray(newest) ? newest : []).filter((m) => m && m.id != null);
+        st.messages = mergeMessages([], page);
+        for (const m of page) dropLiveFor(m);
+        st.earlier = hasEarlier(page);
+        reflectEarlier();
+      }
       render();
       scheduleRead();
     } catch { /* the next event or reconnect tries again */ }
@@ -582,16 +608,34 @@ export function createChannelView(mount, {
     } catch { /* keep */ }
   }
 
-  async function connect(mySeq) {
+  /**
+   * The live stream, reconnected when it ends. `catchUp` (a resume): read what was missed once
+   * the subscription is answered, so nothing stored before it opened is lost. Every new
+   * subscription replays the running turns' events: the live copies are forgotten first.
+   */
+  async function connect(mySeq, { catchUp: missed = false } = {}) {
+    controller?.abort(); // one stream at a time
+    controller = null;
     const gen = ++streamGen;
     const live = () => mySeq === st.seq && gen === streamGen && !st.paused;
     let attempt = 0;
+    let needCatchUp = missed;
     while (live()) {
       const ctrl = new AbortController();
       controller = ctrl;
       let got = false;
+      const opened = () => {
+        if (!live()) return;
+        st.live.clear(); // the replay rebuilds them
+        render();
+        if (needCatchUp) { needCatchUp = false; catchUp(mySeq).then(() => refreshMentions()); }
+      };
       try {
-        await api.streamChannel(st.id, { signal: ctrl.signal, onEvent: (ev) => { got = true; onEvent(ev, mySeq); } });
+        await api.streamChannel(st.id, {
+          signal: ctrl.signal,
+          onOpen: opened,
+          onEvent: (ev) => { if (!live()) return; got = true; onEvent(ev, mySeq); },
+        });
       } catch (e) {
         if (ctrl.signal.aborted || !live()) return;
         if (e?.status === 401) return;
@@ -602,8 +646,7 @@ export function createChannelView(mount, {
       await sleep(reconnectMs[Math.min(attempt, reconnectMs.length - 1)]);
       attempt += 1;
       if (!live()) return;
-      await catchUp(mySeq);
-      await refreshMentions();
+      needCatchUp = true; // read what was missed once the next subscription is answered
     }
   }
 
@@ -614,13 +657,10 @@ export function createChannelView(mount, {
     controller?.abort();
     controller = null;
   }
-  async function resume() {
+  function resume() {
     st.paused = false;
-    const mySeq = st.seq;
-    await catchUp(mySeq); // GET ?after= what was missed
-    await refreshMentions();
-    if (mySeq !== st.seq || st.paused) return;
-    connect(mySeq);
+    // subscribe first, then GET ?after= what was missed: a message stored in between is not lost
+    connect(st.seq, { catchUp: true });
   }
   idle?.onIdle(() => { if (shown && st.id && !st.paused) pause(); });
   idle?.onWake(() => { if (shown && st.id && st.paused && idle.active()) resume(); });

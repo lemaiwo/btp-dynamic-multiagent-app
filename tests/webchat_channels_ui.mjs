@@ -6,7 +6,7 @@
 const tick = (ms = 20) => new Promise((r) => setTimeout(r, ms));
 
 /** A fake fetch: routes "METHOD /path" to {status, body} or a function; records every call. */
-function fakeFetch(routes, calls, streams) {
+export function fakeFetch(routes, calls, streams) {
   return async (url, init = {}) => {
     const method = init.method || 'GET';
     const path = String(url).replace('/chat/api', '');
@@ -33,7 +33,7 @@ function fakeFetch(routes, calls, streams) {
 }
 
 /** Controllable SSE bodies: `push(event, data)` writes one frame to the open stream. */
-function streamHub() {
+export function streamHub() {
   const enc = new TextEncoder();
   const open = [];
   return {
@@ -588,6 +588,8 @@ export async function runChannelSections({ check, eq, dom }) {
   }
 
   await runPagingStopViewerIdle({ check, eq, dom });
+  // the live stream across idle, reconnect and catch-up: its own file (this one stays under 1,000 lines)
+  await (await import('./webchat_channels_live.mjs')).runChannelLiveSections({ check, eq, dom });
 }
 
 /** Paging (450 messages), Stop, the viewer on channel files and the idle rule. */
