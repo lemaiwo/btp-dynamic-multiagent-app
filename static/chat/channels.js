@@ -24,6 +24,8 @@ export const TEXTS = {
   inviteOnce: 'Copy the link now: it is shown only once.',
   copied: 'Link copied.',
   copyFailed: 'The link could not be copied; select it and copy it by hand.',
+  showOrigin: 'Show the message it started from',
+  originGone: 'That message is not loaded here.',
   notAnswering: 'Does not answer while a member lacks advanced access.',
   safe: 'Safe for channels',
   confirmDelete: 'The channel, its messages and its files are removed for every member. This cannot be undone.',
@@ -31,6 +33,30 @@ export const TEXTS = {
 };
 
 const STATUS_WORDS = { queued: 'queued', awaiting_confirm: 'waiting for confirmation', running: 'running' };
+
+/** How a mention ended without a turn, by the runner's error code (status skipped or failed). */
+export const OUTCOME_TEXTS = {
+  too_many_waiting: 'Too many mentions waiting for confirmation',
+  credential_required: 'Sign in again: this request expired',
+};
+const OUTCOME_STATUS = { too_many_waiting: 'skipped', credential_required: 'failed' };
+export const MAX_OUTCOMES_SHOWN = 3;
+
+/** The fixed text of a mention that ended with one of the worded outcomes; '' otherwise. */
+export function outcomeText(m) {
+  if (!m || typeof m !== 'object' || typeof m.error !== 'string') return '';
+  const want = OUTCOME_STATUS[m.error];
+  return want && m.status === want ? OUTCOME_TEXTS[m.error] : '';
+}
+
+/** A string field of the server, or '' (never a non-string). */
+const str = (v) => (typeof v === 'string' ? v : '');
+
+/** "@x handed this to @y" for a hand-off (handed_off_by set), '' for a person's own mention. */
+export function handOffText(m) {
+  const by = str(m?.handed_off_by);
+  return by ? `@${by} handed this to @${String(m.agent || 'agent')}` : '';
+}
 
 /** The channel routes: '#/ch/<id>', and the invite link '#join=<token>' (the server's form; the
  * token stays in the fragment, so it never reaches a server log) or '#/join/<token>'. */
@@ -139,13 +165,28 @@ export function queueOf(mentions) {
   };
 }
 
-/** "Running: @x · Waiting: @y, @z (waiting for confirmation)"; '' when the queue is empty. */
-export function queueText(mentions) {
+/**
+ * "Running: @x · Waiting: @y (handed off by @x), @z (waiting for confirmation) · Not run: @w (<outcome>)";
+ * '' when there is nothing to say. `watched` (a Set of mention ids, optional) limits "Not run" to
+ * mentions this view saw open, so an old outcome of the channel's history does not stay in the strip;
+ * at most MAX_OUTCOMES_SHOWN, the newest.
+ */
+export function queueText(mentions, watched = null) {
   const q = queueOf(mentions);
-  const name = (m) => `@${String(m.agent || 'agent')}${m.status === 'awaiting_confirm' ? ` (${STATUS_WORDS.awaiting_confirm})` : ''}`;
+  const name = (m) => {
+    const notes = [];
+    const by = str(m.handed_off_by);
+    if (by) notes.push(`handed off by @${by}`);
+    if (m.status === 'awaiting_confirm') notes.push(STATUS_WORDS.awaiting_confirm);
+    return `@${String(m.agent || 'agent')}${notes.length ? ` (${notes.join(', ')})` : ''}`;
+  };
   const bits = [];
   if (q.running.length) bits.push(`Running: ${q.running.map(name).join(', ')}`);
   if (q.waiting.length) bits.push(`Waiting: ${q.waiting.map(name).join(', ')}`);
+  const ended = (Array.isArray(mentions) ? mentions : [])
+    .filter((m) => m && outcomeText(m) && (!watched || watched.has(String(m.id))))
+    .slice(-MAX_OUTCOMES_SHOWN);
+  if (ended.length) bits.push(`Not run: ${ended.map((m) => `@${String(m.agent || 'agent')} (${outcomeText(m)})`).join(', ')}`);
   return bits.join(' \u00b7 ');
 }
 
