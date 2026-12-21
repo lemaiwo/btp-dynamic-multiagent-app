@@ -30,17 +30,62 @@ export const TEXTS = {
   safe: 'Safe for channels',
   confirmDelete: 'The channel, its messages and its files are removed for every member. This cannot be undone.',
   confirmLeave: 'You no longer see the channel. Someone has to add you again, or you join by an invite link.',
+  earlier: 'Show earlier messages',
+  earlierLoading: 'Loading earlier messages\u2026',
+  earlierFailed: 'The earlier messages could not be loaded.',
+  stop: 'Stop',
+  stopFailed: 'The mention could not be stopped.',
 };
+
+/** The server's page of channel messages: the newest 200, or the 200 before a position. */
+export const CHANNEL_PAGE = 200;
+
+/** Whether a page of messages may have more before it (it came back full). */
+export function hasEarlier(page) {
+  return Array.isArray(page) && page.length >= CHANNEL_PAGE;
+}
+
+/** The lowest position of a message list (0 when none). */
+export function firstPosition(list) {
+  let min = 0;
+  for (const m of Array.isArray(list) ? list : []) {
+    const p = Number(m?.position);
+    if (Number.isFinite(p) && p > 0 && (!min || p < min)) min = p;
+  }
+  return min;
+}
 
 const STATUS_WORDS = { queued: 'queued', awaiting_confirm: 'waiting for confirmation', running: 'running' };
+const OPEN_STATUSES = new Set(['queued', 'awaiting_confirm', 'running']);
 
-/** How a mention ended without a turn, by the runner's error code (status skipped or failed). */
+/** How a mention ended without (a whole) turn, by the runner's error code (status skipped or failed). */
 export const OUTCOME_TEXTS = {
   too_many_waiting: 'Too many mentions waiting for confirmation',
+  too_many_open: 'Too many mentions are open in this channel',
   credential_required: 'Sign in again: this request expired',
+  canceled: 'Stopped',
+  timeout: 'Stopped: it took longer than 10 minutes',
 };
-const OUTCOME_STATUS = { too_many_waiting: 'skipped', credential_required: 'failed' };
+const OUTCOME_STATUS = {
+  too_many_waiting: 'skipped', too_many_open: 'skipped', credential_required: 'failed', canceled: 'failed', timeout: 'failed',
+};
+/** The outcomes of a mention that was stopped (it may have run in part); the others never ran. */
+const STOPPED = new Set(['canceled', 'timeout']);
 export const MAX_OUTCOMES_SHOWN = 3;
+
+/** The fixed text of a stopped turn by its error code ('canceled' | 'timeout'), '' otherwise. */
+export function stoppedText(code) {
+  return STOPPED.has(code) ? OUTCOME_TEXTS[code] : '';
+}
+
+/**
+ * Whether `principal` may stop a mention: it is still open (queued, waiting
+ * for confirmation or running) and they asked for it or own the channel.
+ */
+export function canStop(m, principal, channel) {
+  if (!m || typeof m !== 'object' || !principal || !OPEN_STATUSES.has(m.status)) return false;
+  return m.requested_by === principal || channel?.role === 'owner' || (!!channel?.owner && channel.owner === principal);
+}
 
 /** The fixed text of a mention that ended with one of the worded outcomes; '' otherwise. */
 export function outcomeText(m) {
@@ -186,7 +231,11 @@ export function queueText(mentions, watched = null) {
   const ended = (Array.isArray(mentions) ? mentions : [])
     .filter((m) => m && outcomeText(m) && (!watched || watched.has(String(m.id))))
     .slice(-MAX_OUTCOMES_SHOWN);
-  if (ended.length) bits.push(`Not run: ${ended.map((m) => `@${String(m.agent || 'agent')} (${outcomeText(m)})`).join(', ')}`);
+  const said = (list) => list.map((m) => `@${String(m.agent || 'agent')} (${outcomeText(m)})`).join(', ');
+  const notRun = ended.filter((m) => !STOPPED.has(m.error));
+  const stopped = ended.filter((m) => STOPPED.has(m.error));
+  if (notRun.length) bits.push(`Not run: ${said(notRun)}`);
+  if (stopped.length) bits.push(`Ended: ${said(stopped)}`);
   return bits.join(' \u00b7 ');
 }
 
@@ -194,7 +243,7 @@ export function queueText(mentions, watched = null) {
 export function confirmText(agent, members) {
   const n = Number(members);
   const who = Number.isInteger(n) && n > 1 ? `all ${n} members` : 'all members';
-  return `@${String(agent || 'agent')} reads SAP as you; its answer is visible to ${who}. Run?`;
+  return `@${String(agent || 'agent')} acts in SAP as you (it may read and change data); its answer is visible to ${who}. Run?`;
 }
 
 /** The mentions that wait for THIS person's answer (requested_by is the signed-in principal). */

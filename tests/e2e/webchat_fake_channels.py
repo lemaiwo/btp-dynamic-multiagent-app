@@ -3,7 +3,9 @@
 TEST-ONLY, standard library only. Implements the "API contract" of
 ``docs/plans/2026-12-20-team-channels.md`` with in-memory state: ``GET /users``,
 the ``/channels`` routes (membership, agents, invite link, join, messages,
-mentions, confirm, read) and a live ``GET /channels/{id}/stream``. A channel
+mentions, confirm, cancel, read, file and file preview) and a live
+``GET /channels/{id}/stream``. Messages are paged as the server pages them: the
+newest 200 without ``after``, the 200 before ``?before=<position>``. A channel
 runs one agent turn at a time (a thread per channel): ``btp-admin`` is "safe for
 channels" and answers at once with streamed text, a tool and a hand-off to
 ``@entitlement-analyst`` (depth + 1, at most 5) when that agent is in the
@@ -12,8 +14,8 @@ waits ``awaiting_confirm`` until the person who mentioned it answers.
 
 Seeded: "Release war room" (owned by the signed-in user, two more people, both
 agents, a stored agent answer, one mention of Bram and one of the signed-in user
-waiting for confirmation) and "Ops handover" (owned by Ann, three unread
-messages). Personal data are invented.
+waiting for confirmation), "Ops handover" (owned by Ann, three unread
+messages) and "Shift log" (450 messages, for paging). Personal data are invented.
 """
 # ruff: noqa: E501
 from __future__ import annotations
@@ -36,6 +38,9 @@ USERS = [
 SAFE = {"btp-admin"}          # "Safe for channels"
 USER_IDENTITY = {"entitlement-analyst"}  # reads SAP as the signed-in user
 MAX_DEPTH = 5
+PAGE = 200          # the messages of one page
+MAX_OPEN = 20       # open mentions of one channel; beyond it a mention is skipped (too_many_open)
+OPEN = ("queued", "awaiting_confirm", "running")
 NOTICE = ("Agents' answers in this channel are visible to every member. An agent "
           "answers as the person who mentioned it, with that person's access.")
 ADVANCED_PEOPLE = "This channel has advanced agents: add only people with advanced access"
@@ -61,8 +66,10 @@ class ChannelFake:
     """In-memory channels; `handle(handler, method, parts, query)` serves one request."""
 
     def __init__(self, *, principal: str, me_name: str, developer: bool, admin_agents: list[dict],
-                 nap: Callable[[float], None], parse_multipart: Callable) -> None:
+                 nap: Callable[[float], None], parse_multipart: Callable,
+                 preview: Callable[[dict], tuple[int, dict]] | None = None) -> None:
         self.me = principal
+        self.preview = preview
         self.developer = developer
         self.agents = {a["name"]: a for a in admin_agents}
         self.nap = nap
@@ -75,7 +82,7 @@ class ChannelFake:
         self.messages: dict[str, list[dict]] = {}
         self.mentions: dict[str, list[dict]] = {}
         self.subscribers: dict[str, list[queue.Queue]] = {}
-        self.files: dict[str, tuple[str, str, bytes]] = {}  # file id -> (channel, media type, bytes)
+        self.files: dict[str, tuple[str, str, bytes, str]] = {}  # file id -> (channel, media type, bytes, name)
         self.seq = 0
         self.seed()
 
@@ -123,12 +130,15 @@ class ChannelFake:
 
     def enqueue(self, cid: str, message_id: str, agent: str, by: str, depth: int, chain: str,
                 parent: dict | None = None) -> dict:
+        full = sum(1 for m in self.mentions[cid] if m["status"] in OPEN) >= MAX_OPEN
         mt = {"id": self.nid("n"), "message_id": message_id, "agent": agent, "requested_by": by,
               "requested_by_name": self.users.get(by, {}).get("name", by), "depth": depth, "status": "queued",
               "parent_mention_id": parent["id"] if parent else None,
               "handed_off_by": parent["agent"] if parent else None,
               "origin_message_id": parent["origin_message_id"] if parent else message_id,
               "chain_id": chain, "confirmed": False}
+        if full:
+            mt["status"], mt["error"] = "skipped", "too_many_open"
         self.mentions[cid].append(mt)
         self.wake[cid].set()
         return mt
@@ -159,6 +169,14 @@ class ChannelFake:
                                   "Nothing else open. @btp-admin please keep an eye on the quota alerts.",
                                   "I am off from tomorrow; Dirk takes over."]):
             self.add_message(oid, "person", "ann.peeters@example.org", text, at=t0 - timedelta(hours=20) + timedelta(minutes=i))
+        log = self.new_channel("Shift log", self.me)
+        lid = log["id"]
+        log["members"]["dirk.janssens@example.org"] = {"role": "member", "last_read": 0}
+        start = t0 - timedelta(days=9)
+        for i in range(450):
+            who = self.me if i % 3 == 0 else "dirk.janssens@example.org"
+            self.add_message(lid, "person", who, f"Shift note {i + 1}: all checks green.", at=start + timedelta(minutes=30 * i))
+        log["members"][self.me]["last_read"] = 440
 
     # ---- views ----
     def member(self, cid: str) -> dict | None:
@@ -240,22 +258,43 @@ class ChannelFake:
         started = time.monotonic()
         with self.lock:  # the runner writes the agent's row when the turn starts (its place)
             row = self.add_message(cid, "agent", agent, "", mention_id=mid, status="running")
+        written: list[str] = []
+
+        def stopped() -> bool:
+            """Stopped meanwhile (POST .../cancel): the row keeps what was written, failed / canceled."""
+            with self.lock:
+                if mt["status"] == "running":
+                    return False
+                row.update(content="".join(written), status="failed", error="canceled")
+                self.broadcast(cid, "message", row)
+                send("done", {"message_id": row["id"], "status": "failed"})
+                return True
+
         send("note", {"text": f"{agent} is reading the thread"})
         self.nap(0.8)
+        if stopped():
+            return
         tool = "list_entitlements" if agent == "btp-admin" else "usage_history"
         send("tool", {"id": f"{mid}-t", "agent": agent, "agent_id": None, "name": tool, "status": "running", "args": "subaccount=b-fdn-dev"})
         self.nap(1.4)
+        if stopped():
+            return
         send("tool", {"id": f"{mid}-t", "agent": agent, "agent_id": None, "name": tool, "status": "done", "output": "12 services" if agent == "btp-admin" else "2 idle", "duration_ms": 1400})
         with self.lock:
             handoff = agent == "btp-admin" and "entitlement-analyst" in self.channels[cid]["agents"] and mt["depth"] < MAX_DEPTH
         text = BTP_ANSWER if handoff else (ANALYST_ANSWER if agent != "btp-admin" else BTP_ANSWER.split("\n\n@")[0])
         for i in range(0, len(text), 7):
+            if stopped():
+                return
             send("text", {"delta": text[i:i + 7]})
+            written.append(text[i:i + 7])
             self.nap(0.02)
         usage = {"input_tokens": 1420, "output_tokens": 210, "total_tokens": 1630, "requests": 2, "tool_calls": 1, "model": "gpt-5.6-terra",
                  "duration_ms": int((time.monotonic() - started) * 1000), "agents": []}
         send("usage", usage)
         with self.lock:
+            if mt["status"] != "running":
+                return
             row.update(content=text, status="done", parts=[
                 {"type": "tool", "id": f"{mid}-t", "name": tool, "status": "done", "output": "12 services", "duration_ms": 1400}, {"type": "usage", **usage}])
             msg = row
@@ -403,9 +442,18 @@ class ChannelFake:
                 return self.no_content(h)
         if what == "messages":
             if method == "GET":
-                after = int((query.get("after", ["0"])[0] or 0))
+                try:
+                    after = int(query.get("after", ["0"])[0] or 0)
+                    before = int(query.get("before", ["0"])[0] or 0)
+                except ValueError:
+                    return h.detail(422, "after and before must be whole numbers")
                 with self.lock:
-                    return h.send_json(200, [m for m in self.messages[cid] if m["position"] > after])
+                    msgs = self.messages[cid]
+                    if after:
+                        return h.send_json(200, [m for m in msgs if m["position"] > after])
+                    if before:  # the 200 before that position, ascending
+                        return h.send_json(200, [m for m in msgs if m["position"] < before][-PAGE:])
+                    return h.send_json(200, msgs[-PAGE:])  # the newest 200, ascending
             if method == "POST":
                 return self.post_message(h, ch)
         if what == "mentions":
@@ -426,6 +474,16 @@ class ChannelFake:
                     self.broadcast(cid, "mention", self.mention_out(mt))
                     self.wake[cid].set()
                     return h.send_json(200, self.mention_out(mt))
+            if method == "POST" and len(rest) == 3 and rest[2] == "cancel":
+                with self.lock:
+                    mt = next((m for m in self.mentions[cid] if m["id"] == rest[1]), None)
+                    if mt is None or (mt["requested_by"] != self.me and not owner):
+                        return h.detail(404, "No such mention")
+                    if mt["status"] not in OPEN:
+                        return h.detail(409, "This mention has already ended.")
+                    mt["status"], mt["error"] = "failed", "canceled"
+                    self.broadcast(cid, "mention", self.mention_out(mt))
+                    return h.send_json(200, self.mention_out(mt))
         if what == "read" and method == "POST":
             pos = h.json_body().get("position")
             if not isinstance(pos, int) or isinstance(pos, bool) or pos < 0:
@@ -435,12 +493,19 @@ class ChannelFake:
                 last = self.messages[cid][-1]["position"] if self.messages[cid] else 0
                 me["last_read"] = max(me["last_read"], min(pos, last))
             return h.send_json(200, {"position": me["last_read"]})
-        if what == "files" and method == "GET" and len(rest) == 2:
+        if what == "files" and method == "GET" and len(rest) in (2, 3):
             with self.lock:
                 f = self.files.get(rest[1])
-            if f is None or f[0] != cid:
+            if f is None or f[0] != cid or (len(rest) == 3 and rest[2] != "preview"):
                 return h.detail(404, "No such file")
-            return h.send_bytes(200, f[2], f[1])
+            if len(rest) == 2:
+                return h.send_bytes(200, f[2], f[1])
+            if self.preview is None:
+                return h.detail(415, "No preview for this file type")
+            status, payload = self.preview({"id": rest[1], "name": f[3], "media_type": f[1], "data": f[2]})
+            if payload.get("kind") == "inline":
+                payload["url"] = f"/chat/api/channels/{cid}/files/{rest[1]}?inline=1"
+            return h.send_json(status, payload)
         if what == "stream" and method == "GET":
             return self.stream(h, cid)
         return h.detail(404, NO_CHANNEL)
@@ -458,7 +523,7 @@ class ChannelFake:
             files = []
             for name, mtype, data in uploads[:5]:
                 fid = self.nid("f")
-                self.files[fid] = (cid, mtype or "application/octet-stream", data)
+                self.files[fid] = (cid, mtype or "application/octet-stream", data, name)
                 files.append({"id": fid, "name": name, "media_type": mtype or "application/octet-stream", "size": len(data),
                               "kind": "upload", "url": f"/chat/api/channels/{cid}/files/{fid}"})
             msg = self.add_message(cid, "person", self.me, text, files=files)

@@ -38,7 +38,9 @@ function streamHub() {
   const open = [];
   return {
     opened: () => open.length,
+    signals: [],
     next(signal) {
+      this.signals.push(signal);
       const queue = [];
       let wake = null;
       let ended = false;
@@ -110,9 +112,30 @@ export async function runChannelSections({ check, eq, dom }) {
       && C.queueText(ended.slice(0, 2), new Set()) === '');
     check('queueText: at most 3 outcomes, the newest', C.queueText(['1', '2', '3', '4'].map((id) => ({ id, agent: `a${id}`, status: 'skipped', error: 'too_many_waiting' })))
       .startsWith('Not run: @a2 '));
-    check('confirmText: the agent, SAP as you, the member count',
-      C.confirmText('sap-orders', 3) === '@sap-orders reads SAP as you; its answer is visible to all 3 members. Run?'
-      && C.confirmText('x', 1).includes('visible to all members'));
+    check('confirmText: the agent acts in SAP as you (read and change), the member count',
+      C.confirmText('sap-orders', 3) === '@sap-orders acts in SAP as you (it may read and change data); its answer is visible to all 3 members. Run?'
+      && C.confirmText('x', 1).includes('visible to all members') && !C.confirmText('x', 2).includes('reads SAP'));
+    check('outcomeText: stopped, timed out and too many open, worded with fixed texts',
+      C.outcomeText({ status: 'failed', error: 'canceled' }) === 'Stopped'
+      && C.outcomeText({ status: 'failed', error: 'timeout' }) === 'Stopped: it took longer than 10 minutes'
+      && C.outcomeText({ status: 'skipped', error: 'too_many_open' }) === 'Too many mentions are open in this channel'
+      && C.outcomeText({ status: 'skipped', error: 'canceled' }) === '' && C.stoppedText('timeout') === 'Stopped: it took longer than 10 minutes'
+      && C.stoppedText('canceled') === 'Stopped' && C.stoppedText('too_many_open') === '' && C.stoppedText(undefined) === '');
+    check('queueText: a stopped turn "Ended", one never run "Not run"',
+      C.queueText([{ id: 'a', agent: 'x', status: 'failed', error: 'canceled' }, { id: 'b', agent: 'y', status: 'skipped', error: 'too_many_open' },
+        { id: 'c', agent: 'z', status: 'failed', error: 'timeout' }])
+      === 'Not run: @y (Too many mentions are open in this channel) \u00b7 Ended: @x (Stopped), @z (Stopped: it took longer than 10 minutes)');
+    const chOwner = { role: 'owner', owner: 'me' };
+    const chMember = { role: 'member', owner: 'ann' };
+    check('canStop: an open mention, by its requester or the channel owner',
+      C.canStop({ status: 'running', requested_by: 'me' }, 'me', chMember) && C.canStop({ status: 'queued', requested_by: 'ann' }, 'me', chOwner)
+      && C.canStop({ status: 'awaiting_confirm', requested_by: 'me' }, 'me', chMember)
+      && !C.canStop({ status: 'queued', requested_by: 'ann' }, 'me', chMember) && !C.canStop({ status: 'done', requested_by: 'me' }, 'me', chOwner)
+      && !C.canStop({ status: 'failed', requested_by: 'me' }, 'me', chOwner) && !C.canStop({ status: 'running', requested_by: '' }, '', chOwner)
+      && C.canStop({ status: 'queued', requested_by: 'ann' }, 'me', { owner: 'me' }));
+    check('hasEarlier and firstPosition: a full page of 200 may have more before it',
+      C.CHANNEL_PAGE === 200 && C.hasEarlier(Array.from({ length: 200 }, (_, i) => ({ position: i }))) && !C.hasEarlier(Array.from({ length: 199 }))
+      && !C.hasEarlier([]) && !C.hasEarlier(null) && C.firstPosition([{ position: 7 }, { position: 3 }, {}]) === 3 && C.firstPosition([]) === 0);
     check('awaitingFor: only the requesting person\'s mentions',
       eq(C.awaitingFor([{ id: 1, status: 'awaiting_confirm', requested_by: 'me' }, { id: 2, status: 'awaiting_confirm', requested_by: 'ann' },
         { id: 3, status: 'queued', requested_by: 'me' }], 'me').map((m) => m.id), [1]) && C.awaitingFor([{ status: 'awaiting_confirm', requested_by: '' }], '').length === 0);
@@ -150,9 +173,16 @@ export async function runChannelSections({ check, eq, dom }) {
     await api.listChannelMessages('c1', 4);
     await api.joinChannel('tok');
     await api.postChannelMessage('c1', { text: 'hi @btp-admin', files: [] });
+    await api.listChannelMessages('c1');
+    await api.listChannelMessagesBefore('c1', 251);
+    await api.cancelMention('c1', 'n/1');
+    await api.filePreviewFor({ id: 'f1', url: '/chat/api/channels/c1/files/f1' });
+    await api.filePreviewFor({ id: 'f2', url: 'https://evil.example/x' });
     check('paths, methods and bodies of the contract', eq(calls.map((c) => `${c.method} ${c.path}`), [
       'GET /users?q=ann%20p', 'POST /channels', 'POST /channels/c1/members', 'DELETE /channels/c1/members/a%2Fb',
       'POST /channels/c1/mentions/m9/confirm', 'POST /channels/c1/read', 'GET /channels/c1/messages?after=4', 'POST /channels/join', 'POST /channels/c1/messages',
+      'GET /channels/c1/messages', 'GET /channels/c1/messages?before=251', 'POST /channels/c1/mentions/n%2F1/cancel',
+      'GET /channels/c1/files/f1/preview', 'GET /files/f2/preview',
     ]) && eq(calls[1].body, { name: 'War room' }) && eq(calls[2].body, { principal: 'ann@example.org' }) && eq(calls[4].body, { run: true })
       && eq(calls[5].body, { position: 12 }) && eq(calls[7].body, { token: 'tok' }) && calls[8].body.text === 'hi @btp-admin');
     check('every call carries X-Requested-With', calls.every((c) => c.headers['X-Requested-With'] === 'XMLHttpRequest'));
@@ -286,7 +316,7 @@ export async function runChannelSections({ check, eq, dom }) {
     check('the queue strip', !$('.ch-queue').hidden && $('.ch-queue').textContent === 'Running: @btp-admin \u00b7 Waiting: @sap-orders (waiting for confirmation), @sap-orders (waiting for confirmation)');
     const cards = $$('.ch-confirm');
     check('the confirmation card only for the requesting person', cards.length === 1 && cards[0].dataset.id === 'n2'
-      && cards[0].querySelector('.ch-confirm-text').textContent === '@sap-orders reads SAP as you; its answer is visible to all 3 members. Run?'
+      && cards[0].querySelector('.ch-confirm-text').textContent === '@sap-orders acts in SAP as you (it may read and change data); its answer is visible to all 3 members. Run?'
       && cards[0].querySelector('.ch-confirm-run').textContent === 'Run' && cards[0].querySelector('.ch-confirm-decline').textContent === 'Don\u2019t run');
     check('the members button counts the people', $('.ch-members-btn').textContent === 'Members \u00b7 3');
     check('read up to the newest message', calls.some((c) => c.method === 'POST' && c.path === '/channels/c1/read' && c.body.position === 2)
@@ -360,7 +390,7 @@ export async function runChannelSections({ check, eq, dom }) {
     const hand = $$('.ch-confirm').find((c) => c.dataset.id === 'n6');
     check('hand-off card: "@x handed this to @y" as text, then the question',
       hand && hand.querySelector('.ch-confirm-handoff-text').textContent === '@btp-admin <b>x</b> handed this to @sap-orders' && !hand.querySelector('b')
-      && hand.querySelector('.ch-confirm-text').textContent.startsWith('@sap-orders reads SAP as you'));
+      && hand.querySelector('.ch-confirm-text').textContent.startsWith('@sap-orders acts in SAP as you'));
     check('hand-off card: labelled by the hand-off line and the question',
       hand.getAttribute('aria-labelledby').split(' ').length === 2
       && hand.getAttribute('aria-labelledby').split(' ').every((id) => !!view.el.querySelector(`#${id}`)));
@@ -553,6 +583,315 @@ export async function runChannelSections({ check, eq, dom }) {
     await tick();
     check('create: POST /channels {name}, the dialog closes, the channel handed on', created?.id === 'c7' && !cdlg.open
       && eq(calls.filter((c) => c.method === 'POST' && c.path === '/channels').at(-1).body, { name: 'New one' }));
+    view.close();
+    mount.remove();
+  }
+
+  await runPagingStopViewerIdle({ check, eq, dom });
+}
+
+/** Paging (450 messages), Stop, the viewer on channel files and the idle rule. */
+async function runPagingStopViewerIdle({ check, eq, dom }) {
+  const { createChannelView } = await import('../static/chat/render/channelView.js');
+  const ME = 'wouter@example.org';
+  const detail = (over = {}) => ({
+    id: 'c2', name: 'Shift log', owner: ME, role: 'owner', access: 'basic',
+    members: [{ principal: ME, name: 'Wouter', role: 'owner' }, { principal: 'dirk@example.org', name: 'Dirk', role: 'member' }],
+    agents: [{ name: 'btp-admin', tier: 'basic', answering: true }], invite: { active: false }, ...over,
+  });
+  const person = (i) => ({ id: `p${i}`, position: i, role: 'user', author_kind: 'person', author: 'dirk@example.org', author_name: 'Dirk',
+    content: `Shift note ${i}`, parts: [], status: 'done', created_at: '2026-12-20T08:00:00Z' });
+
+  console.log('\n== channels: paging (the newest 200 first, then the 200 before) ==');
+  {
+    const all = Array.from({ length: 450 }, (_, i) => person(i + 1));
+    const calls = [];
+    const hub = streamHub();
+    const routes = {
+      'GET /channels/c2': { body: detail() },
+      'GET /channels/c2/mentions': { body: [] },
+      // as the contract: without `after` the newest 200; `before=` the 200 before it; ascending
+      'GET /channels/c2/messages*': ({ path }) => {
+        const q = new URLSearchParams(path.split('?')[1] || '');
+        if (q.has('after')) return { body: all.filter((m) => m.position > Number(q.get('after'))) };
+        if (q.has('before')) return { body: all.filter((m) => m.position < Number(q.get('before'))).slice(-200) };
+        return { body: all.slice(-200) };
+      },
+      'POST /channels/c2/read': { body: { ok: true } },
+    };
+    globalThis.fetch = fakeFetch(routes, calls, hub);
+    const mount = document.createElement('main');
+    document.body.appendChild(mount);
+    const notes = [];
+    const view = createChannelView(mount, { notify: (t, k) => notes.push([t, k || 'info']), getMe: () => ({ principal: ME }), reconnectMs: [30], readDelay: 10 });
+    const log = view.el.querySelector('.ch-log');
+    // a laid-out log: 10 px per message, 100 px tall
+    let top = 0;
+    Object.defineProperty(log, 'scrollHeight', { configurable: true, get: () => log.querySelectorAll('article.ch-msg').length * 10 });
+    Object.defineProperty(log, 'clientHeight', { configurable: true, get: () => 100 });
+    Object.defineProperty(log, 'scrollTop', { configurable: true, get: () => top, set: (v) => { top = Math.max(0, v); } });
+    await view.open('c2');
+    await tick(40);
+    const texts = () => [...view.el.querySelectorAll('article.ch-person .ch-text')].map((p) => p.textContent);
+    const btn = view.el.querySelector('.ch-earlier-btn');
+    check('open: the newest 200 of 450, in order, the thread at the bottom', texts().length === 200 && texts()[0] === 'Shift note 251' && texts().at(-1) === 'Shift note 450'
+      && top === 2000 && calls.some((c) => c.method === 'GET' && c.path === '/channels/c2/messages'));
+    check('read up to the newest position (450)', calls.some((c) => c.path === '/channels/c2/read' && c.body.position === 450));
+    check('a full page: "Show earlier messages" above the oldest one, a button',
+      !view.el.querySelector('.ch-earlier').hidden && btn.textContent === 'Show earlier messages' && btn.type === 'button'
+      && view.el.querySelector('.ch-earlier').nextElementSibling === view.el.querySelector('.ch-messages'));
+    top = 300; // the person reads somewhere in the middle
+    btn.focus();
+    btn.click();
+    check('while loading: the button says so and is disabled', btn.disabled && btn.textContent === 'Loading earlier messages\u2026');
+    await tick(40);
+    check('the 200 before the oldest one (?before=251), prepended', calls.some((c) => c.path === '/channels/c2/messages?before=251')
+      && texts().length === 400 && texts()[0] === 'Shift note 51' && texts().at(-1) === 'Shift note 450');
+    check('the scroll position is kept (the same message stays in view)', top === 4000 - (2000 - 300));
+    check('another full page: the button stays', !view.el.querySelector('.ch-earlier').hidden && !btn.disabled && btn.textContent === 'Show earlier messages');
+    check('earlier messages do not move the read marker back', !calls.some((c) => c.path === '/channels/c2/read' && c.body.position < 450));
+    // scrolling to the top loads the next page by itself
+    top = 0;
+    log.dispatchEvent(new dom.window.Event('scroll'));
+    await tick(40);
+    check('scrolled to the top: the 50 before (?before=51), all 450 shown', calls.some((c) => c.path === '/channels/c2/messages?before=51')
+      && texts().length === 450 && texts()[0] === 'Shift note 1' && top === 4500 - 4000);
+    check('a short page: no more earlier messages, the button goes', view.el.querySelector('.ch-earlier').hidden);
+    const asked = calls.filter((c) => c.path.includes('before=')).length;
+    log.dispatchEvent(new dom.window.Event('scroll'));
+    await tick(20);
+    check('nothing more is asked', calls.filter((c) => c.path.includes('before=')).length === asked);
+    // a page that comes back empty stops it as well
+    all.splice(0, 250); // 251..450 left: the first page is full, the one before it empty
+    view.close();
+    await view.open('c2');
+    await tick(40);
+    view.el.querySelector('.ch-earlier-btn').click();
+    await tick(40);
+    check('an empty page: the button goes, the thread unchanged', view.el.querySelector('.ch-earlier').hidden && texts().length === 200);
+    routes['GET /channels/c2/messages*'] = ({ path }) => (path.includes('before=') ? { status: 500, body: { detail: 'boom' } } : { body: Array.from({ length: 200 }, (_, i) => person(i + 300)) });
+    view.close();
+    await view.open('c2');
+    await tick(40);
+    view.el.querySelector('.ch-earlier-btn').click();
+    await tick(40);
+    check('a failed page: the server\'s text, the button back', notes.some(([t, k]) => t === 'boom' && k === 'error') && !view.el.querySelector('.ch-earlier').hidden
+      && !view.el.querySelector('.ch-earlier-btn').disabled);
+    view.close();
+    mount.remove();
+  }
+
+  console.log('\n== channels: Stop a mention ==');
+  {
+    const calls = [];
+    const hub = streamHub();
+    const mentions = [
+      { id: 'n1', message_id: 'p1', agent: 'btp-admin', requested_by: ME, depth: 0, status: 'running' },
+      { id: 'n2', message_id: 'p1', agent: 'sap-orders', requested_by: 'dirk@example.org', depth: 0, status: 'queued' },
+      { id: 'n3', message_id: 'p1', agent: 'sap-orders', requested_by: ME, depth: 0, status: 'awaiting_confirm' },
+    ];
+    const rows = [person(1), { id: 'a2', position: 2, role: 'assistant', author_kind: 'agent', author: 'btp-admin', author_name: 'btp-admin', mention_id: 'n1',
+      content: 'Checking the quota', parts: [], status: 'running', created_at: '2026-12-20T08:01:00Z' }];
+    const routes = {
+      'GET /channels/c2': { body: detail() },
+      'GET /channels/c2/mentions': () => ({ body: mentions }),
+      'GET /channels/c2/messages': { body: rows },
+      'GET /channels/c2/messages?after=*': { body: [] },
+      'POST /channels/c2/read': { body: { ok: true } },
+      'POST /channels/c2/mentions/n2/cancel': { body: { id: 'n2', agent: 'sap-orders', requested_by: 'dirk@example.org', status: 'failed', error: 'canceled' } },
+      'POST /channels/c2/mentions/n3/cancel': { status: 409, body: { detail: 'This mention has already ended.' } },
+      'POST /channels/c2/mentions/n1/cancel': { body: { id: 'n1', agent: 'btp-admin', requested_by: ME, status: 'failed', error: 'canceled' } },
+    };
+    globalThis.fetch = fakeFetch(routes, calls, hub);
+    const mount = document.createElement('main');
+    document.body.appendChild(mount);
+    const notes = [];
+    const view = createChannelView(mount, { notify: (t, k) => notes.push([t, k || 'info']), getMe: () => ({ principal: ME }), reconnectMs: [30], readDelay: 10 });
+    await view.open('c2');
+    await tick(40);
+    const $ = (s) => view.el.querySelector(s);
+    const $$ = (s) => [...view.el.querySelectorAll(s)];
+    const group = $('.ch-stops');
+    check('the owner: a Stop button per open mention, in a labelled group', !group.hidden && group.getAttribute('role') === 'group' && group.getAttribute('aria-label') === 'Stop a mention'
+      && eq($$('.ch-stop-mention').map((b) => [b.dataset.id, b.textContent, b.getAttribute('aria-label'), b.type]), [
+        ['n1', 'Stop @btp-admin', 'Stop @btp-admin (running)', 'button'], ['n2', 'Stop @sap-orders', 'Stop @sap-orders (queued)', 'button'],
+        ['n3', 'Stop @sap-orders', 'Stop @sap-orders (waiting for confirmation)', 'button']]));
+    const answer = $$('article.ch-agent')[0];
+    const ansStop = answer.querySelector('button.ch-stop');
+    check('the running answer has its own Stop', !ansStop.hidden && ansStop.textContent === 'Stop' && ansStop.getAttribute('aria-label') === 'Stop @btp-admin');
+    $$('.ch-stop-mention').find((b) => b.dataset.id === 'n2').click();
+    await tick(40);
+    check('Stop: POST .../mentions/{mid}/cancel; the strip says it ended, its button goes',
+      calls.some((c) => c.method === 'POST' && c.path === '/channels/c2/mentions/n2/cancel')
+      && $('.ch-queue').textContent.includes('Ended: @sap-orders (Stopped)') && !$$('.ch-stop-mention').some((b) => b.dataset.id === 'n2'));
+    $$('.ch-stop-mention').find((b) => b.dataset.id === 'n3').click();
+    await tick(40);
+    check('a 409 (already ended): the server\'s text', notes.some(([t, k]) => t === 'This mention has already ended.' && k === 'error'));
+    ansStop.click();
+    await tick(40);
+    const ans = $$('article.ch-agent')[0];
+    check('the running answer stopped: what it wrote stays, "Stopped", no failure, no Stop',
+      ans.querySelector('.body').textContent.includes('Checking the quota') && ans.querySelector('.ch-outcome').textContent === 'Stopped'
+      && !ans.querySelector('.ch-outcome').hidden && ans.querySelector('.ch-outcome').getAttribute('role') === 'status'
+      && !ans.querySelector('.ch-main.running') && !ans.querySelector('.callout') && ans.querySelector('button.ch-stop').hidden);
+    // the server's own outcomes: a timeout, too many open
+    hub.push('message', { id: 'a3', position: 3, role: 'assistant', author_kind: 'agent', author: 'btp-admin', author_name: 'btp-admin', mention_id: 'n4', content: '', parts: [], status: 'running', created_at: '2026-12-20T08:02:00Z' });
+    hub.push('mention', { id: 'n4', agent: 'btp-admin', requested_by: 'dirk@example.org', depth: 0, status: 'running' });
+    hub.push('text', { mention_id: 'n4', delta: 'Half an answer' });
+    hub.push('mention', { id: 'n5', agent: 'sap-orders', requested_by: ME, depth: 0, status: 'skipped', error: 'too_many_open' });
+    await tick(40);
+    hub.push('mention', { id: 'n4', agent: 'btp-admin', requested_by: 'dirk@example.org', depth: 0, status: 'failed', error: 'timeout' });
+    hub.push('message', { id: 'a3', position: 3, role: 'assistant', author_kind: 'agent', author: 'btp-admin', author_name: 'btp-admin', mention_id: 'n4', content: 'Half an answer', parts: [], status: 'failed', error: 'timeout', created_at: '2026-12-20T08:02:00Z' });
+    await tick(40);
+    const timed = $$('article.ch-agent').at(-1);
+    check('a turn over 10 minutes: "Stopped: it took longer than 10 minutes"', timed.querySelector('.ch-outcome').textContent === 'Stopped: it took longer than 10 minutes'
+      && timed.querySelector('.body').textContent.includes('Half an answer') && !timed.querySelector('.callout'));
+    check('too many open: the fixed text in the strip', $('.ch-queue').textContent.includes('Not run: @sap-orders (Too many mentions are open in this channel)'));
+    view.close();
+    // a member: only their own mentions
+    routes['GET /channels/c2'] = { body: detail({ role: 'member', owner: 'dirk@example.org' }) };
+    mentions.splice(0, mentions.length, { id: 'm1', agent: 'btp-admin', requested_by: 'dirk@example.org', status: 'queued' }, { id: 'm2', agent: 'btp-admin', requested_by: ME, status: 'queued' });
+    await view.open('c2');
+    await tick(40);
+    check('a member: Stop only on their own mention', eq($$('.ch-stop-mention').map((b) => b.dataset.id), ['m2']));
+    view.close();
+    mount.remove();
+  }
+
+  console.log('\n== channels: the viewer opens channel files through the channel ==');
+  {
+    const calls = [];
+    const hub = streamHub();
+    const file = { id: 'f1', name: 'quota.csv', media_type: 'text/csv', size: 24, kind: 'upload', url: '/chat/api/channels/c2/files/f1' };
+    const routes = {
+      'GET /channels/c2': { body: detail() },
+      'GET /channels/c2/mentions': { body: [] },
+      'GET /channels/c2/messages': { body: [{ ...person(1), content: 'The export', files: [file] }] },
+      'POST /channels/c2/read': { body: { ok: true } },
+      'GET /channels/c2/files/f1/preview': { body: { kind: 'text', name: 'quota.csv', language: 'csv', text: 'a,b\n1,2', truncated: false } },
+    };
+    globalThis.fetch = fakeFetch(routes, calls, hub);
+    const { createViewer } = await import('../static/chat/render/viewer.js');
+    const viewer = createViewer();
+    document.body.appendChild(viewer.el);
+    const opened = [];
+    const mount = document.createElement('main');
+    document.body.appendChild(mount);
+    const view = createChannelView(mount, {
+      notify: () => {}, getMe: () => ({ principal: ME }), reconnectMs: [30], readDelay: 10,
+      onOpenFile: (f) => { opened.push(f); viewer.open({ key: `chfile:${f.id}`, type: 'file', id: String(f.id), name: f.name, media_type: f.media_type, size: f.size, url: f.url }, { focus: true }); },
+    });
+    await view.open('c2');
+    await tick(40);
+    const name = view.el.querySelector('.file-card .file-name');
+    check('a channel file card opens in the viewer (keyboard too)', name.getAttribute('role') === 'button' && name.tabIndex === 0);
+    name.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+    await tick(40);
+    check('the card hands on the channel url', opened.length === 1 && opened[0].url === '/chat/api/channels/c2/files/f1');
+    check('the preview through GET /channels/{cid}/files/{fid}/preview, not /files/{id}/preview',
+      calls.some((c) => c.path === '/channels/c2/files/f1/preview') && !calls.some((c) => c.path === '/files/f1/preview'));
+    check('the viewer shows it, Download on the channel route', viewer.isOpen() && !!viewer.el.querySelector('.viewer-body table')
+      && viewer.el.querySelector('.viewer-download').getAttribute('href') === '/chat/api/channels/c2/files/f1');
+    routes['GET /channels/c2/files/f9/preview'] = { status: 415, body: { detail: 'No preview for this file type' } };
+    viewer.close();
+    viewer.open({ key: 'chfile:f9', type: 'file', id: 'f9', name: 'x.bin', url: '/chat/api/channels/c2/files/f9' });
+    await tick(40);
+    check('no preview: the fixed text, Download on the channel route', viewer.el.querySelector('.viewer-error p')?.textContent === 'No preview for this file type'
+      && viewer.el.querySelector('.viewer-error a').getAttribute('href') === '/chat/api/channels/c2/files/f9');
+    viewer.close();
+    viewer.el.remove();
+    view.close();
+    mount.remove();
+  }
+
+  console.log('\n== channels: the idle rule (poll and stream) ==');
+  {
+    const { createIdleWatch, createIdlePoll, IDLE_MS } = await import('../static/chat/idle.js');
+    let clock = 1000;
+    const watch = createIdleWatch({ idleMs: 50, now: () => clock });
+    const log = [];
+    watch.onIdle(() => log.push('idle'));
+    watch.onWake(() => log.push('wake'));
+    check('the rule is 10 minutes; active at first', IDLE_MS === 600000 && watch.active());
+    clock += 60;
+    await tick(80);
+    check('no input for the idle time: idle, once', !watch.active() && eq(log, ['idle']));
+    document.dispatchEvent(new dom.window.KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+    check('key input: awake again', watch.active() && eq(log, ['idle', 'wake']));
+    document.dispatchEvent(new dom.window.MouseEvent('pointermove', { bubbles: true }));
+    check('more input while awake: no second wake', eq(log, ['idle', 'wake']));
+    let vis = 'hidden';
+    Object.defineProperty(document, 'visibilityState', { configurable: true, get: () => vis });
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    check('hidden: idle, not active', !watch.active() && log.at(-1) === 'idle');
+    vis = 'visible';
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    check('visible again: a wake', watch.active() && log.at(-1) === 'wake');
+    // the poll
+    let polls = 0;
+    const poll = createIdlePoll(() => { polls += 1; }, 15, watch);
+    poll.start();
+    await tick(50);
+    check('the poll runs while active', polls >= 2 && poll.running());
+    clock += 60;
+    await tick(80);
+    const stoppedAt = polls;
+    await tick(50);
+    check('idle: the poll stops, no timer left', polls === stoppedAt && !poll.running());
+    document.dispatchEvent(new dom.window.MouseEvent('pointerdown', { bubbles: true }));
+    check('the next input: one poll at once, the chain again', polls === stoppedAt + 1 && poll.running());
+    clock += 60;
+    await tick(80);
+    vis = 'hidden';
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    const before = polls;
+    vis = 'visible';
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    check('the tab becomes visible: one poll', polls === before + 1);
+    poll.stop();
+    watch.dispose();
+    delete document.visibilityState;
+
+    // the channel stream follows the same rule
+    const fake = { on: true, idles: [], wakes: [], active() { return this.on; }, onIdle(fn) { this.idles.push(fn); }, onWake(fn) { this.wakes.push(fn); } };
+    const calls = [];
+    const hub = streamHub();
+    globalThis.fetch = fakeFetch({
+      'GET /channels/c2': { body: detail() }, 'GET /channels/c2/mentions': { body: [] },
+      'GET /channels/c2/messages': { body: [person(1), person(2)] }, 'GET /channels/c2/messages?after=*': { body: [person(3)] },
+      'POST /channels/c2/read': { body: { ok: true } },
+    }, calls, hub);
+    const mount = document.createElement('main');
+    document.body.appendChild(mount);
+    const view = createChannelView(mount, { notify: () => {}, getMe: () => ({ principal: ME }), idle: fake, reconnectMs: [20], readDelay: 10 });
+    await view.open('c2');
+    await tick(40);
+    check('open while active: one stream', hub.opened() === 1 && !hub.signals[0].aborted);
+    fake.on = false;
+    fake.idles.forEach((fn) => fn());
+    await tick(60);
+    check('idle: the stream is closed and not reopened', hub.signals[0].aborted && hub.opened() === 1);
+    fake.wakes.forEach((fn) => fn());
+    await tick(40);
+    check('a wake that is not active (tab visible, no input): still closed', hub.opened() === 1);
+    fake.on = true;
+    calls.length = 0;
+    fake.wakes.forEach((fn) => fn());
+    await tick(60);
+    check('the next input: a catch-up ?after=2, the mentions, then the stream again',
+      calls.some((c) => c.path === '/channels/c2/messages?after=2') && calls.some((c) => c.path === '/channels/c2/mentions')
+      && hub.opened() === 2 && !hub.signals[1].aborted
+      && [...view.el.querySelectorAll('article.ch-person .ch-text')].map((p) => p.textContent).at(-1) === 'Shift note 3');
+    view.close();
+    check('close: the stream ends', hub.signals[1].aborted);
+    fake.on = false;
+    await view.open('c2');
+    await tick(40);
+    check('opened while idle: no stream until the next input', hub.opened() === 2);
+    fake.on = true;
+    fake.wakes.forEach((fn) => fn());
+    await tick(60);
+    check('then it connects', hub.opened() === 3);
     view.close();
     mount.remove();
   }

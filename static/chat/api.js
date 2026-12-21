@@ -143,8 +143,14 @@ export const removeChannelAgent = (id, name) => request(ch(id, `/agents/${encode
 export const resetInvite = (id) => request(ch(id, '/invite'), { method: 'POST' });
 export const revokeInvite = (id) => request(ch(id, '/invite'), { method: 'DELETE' });
 export const joinChannel = (token) => request('/channels/join', { method: 'POST', body: { token } });
+/** GET .../messages: without `after` the newest 200 (ascending); `?after=` what came since. */
 export const listChannelMessages = (id, after) =>
   request(ch(id, `/messages${Number.isFinite(Number(after)) && Number(after) > 0 ? `?after=${Number(after)}` : ''}`));
+/** GET .../messages?before=<position>: the 200 before it (ascending); [] when there are none. */
+export const listChannelMessagesBefore = (id, before) => request(ch(id, `/messages?before=${Number(before)}`));
+/** POST .../mentions/{mid}/cancel (its requester or the owner) -> the mention (failed, error canceled); 409 when it already ended. */
+export const cancelMention = (id, mentionId) =>
+  request(ch(id, `/mentions/${encodeURIComponent(mentionId)}/cancel`), { method: 'POST' });
 /** POST .../messages, multipart `text` + `files` -> {message, mentions}; does not wait for the agents. */
 export function postChannelMessage(id, { text, files = [] }) {
   const form = new FormData();
@@ -214,6 +220,16 @@ const CHANNEL_FILE = /^\/chat\/api\/channels\/[^/?#]+\/files\/[^/?#]+$/;
 export function fileHref(file, inline = false) {
   if (typeof file?.url === 'string' && CHANNEL_FILE.test(file.url)) return `${file.url}${inline ? '?inline=1' : ''}`;
   return fileUrl(file?.id || file?.file_id, inline);
+}
+
+/**
+ * The preview of a file card's file: a channel's file through its channel's
+ * route (GET /channels/{cid}/files/{fid}/preview, member-scoped), any other
+ * through the chat's /files/{id}/preview.
+ */
+export function filePreviewFor(file) {
+  if (typeof file?.url === 'string' && CHANNEL_FILE.test(file.url)) return requestUrl(`${file.url}/preview`);
+  return filePreview(file?.id || file?.file_id);
 }
 
 /** Fetch a file as a Blob (for image thumbnails); `href` the inline URL when not the chat's own. */

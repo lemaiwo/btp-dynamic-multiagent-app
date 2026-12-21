@@ -2,16 +2,19 @@
 // ("Running: @x · Waiting: @y"), the thread (people and agents, each with an
 // author label and a person / agent marker; an agent's answer is rendered
 // like a chat answer with its tool activity), the confirmation card for the
-// person who mentioned an agent that reads SAP as them, and the composer with
-// the @mention autocomplete. Live through GET .../stream (reconnected with a
-// catch-up read when it ends); read up to the newest message while shown.
+// person who mentioned an agent that acts in SAP as them, and the composer with
+// the @mention autocomplete. Opens on the newest 200 messages; "Show earlier
+// messages" (or scrolling to the top) reads the 200 before the oldest one.
+// A mention can be stopped by its requester or the channel owner. Live through
+// GET .../stream (reconnected with a catch-up read when it ends; closed while
+// the page is idle or hidden, see idle.js); read up to the newest message while shown.
 // Everything of the server and the model is text, or goes through the
 // DOMPurify markdown path of render/messages.js.
 
 import * as api from '../api.js';
 import {
   TEXTS, queueText, confirmText, awaitingFor, handOffText, mergeMessages, mergeMentions, lastPosition,
-  mentionSegments, initials, timeOf, validateChannelName,
+  mentionSegments, initials, timeOf, validateChannelName, hasEarlier, firstPosition, canStop, stoppedText,
 } from '../channels.js';
 import { createComposer } from '../composer.js';
 import { createMembersPanel } from './channelMembers.js';
@@ -36,22 +39,31 @@ const TURN_EVENTS = new Set(['text', 'tool', 'agent', 'file', 'note', 'usage', '
 const FINISHED = new Set(['done', 'failed', 'declined', 'skipped']);
 
 /**
- * createChannelView(mount, {notify, getMe, getLimits, onChannel, onGone, onOpenFile, reconnectMs, readDelay})
- * -> {el, open(id), close(), join(token), currentId(), newChannel(), members}
+ * createChannelView(mount, {notify, getMe, getLimits, onChannel, onGone, onOpenFile, idle, reconnectMs, readDelay})
+ * -> {el, open(id), close(), join(token), currentId(), newChannel(), members, focusComposer()}
  * `onChannel(detail | {id, unread})` keeps the sidebar and the title in step;
- * `onGone(id)` when the channel is gone for this user (left, deleted, 404).
+ * `onGone(id)` when the channel is gone for this user (left, deleted, 404);
+ * `onOpenFile(file)` opens a file card in the viewer; `idle` (idle.js's watch,
+ * optional) closes the live stream while the page is idle and reopens it on input.
  */
 export function createChannelView(mount, {
-  notify, getMe, getLimits = () => ({}), onChannel = null, onGone = null, onOpenFile = null,
+  notify, getMe, getLimits = () => ({}), onChannel = null, onGone = null, onOpenFile = null, idle = null,
   reconnectMs = [1000, 3000, 10000], readDelay = 600,
 }) {
-  // `watched`: the mentions this view saw open; only their outcomes go into the queue strip
-  const st = { id: null, channel: null, messages: [], mentions: [], live: new Map(), seq: 0, lastRead: 0, watched: new Set() };
+  // `watched`: the mentions this view saw open; only their outcomes go into the queue strip.
+  // `earlier`: the oldest page loaded came back full (there may be more before it).
+  const st = {
+    id: null, channel: null, messages: [], mentions: [], live: new Map(), seq: 0, lastRead: 0, watched: new Set(),
+    earlier: false, loadingEarlier: false, paused: false,
+  };
   let controller = null;
+  let streamGen = 0; // one live stream loop at a time: a pause or a new loop ends the old one
   let readTimer = null;
   let shown = false;
+  let armed = false; // the thread was shown once: scrolling to the top may load earlier messages
   let renderQueued = false;
   const busyConfirm = new Set();
+  const busyStop = new Set();
 
   // ---- static frame ----
   const view = el('section', 'channel-view');
@@ -66,17 +78,25 @@ export function createChannelView(mount, {
   queue.setAttribute('role', 'status');
   queue.setAttribute('aria-live', 'polite');
   queue.hidden = true;
+  const stops = el('div', 'ch-stops');
+  stops.setAttribute('role', 'group');
+  stops.setAttribute('aria-label', 'Stop a mention');
+  stops.hidden = true;
   const membersBtn = button('Members', 'btn small ch-members-btn', () => { if (st.channel) members.open(st.channel); });
   membersBtn.setAttribute('aria-haspopup', 'dialog');
-  bar.append(queue, membersBtn);
+  bar.append(queue, stops, membersBtn);
   topCol.append(notice, bar);
   top.appendChild(topCol);
   const log = el('section', 'log ch-log');
   log.setAttribute('role', 'log');
   log.setAttribute('aria-live', 'polite');
   log.setAttribute('aria-label', 'Channel messages');
+  const earlierRow = el('div', 'column ch-earlier');
+  earlierRow.hidden = true;
+  const earlierBtn = button(TEXTS.earlier, 'btn small ch-earlier-btn', () => loadEarlier());
+  earlierRow.appendChild(earlierBtn);
   const list = el('div', 'column ch-messages');
-  log.appendChild(list);
+  log.append(earlierRow, list);
   const bottom = el('div', 'composer-wrap ch-composer-wrap');
   const bottomCol = el('div', 'column');
   const confirms = el('div', 'ch-confirms');
@@ -111,7 +131,11 @@ export function createChannelView(mount, {
   // ---- the thread ----
   const nodes = new Map();
   let stick = true;
-  log.addEventListener('scroll', () => { stick = log.scrollHeight - log.scrollTop - log.clientHeight < 96; });
+  log.addEventListener('scroll', () => {
+    stick = log.scrollHeight - log.scrollTop - log.clientHeight < 96;
+    // scrolled to the top of a thread taller than the view: the page before it
+    if (armed && st.earlier && !st.loadingEarlier && log.scrollTop <= 40 && log.scrollHeight > log.clientHeight) loadEarlier();
+  });
   function scrollToBottom(force = false) { if (force || stick) log.scrollTop = log.scrollHeight; }
 
   function agentNames() { return (st.channel?.agents || []).map((a) => a?.name).filter(Boolean); }
@@ -168,10 +192,30 @@ export function createChannelView(mount, {
   function agentNode(name) {
     const art = el('article', 'ch-msg ch-agent');
     const main = el('div', 'ch-main msg assistant');
-    main.appendChild(head(name, 'agent', null));
+    const h = head(name, 'agent', null);
+    // Stop on the running answer (its requester and the owner); the mention is the node's `_mid`
+    const stopBtn = button(TEXTS.stop, 'btn small ch-stop', () => {
+      const m = st.mentions.find((x) => art._mid != null && String(x.id) === art._mid);
+      if (m) stop(m);
+    });
+    stopBtn.setAttribute('aria-label', `Stop @${name}`);
+    stopBtn.hidden = true;
+    h.appendChild(stopBtn);
+    main.appendChild(h);
     for (const c of ['activity-slot', 'md body', 'files-slot', 'error-slot', 'usage-slot']) main.appendChild(el('div', c));
+    const outcome = el('p', 'ch-outcome');
+    outcome.setAttribute('role', 'status');
+    outcome.hidden = true;
+    main.appendChild(outcome);
     art.append(avatar(name, 'agent'), main);
     return art;
+  }
+
+  /** The fixed text of a stopped turn ('canceled', 'timeout'), from its mention or its row; '' otherwise. */
+  function stoppedOf(mid, row) {
+    const m = mid != null ? st.mentions.find((x) => String(x.id) === String(mid)) : null;
+    if (m && m.status === 'failed') return stoppedText(m.error);
+    return row && row.status === 'failed' ? stoppedText(row.error) : '';
   }
 
   function answerModel(m) {
@@ -228,14 +272,26 @@ export function createChannelView(mount, {
       } else {
         const name = it.kind === 'live' ? it.t.agent : String(it.m.author_name || it.m.author || 'Agent');
         if (!node) { node = agentNode(name); nodes.set(it.key, node); }
-        const model = it.kind === 'live' ? it.t.message : answerModel(it.m);
+        const mid = it.kind === 'live' ? it.key.slice(2) : (it.m.mention_id != null ? String(it.m.mention_id) : null);
+        node._mid = mid;
+        const stopped = stoppedOf(mid, it.kind === 'live' ? null : it.m);
+        let model = it.kind === 'live' ? it.t.message : answerModel(it.m);
+        // a stopped turn keeps what it wrote; the fixed outcome line says why it ended
+        if (stopped) model = { ...model, status: 'done', error: null };
         const main = node.querySelector('.ch-main');
-        updateAnswer(main, model, it.kind === 'live', name, { onOpenFile });
+        updateAnswer(main, model, it.kind === 'live' && !stopped, name, { onOpenFile });
         main.setAttribute('aria-label', `${name} (agent)`);
+        const outcome = node.querySelector('.ch-outcome');
+        if (outcome.textContent !== stopped) outcome.textContent = stopped;
+        outcome.hidden = !stopped;
+        const mention = mid != null ? st.mentions.find((x) => String(x.id) === mid) : null;
+        const stopBtn = node.querySelector('.ch-stop');
+        stopBtn.hidden = !(mention && mention.status === 'running' && canStop(mention, me(), st.channel));
+        stopBtn.disabled = busyStop.has(String(mid));
         const time = it.kind === 'live' ? null : it.m.created_at;
         if (time && !node.querySelector('.ch-time')) {
           const t = timeOf(time);
-          if (t) { const tm = el('time', 'ch-time', t); tm.dateTime = String(time); node.querySelector('.ch-head').appendChild(tm); }
+          if (t) { const tm = el('time', 'ch-time', t); tm.dateTime = String(time); node.querySelector('.ch-head').insertBefore(tm, stopBtn); }
         }
       }
       const next = cursor ? cursor.nextSibling : list.firstChild;
@@ -274,6 +330,25 @@ export function createChannelView(mount, {
 
   let queueSig = '';
   let confirmSig = '';
+  let stopSig = '';
+  const STOP_WORDS = { running: 'running', queued: 'queued', awaiting_confirm: 'waiting for confirmation' };
+  function reflectStops() {
+    const mine = st.mentions.filter((m) => canStop(m, me(), st.channel));
+    const sig = JSON.stringify([mine.map((m) => [m.id, m.agent, m.status]), [...busyStop]]);
+    if (sig === stopSig) return;
+    stopSig = sig;
+    stops.replaceChildren();
+    for (const m of mine) {
+      const agent = String(m.agent || 'agent');
+      const b = button(`${TEXTS.stop} @${agent}`, 'btn small ch-stop-mention', () => stop(m));
+      b.dataset.id = String(m.id);
+      b.setAttribute('aria-label', `Stop @${agent} (${STOP_WORDS[m.status] || m.status})`);
+      b.disabled = busyStop.has(String(m.id));
+      stops.appendChild(b);
+    }
+    stops.hidden = !mine.length;
+  }
+
   function reflectQueue() {
     watch(st.mentions);
     const text = queueText(st.mentions, st.watched);
@@ -283,6 +358,7 @@ export function createChannelView(mount, {
       queue.title = text; // cut with an ellipsis on a narrow screen
       queue.hidden = !text;
     }
+    reflectStops();
     const mine = awaitingFor(st.mentions, me());
     const sig = JSON.stringify([mine.map((m) => [m.id, m.agent, m.handed_off_by, m.origin_message_id]), [...busyConfirm], (st.channel?.members || []).length]);
     if (sig === confirmSig) return;
@@ -345,17 +421,89 @@ export function createChannelView(mount, {
     }
   }
 
+  /** POST .../cancel: the mention ends as failed / canceled; a 409 (already ended) shows the server's text. */
+  async function stop(m) {
+    const key = String(m.id);
+    if (busyStop.has(key) || !st.id) return;
+    const mySeq = st.seq;
+    busyStop.add(key);
+    render();
+    try {
+      const res = await api.cancelMention(st.id, m.id);
+      if (mySeq !== st.seq) return;
+      st.watched.add(key);
+      const out = res && typeof res === 'object' ? res : {};
+      st.mentions = mergeMentions(st.mentions, [{ ...out, id: m.id, status: typeof out.status === 'string' ? out.status : 'failed',
+        error: typeof out.error === 'string' ? out.error : 'canceled' }]);
+    } catch (e) {
+      if (mySeq !== st.seq) return;
+      if (e?.status !== 401) notify(e?.detail || TEXTS.stopFailed, 'error');
+      if (e?.status === 409) refreshMentions();
+    } finally {
+      busyStop.delete(key);
+      if (mySeq === st.seq) render();
+    }
+  }
+
+  function paint() {
+    if (!st.id) return;
+    reflectHeader();
+    reflectQueue();
+    renderLog();
+    scrollToBottom();
+  }
+
   function render() {
     if (renderQueued) return;
     renderQueued = true;
     queueMicrotask(() => {
       renderQueued = false;
-      if (!st.id) return;
-      reflectHeader();
-      reflectQueue();
-      renderLog();
-      scrollToBottom();
+      paint();
     });
+  }
+
+  // ---- earlier messages ----
+  function reflectEarlier() {
+    earlierRow.hidden = !st.earlier;
+    earlierBtn.disabled = st.loadingEarlier;
+    const label = st.loadingEarlier ? TEXTS.earlierLoading : TEXTS.earlier;
+    if (earlierBtn.textContent !== label) earlierBtn.textContent = label;
+  }
+
+  /** GET .../messages?before=<the oldest loaded position>: prepended, the scroll position kept. */
+  async function loadEarlier() {
+    if (!st.id || !st.earlier || st.loadingEarlier) return;
+    const before = firstPosition(st.messages);
+    if (!before) { st.earlier = false; reflectEarlier(); return; }
+    const mySeq = st.seq;
+    const hadFocus = document.activeElement === earlierBtn;
+    st.loadingEarlier = true;
+    reflectEarlier();
+    try {
+      const page = await api.listChannelMessagesBefore(st.id, before);
+      if (mySeq !== st.seq) return;
+      const got = (Array.isArray(page) ? page : []).filter((m) => m && m.id != null);
+      st.earlier = hasEarlier(got);
+      if (got.length) {
+        const fromBottom = log.scrollHeight - log.scrollTop; // the same message stays in view
+        log.setAttribute('aria-busy', 'true'); // not announced as 200 new messages
+        st.messages = mergeMessages(got, st.messages);
+        stick = false;
+        paint();
+        log.scrollTop = log.scrollHeight - fromBottom;
+        log.removeAttribute('aria-busy');
+      }
+      if (hadFocus && !st.earlier) {
+        // the button goes: focus the oldest message instead of the page
+        const first = got.length ? nodes.get(`m:${got[0].id}`) : null;
+        if (first) { first.setAttribute('tabindex', '-1'); first.focus?.({ preventScroll: true }); }
+      }
+    } catch (e) {
+      if (mySeq !== st.seq) return;
+      if (e?.status !== 401) notify(e?.detail || TEXTS.earlierFailed, 'error');
+    } finally {
+      if (mySeq === st.seq) { st.loadingEarlier = false; reflectEarlier(); }
+    }
   }
 
   // ---- live events ----
@@ -435,27 +583,47 @@ export function createChannelView(mount, {
   }
 
   async function connect(mySeq) {
+    const gen = ++streamGen;
+    const live = () => mySeq === st.seq && gen === streamGen && !st.paused;
     let attempt = 0;
-    while (mySeq === st.seq) {
+    while (live()) {
       const ctrl = new AbortController();
       controller = ctrl;
       let got = false;
       try {
         await api.streamChannel(st.id, { signal: ctrl.signal, onEvent: (ev) => { got = true; onEvent(ev, mySeq); } });
       } catch (e) {
-        if (ctrl.signal.aborted || mySeq !== st.seq) return;
+        if (ctrl.signal.aborted || !live()) return;
         if (e?.status === 401) return;
         if (e?.status === 404) { gone(st.id, TEXTS.notFound); return; }
       }
-      if (ctrl.signal.aborted || mySeq !== st.seq) return;
+      if (ctrl.signal.aborted || !live()) return;
       if (got) attempt = 0;
       await sleep(reconnectMs[Math.min(attempt, reconnectMs.length - 1)]);
       attempt += 1;
-      if (mySeq !== st.seq) return;
+      if (!live()) return;
       await catchUp(mySeq);
       await refreshMentions();
     }
   }
+
+  // ---- the idle rule: no stream while the page is idle or hidden ----
+  function pause() {
+    st.paused = true;
+    streamGen += 1;
+    controller?.abort();
+    controller = null;
+  }
+  async function resume() {
+    st.paused = false;
+    const mySeq = st.seq;
+    await catchUp(mySeq); // GET ?after= what was missed
+    await refreshMentions();
+    if (mySeq !== st.seq || st.paused) return;
+    connect(mySeq);
+  }
+  idle?.onIdle(() => { if (shown && st.id && !st.paused) pause(); });
+  idle?.onWake(() => { if (shown && st.id && st.paused && idle.active()) resume(); });
 
   // ---- read marking ----
   function scheduleRead() {
@@ -506,9 +674,19 @@ export function createChannelView(mount, {
   // ---- open / close ----
   function close() {
     st.seq += 1;
+    streamGen += 1;
     shown = false;
+    armed = false;
     controller?.abort();
     controller = null;
+    st.earlier = false;
+    st.loadingEarlier = false;
+    st.paused = false;
+    busyStop.clear();
+    stopSig = '';
+    stops.replaceChildren();
+    stops.hidden = true;
+    reflectEarlier();
     clearTimeout(readTimer);
     members.close();
     st.id = null;
@@ -538,7 +716,9 @@ export function createChannelView(mount, {
       const [detail, msgs, ments] = await Promise.all([api.getChannel(id), api.listChannelMessages(id), api.listMentions(id)]);
       if (mySeq !== st.seq) return;
       st.channel = detail && typeof detail === 'object' ? detail : { id, name: '', members: [], agents: [] };
+      // the newest page; a full one may have more before it
       st.messages = mergeMessages([], Array.isArray(msgs) ? msgs : []);
+      st.earlier = hasEarlier(msgs);
       st.mentions = Array.isArray(ments) ? ments.filter((m) => m && typeof m === 'object') : [];
     } catch (e) {
       if (mySeq !== st.seq) return;
@@ -554,6 +734,9 @@ export function createChannelView(mount, {
     scrollToBottom(true);
     scheduleRead();
     composer.focus();
+    reflectEarlier();
+    armed = true;
+    if (idle && !idle.active()) { st.paused = true; return; } // opened while idle: the next input connects
     connect(mySeq);
   }
 
@@ -605,6 +788,7 @@ export function createChannelView(mount, {
     close,
     currentId: () => st.id,
     members,
+    focusComposer: () => composer.focus(),
     /** Ask for a name and create the channel; `then(channel)` after the 201. */
     newChannel(then) {
       onCreated = then;
