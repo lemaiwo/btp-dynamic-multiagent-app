@@ -2404,8 +2404,9 @@ class ChatChannelInvite(Base):
 
 class ChatKnownUser(Base):
     """A person who signed in to the web chat, written from the validated
-    token's claims when they call ``/chat/api/me``: the people a channel
-    owner can add. ``name`` (``auth.display_name``) and ``email`` are cut to
+    token's claims when they call ``/chat/api/me`` and refreshed from them
+    when they create or join a channel, post in one or open its stream: the
+    people a channel owner can add. ``name`` (``auth.display_name``) and ``email`` are cut to
     255 UTF-16 units; ``advanced`` is whether that token granted advanced
     access (``agents.access.is_developer``) when last seen: the channels'
     advanced rule reads it for people other than the caller. Personal data:

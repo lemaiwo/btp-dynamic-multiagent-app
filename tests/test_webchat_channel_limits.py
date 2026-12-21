@@ -496,3 +496,19 @@ def test_at_most_five_streams_per_person_and_channel() -> None:
         assert not other.closed
     finally:
         live.close_channel("c-cap")
+
+
+async def test_a_channel_name_over_120_characters_is_refused_not_cut(client, agents) -> None:
+    long = "é" * 121  # counted in code points
+    r = await client.post(CH, json={"name": long})
+    assert r.status_code == 422 and r.json() == {"detail": channel_routes.NAME_TOO_LONG}
+    exact = "é" * 120
+    made = await client.post(CH, json={"name": exact})
+    assert made.status_code == 201 and made.json()["name"] == exact
+    cid = made.json()["id"]
+    # Counted after it is made one line: collapsed whitespace does not count.
+    spaced = await client.patch(f"{CH}/{cid}", json={"name": "a" + " " * 200 + "b"})
+    assert spaced.status_code == 200 and spaced.json()["name"] == "a b"
+    renamed = await client.patch(f"{CH}/{cid}", json={"name": long})
+    assert renamed.status_code == 422 and renamed.json() == {
+        "detail": channel_routes.NAME_TOO_LONG}
