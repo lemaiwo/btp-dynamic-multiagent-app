@@ -35,8 +35,15 @@ cost ledger under the channel) and cancel. It is not interactive: a tool
 that needs a sign-in fails the turn (``credential_required``).
 
 **Hand-offs.** A finished answer that mentions other channel agents enqueues
-them in the same chain with ``depth + 1``; past :data:`MAX_DEPTH` a fixed
-note is written instead and nothing runs. An agent never hands off to itself.
+them in the same chain with ``depth + 1``; past :data:`MAX_DEPTH`, or past
+:data:`MAX_HANDOFFS` hand-offs in the whole chain, a fixed note names the
+agents not handed on to and nothing more runs. An agent never hands off to
+itself.
+
+**Deadline and cancel.** A turn still running after :data:`TURN_SECONDS` is
+cancelled (``timeout``, a fixed note). :func:`cancel` lets the person who
+asked, or the channel's owner, drop an open mention or stop its turn
+(``canceled``).
 
 **Live.** ``channel_live`` holds the subscribers; the runner sends it
 ``message`` (a stored message), ``mention`` (a mention's status) and the
@@ -48,8 +55,11 @@ and :data:`MAX_WAITING_PER_CHANNEL` in all wait for a confirmation per
 channel; :func:`sweep_once` (every :data:`SWEEP_SECONDS`) fails what waited
 longer than :data:`WAIT_TTL_SECONDS` and the open mentions of a chain whose
 token has expired, so no token is held past its ``exp``, and restarts the
-worker of a channel with queued mentions. One process holds the workers and
-the chains (one app instance, as elsewhere).
+worker of a channel with queued mentions. A post adds no open mention past
+``channel_queue.MAX_OPEN_PER_PERSON`` / ``MAX_OPEN_PER_CHANNEL`` (it is stored
+``skipped``), and a chain holds the ids of its uploads, never their bytes.
+One process holds the workers and the chains (one app instance, as
+elsewhere).
 """
 
 from __future__ import annotations
@@ -69,7 +79,7 @@ from sqlalchemy import select
 from agents import auth
 from agents.access import ADVANCED, BASIC, is_developer, tier_of
 from agents.db import AgentConfig, ChatChannelMention, SessionLocal
-from agents.nexus.client import _unverified_exp
+from agents.nexus.client import unverified_exp
 from agents.webchat import channel_live as live
 from agents.webchat import channel_queue as cq
 from agents.webchat import channels_store as cs
@@ -79,12 +89,17 @@ from agents.webchat.channel_rules import (
     channel_prompt,
     parse_mentions,
 )
-from agents.webchat.uploads import Upload
+from agents.webchat.uploads import Upload, extract
 from agents.webchat.user_agents import chat_usable
 
 logger = logging.getLogger(__name__)
 
 MAX_DEPTH = 5
+# Hand-offs of one chain in all (on top of the depth bound): an answer that
+# mentions several agents, each mentioning several more, stays bounded.
+MAX_HANDOFFS = 5
+# A channel turn is stopped after this long (as a routine's turn).
+TURN_SECONDS = 600.0
 # A mention waits for its confirmation at most this long (a confirmation is a
 # thing people do now); chains are checked every SWEEP_SECONDS.
 WAIT_TTL_SECONDS = 3600.0
@@ -108,6 +123,14 @@ NOTE_TOO_MANY_MINE = (f"This agent did not answer: the person who asked already 
 NOTE_TOO_MANY = (f"This agent did not answer: {MAX_WAITING_PER_CHANNEL} requests in this "
                  "channel are already waiting for a confirmation.")
 NOTE_DEPTH = "Not handed on to {names}: at most 5 hand-offs follow one person's message."
+NOTE_TIMEOUT = ("This agent did not finish: its answer took longer than 10 minutes and "
+                "was stopped.")
+NOTE_FILE_GONE = ("A file of the message this agent answers is no longer available: it "
+                  "answers without it.")
+NOTE_TOO_MANY_OPEN_MINE = (f"This agent did not answer: the person who asked already has "
+                           f"{cq.MAX_OPEN_PER_PERSON} requests open in this channel.")
+NOTE_TOO_MANY_OPEN = (f"This agent did not answer: {cq.MAX_OPEN_PER_CHANNEL} requests are "
+                      "already open in this channel.")
 
 # Fixed error codes of a mention (``chat_channel_mentions.error``).
 ERR_UNAVAILABLE = "agent_unavailable"
@@ -116,12 +139,14 @@ ERR_NOT_MEMBER = "not_a_member"
 ERR_CREDENTIAL = "credential_required"
 ERR_CANCELED = "canceled"
 ERR_RUN_FAILED = "run_failed"
+ERR_TIMEOUT = "timeout"
 ERR_TOO_MANY = "too_many_waiting"
 TURN_CODES = frozenset({ERR_CREDENTIAL, ERR_UNAVAILABLE, "model_unavailable", ERR_CANCELED,
-                        ERR_RUN_FAILED})
+                        ERR_RUN_FAILED, ERR_TIMEOUT})
 
 NO_MENTION = "No such mention"
 NOT_AWAITING = "This mention is not waiting for a confirmation."
+NOT_OPEN = "This mention has already finished."
 
 
 @dataclass
@@ -144,7 +169,7 @@ class Identity:
         """Whether the (unverified) ``exp`` of the token has passed."""
         if not self.jwt:
             return False
-        exp = _unverified_exp(self.jwt)
+        exp = unverified_exp(self.jwt)
         return exp is not None and exp <= time.time()
 
     def __repr__(self) -> str:  # never the token or the claims
@@ -154,14 +179,19 @@ class Identity:
 @dataclass
 class Chain:
     identity: Identity
-    # The uploads of the message that started the chain, with their file ids.
-    uploads: dict[str, list[tuple[Upload, str]]] = field(default_factory=dict)
+    # The ``chat_files`` ids of the uploads of the message that started the
+    # chain (never the bytes: a turn reads them when it starts).
+    files: dict[str, list[str]] = field(default_factory=dict)
     touched: float = field(default_factory=time.monotonic)
 
 
 # Per process (one app instance, like the other runners).
 _chains: dict[str, Chain] = {}
 _confirmed: set[str] = set()
+# channel id -> the mention its worker is running (set before the move to
+# ``running``), and the running mentions somebody canceled.
+_running: dict[str, str] = {}
+_cancel_requested: set[str] = set()
 _workers: dict[str, asyncio.Task] = {}
 _pending: set[str] = set()
 _sweeper: asyncio.Task | None = None
@@ -193,12 +223,12 @@ async def post(cid: str, principal: str, text: str, uploads: list[Upload]) -> cq
     chain_id = str(uuid4())
     identity = Identity.bound(principal)
 
-    def register(message_id: str, file_ids: list[str], mentions: int) -> None:
+    def register(message_id: str, file_ids: list[str], queued: int) -> None:
         # Before the commit: a running worker may take a mention at once.
-        if mentions:
+        if queued:
             chain = Chain(identity)
-            if uploads:
-                chain.uploads[message_id] = list(zip(uploads, file_ids))
+            if file_ids:
+                chain.files[message_id] = list(file_ids)
             _remember(chain_id, chain)
 
     # A failed commit leaves a chain with nothing open: the sweep forgets it.
@@ -209,7 +239,11 @@ async def post(cid: str, principal: str, text: str, uploads: list[Upload]) -> cq
     live.broadcast(cid, "message", posted.message)
     for mention in posted.mentions:
         live.broadcast(cid, "mention", mention)
-    if posted.mentions:
+    note = NOTE_TOO_MANY_OPEN_MINE if posted.capped_by == cq.PERSON else NOTE_TOO_MANY_OPEN
+    for mention in posted.mentions:
+        if mention["status"] == cq.SKIPPED:
+            await _note(cid, mention["agent"], mention["id"], note)
+    if any(m["status"] == cq.QUEUED for m in posted.mentions):
         wake(cid)
     return posted
 
@@ -234,7 +268,8 @@ async def confirm(cid: str, mid: str, principal: str, do_run: bool) -> dict[str,
         moved = await cq.move_mention(db, mid, (cq.AWAITING,),
                                       cq.QUEUED if do_run else cq.DECLINED)
         if not moved:
-            _confirmed.discard(mid)
+            if do_run and not _confirmed_meanwhile(await cq.get_mention(db, cid, mid)):
+                _confirmed.discard(mid)
             raise cs.ChannelRefused(409, NOT_AWAITING)
         mention = await cq.get_mention(db, cid, mid)
         out = (await cq.mentions_out(db, [mention]))[0] if mention is not None else {}
@@ -244,6 +279,40 @@ async def confirm(cid: str, mid: str, principal: str, do_run: bool) -> dict[str,
     else:
         await _release_chain(chain_id)
     return out
+
+
+def _confirmed_meanwhile(row: ChatChannelMention | None) -> bool:
+    """Whether a confirmation that lost moved the mention: it waited
+    (``waiting_since``) and is queued or running now. Then the confirmation
+    the worker reads is the winner's and stays; a mention that never waited
+    cannot be confirmed in advance."""
+    return (row is not None and row.waiting_since is not None
+            and row.status in (cq.QUEUED, cq.RUNNING))
+
+
+async def cancel(cid: str, mid: str, principal: str) -> dict[str, Any]:
+    """Stop a mention for the person who asked or the channel's owner
+    (anyone else: 404): a queued or waiting one is dropped, a running one's
+    turn is cancelled (it stores itself). The mention is ``failed`` with
+    ``canceled``; one already final is a 409."""
+    async with SessionLocal() as db:
+        mention = await cq.get_mention(db, cid, mid)
+        member = await cs.membership(db, cid, principal)
+    if mention is None or member is None or (
+            mention.requested_by != principal and member.role != cs.OWNER):
+        raise cs.ChannelRefused(404, NO_MENTION)
+    if not await _finish_mention(cid, mid, cq.OPEN, cq.FAILED, ERR_CANCELED):
+        raise cs.ChannelRefused(409, NOT_OPEN)
+    if _running.get(cid) == mid:
+        # No await between: the worker either sees the request right after
+        # it starts the turn, or the turn is live here and is cancelled.
+        _cancel_requested.add(mid)
+        run.cancel_turn(cid)
+    else:
+        await _release_chain(mention.chain_id)
+    async with SessionLocal() as db:
+        row = await cq.get_mention(db, cid, mid)
+        return (await cq.mentions_out(db, [row]))[0] if row is not None else {}
 
 
 # ---------------------------------------------------------------------------
@@ -376,7 +445,11 @@ async def _await_confirmation(cid: str, mention: ChatChannelMention) -> None:
     return None
 
 
-async def _prompt(cid: str, mention: ChatChannelMention, chain: Chain) -> list[Any] | None:
+async def _prompt(cid: str, mention: ChatChannelMention,
+                  chain: Chain) -> tuple[list[Any], bool] | None:
+    """The turn's prompt, the message's uploads read from ``chat_files``
+    now; and whether one of them is gone."""
+    wanted = chain.files.get(mention.message_id, [])
     async with SessionLocal() as db:
         found = await cq.thread_message(db, mention.message_id)
         if found is None:
@@ -384,9 +457,12 @@ async def _prompt(cid: str, mention: ChatChannelMention, chain: Chain) -> list[A
         message, position = found
         thread = await cq.thread_before(db, cid, position)
         agents = await cq.agent_names(db, cid)
+        rows = await cq.uploads_of(db, cid, wanted) if wanted else []
     text = channel_prompt(mention.agent_name, agents, thread, message)
-    uploads = chain.uploads.get(mention.message_id, [])
-    return run.build_prompt(text, [u for u, _ in uploads], [fid for _, fid in uploads])
+    loaded = [Upload(name=r.name, media_type=r.media_type, data=r.data,
+                     text=await asyncio.to_thread(extract, r.media_type, r.data))
+              for r in rows]
+    return run.build_prompt(text, loaded, [r.id for r in rows]), len(rows) < len(wanted)
 
 
 def _start(data: run.TurnInput, identity: Identity) -> tuple[run.Turn, asyncio.Queue]:
@@ -404,31 +480,46 @@ def _start(data: run.TurnInput, identity: Identity) -> tuple[run.Turn, asyncio.Q
 
 
 async def _turn(cid: str, mention: ChatChannelMention, chain: Chain, tier: str) -> None:
-    prompt = await _prompt(cid, mention, chain)
-    if prompt is None:
+    built = await _prompt(cid, mention, chain)
+    if built is None:
         return await _skip(cid, mention, ERR_UNAVAILABLE, NOTE_UNAVAILABLE)
-    async with SessionLocal() as db:
-        if not await cq.move_mention(db, mention.id, (cq.QUEUED,), cq.RUNNING):
-            return None
-    await _broadcast_mention(cid, mention.id)
-    async with SessionLocal() as db:
-        started = await cq.start_agent_message(db, cid, mention.agent_name, mention.id)
-    if started is None:
-        return await _finish_mention(cid, mention.id, (cq.RUNNING,), cq.FAILED,
-                                     ERR_RUN_FAILED)
-    message_id, _position = started
-    data = run.TurnInput(
-        conversation_id=cid, assistant_message_id=message_id,
-        principal=chain.identity.principal, prompt=prompt, history=[], model_name=None,
-        title=None, agent_ref=f"admin:{mention.agent_name}", access=tier, interactive=False)
-    turn, queue = _start(data, chain.identity)
-    status, code = await _pump(cid, mention.id, message_id, turn, queue)
+    prompt, file_gone = built
+    _running[cid] = mention.id  # before the move: a cancel then finds it
+    try:
+        async with SessionLocal() as db:
+            if not await cq.move_mention(db, mention.id, (cq.QUEUED,), cq.RUNNING):
+                return None
+        await _broadcast_mention(cid, mention.id)
+        if file_gone:
+            await _note(cid, mention.agent_name, mention.id, NOTE_FILE_GONE)
+        async with SessionLocal() as db:
+            started = await cq.start_agent_message(db, cid, mention.agent_name, mention.id)
+        if started is None:
+            return await _finish_mention(cid, mention.id, (cq.RUNNING,), cq.FAILED,
+                                         ERR_RUN_FAILED)
+        message_id, _position = started
+        data = run.TurnInput(
+            conversation_id=cid, assistant_message_id=message_id,
+            principal=chain.identity.principal, prompt=prompt, history=[], model_name=None,
+            title=None, agent_ref=f"admin:{mention.agent_name}", access=tier,
+            interactive=False)
+        turn, queue = _start(data, chain.identity)
+        if mention.id in _cancel_requested:  # canceled before the turn started
+            run.cancel_turn(cid)
+        status, code = await _pump(cid, mention.id, message_id, turn, queue)
+    finally:
+        _cancel_requested.discard(mention.id)
+        if _running.get(cid) == mention.id:
+            _running.pop(cid, None)
     if status == cq.DONE:
-        await _finish_mention(cid, mention.id, (cq.RUNNING,), cq.DONE)
-        await _hand_off(cid, mention, message_id)
+        # A cancel that came first keeps the mention: no hand-off then.
+        if await _finish_mention(cid, mention.id, (cq.RUNNING,), cq.DONE):
+            await _hand_off(cid, mention, message_id)
     else:
-        await _finish_mention(cid, mention.id, (cq.RUNNING,), cq.FAILED,
-                              code if code in TURN_CODES else ERR_RUN_FAILED)
+        code = code if code in TURN_CODES else ERR_RUN_FAILED
+        moved = await _finish_mention(cid, mention.id, (cq.RUNNING,), cq.FAILED, code)
+        if moved and code == ERR_TIMEOUT:
+            await _note(cid, mention.agent_name, mention.id, NOTE_TIMEOUT)
     return None
 
 
@@ -448,35 +539,56 @@ async def _stored(cid: str, message_id: str) -> dict[str, Any] | None:
         return None
 
 
+async def _relay(cid: str, mid: str, message_id: str, queue: asyncio.Queue,
+                 log: Any) -> tuple[str, str | None]:
+    """Relay the turn's events until its end; its outcome and the code of
+    its ``error`` event."""
+    status, code = cq.FAILED, None
+    while True:
+        item = await queue.get()
+        if not isinstance(item, tuple):  # the end of the turn
+            break
+        event, payload = item
+        if event in ("start", "title"):
+            continue
+        if event == "message":  # a turn's notice; ``message`` is a stored one here
+            event = "note"
+        if event == "error":
+            code = payload.get("code")
+        if event == "file" and payload.get("file_id"):
+            payload = {**payload, "url": cq.file_url(cid, payload["file_id"])}
+        if event == "done":
+            status = payload.get("status") or cq.FAILED
+            stored = await _stored(cid, message_id)
+            if stored is not None:
+                live.broadcast(cid, "message", stored)
+        out = {**payload, "mention_id": mid}
+        log.append((event, out))
+        live.broadcast(cid, event, out)
+    return status, code
+
+
 async def _pump(cid: str, mid: str, message_id: str, turn: run.Turn,
                 queue: asyncio.Queue) -> tuple[str, str | None]:
     """Relay the turn's events to the channel, each with ``mention_id``;
     the stored answer goes out as ``message`` right before ``done``. The
-    turn's ``outcome`` and the code of its ``error`` event."""
+    turn's ``outcome`` and the code of its ``error`` event. A turn still
+    running after :data:`TURN_SECONDS` is cancelled (it stores itself; its
+    last events are relayed for at most :data:`STOP_WAIT_SECONDS`) and
+    answers ``timeout``."""
     log = live.live_log(cid)
-    status, code = cq.FAILED, None
     try:
-        while True:
-            item = await queue.get()
-            if not isinstance(item, tuple):  # the end of the turn
-                break
-            event, payload = item
-            if event in ("start", "title"):
-                continue
-            if event == "message":  # a turn's notice; ``message`` is a stored one here
-                event = "note"
-            if event == "error":
-                code = payload.get("code")
-            if event == "file" and payload.get("file_id"):
-                payload = {**payload, "url": cq.file_url(cid, payload["file_id"])}
-            if event == "done":
-                status = payload.get("status") or cq.FAILED
-                stored = await _stored(cid, message_id)
-                if stored is not None:
-                    live.broadcast(cid, "message", stored)
-            out = {**payload, "mention_id": mid}
-            log.append((event, out))
-            live.broadcast(cid, event, out)
+        try:
+            async with asyncio.timeout(TURN_SECONDS) as deadline:
+                return await _relay(cid, mid, message_id, queue, log)
+        except TimeoutError:
+            if not deadline.expired():
+                raise
+        run.cancel_turn(cid)
+        with suppress(TimeoutError):
+            async with asyncio.timeout(STOP_WAIT_SECONDS):
+                await _relay(cid, mid, message_id, queue, log)
+        return cq.FAILED, ERR_TIMEOUT
     except asyncio.CancelledError:
         run.cancel_turn(cid)
         if turn.task is not None:
@@ -488,7 +600,6 @@ async def _pump(cid: str, mid: str, message_id: str, turn: run.Turn,
     finally:
         turn.unsubscribe(queue)
         live.end_live_log(cid, log)
-    return status, code
 
 
 async def _hand_off(cid: str, mention: ChatChannelMention, message_id: str) -> None:
@@ -505,11 +616,13 @@ async def _hand_off(cid: str, mention: ChatChannelMention, message_id: str) -> N
         await _note(cid, mention.agent_name, None, NOTE_DEPTH.format(names=", ".join(targets)))
         return
     async with SessionLocal() as db:
-        made = await cq.enqueue_handoffs(db, cid, message_id, targets,
-                                         requested_by=mention.requested_by,
-                                         chain_id=mention.chain_id, depth=mention.depth + 1)
+        made, left = await cq.enqueue_handoffs(
+            db, cid, message_id, targets, requested_by=mention.requested_by,
+            chain_id=mention.chain_id, depth=mention.depth + 1, max_handoffs=MAX_HANDOFFS)
     for item in made:
         live.broadcast(cid, "mention", item)
+    if left:
+        await _note(cid, mention.agent_name, None, NOTE_DEPTH.format(names=", ".join(left)))
 
 
 # ---------------------------------------------------------------------------
@@ -591,3 +704,5 @@ async def stop() -> None:
     _pending.clear()
     _chains.clear()
     _confirmed.clear()
+    _running.clear()
+    _cancel_requested.clear()

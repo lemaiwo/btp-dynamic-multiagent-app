@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
+from collections import deque
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
 from typing import Any
@@ -53,8 +54,9 @@ class Subscriber:
 
 # channel id -> principal -> that person's open streams.
 _subscribers: dict[str, dict[str, set[Subscriber]]] = {}
-# channel id -> the running turn's events so far (a late subscriber gets them).
-_live: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+# channel id -> the newest :data:`REPLAYED` events of the running turn (a late
+# subscriber gets them; a long turn's older events are dropped).
+_live: dict[str, deque[tuple[str, dict[str, Any]]]] = {}
 
 
 def _all(cid: str) -> list[Subscriber]:
@@ -92,7 +94,7 @@ def subscribe(cid: str, principal: str) -> Subscriber:
     """A new subscriber, given (the newest part of) the running turn's
     events so far first."""
     sub = Subscriber(principal)
-    for item in _live.get(cid, [])[-REPLAYED:]:
+    for item in list(_live.get(cid, ())):
         sub.queue.put_nowait(item)
     _subscribers.setdefault(cid, {}).setdefault(principal, set()).add(sub)
     return sub
@@ -117,14 +119,14 @@ def close_channel(cid: str) -> None:
     _live.pop(cid, None)
 
 
-def live_log(cid: str) -> list[tuple[str, dict[str, Any]]]:
-    """Start the running turn's event log of the channel."""
-    log: list[tuple[str, dict[str, Any]]] = []
+def live_log(cid: str) -> deque[tuple[str, dict[str, Any]]]:
+    """Start the running turn's event log of the channel (bounded)."""
+    log: deque[tuple[str, dict[str, Any]]] = deque(maxlen=REPLAYED)
     _live[cid] = log
     return log
 
 
-def end_live_log(cid: str, log: list[tuple[str, dict[str, Any]]]) -> None:
+def end_live_log(cid: str, log: deque[tuple[str, dict[str, Any]]]) -> None:
     if _live.get(cid) is log:
         _live.pop(cid, None)
 

@@ -18,6 +18,7 @@ confirmation and the live stream ``channel_runner``.
 from __future__ import annotations
 
 import asyncio
+import logging
 from typing import Any
 from urllib.parse import quote
 
@@ -38,11 +39,15 @@ from agents.webchat.routes import (
     INLINE_TYPES,
     UPLOAD_TIMEOUT,
     UPLOAD_TIMEOUT_SECONDS,
+    preview_response,
 )
+
+logger = logging.getLogger(__name__)
 
 SIGNED_IN_REQUIRED = "A signed-in user is required"
 EMPTY_NAME = "name must not be empty"
 BAD_QUERY = (f"q must be {cs.SEARCH_MIN} to {cs.SEARCH_MAX} characters")
+AFTER_OR_BEFORE = "give after or before, not both"
 
 
 def require_signed_in(claims: dict[str, Any] = Depends(require_user)) -> dict[str, Any]:
@@ -130,6 +135,17 @@ async def _detail(cid: str, principal: str) -> dict[str, Any]:
 async def _record_caller(principal: str) -> None:
     async with SessionLocal() as db:
         await cs.record_caller(db, principal, current_claims.get())
+
+
+async def _refresh_caller(principal: str) -> None:
+    """The caller's known-user row (its advanced flag above all) from the
+    claims of this request, so a withdrawn developer role counts at once,
+    not only at the next ``/me``. Logged by class, never fails the call."""
+    try:
+        await _record_caller(principal)
+    except Exception as exc:  # noqa: BLE001 - a side effect of the call
+        logger.warning("channels: the known user could not be refreshed (%s)",
+                       type(exc).__name__)
 
 
 # ---------------------------------------------------------------------------
@@ -309,10 +325,17 @@ async def revoke_invite(cid: str) -> Response:
 # Messages
 # ---------------------------------------------------------------------------
 @router.get("/channels/{cid}/messages")
-async def list_messages(cid: str, after: int = Query(default=0, ge=0)) -> list[dict[str, Any]]:
+async def list_messages(cid: str, after: int | None = Query(default=None, ge=0),
+                        before: int | None = Query(default=None, ge=1),
+                        ) -> list[dict[str, Any]]:
+    """At most 200 messages, oldest first: the newest ones, those before
+    position ``before`` (scrolling back) or those after ``after`` (catching
+    up)."""
     await _member(cid, store.caller())
+    if after is not None and before is not None:
+        raise HTTPException(status_code=422, detail=AFTER_OR_BEFORE)
     async with SessionLocal() as db:
-        return await cs.list_messages(db, cid, after=after)
+        return await cs.list_messages(db, cid, after=after, before=before)
 
 
 @router.post("/channels/{cid}/messages", status_code=201)
@@ -322,6 +345,7 @@ async def post_message(cid: str, request: Request) -> dict[str, Any]:
     channel's stream."""
     principal = store.caller()
     await _member(cid, principal)
+    await _refresh_caller(principal)
     try:
         async with asyncio.timeout(UPLOAD_TIMEOUT_SECONDS):
             form = await uploads.read_chat_form(request)
@@ -357,6 +381,18 @@ async def confirm_mention(cid: str, mid: str, body: ConfirmIn) -> dict[str, Any]
         raise _refused(refused) from None
 
 
+@router.post("/channels/{cid}/mentions/{mid}/cancel")
+async def cancel_mention(cid: str, mid: str) -> dict[str, Any]:
+    """The person who asked, or the owner, drops an open mention or stops
+    its turn; anyone else 404, a mention already final 409."""
+    principal = store.caller()
+    await _member(cid, principal)
+    try:
+        return await channel_runner.cancel(cid, mid, principal)
+    except cs.ChannelRefused as refused:
+        raise _refused(refused) from None
+
+
 # ---------------------------------------------------------------------------
 # Live stream and read marker
 # ---------------------------------------------------------------------------
@@ -364,6 +400,7 @@ async def confirm_mention(cid: str, mid: str, body: ConfirmIn) -> dict[str, Any]
 async def channel_stream(cid: str) -> Response:
     principal = store.caller()
     await _member(cid, principal)
+    await _refresh_caller(principal)
     return StreamingResponse(live.stream(cid, principal),
                              media_type="text/event-stream", headers=run.SSE_HEADERS)
 
@@ -399,3 +436,15 @@ async def download(cid: str, fid: str,
             "Cache-Control": "private, no-store",
         },
     )
+
+
+@router.get("/channels/{cid}/files/{fid}/preview")
+async def file_preview(cid: str, fid: str) -> Response:
+    """The viewer's preview of a channel file for any member (the chat
+    preview's answer; an ``inline`` one points at the channel download)."""
+    await _member(cid, store.caller())
+    async with SessionLocal() as db:
+        row = await cq.channel_file(db, cid, fid)
+    if row is None:
+        raise HTTPException(status_code=404, detail=FILE_NOT_FOUND)
+    return await preview_response(row, f"{cq.file_url(cid, fid)}?inline=1")

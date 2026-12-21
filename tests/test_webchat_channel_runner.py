@@ -216,18 +216,19 @@ async def test_a_mention_is_answered_as_the_person_who_asked(client, agents,
     assert r.status_code == 201, r.text
     body = r.json()
     assert body["message"]["author_kind"] == "person" and body["message"]["author"] == BOB
-    assert body["message"]["author_name"] == "Bob" and body["message"]["files"] == []
+    # A post refreshes the poster's known-user row from their claims.
+    assert body["message"]["author_name"] == "Bob Basic" and body["message"]["files"] == []
     [m] = body["mentions"]
     assert set(m) == MENTION_KEYS
     assert (m["agent"], m["requested_by"], m["requested_by_name"], m["depth"], m["status"]) == (
-        "helper", BOB, "Bob", 0, "queued")
+        "helper", BOB, "Bob Basic", 0, "queued")
     assert m["message_id"] == body["message"]["id"]
     await settle(cid)
     [call] = agents.calls
     assert (call["principal"], call["jwt"], call["claims"]["user_name"]) == (
         BOB, f"jwt-of-{BOB}", BOB)
     assert call["interactive"] is False
-    assert '<channel-message author="Bob" kind="person">\nMorning all.' in call["prompt"]
+    assert '<channel-message author="Bob Basic" kind="person">\nMorning all.' in call["prompt"]
     assert call["prompt"].rstrip().endswith("@helper what is the quota?\n</channel-message>")
     rows = await messages(cid)
     answer = rows[-1]

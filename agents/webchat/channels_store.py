@@ -9,13 +9,14 @@ reads ``channel`` rows only, so neither ever shows the other.
 
 Membership-scoped: the routes ask :func:`membership` first and answer 404
 for a channel the caller is not in. Every change of a channel's people,
-agents or invite first locks the channel row (:func:`_lock`: ``FOR UPDATE``
+agents or invite first locks the channel row (:func:`lock_channel`: ``FOR UPDATE``
 on Postgres and HANA, the write lock up front on SQLite), so the limits and
 the advanced rule are checked against what the change will see.
 
 The advanced rule: a channel's access is ``advanced`` while every member had
 advanced access (``agents.access.is_developer``) when last seen
-(``ChatKnownUser.advanced``, refreshed at every ``/chat/api/me``); an
+(``ChatKnownUser.advanced``, refreshed from the caller's claims at every
+``/chat/api/me``, channel post and stream open); an
 advanced admin agent may be added only then, and once one is in the channel
 only people with advanced access may be added or join.
 
@@ -179,8 +180,8 @@ async def search_known_users(db: AsyncSession, q: str, *,
     user id contains ``q`` (case-insensitive; ``%`` and ``_`` are plain
     characters), never ``exclude`` (the caller). The route checks the length
     of ``q``: the whole list is never answered."""
-    pattern = store._like(q)
-    esc = store._LIKE_ESCAPE
+    pattern = store.like_pattern(q)
+    esc = store.LIKE_ESCAPE
     rows = (await db.execute(
         select(ChatKnownUser.principal, ChatKnownUser.name, ChatKnownUser.email)
         .where(ChatKnownUser.principal != exclude,
@@ -290,7 +291,7 @@ async def channel_access(db: AsyncSession, cid: str) -> str:
     return _access(await _members(db, cid))
 
 
-async def _agent_names(db: AsyncSession, cid: str) -> list[str]:
+async def agent_names(db: AsyncSession, cid: str) -> list[str]:
     return list((await db.execute(
         select(ChatChannelAgent.agent_name)
         .where(ChatChannelAgent.conversation_id == cid)
@@ -324,7 +325,7 @@ async def channel_detail(db: AsyncSession, conv: ChatConversation,
     active: its token exists nowhere but in the answer that made it."""
     members = await _members(db, conv.id)
     access = _access(members)
-    names = await _agent_names(db, conv.id)
+    names = await agent_names(db, conv.id)
     rows = await _agent_rows(db, names)
     invite = (await db.execute(
         select(ChatChannelInvite.id).where(ChatChannelInvite.conversation_id == conv.id)
@@ -364,16 +365,24 @@ def message_dict(m: ChatMessage, files: list[dict[str, Any]]) -> dict[str, Any]:
             "mention_id": m.mention_id, "files": files}
 
 
-async def list_messages(db: AsyncSession, cid: str, *, after: int = 0) -> list[dict[str, Any]]:
-    """The channel's messages after position ``after``, oldest first, at
-    most :data:`MAX_MESSAGES_LISTED`, each with its author and files."""
+async def list_messages(db: AsyncSession, cid: str, *, after: int | None = None,
+                        before: int | None = None) -> list[dict[str, Any]]:
+    """At most :data:`MAX_MESSAGES_LISTED` of the channel's messages, oldest
+    first, each with its author and files: the first ones after position
+    ``after`` (catching up), else the last ones before position ``before``
+    (scrolling back), else the newest (opening the channel)."""
     from agents.webchat.channel_queue import message_files
 
-    rows = (await db.execute(
-        select(ChatMessage)
-        .where(ChatMessage.conversation_id == cid, ChatMessage.position > after)
-        .order_by(ChatMessage.position).limit(MAX_MESSAGES_LISTED)
-    )).scalars().all()
+    stmt = select(ChatMessage).where(ChatMessage.conversation_id == cid)
+    if after is not None:
+        stmt = stmt.where(ChatMessage.position > after).order_by(ChatMessage.position)
+    else:
+        if before is not None:
+            stmt = stmt.where(ChatMessage.position < before)
+        stmt = stmt.order_by(ChatMessage.position.desc())
+    rows = list((await db.execute(stmt.limit(MAX_MESSAGES_LISTED))).scalars().all())
+    if after is None:
+        rows.reverse()
     files = await message_files(db, cid, [m.id for m in rows])
     return [message_dict(m, files.get(m.id, [])) for m in rows]
 
@@ -396,7 +405,7 @@ async def create_channel(db: AsyncSession, owner: str, name: str) -> ChatConvers
     return conv
 
 
-async def _lock(db: AsyncSession, cid: str) -> ChatConversation:
+async def lock_channel(db: AsyncSession, cid: str) -> ChatConversation:
     """The channel row, locked for this transaction; refused 404 when there
     is none. Call it before any other statement of the session."""
     await begin_exclusive_write(db)
@@ -411,7 +420,7 @@ async def _lock(db: AsyncSession, cid: str) -> ChatConversation:
     return conv
 
 
-async def _refuse(db: AsyncSession, status: int, detail: str) -> ChannelRefused:
+async def refuse(db: AsyncSession, status: int, detail: str) -> ChannelRefused:
     await db.rollback()
     return ChannelRefused(status, detail)
 
@@ -424,7 +433,7 @@ async def _member_count(db: AsyncSession, cid: str) -> int:
 
 
 async def _has_advanced_agent(db: AsyncSession, cid: str) -> bool:
-    rows = await _agent_rows(db, await _agent_names(db, cid))
+    rows = await _agent_rows(db, await agent_names(db, cid))
     return any(tier_of(row) == ADVANCED for row in rows.values())
 
 
@@ -450,7 +459,7 @@ async def delete_channel(db: AsyncSession, cid: str) -> bool:
     if not result.rowcount:
         await db.rollback()
         return False
-    await store._delete_children(db, [cid])
+    await store.delete_children(db, [cid])
     await db.commit()
     return True
 
@@ -459,9 +468,9 @@ async def _admit(db: AsyncSession, cid: str, principal: str, *, advanced: bool) 
     """The limit and the advanced rule for one more person; the caller holds
     the channel lock."""
     if await _member_count(db, cid) >= MAX_PEOPLE:
-        raise await _refuse(db, 422, PEOPLE_LIMIT)
+        raise await refuse(db, 422, PEOPLE_LIMIT)
     if not advanced and await _has_advanced_agent(db, cid):
-        raise await _refuse(db, 422, ADVANCED_PEOPLE)
+        raise await refuse(db, 422, ADVANCED_PEOPLE)
     db.add(ChatChannelMember(conversation_id=cid, principal=principal, role=MEMBER,
                              joined_at=store.utcnow()))
     await db.commit()
@@ -470,12 +479,12 @@ async def _admit(db: AsyncSession, cid: str, principal: str, *, advanced: bool) 
 async def add_member(db: AsyncSession, cid: str, principal: str) -> None:
     """Add the known user ``principal``; their advanced access is the one
     recorded when they last signed in."""
-    await _lock(db, cid)
+    await lock_channel(db, cid)
     known = await db.get(ChatKnownUser, principal)
     if known is None:
-        raise await _refuse(db, 422, UNKNOWN_USER)
+        raise await refuse(db, 422, UNKNOWN_USER)
     if await membership(db, cid, principal) is not None:
-        raise await _refuse(db, 409, ALREADY_MEMBER)
+        raise await refuse(db, 409, ALREADY_MEMBER)
     await _admit(db, cid, principal, advanced=known.advanced == 1)
 
 
@@ -483,12 +492,12 @@ async def remove_member(db: AsyncSession, cid: str, principal: str, *,
                         leaving: bool = False) -> None:
     """Remove a member (the owner's action) or let one leave; the owner
     stays either way."""
-    await _lock(db, cid)
+    await lock_channel(db, cid)
     member = await membership(db, cid, principal)
     if member is None:
-        raise await _refuse(db, 404, NOT_FOUND if leaving else MEMBER_NOT_FOUND)
+        raise await refuse(db, 404, NOT_FOUND if leaving else MEMBER_NOT_FOUND)
     if member.role == OWNER:
-        raise await _refuse(db, 409, OWNER_CANNOT_LEAVE if leaving else OWNER_STAYS)
+        raise await refuse(db, 409, OWNER_CANNOT_LEAVE if leaving else OWNER_STAYS)
     await db.execute(
         delete(ChatChannelMember)
         .where(ChatChannelMember.conversation_id == cid,
@@ -501,38 +510,38 @@ async def remove_member(db: AsyncSession, cid: str, principal: str, *,
 async def add_agent(db: AsyncSession, cid: str, name: str, *, added_by: str) -> None:
     """Add a chat-usable admin agent; an advanced one only while every
     member has advanced access."""
-    await _lock(db, cid)
+    await lock_channel(db, cid)
     row = (await _agent_rows(db, [name])).get(name)
     if row is None or not chat_usable(row):
-        raise await _refuse(db, 422, UNKNOWN_AGENT)
-    names = await _agent_names(db, cid)
+        raise await refuse(db, 422, UNKNOWN_AGENT)
+    names = await agent_names(db, cid)
     if name in names:
-        raise await _refuse(db, 409, ALREADY_AGENT)
+        raise await refuse(db, 409, ALREADY_AGENT)
     if len(names) >= MAX_AGENTS:
-        raise await _refuse(db, 422, AGENT_LIMIT)
+        raise await refuse(db, 422, AGENT_LIMIT)
     if tier_of(row) == ADVANCED and _access(await _members(db, cid)) != ADVANCED:
-        raise await _refuse(db, 422, ADVANCED_AGENT)
+        raise await refuse(db, 422, ADVANCED_AGENT)
     db.add(ChatChannelAgent(conversation_id=cid, agent_name=name, added_by=added_by,
                             added_at=store.utcnow()))
     await db.commit()
 
 
 async def remove_agent(db: AsyncSession, cid: str, name: str) -> None:
-    await _lock(db, cid)
+    await lock_channel(db, cid)
     result = await db.execute(
         delete(ChatChannelAgent)
         .where(ChatChannelAgent.conversation_id == cid, ChatChannelAgent.agent_name == name)
         .execution_options(synchronize_session=False)
     )
     if not result.rowcount:
-        raise await _refuse(db, 404, AGENT_NOT_FOUND)
+        raise await refuse(db, 404, AGENT_NOT_FOUND)
     await db.commit()
 
 
 async def reset_invite(db: AsyncSession, cid: str, created_by: str) -> str:
     """A new invite token (32 random bytes, URL-safe) replacing any earlier
     one; only its SHA-256 is stored. The token is answered once."""
-    await _lock(db, cid)
+    await lock_channel(db, cid)
     token = secrets.token_urlsafe(INVITE_BYTES)
     await db.execute(
         delete(ChatChannelInvite).where(ChatChannelInvite.conversation_id == cid)
@@ -547,7 +556,7 @@ async def reset_invite(db: AsyncSession, cid: str, created_by: str) -> str:
 async def revoke_invite(db: AsyncSession, cid: str) -> None:
     """Remove the invite; under the channel lock like a reset, so the two
     never interleave (404 when the channel is gone)."""
-    await _lock(db, cid)
+    await lock_channel(db, cid)
     await db.execute(
         delete(ChatChannelInvite).where(ChatChannelInvite.conversation_id == cid)
         .execution_options(synchronize_session=False)
@@ -585,7 +594,7 @@ async def join(db: AsyncSession, cid: str, principal: str, *, token: str,
     already is left as they are. The invite is looked up again under the
     channel lock: a token reset or revoked since the lookup is refused with
     the 404 of an unknown token, so nobody is admitted on a dead link."""
-    await _lock(db, cid)
+    await lock_channel(db, cid)
     still = None
     if _usable_token(token):
         still = (await db.execute(
@@ -594,7 +603,7 @@ async def join(db: AsyncSession, cid: str, principal: str, *, token: str,
                    ChatChannelInvite.token_hash == token_hash(token))
         )).first()
     if still is None:
-        raise await _refuse(db, 404, NOT_FOUND)
+        raise await refuse(db, 404, NOT_FOUND)
     if await membership(db, cid, principal) is not None:
         await db.rollback()
         return

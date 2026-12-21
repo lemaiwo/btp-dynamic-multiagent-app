@@ -2,7 +2,7 @@
 and read markers (design 2026-12-20, ``docs/designs`` local).
 
 Every message, a person's or an agent's, is written under the channel lock
-(``channels_store._lock``), so positions stay unique while people post during
+(``channels_store.lock_channel``), so positions stay unique while people post during
 an agent's turn, and every one moves the channel's ``updated_at`` (the
 retention purge reads it). A person's message and the mentions it makes are
 one transaction. The mention queue is ``chat_channel_mentions``; a status
@@ -37,6 +37,7 @@ from agents.webchat.channel_rules import THREAD_MESSAGES, ThreadMessage, parse_m
 
 PERSON = "person"
 AGENT = "agent"
+CHANNEL = "channel"
 
 QUEUED = "queued"
 AWAITING = "awaiting_confirm"
@@ -48,7 +49,12 @@ SKIPPED = "skipped"
 OPEN = (QUEUED, AWAITING, RUNNING)
 
 INTERRUPTED = "interrupted"
+TOO_MANY_OPEN = "too_many_open"
 MAX_MENTIONS_LISTED = 200
+# Open (queued, waiting or running) mentions a message may add: per person
+# and per channel. Past either, a mention is stored ``skipped`` at once.
+MAX_OPEN_PER_PERSON = 10
+MAX_OPEN_PER_CHANNEL = 30
 
 
 def file_url(cid: str, fid: str) -> str:
@@ -61,6 +67,8 @@ class Posted:
     message: dict[str, Any]
     mentions: list[dict[str, Any]]
     file_ids: list[str]
+    # Which open cap skipped mentions of the post: PERSON, CHANNEL or None.
+    capped_by: str | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -214,7 +222,7 @@ async def thread_message(db: AsyncSession, mid: str) -> tuple[ThreadMessage, int
 
 
 async def agent_names(db: AsyncSession, cid: str) -> list[str]:
-    return await cs._agent_names(db, cid)
+    return await cs.agent_names(db, cid)
 
 
 # ---------------------------------------------------------------------------
@@ -234,14 +242,44 @@ async def _touch(db: AsyncSession, cid: str) -> None:
 
 
 def _enqueue(db: AsyncSession, cid: str, message_id: str, agents: list[str], *,
-             requested_by: str, chain_id: str, depth: int) -> list[ChatChannelMention]:
+             requested_by: str, chain_id: str, depth: int,
+             skipped: int = 0) -> list[ChatChannelMention]:
+    """One mention per agent, ``queued``; the last ``skipped`` of them are
+    stored ``skipped`` (``too_many_open``) instead."""
     now = store.utcnow()
+    first_skipped = len(agents) - skipped
     rows = [ChatChannelMention(conversation_id=cid, message_id=message_id, agent_name=name,
                                requested_by=requested_by, chain_id=chain_id, depth=depth,
                                status=QUEUED, created_at=now + timedelta(microseconds=i))
             for i, name in enumerate(agents)]
+    for row in rows[first_skipped:]:
+        row.status, row.error, row.finished_at = SKIPPED, TOO_MANY_OPEN, now
     db.add_all(rows)
     return rows
+
+
+async def open_counts(db: AsyncSession, cid: str, principal: str,
+                      statuses: tuple[str, ...] = OPEN) -> tuple[int, int]:
+    """The channel's mentions in ``statuses``: the person's, all."""
+    rows = (await db.execute(
+        select(ChatChannelMention.requested_by, func.count())
+        .where(ChatChannelMention.conversation_id == cid,
+               ChatChannelMention.status.in_(statuses))
+        .group_by(ChatChannelMention.requested_by))).all()
+    counts = {who: n for who, n in rows}
+    return counts.get(principal, 0), sum(counts.values())
+
+
+async def _admitted(db: AsyncSession, cid: str, principal: str,
+                    wanted: int) -> tuple[int, str | None]:
+    """How many of ``wanted`` new mentions stay within the open caps, and
+    the cap that stops the rest (:data:`PERSON`, :data:`CHANNEL`)."""
+    mine, total = await open_counts(db, cid, principal)
+    room_mine, room_all = MAX_OPEN_PER_PERSON - mine, MAX_OPEN_PER_CHANNEL - total
+    admitted = max(0, min(wanted, room_mine, room_all))
+    if admitted == wanted:
+        return admitted, None
+    return admitted, PERSON if room_mine <= room_all else CHANNEL
 
 
 async def post_person_message(db: AsyncSession, cid: str, principal: str, text: str,
@@ -252,12 +290,14 @@ async def post_person_message(db: AsyncSession, cid: str, principal: str, text: 
     """A person's message with its uploads and one ``queued`` mention per
     channel agent it mentions (depth 0 of ``chain_id``); the poster has read
     up to it. One transaction under the channel lock (404 when it is gone).
-    ``before_commit(message_id, file_ids, mentions)`` runs right before the
+    A mention past :data:`MAX_OPEN_PER_PERSON` or :data:`MAX_OPEN_PER_CHANNEL`
+    open mentions is stored ``skipped`` (``too_many_open``) instead.
+    ``before_commit(message_id, file_ids, queued)`` runs right before the
     commit, with no ``await`` between: what the worker needs for a mention
     exists before any worker can read the mention."""
-    await cs._lock(db, cid)
+    await cs.lock_channel(db, cid)
     if await cs.membership(db, cid, principal) is None:
-        raise await cs._refuse(db, 404, cs.NOT_FOUND)
+        raise await cs.refuse(db, 404, cs.NOT_FOUND)
     known = await db.get(ChatKnownUser, principal)
     now = store.utcnow()
     position = await _next_position(db, cid)
@@ -270,9 +310,10 @@ async def post_person_message(db: AsyncSession, cid: str, principal: str, text: 
                       kind="upload", name=name, media_type=media_type, size=len(data),
                       data=data, created_at=now) for name, media_type, data in uploads]
     db.add_all(files)
-    names = await cs._agent_names(db, cid)
-    mentions = _enqueue(db, cid, msg.id, parse_mentions(text, names), requested_by=principal,
-                        chain_id=chain_id, depth=0)
+    targets = parse_mentions(text, await cs.agent_names(db, cid))
+    admitted, capped_by = await _admitted(db, cid, principal, len(targets))
+    mentions = _enqueue(db, cid, msg.id, targets, requested_by=principal,
+                        chain_id=chain_id, depth=0, skipped=len(targets) - admitted)
     await _touch(db, cid)
     await db.execute(
         update(ChatChannelMember)
@@ -282,18 +323,18 @@ async def post_person_message(db: AsyncSession, cid: str, principal: str, text: 
         .execution_options(synchronize_session=False))
     await db.flush()
     if before_commit is not None:
-        before_commit(msg.id, [f.id for f in files], len(mentions))
+        before_commit(msg.id, [f.id for f in files], admitted)
     await db.commit()
     out = await message_out(db, cid, msg.id)
     return Posted(message=out or {}, mentions=await mentions_out(db, mentions),
-                  file_ids=[f.id for f in files])
+                  file_ids=[f.id for f in files], capped_by=capped_by)
 
 
 async def post_agent_note(db: AsyncSession, cid: str, agent: str, mention_id: str | None,
                           text: str) -> dict[str, Any] | None:
     """A fixed note in the thread, written as the agent's (no turn ran)."""
     try:
-        await cs._lock(db, cid)
+        await cs.lock_channel(db, cid)
     except cs.ChannelRefused:
         return None
     msg = ChatMessage(conversation_id=cid, position=await _next_position(db, cid),
@@ -312,7 +353,7 @@ async def start_agent_message(db: AsyncSession, cid: str, agent: str,
     agent's ``running`` message; its id and position, or ``None`` when the
     channel is gone or a turn holds the lock."""
     try:
-        await cs._lock(db, cid)
+        await cs.lock_channel(db, cid)
     except cs.ChannelRefused:
         return None
     claimed = await db.execute(
@@ -334,19 +375,28 @@ async def start_agent_message(db: AsyncSession, cid: str, agent: str,
 
 
 async def enqueue_handoffs(db: AsyncSession, cid: str, message_id: str, agents: list[str], *,
-                           requested_by: str, chain_id: str,
-                           depth: int) -> list[dict[str, Any]]:
+                           requested_by: str, chain_id: str, depth: int,
+                           max_handoffs: int) -> tuple[list[dict[str, Any]], list[str]]:
     """Hand-offs of an agent's answer (``depth`` of the new mentions); only
-    agents that are still in the channel."""
+    agents that are still in the channel, and at most ``max_handoffs``
+    hand-offs in the whole chain (counted under the channel lock, so two
+    answers of one chain never pass it together). The new mentions, and the
+    agents not handed on to because the chain had used them up."""
     try:
-        await cs._lock(db, cid)
+        await cs.lock_channel(db, cid)
     except cs.ChannelRefused:
-        return []
-    current = set(await cs._agent_names(db, cid))
-    rows = _enqueue(db, cid, message_id, [a for a in agents if a in current],
+        return [], []
+    current = set(await cs.agent_names(db, cid))
+    targets = [a for a in agents if a in current]
+    used = (await db.execute(
+        select(func.count()).select_from(ChatChannelMention)
+        .where(ChatChannelMention.chain_id == chain_id, ChatChannelMention.depth > 0)
+    )).scalar_one()
+    room = max(0, max_handoffs - used)
+    rows = _enqueue(db, cid, message_id, targets[:room],
                     requested_by=requested_by, chain_id=chain_id, depth=depth)
     await db.commit()
-    return await mentions_out(db, rows)
+    return await mentions_out(db, rows), targets[room:]
 
 
 # ---------------------------------------------------------------------------
@@ -372,12 +422,7 @@ async def move_mention(db: AsyncSession, mid: str, frm: tuple[str, ...], to: str
 
 async def awaiting_counts(db: AsyncSession, cid: str, principal: str) -> tuple[int, int]:
     """The channel's mentions waiting for a confirmation: the person's, all."""
-    rows = (await db.execute(
-        select(ChatChannelMention.requested_by, func.count())
-        .where(ChatChannelMention.conversation_id == cid, ChatChannelMention.status == AWAITING)
-        .group_by(ChatChannelMention.requested_by))).all()
-    counts = {who: n for who, n in rows}
-    return counts.get(principal, 0), sum(counts.values())
+    return await open_counts(db, cid, principal, (AWAITING,))
 
 
 async def open_waiting_in_chain(db: AsyncSession, chain_id: str) -> list[ChatChannelMention]:
@@ -442,6 +487,19 @@ async def mark_read(db: AsyncSession, cid: str, principal: str, position: int) -
     await db.commit()
     member = await cs.membership(db, cid, principal)
     return member.last_read_position if member is not None else target
+
+
+async def uploads_of(db: AsyncSession, cid: str, file_ids: list[str]) -> list[ChatFile]:
+    """The uploads ``file_ids`` of the channel that still exist, with their
+    bytes, in the order given (a turn reads them when it starts: a chain
+    holds only the ids)."""
+    found: dict[str, ChatFile] = {}
+    for chunk in _chunks(file_ids):
+        rows = await db.execute(
+            select(ChatFile).where(ChatFile.conversation_id == cid, ChatFile.id.in_(chunk),
+                                   ChatFile.kind == "upload"))
+        found.update({row.id: row for row in rows.scalars().all()})
+    return [found[fid] for fid in file_ids if fid in found]
 
 
 async def channel_file(db: AsyncSession, cid: str, fid: str) -> ChatFile | None:

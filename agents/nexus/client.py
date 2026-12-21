@@ -248,7 +248,7 @@ class RegisterClient:
                 if kept is not None and time.monotonic() < kept.expires_at:
                     pick.user_key = user_key
                     return kept
-            expires = _unverified_exp(identity.jwt)
+            expires = unverified_exp(identity.jwt)
             if expires is not None and expires <= _wall():
                 logger.debug("agent register: user token expired; technical instead")
             elif self._recently_failed(user_key):
@@ -359,7 +359,7 @@ def _signs_in_as_user(destination: Destination) -> bool:
                for name, value in destination.headers.items())
 
 
-def _unverified_exp(jwt: str) -> float | None:
+def unverified_exp(jwt: str) -> float | None:
     """The ``exp`` claim of a JWT, NOT verified (only to skip a hopeless
     exchange); ``None`` when it cannot be read."""
     try:

@@ -2441,10 +2441,12 @@ class ChatChannelMention(Base):
     message_id: Mapped[str] = mapped_column(String(36), nullable=False)
     agent_name: Mapped[str] = mapped_column(String(64), nullable=False)
     requested_by: Mapped[str] = mapped_column(String(255), nullable=False)
-    chain_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    # Indexed: the sweep reads the queue by status, the runner a chain's
+    # mentions by chain id.
+    chain_id: Mapped[str] = mapped_column(String(36), nullable=False, index=True)
     depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     status: Mapped[str] = mapped_column(
-        String(16), nullable=False, default="queued", server_default="queued"
+        String(16), nullable=False, default="queued", server_default="queued", index=True
     )
     error: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
@@ -2768,6 +2770,12 @@ async def _create_and_migrate() -> None:
         )
         await _ensure_plain_index(
             conn, "ix_odata_audit_log_run_id", "odata_audit_log", "run_id"
+        )
+        await _ensure_plain_index(
+            conn, "ix_chat_channel_mentions_status", "chat_channel_mentions", "status"
+        )
+        await _ensure_plain_index(
+            conn, "ix_chat_channel_mentions_chain_id", "chat_channel_mentions", "chain_id"
         )
 
 
