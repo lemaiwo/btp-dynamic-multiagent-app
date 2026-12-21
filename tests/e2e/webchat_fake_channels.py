@@ -122,7 +122,8 @@ class ChannelFake:
     def mentions_in(self, cid: str, text: str) -> list[str]:
         names = sorted(self.channels[cid]["agents"], key=len, reverse=True)
         found: list[str] = []
-        for m in re.finditer(r"(?<![\w@.])@([\w.()-]+(?: [\w.()-]+)*)", text):
+        # as channel_rules.parse_mentions: an @ at the start or after whitespace only
+        for m in re.finditer(r"(?<!\S)@([\w.()-]+(?: [\w.()-]+)*)", text):
             tail = m.group(1).lower()
             for n in names:
                 if tail.startswith(n.lower()) and not re.match(r"[\w-]", tail[len(n):len(n) + 1] or " ") and n not in found:

@@ -79,6 +79,18 @@ export async function runChannelSections({ check, eq, dom }) {
     check('mentionQuery: no mention in an e-mail address, after a space or without an @',
       C.mentionQuery('mail a@b', 8) === null && C.mentionQuery('@btp now', 8) === null && C.mentionQuery('hello', 5) === null);
     check('mentionQuery: the caret decides (a mention before the caret only)', eq(C.mentionQuery('@btp x', 4), { start: 0, query: 'btp' }));
+    // the server's rule (channel_rules.parse_mentions): an @ at the start or after whitespace only
+    check('mentionQuery: no picker after a bracket or a letter (the server would not run it)',
+      C.mentionQuery('(@bt', 4) === null && C.mentionQuery('[@bt', 4) === null && C.mentionQuery('{@bt', 4) === null && C.mentionQuery('a@bt', 4) === null);
+    check('mentionQuery: after a newline or a tab, and at the start',
+      eq(C.mentionQuery('hi\n@bt', 6), { start: 3, query: 'bt' }) && eq(C.mentionQuery('hi\t@bt', 6), { start: 3, query: 'bt' }) && eq(C.mentionQuery('@', 1), { start: 0, query: '' }));
+    const seg = (t) => C.mentionSegments(t, ['x', 'btp-admin']).filter((s) => s.mention).map((s) => s.text);
+    check('mentionSegments: "(@x" and "a@x" are no mention', eq(seg('(@x please'), []) && eq(seg('a@x'), []) && eq(seg('[@btp-admin]'), []));
+    check('mentionSegments: a name continued by a Unicode letter, digit, _ or - is no mention',
+      eq(seg('@xé'), []) && eq(seg('@x\u4e2d'), []) && eq(seg('@x\u0661'), []) && eq(seg('@x_1'), []) && eq(seg('@x-y'), []));
+    check('mentionSegments: punctuation ends the name; at the start and after a newline',
+      eq(seg('@x, done'), ['@x']) && eq(seg('@x.'), ['@x']) && eq(seg('@X'), ['@X']) && eq(seg('ok\n@x'), ['@x'])
+      && eq(seg('ok\u00a0@btp-admin go'), ['@btp-admin']));
     const agents = [{ name: 'btp-admin' }, { name: 'entitlement-analyst' }, { name: 'sap-orders' }];
     check('matchAgents: prefix first, then contains, case-insensitive',
       eq(C.matchAgents(agents, 'E').map((a) => a.name), ['entitlement-analyst', 'sap-orders'])
