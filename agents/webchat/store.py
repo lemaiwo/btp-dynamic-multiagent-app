@@ -30,6 +30,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.auth import current_principal
 from agents.db import (
+    ChatChannelAgent,
+    ChatChannelInvite,
+    ChatChannelMember,
+    ChatChannelMention,
     ChatConversation,
     ChatFile,
     ChatMessage,
@@ -88,6 +92,10 @@ def title_from(text: str) -> str:
 # Conversations
 # ---------------------------------------------------------------------------
 ORCHESTRATOR_NAME = "Orchestrator"
+# The kind of a regular conversation. Every read here is of this kind only:
+# a team channel (kind ``channel``, ``agents/webchat/channels_store.py``) is
+# never a chat, so the chat routes answer its id with their usual 404.
+CHAT = "chat"
 # ``update_conversation``: leave ``agent_ref`` as it is.
 KEEP = object()
 
@@ -141,7 +149,8 @@ async def list_conversations(
     limit: int = DEFAULT_LIST, before: datetime | None = None,
 ) -> list[ChatConversation]:
     """The caller's conversations, newest activity first."""
-    stmt = select(ChatConversation).where(ChatConversation.principal == principal)
+    stmt = select(ChatConversation).where(ChatConversation.principal == principal,
+                                          ChatConversation.kind == CHAT)
     if q:
         stmt = stmt.where(
             func.lower(ChatConversation.title).like(_like(q), escape=_LIKE_ESCAPE)
@@ -159,7 +168,8 @@ async def get_conversation(
     """The conversation, only when the caller owns it."""
     row = await db.execute(
         select(ChatConversation).where(
-            ChatConversation.id == cid, ChatConversation.principal == principal
+            ChatConversation.id == cid, ChatConversation.principal == principal,
+            ChatConversation.kind == CHAT,
         ).execution_options(populate_existing=True)
     )
     return row.scalar_one_or_none()
@@ -194,7 +204,10 @@ async def update_conversation(
 
 
 async def _delete_children(db: AsyncSession, ids: list[str]) -> None:
-    for model in (ReconcileRun, ChatFile, ChatMessage):
+    """The rows of every child table of these conversations, the team
+    channels' included (the retention purge reaches channels too)."""
+    for model in (ReconcileRun, ChatFile, ChatMessage, ChatChannelMention,
+                  ChatChannelInvite, ChatChannelAgent, ChatChannelMember):
         await db.execute(
             delete(model).where(model.conversation_id.in_(ids))
             .execution_options(synchronize_session=False)
@@ -207,7 +220,7 @@ async def delete_conversation(db: AsyncSession, cid: str, principal: str) -> boo
     result = await db.execute(
         delete(ChatConversation)
         .where(ChatConversation.id == cid, ChatConversation.principal == principal,
-               ChatConversation.status != "running")
+               ChatConversation.kind == CHAT, ChatConversation.status != "running")
         .execution_options(synchronize_session=False)
     )
     if not result.rowcount:

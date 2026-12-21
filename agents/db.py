@@ -702,6 +702,13 @@ class AgentConfig(Base):
     expose_joule: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # --- team channels (design 2026-12-20, HANA generation 20) --- 1: the
+    # agent answers in a web chat channel without asking the person who
+    # mentioned it first, even when it acts as the signed-in user. Stored 1
+    # only for the JSON boolean true, like share_tools.
+    channel_safe: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
 
     @property
     def mcp_servers(self) -> list[dict[str, Any]]:
@@ -799,6 +806,7 @@ class AgentConfig(Base):
             "tier": self.tier or "basic",
             "share_tools": bool(self.share_tools),
             "expose_joule": bool(self.expose_joule),
+            "channel_safe": bool(self.channel_safe),
             **self._invoke_dict(),
         }
 
@@ -830,6 +838,7 @@ class AgentConfig(Base):
             "tier": self.tier or "basic",
             "share_tools": bool(self.share_tools),
             "expose_joule": bool(self.expose_joule),
+            "channel_safe": bool(self.channel_safe),
             **self._invoke_dict(),
         }
 
@@ -2081,6 +2090,13 @@ class ChatConversation(Base):
     access: Mapped[str] = mapped_column(
         String(16), nullable=False, default="basic", server_default="basic"
     )
+    # ``chat`` (one owner, the regular web chat) or ``channel`` (a team
+    # channel: members and agents in ``chat_channel_*``, the owner in
+    # ``principal``). The chat routes read ``chat`` rows only and the channel
+    # routes ``channel`` rows only (HANA generation 20).
+    kind: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="chat", server_default="chat"
+    )
 
 
 class ChatMessage(Base):
@@ -2113,6 +2129,13 @@ class ChatMessage(Base):
         DateTime(timezone=True), nullable=False, default=_chat_now,
         server_default=func.now(),
     )
+    # Team channels (generation 20): who wrote the message. ``person`` (a
+    # principal) or ``agent`` (an admin agent's name); NULL on chat rows.
+    # ``author_name`` is the display name at posting time, cut to 255 UTF-16
+    # units (``agents.text_units.cut_utf16``).
+    author_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    author: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    author_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
 
 class ChatFile(Base):
@@ -2295,6 +2318,138 @@ class ChatRoutine(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_chat_now,
         server_default=func.now(),
+    )
+
+
+# --- Team channels (design 2026-12-20, HANA schema generation 20) ----------
+# A channel is a ``chat_conversations`` row of kind ``channel``; these tables
+# are its children (``agents/webchat/channels_store.py`` deletes them with it,
+# as SQLite does not cascade).
+
+
+class ChatChannelMember(Base):
+    """A person in a channel: ``owner`` (exactly one, the conversation's
+    ``principal``) or ``member``. ``last_read_position`` is the position of
+    the last message the member has read: unread = the messages after it."""
+
+    __tablename__ = "chat_channel_members"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "principal", name="uq_chat_channel_members"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_chat_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), _chat_conversation_fk(), nullable=False
+    )
+    principal: Mapped[str] = mapped_column(String(255), nullable=False, index=True)
+    role: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="member", server_default="member"
+    )
+    joined_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+    last_read_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    last_read_position: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+
+
+class ChatChannelAgent(Base):
+    """An admin agent of a channel (by name; it answers only when mentioned)."""
+
+    __tablename__ = "chat_channel_agents"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", "agent_name", name="uq_chat_channel_agents"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_chat_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), _chat_conversation_fk(), nullable=False
+    )
+    agent_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    added_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+
+
+class ChatChannelInvite(Base):
+    """The invite link of a channel, at most one: only the SHA-256 of its
+    token is stored (hex), never the token. A reset replaces the row."""
+
+    __tablename__ = "chat_channel_invites"
+    __table_args__ = (
+        UniqueConstraint("conversation_id", name="uq_chat_channel_invites_channel"),
+        UniqueConstraint("token_hash", name="uq_chat_channel_invites_token"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_chat_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), _chat_conversation_fk(), nullable=False
+    )
+    token_hash: Mapped[str] = mapped_column(String(64), nullable=False)
+    created_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+
+
+class ChatKnownUser(Base):
+    """A person who signed in to the web chat, written from the validated
+    token's claims when they call ``/chat/api/me``: the people a channel
+    owner can add. ``name`` (``auth.display_name``) and ``email`` are cut to
+    255 UTF-16 units; ``advanced`` is whether that token granted advanced
+    access (``agents.access.is_developer``) when last seen: the channels'
+    advanced rule reads it for people other than the caller. Personal data:
+    searchable only by 3 or more characters, at most 10 results."""
+
+    __tablename__ = "chat_known_users"
+
+    principal: Mapped[str] = mapped_column(String(255), primary_key=True)
+    name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    advanced: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+
+
+class ChatChannelMention(Base):
+    """The queue of a channel: one row per agent mentioned in a message (or
+    handed off to by an agent, ``depth`` 1..5 of the same ``chain_id``).
+    ``status`` is ``queued | awaiting_confirm | running | done | failed |
+    declined | skipped``; ``error`` a fixed code, never a text. No token is
+    ever stored here: a waiting chain holds its JWT in memory only."""
+
+    __tablename__ = "chat_channel_mentions"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_chat_uuid)
+    conversation_id: Mapped[str] = mapped_column(
+        String(36), _chat_conversation_fk(), nullable=False, index=True
+    )
+    message_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    agent_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    requested_by: Mapped[str] = mapped_column(String(255), nullable=False)
+    chain_id: Mapped[str] = mapped_column(String(36), nullable=False)
+    depth: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default="queued", server_default="queued"
+    )
+    error: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+    finished_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
     )
 
 
@@ -2575,6 +2730,17 @@ async def _create_and_migrate() -> None:
         await _ensure_column(conn, "workflow_approvals", "answer", "TEXT")
         # The decider's name (2.63.0).
         await _ensure_column(conn, "workflow_approvals", "decided_by_name", "VARCHAR(255)")
+        # Team channels (2.64.0); the five chat_channel_* / chat_known_users
+        # tables are new (create_all).
+        await _ensure_column(
+            conn, "chat_conversations", "kind", "VARCHAR(16) NOT NULL DEFAULT 'chat'"
+        )
+        await _ensure_column(conn, "chat_messages", "author_kind", "VARCHAR(16)")
+        await _ensure_column(conn, "chat_messages", "author", "VARCHAR(255)")
+        await _ensure_column(conn, "chat_messages", "author_name", "VARCHAR(255)")
+        await _ensure_column(
+            conn, "agent_configs", "channel_safe", "INTEGER NOT NULL DEFAULT 0"
+        )
         await _backfill_ide_revisions(conn)
         await _resync_ide_revisions(conn)
         # create_all only creates indexes together with a new table; an
@@ -3750,6 +3916,9 @@ async def upsert_agent(
     # --- SAP Joule --- KEEP (not sent) preserves what is stored; for a new
     # row it means off. Stored 1 only for ``True``; needs an api_slug.
     expose_joule: bool | _Keep = KEEP,
+    # --- team channels --- KEEP (not sent) preserves what is stored; for a
+    # new row it means off. Stored 1 only for ``True``.
+    channel_safe: bool | _Keep = KEEP,
 ) -> AgentConfig:
     """Create or update the agent named ``name``.
 
@@ -3807,6 +3976,10 @@ async def upsert_agent(
     joule_on = (
         bool(existing is not None and existing.expose_joule)
         if isinstance(expose_joule, _Keep) else expose_joule is True
+    )
+    channel_safe_on = (
+        bool(existing is not None and existing.channel_safe)
+        if isinstance(channel_safe, _Keep) else channel_safe is True
     )
     # Same rule: only the boolean True shares.
     share_on = (
@@ -3904,6 +4077,7 @@ async def upsert_agent(
         row.tier = "basic" if isinstance(tier, _Keep) else tier
         row.share_tools = 1 if share_on else 0
         row.expose_joule = 1 if joule_on else 0
+        row.channel_safe = 1 if channel_safe_on else 0
     else:
         existing.description = description
         existing.instructions = instructions
@@ -3942,6 +4116,7 @@ async def upsert_agent(
             existing.tier = tier
         existing.share_tools = 1 if share_on else 0
         existing.expose_joule = 1 if joule_on else 0
+        existing.channel_safe = 1 if channel_safe_on else 0
         row = existing
     if commit:
         await session.commit()

@@ -105,6 +105,7 @@ from agents.registry import registry  # noqa: E402
 from agents.webchat import routine_runner  # noqa: E402
 from agents.webchat import run as webchat_run  # noqa: E402
 from agents.webchat import store as webchat_store  # noqa: E402
+from agents.webchat.channel_routes import router as webchat_channel_router  # noqa: E402
 from agents.webchat.my_routes import router as webchat_my_router  # noqa: E402
 from agents.webchat.routes import page_router as webchat_page_router  # noqa: E402
 from agents.webchat.routes import router as webchat_router  # noqa: E402
@@ -753,6 +754,7 @@ app.include_router(invoke_router)
 app.include_router(webchat_page_router)
 app.include_router(webchat_router)
 app.include_router(webchat_my_router)
+app.include_router(webchat_channel_router)
 # The inbox (GET /inbox and /inbox/api/...), approver or admin scope and a
 # signed-in user; before the chat mount.
 app.include_router(inbox_page_router)
