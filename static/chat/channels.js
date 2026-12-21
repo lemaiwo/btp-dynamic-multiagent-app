@@ -103,8 +103,9 @@ export function handOffText(m) {
   return by ? `@${by} handed this to @${String(m.agent || 'agent')}` : '';
 }
 
-/** The channel routes: '#/ch/<id>', and the invite link '#join=<token>' (the server's form; the
- * token stays in the fragment, so it never reaches a server log) or '#/join/<token>'. */
+/** The channel routes: '#/ch/<id>', and the invite link '#/join/<token>' (the server's form,
+ * channels_store.invite_url: the token stays in the fragment, so it never reaches a server log);
+ * '#join=<token>' is read as well. */
 export function parseChannelHash(hash) {
   const h = String(hash || '');
   let m = /^#\/ch\/([^/?#]+)/.exec(h);
@@ -114,7 +115,8 @@ export function parseChannelHash(hash) {
   return null;
 }
 
-/** The invite link as a person can paste it: the server answers it relative ('/chat#join=...'). */
+/** The invite link as a person can paste it: the server answers '<public base>/chat#/join/<token>',
+ * relative ('/chat#/join/<token>') when no public base URL is set; made absolute on this origin. */
 export function absoluteInviteUrl(url, origin) {
   const u = String(url || '');
   if (!u) return '';
@@ -130,11 +132,21 @@ export function validateChannelName(name) {
   return '';
 }
 
+// The server's rule (agents/webchat/channel_rules.py `parse_mentions`), mirrored exactly:
+// an '@' counts only at the start of the text or after whitespace (Python's str.isspace),
+// and the agent's name must not go on with a letter, a digit (str.isalnum), '_' or '-'.
+const PY_SPACE = /^[\s\x1c-\x1f\x85]$/u;
+/** Whitespace as Python's str.isspace sees it (JS \s also holds U+FEFF, Python does not). */
+export const isSpaceChar = (ch) => typeof ch === 'string' && ch !== '\ufeff' && PY_SPACE.test(ch);
+const NAME_GOES_ON = /^[\p{L}\p{N}_-]$/u;
+/** Whether the character after a name continues it (so the '@name' is no mention). */
+const continuesName = (ch) => typeof ch === 'string' && ch !== '' && NAME_GOES_ON.test(ch);
+
 /**
  * The @mention being typed at the caret: {start, query} where `start` is the
  * index of the '@' and `query` the characters between it and the caret; null
  * when the caret is not inside a mention. The '@' must start the text or
- * follow whitespace or an opening bracket (an e-mail address is no mention).
+ * follow whitespace, as on the server (an e-mail address or '(@x' is no mention).
  */
 export function mentionQuery(text, caret) {
   const t = String(text ?? '');
@@ -142,7 +154,7 @@ export function mentionQuery(text, caret) {
   for (let i = end - 1; i >= 0 && end - i <= 65; i--) {
     const ch = t[i];
     if (ch === '@') {
-      if (i > 0 && !/[\s([{]/.test(t[i - 1])) return null;
+      if (i > 0 && !isSpaceChar(t[i - 1])) return null;
       return { start: i, query: t.slice(i + 1, end) };
     }
     if (/\s/.test(ch)) return null;
@@ -170,8 +182,10 @@ export function applyMention(text, start, caret, name) {
 }
 
 /**
- * A text split at the mentions of known agents (exact name, case-insensitive,
- * not inside a word) -> [{text, mention}] for highlighting; never markup.
+ * A text split at the mentions of known agents -> [{text, mention}] for
+ * highlighting; never markup. The server's rule: the '@' at the start or after
+ * whitespace, the name case-insensitive (longest first) and not continued by a
+ * letter, digit, '_' or '-'.
  */
 export function mentionSegments(text, names) {
   const t = String(text ?? '');
@@ -182,9 +196,10 @@ export function mentionSegments(text, names) {
   let buf = '';
   let i = 0;
   while (i < t.length) {
-    if (t[i] === '@' && (i === 0 || !/[\w@.]/.test(t[i - 1]))) {
-      const rest = t.slice(i + 1).toLowerCase();
-      const k = lower.findIndex((n) => rest.startsWith(n) && !/[\w-]/.test(rest.charAt(n.length) || ' '));
+    if (t[i] === '@' && (i === 0 || isSpaceChar(t[i - 1]))) {
+      const rest = t.slice(i + 1);
+      const k = lower.findIndex((n) => rest.slice(0, n.length).toLowerCase() === n
+        && !continuesName(String.fromCodePoint(rest.codePointAt(n.length) ?? 0x20)));
       if (k >= 0) {
         if (buf) out.push({ text: buf, mention: false });
         buf = '';
