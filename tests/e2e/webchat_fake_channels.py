@@ -82,6 +82,7 @@ class ChannelFake:
         self.messages: dict[str, list[dict]] = {}
         self.mentions: dict[str, list[dict]] = {}
         self.subscribers: dict[str, list[queue.Queue]] = {}
+        self.turn_log: dict[str, list[tuple[str, dict]]] = {}  # the running turn's events, replayed to a new subscriber
         self.files: dict[str, tuple[str, str, bytes, str]] = {}  # file id -> (channel, media type, bytes, name)
         self.seq = 0
         self.seed()
@@ -99,6 +100,7 @@ class ChannelFake:
         self.messages[cid] = []
         self.mentions[cid] = []
         self.subscribers[cid] = []
+        self.turn_log[cid] = []
         self.wake[cid] = threading.Event()
         threading.Thread(target=self.runner, args=(cid,), daemon=True).start()
         return ch
@@ -250,11 +252,16 @@ class ChannelFake:
                         self.broadcast(cid, "mention", self.mention_out(nxt))
                 with self.lock:
                     self.channels[cid]["status"] = "idle"
+                    self.turn_log[cid] = []
 
     def turn(self, cid: str, mt: dict) -> None:
         mid = mt["id"]
         agent = mt["agent"]
-        send = lambda ev, data: self.broadcast(cid, ev, {"mention_id": mid, **data})  # noqa: E731
+        def send(ev: str, data: dict) -> None:
+            with self.lock:
+                self.turn_log[cid].append((ev, {"mention_id": mid, **data}))
+                self.broadcast(cid, ev, {"mention_id": mid, **data})
+
         started = time.monotonic()
         with self.lock:  # the runner writes the agent's row when the turn starts (its place)
             row = self.add_message(cid, "agent", agent, "", mention_id=mid, status="running")
@@ -539,6 +546,8 @@ class ChannelFake:
         q: queue.Queue = queue.Queue()
         with self.lock:
             self.subscribers[cid].append(q)
+            for item in self.turn_log.get(cid, [])[-500:]:  # as channel_live: the running turn so far
+                q.put(item)
         h.send_response(200)
         h.send_header("Content-Type", "text/event-stream; charset=utf-8")
         h.send_header("Cache-Control", "no-cache, no-transform")
