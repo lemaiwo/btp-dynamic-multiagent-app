@@ -125,6 +125,48 @@ export const deleteRoutine = (id) => request(`/my/routines/${encodeURIComponent(
 /** POST /my/routines/{id}/run: 202 {started: true}; 409 while it runs. */
 export const runRoutine = (id) => request(`/my/routines/${encodeURIComponent(id)}/run`, { method: 'POST' });
 
+// ---- team channels (member-scoped: anything else answers 404) ----
+const ch = (id, rest = '') => `/channels/${encodeURIComponent(id)}${rest}`;
+/** GET /users?q= (3..100 characters) -> [{principal, name, email}], at most 10. */
+export const searchUsers = (q) => request(`/users?q=${encodeURIComponent(q)}`);
+export const listChannels = () => request('/channels');
+export const createChannel = (name) => request('/channels', { method: 'POST', body: { name } });
+export const getChannel = (id) => request(ch(id));
+export const renameChannel = (id, name) => request(ch(id), { method: 'PATCH', body: { name } });
+export const deleteChannel = (id) => request(ch(id), { method: 'DELETE' });
+export const addChannelMember = (id, principal) => request(ch(id, '/members'), { method: 'POST', body: { principal } });
+export const removeChannelMember = (id, principal) => request(ch(id, `/members/${encodeURIComponent(principal)}`), { method: 'DELETE' });
+export const leaveChannel = (id) => request(ch(id, '/leave'), { method: 'POST' });
+export const addChannelAgent = (id, name) => request(ch(id, '/agents'), { method: 'POST', body: { name } });
+export const removeChannelAgent = (id, name) => request(ch(id, `/agents/${encodeURIComponent(name)}`), { method: 'DELETE' });
+/** POST .../invite -> {url}: a new link; the old one stops working. */
+export const resetInvite = (id) => request(ch(id, '/invite'), { method: 'POST' });
+export const revokeInvite = (id) => request(ch(id, '/invite'), { method: 'DELETE' });
+export const joinChannel = (token) => request('/channels/join', { method: 'POST', body: { token } });
+export const listChannelMessages = (id, after) =>
+  request(ch(id, `/messages${Number.isFinite(Number(after)) && Number(after) > 0 ? `?after=${Number(after)}` : ''}`));
+/** POST .../messages, multipart `text` + `files` -> {message, mentions}; does not wait for the agents. */
+export function postChannelMessage(id, { text, files = [] }) {
+  const form = new FormData();
+  form.append('text', text);
+  for (const f of files) form.append('files', f, f.name);
+  return request(ch(id, '/messages'), { method: 'POST', body: form });
+}
+export const listMentions = (id) => request(ch(id, '/mentions'));
+export const confirmMention = (id, mentionId, run) =>
+  request(ch(id, `/mentions/${encodeURIComponent(mentionId)}/confirm`), { method: 'POST', body: { run: run === true } });
+export const markChannelRead = (id, position) => request(ch(id, '/read'), { method: 'POST', body: { position } });
+/** GET .../stream: the channel's live events until the connection ends (or `signal` aborts). */
+export async function streamChannel(id, { onEvent, signal } = {}) {
+  const res = await fetchImpl(BASE + ch(id, '/stream'), {
+    headers: baseHeaders({ Accept: 'text/event-stream' }),
+    credentials: 'same-origin',
+    signal,
+  });
+  if (!res.ok) throw await fail(res);
+  await consumeStream(res.body, onEvent);
+}
+
 /** The filename of a Content-Disposition header (RFC 5987 form first), or the fallback. */
 export function attachmentFilename(header, fallback = 'webchat-bundle.json') {
   const h = String(header || '');

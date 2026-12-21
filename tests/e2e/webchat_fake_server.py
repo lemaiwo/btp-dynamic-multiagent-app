@@ -94,6 +94,14 @@ What it serves:
   routine whose last run is the first conversation, one weekly routine
   switched off after five failures
 
+- team channels (``docs/plans/2026-12-20-team-channels.md``, "API contract"):
+  ``GET /me`` carries ``channels`` (false with ``--no-channels``, which also
+  answers 404 on the routes); ``GET /users?q=`` and every ``/channels`` route
+  are served by ``webchat_fake_channels.py`` (two seeded channels, a live
+  ``GET /channels/{id}/stream``: ``btp-admin`` answers a mention with streamed
+  text, a tool and a hand-off to ``@entitlement-analyst``, whose mention waits
+  for the requesting person's confirmation)
+
 - the inbox badge: ``GET /inbox/api/count`` answers ``{waiting: 2}`` and
   ``GET /chat/api/me`` carries ``approver`` (false with ``--not-approver``,
   which also answers 403 on the count); ``GET /inbox`` is a stand-in page (the
@@ -126,6 +134,9 @@ from email.policy import HTTP
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, quote, unquote, urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from webchat_fake_channels import ChannelFake  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "templates" / "webchat.html"
@@ -1227,6 +1238,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"principal": PRINCIPAL, "models": MODELS, "app_name": APP_NAME,
                                         "developer": DEVELOPER, "access_default": "basic", "tiers": list(TIERS),
                                         "routines": ROUTINES, "max_routines": 5, "approver": APPROVER,
+                                        "channels": CHANNELS_ON,
                                         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_files": MAX_FILES,
                                                    "media_types": MEDIA_TYPES}})
         if parts == ["catalog"] and method == "GET":
@@ -1244,6 +1256,10 @@ class Handler(BaseHTTPRequestHandler):
             })
         if parts[:1] == ["my"]:
             return self.my(method, parts[1:], query)
+        if parts[:1] in (["channels"], ["users"]):
+            if not CHANNELS_ON:
+                return self.detail(404, "Not Found")
+            return CHANNELS.handle(self, method, parts, query)
         if parts == ["conversations"]:
             if method == "GET":
                 q = (query.get("q", [""])[0] or "").lower()
@@ -1818,8 +1834,17 @@ def finish_routine_run(rid: str) -> None:
         r.update(last_status="completed", last_error=None, failures=0, last_conversation_id=conv["id"])
 
 
+CHANNELS_ON = True
+CHANNELS: ChannelFake | None = None
+
+
+def make_channels() -> ChannelFake:
+    return ChannelFake(principal=PRINCIPAL, me_name="Wouter", developer=DEVELOPER, admin_agents=ADMIN_AGENTS,
+                       nap=nap, parse_multipart=parse_multipart)
+
+
 def main(argv=None) -> int:
-    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER
+    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER, CHANNELS_ON, CHANNELS
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=7935)
     ap.add_argument("--host", default="127.0.0.1")
@@ -1829,7 +1854,9 @@ def main(argv=None) -> int:
     ap.add_argument("--admin", action="store_true", help="the signed-in user has the admin scope: instructions visible in the context drawer (addendum e)")
     ap.add_argument("--no-routines", action="store_true", help="CHAT_ROUTINES=0: /me says routines false, the routes answer 404")
     ap.add_argument("--not-approver", action="store_true", help="no Agent Approver role: /me says approver false, the inbox count answers 403")
+    ap.add_argument("--no-channels", action="store_true", help="team channels off: /me says channels false, the routes answer 404")
     args = ap.parse_args(argv)
+    CHANNELS_ON = not args.no_channels
     APPROVER = not args.not_approver
     ROUTINES = not args.no_routines
     ADMIN = args.admin
@@ -1838,6 +1865,7 @@ def main(argv=None) -> int:
     if args.basic_user:
         DEVELOPER = False
         STORE.__init__()  # re-seed without the developer-only rows
+    CHANNELS = make_channels()
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"webchat fake server on http://{args.host}:{args.port}/chat", flush=True)

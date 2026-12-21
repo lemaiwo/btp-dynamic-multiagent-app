@@ -1,0 +1,207 @@
+// Team channels: the pure part (no DOM, no fetch), imported as is by the
+// jsdom tests. Fixed texts, the @mention token at the caret, the queue strip,
+// the confirmation question, the hash routes and the message list merge.
+
+export const TEXTS = {
+  notice: 'Everything in this channel is visible to all its members, the agents\u2019 answers included. An agent runs as the person who mentioned it.',
+  placeholder: 'Message the channel; @mention an agent to ask it',
+  hint: 'Enter to send, Shift+Enter for a new line. Type @ to mention an agent; only mentioned agents answer.',
+  run: 'Run',
+  decline: 'Don\u2019t run',
+  empty: 'No messages yet. Say hello, or @mention an agent to ask it something.',
+  loadFailed: 'The channel could not be loaded.',
+  notFound: 'That channel does not exist, or you are not a member.',
+  sendFailed: 'The message could not be sent.',
+  confirmFailed: 'The answer could not be sent.',
+  joinFailed: 'This invite link does not work.',
+  createFailed: 'The channel could not be created.',
+  name: 'A name of 1 to 120 characters on one line is required.',
+  searchMin: 'Type at least 3 characters of a name or e-mail.',
+  searchNone: 'Nobody found.',
+  searchFailed: 'The search failed.',
+  inviteNone: 'No invite link. Create one to let people join without being added.',
+  inviteActive: 'An invite link is active. Reset it to get a new link; the old one stops working.',
+  inviteOnce: 'Copy the link now: it is shown only once.',
+  copied: 'Link copied.',
+  copyFailed: 'The link could not be copied; select it and copy it by hand.',
+  notAnswering: 'Does not answer while a member lacks advanced access.',
+  safe: 'Safe for channels',
+  confirmDelete: 'The channel, its messages and its files are removed for every member. This cannot be undone.',
+  confirmLeave: 'You no longer see the channel. Someone has to add you again, or you join by an invite link.',
+};
+
+const STATUS_WORDS = { queued: 'queued', awaiting_confirm: 'waiting for confirmation', running: 'running' };
+
+/** The channel routes: '#/ch/<id>' and '#/join/<token>' (the invite link). */
+export function parseChannelHash(hash) {
+  const h = String(hash || '');
+  let m = /^#\/ch\/([^/?#]+)/.exec(h);
+  if (m) return { view: 'channel', id: safeDecode(m[1]) };
+  m = /^#\/join\/([^/?#]+)/.exec(h);
+  if (m) return { view: 'join', token: safeDecode(m[1]) };
+  return null;
+}
+function safeDecode(s) { try { return decodeURIComponent(s); } catch { return s; } }
+export const channelHash = (id) => `#/ch/${encodeURIComponent(id)}`;
+
+/** A channel name: trimmed, 1..120 characters, one line, no control characters. '' when fine. */
+export function validateChannelName(name) {
+  const v = typeof name === 'string' ? name.trim() : '';
+  if (!v || Array.from(v).length > 120 || /[\u0000-\u001f\u007f]/.test(v)) return TEXTS.name;
+  return '';
+}
+
+/**
+ * The @mention being typed at the caret: {start, query} where `start` is the
+ * index of the '@' and `query` the characters between it and the caret; null
+ * when the caret is not inside a mention. The '@' must start the text or
+ * follow whitespace or an opening bracket (an e-mail address is no mention).
+ */
+export function mentionQuery(text, caret) {
+  const t = String(text ?? '');
+  const end = Number.isInteger(caret) ? Math.max(0, Math.min(caret, t.length)) : t.length;
+  for (let i = end - 1; i >= 0 && end - i <= 65; i--) {
+    const ch = t[i];
+    if (ch === '@') {
+      if (i > 0 && !/[\s([{]/.test(t[i - 1])) return null;
+      return { start: i, query: t.slice(i + 1, end) };
+    }
+    if (/\s/.test(ch)) return null;
+  }
+  return null;
+}
+
+/** The channel agents that match a query: name prefix first, then contains; case-insensitive; at most `max`. */
+export function matchAgents(agents, query, max = 8) {
+  const q = String(query || '').toLowerCase();
+  const list = (Array.isArray(agents) ? agents : []).filter((a) => a && typeof a.name === 'string' && a.name);
+  const prefix = list.filter((a) => a.name.toLowerCase().startsWith(q));
+  const inner = q ? list.filter((a) => !a.name.toLowerCase().startsWith(q) && a.name.toLowerCase().includes(q)) : [];
+  return [...prefix, ...inner].slice(0, max);
+}
+
+/** Replace the mention at [start, caret) with '@name ' -> {text, caret}. */
+export function applyMention(text, start, caret, name) {
+  const t = String(text ?? '');
+  const after = t.slice(caret);
+  const insert = `@${name}${after.startsWith(' ') ? '' : ' '}`;
+  const next = t.slice(0, start) + insert + after;
+  const pos = start + insert.length + (after.startsWith(' ') ? 1 : 0);
+  return { text: next, caret: pos };
+}
+
+/**
+ * A text split at the mentions of known agents (exact name, case-insensitive,
+ * not inside a word) -> [{text, mention}] for highlighting; never markup.
+ */
+export function mentionSegments(text, names) {
+  const t = String(text ?? '');
+  const known = (Array.isArray(names) ? names : []).filter((n) => typeof n === 'string' && n).sort((a, b) => b.length - a.length);
+  if (!known.length || !t.includes('@')) return [{ text: t, mention: false }];
+  const lower = known.map((n) => n.toLowerCase());
+  const out = [];
+  let buf = '';
+  let i = 0;
+  while (i < t.length) {
+    if (t[i] === '@' && (i === 0 || !/[\w@.]/.test(t[i - 1]))) {
+      const rest = t.slice(i + 1).toLowerCase();
+      const k = lower.findIndex((n) => rest.startsWith(n) && !/[\w-]/.test(rest.charAt(n.length) || ' '));
+      if (k >= 0) {
+        if (buf) out.push({ text: buf, mention: false });
+        buf = '';
+        const len = known[k].length + 1;
+        out.push({ text: t.slice(i, i + len), mention: true });
+        i += len;
+        continue;
+      }
+    }
+    buf += t[i];
+    i += 1;
+  }
+  if (buf) out.push({ text: buf, mention: false });
+  return out;
+}
+
+/** The mentions still in the queue, in order: {running: [...], waiting: [...]} of mention objects. */
+export function queueOf(mentions) {
+  const list = (Array.isArray(mentions) ? mentions : []).filter((m) => m && typeof m === 'object');
+  return {
+    running: list.filter((m) => m.status === 'running'),
+    waiting: list.filter((m) => m.status === 'queued' || m.status === 'awaiting_confirm'),
+  };
+}
+
+/** "Running: @x · Waiting: @y, @z (waiting for confirmation)"; '' when the queue is empty. */
+export function queueText(mentions) {
+  const q = queueOf(mentions);
+  const name = (m) => `@${String(m.agent || 'agent')}${m.status === 'awaiting_confirm' ? ` (${STATUS_WORDS.awaiting_confirm})` : ''}`;
+  const bits = [];
+  if (q.running.length) bits.push(`Running: ${q.running.map(name).join(', ')}`);
+  if (q.waiting.length) bits.push(`Waiting: ${q.waiting.map(name).join(', ')}`);
+  return bits.join(' \u00b7 ');
+}
+
+/** The question of the confirmation card. */
+export function confirmText(agent, members) {
+  const n = Number(members);
+  const who = Number.isInteger(n) && n > 1 ? `all ${n} members` : 'all members';
+  return `@${String(agent || 'agent')} reads SAP as you; its answer is visible to ${who}. Run?`;
+}
+
+/** The mentions that wait for THIS person's answer (requested_by is the signed-in principal). */
+export function awaitingFor(mentions, principal) {
+  if (!principal) return [];
+  return (Array.isArray(mentions) ? mentions : []).filter((m) => m && m.status === 'awaiting_confirm' && m.requested_by === principal);
+}
+
+/** Merge messages by id (incoming wins), sorted by position (then created_at). */
+export function mergeMessages(list, incoming) {
+  const by = new Map();
+  for (const m of Array.isArray(list) ? list : []) if (m && m.id != null) by.set(String(m.id), m);
+  for (const m of Array.isArray(incoming) ? incoming : []) if (m && m.id != null) by.set(String(m.id), { ...(by.get(String(m.id)) || {}), ...m });
+  return [...by.values()].sort((a, b) => (Number(a.position) || 0) - (Number(b.position) || 0)
+    || String(a.created_at || '').localeCompare(String(b.created_at || '')));
+}
+
+/** Merge mention rows by id (incoming fields win), the order of first appearance kept. */
+export function mergeMentions(list, incoming) {
+  const out = (Array.isArray(list) ? list : []).filter((m) => m && m.id != null).map((m) => ({ ...m }));
+  for (const m of Array.isArray(incoming) ? incoming : [incoming]) {
+    if (!m || typeof m !== 'object' || m.id == null) continue;
+    const i = out.findIndex((x) => String(x.id) === String(m.id));
+    if (i >= 0) out[i] = { ...out[i], ...m };
+    else out.push({ ...m });
+  }
+  return out;
+}
+
+/** The highest position of a message list (0 when none). */
+export function lastPosition(list) {
+  let max = 0;
+  for (const m of Array.isArray(list) ? list : []) {
+    const p = Number(m?.position);
+    if (Number.isFinite(p) && p > max) max = p;
+  }
+  return max;
+}
+
+/** Two letters for an avatar. */
+export function initials(name) {
+  const words = String(name || '').trim().split(/[\s._@-]+/).filter(Boolean);
+  if (!words.length) return '?';
+  const first = Array.from(words[0])[0] || '';
+  const second = words.length > 1 ? (Array.from(words[words.length - 1])[0] || '') : (Array.from(words[0])[1] || '');
+  return (first + second).toUpperCase();
+}
+
+/** "3 unread" for a badge's label; '' at zero or for a value that is no count. */
+export function unreadLabel(n) {
+  return Number.isInteger(n) && n > 0 ? `${n} unread` : '';
+}
+
+/** HH:MM of an ISO time in local time, '' for garbage. */
+export function timeOf(iso) {
+  const d = new Date(String(iso || ''));
+  if (Number.isNaN(d.getTime())) return '';
+  return `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+}
