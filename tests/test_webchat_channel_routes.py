@@ -464,3 +464,44 @@ async def test_without_a_public_base_the_invite_link_is_relative(client, monkeyp
     monkeypatch.delenv("A2A_PUBLIC_URL", raising=False)
     cid = (await make(client))["id"]
     assert (await client.post(f"{CH}/{cid}/invite")).json()["url"].startswith("/chat#/join/")
+
+
+
+# --- review fixes (round 1) ----------------------------------------------------
+
+async def test_a_reset_while_a_join_is_in_flight_refuses_the_join(client, monkeypatch) -> None:
+    cid = (await make(client))["id"]
+    token = (await client.post(f"{CH}/{cid}/invite")).json()["url"].split("#/join/", 1)[1]
+    lookup = cs.channel_for_token
+
+    async def lookup_then_reset(db, value):
+        found = await lookup(db, value)
+        async with SessionLocal() as other:
+            await cs.reset_invite(other, cid, ALICE)
+        return found
+
+    monkeypatch.setattr(cs, "channel_for_token", lookup_then_reset)
+    r = await client.post(f"{CH}/join", json={"token": token}, headers=as_(BOB))
+    assert r.status_code == 404 and r.json() == {"detail": "No such channel"}
+    assert (await client.get(f"{CH}/{cid}", headers=as_(BOB))).status_code == 404
+
+
+async def test_a_member_whose_id_holds_a_slash_can_be_removed(client) -> None:
+    odd = "tenant/sub@example.com"
+    await known(odd)
+    cid = (await make(client))["id"]
+    assert (await client.post(f"{CH}/{cid}/members", json={"principal": odd})
+            ).status_code == 200
+    assert (await client.delete(f"{CH}/{cid}/members/{odd}")).status_code == 204
+    members = (await client.get(f"{CH}/{cid}")).json()["members"]
+    assert [m["principal"] for m in members] == [ALICE]
+
+
+async def test_adding_to_a_deleted_channel_is_a_404(client) -> None:
+    await known(BOB)
+    cid = (await make(client))["id"]
+    assert (await client.delete(f"{CH}/{cid}")).status_code == 204
+    r = await client.post(f"{CH}/{cid}/members", json={"principal": BOB})
+    assert r.status_code == 404
+    async with SessionLocal() as s:
+        assert (await s.execute(select(ChatChannelMember))).scalars().all() == []

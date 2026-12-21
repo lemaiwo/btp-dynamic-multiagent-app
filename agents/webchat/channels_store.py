@@ -536,6 +536,9 @@ async def reset_invite(db: AsyncSession, cid: str, created_by: str) -> str:
 
 
 async def revoke_invite(db: AsyncSession, cid: str) -> None:
+    """Remove the invite; under the channel lock like a reset, so the two
+    never interleave (404 when the channel is gone)."""
+    await _lock(db, cid)
     await db.execute(
         delete(ChatChannelInvite).where(ChatChannelInvite.conversation_id == cid)
         .execution_options(synchronize_session=False)
@@ -544,8 +547,16 @@ async def revoke_invite(db: AsyncSession, cid: str) -> None:
 
 
 async def channel_for_token(db: AsyncSession, token: Any) -> ChatConversation | None:
-    """The channel whose active invite has ``token``, or None."""
-    if not isinstance(token, str) or not token or len(token) > MAX_TOKEN_CHARS:
+    """The channel whose active invite has ``token``, or None.
+
+    An indexed equality lookup on the SHA-256, not a constant-time compare,
+    and that is fine: the token is 256 random bits and the database holds
+    only its digest, so a timing difference of the index could at best tell
+    an attacker about digest prefixes, which gives no way to a token (finding
+    a preimage of a chosen prefix is as hard as guessing the token). The
+    caller re-checks the invite under the channel lock (:func:`join`).
+    """
+    if not _usable_token(token):
         return None
     return (await db.execute(
         select(ChatConversation)
@@ -555,10 +566,26 @@ async def channel_for_token(db: AsyncSession, token: Any) -> ChatConversation | 
     )).scalar_one_or_none()
 
 
-async def join(db: AsyncSession, cid: str, principal: str, *, advanced: bool) -> None:
-    """Make the caller a member of ``cid`` (found by an invite token); a
-    member already is left as they are."""
+def _usable_token(token: Any) -> bool:
+    return isinstance(token, str) and bool(token) and len(token) <= MAX_TOKEN_CHARS
+
+
+async def join(db: AsyncSession, cid: str, principal: str, *, token: str,
+               advanced: bool) -> None:
+    """Make the caller a member of ``cid`` (found by ``token``); a member
+    already is left as they are. The invite is looked up again under the
+    channel lock: a token reset or revoked since the lookup is refused with
+    the 404 of an unknown token, so nobody is admitted on a dead link."""
     await _lock(db, cid)
+    still = None
+    if _usable_token(token):
+        still = (await db.execute(
+            select(ChatChannelInvite.id)
+            .where(ChatChannelInvite.conversation_id == cid,
+                   ChatChannelInvite.token_hash == token_hash(token))
+        )).first()
+    if still is None:
+        raise await _refuse(db, 404, NOT_FOUND)
     if await membership(db, cid, principal) is not None:
         await db.rollback()
         return

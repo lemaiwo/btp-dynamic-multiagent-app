@@ -264,3 +264,50 @@ async def test_channel_safe_is_stored_only_for_true_and_kept_when_not_sent() -> 
     assert (await write(channel_safe="true")).channel_safe == 0
     assert (await write(channel_safe=True)).channel_safe == 1
     assert (await write(channel_safe=False)).channel_safe == 0
+
+
+# --- review fixes (round 1) ----------------------------------------------------
+
+async def test_a_join_rechecks_the_token_under_the_lock() -> None:
+    """A reset (or a revoke) between the token lookup and the join: the join
+    is refused like an unknown token and nobody is admitted."""
+    conv = await new_channel()
+    async with SessionLocal() as db:
+        token = await cs.reset_invite(db, conv.id, ALICE)
+        found = await cs.channel_for_token(db, token)
+    async with SessionLocal() as db:
+        await cs.reset_invite(db, conv.id, ALICE)
+    async with SessionLocal() as db:
+        with pytest.raises(cs.ChannelRefused) as refused:
+            await cs.join(db, found.id, BOB, token=token, advanced=True)
+    assert (refused.value.status, refused.value.detail) == (404, "No such channel")
+    async with SessionLocal() as db:
+        token = await cs.reset_invite(db, conv.id, ALICE)
+        await cs.revoke_invite(db, conv.id)
+    async with SessionLocal() as db:
+        with pytest.raises(cs.ChannelRefused):
+            await cs.join(db, conv.id, BOB, token=token, advanced=True)
+        assert await cs.membership(db, conv.id, BOB) is None
+        token = await cs.reset_invite(db, conv.id, ALICE)
+    async with SessionLocal() as db:
+        await cs.join(db, conv.id, BOB, token=token, advanced=True)
+        assert (await cs.membership(db, conv.id, BOB)).role == "member"
+
+
+async def test_an_add_after_the_channel_was_deleted_is_a_404_and_leaves_no_row() -> None:
+    conv = await new_channel()
+    async with SessionLocal() as db:
+        await cs.upsert_known_user(db, BOB, name="Bob", email=BOB, advanced=False)
+        assert await cs.delete_channel(db, conv.id) is True
+    async with SessionLocal() as db:
+        with pytest.raises(cs.ChannelRefused) as refused:
+            await cs.add_member(db, conv.id, BOB)
+        assert refused.value.status == 404
+        with pytest.raises(cs.ChannelRefused):
+            await cs.add_agent(db, conv.id, "helper", added_by=ALICE)
+        with pytest.raises(cs.ChannelRefused):
+            await cs.reset_invite(db, conv.id, ALICE)
+        with pytest.raises(cs.ChannelRefused):
+            await cs.revoke_invite(db, conv.id)
+        for model in (ChatChannelMember, ChatChannelAgent, ChatChannelInvite):
+            assert (await db.execute(select(model))).scalars().all() == [], model
