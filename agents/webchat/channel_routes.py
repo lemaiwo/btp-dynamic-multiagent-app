@@ -153,7 +153,8 @@ async def join_channel(body: TokenIn) -> dict[str, Any]:
     await _record_caller(principal)
     async with SessionLocal() as db:
         try:
-            await cs.join(db, conv.id, principal, advanced=caller_is_developer())
+            await cs.join(db, conv.id, principal, token=body.token,
+                          advanced=caller_is_developer())
         except cs.ChannelRefused as refused:
             raise _refused(refused) from None
     return await _detail(conv.id, principal)
@@ -199,7 +200,8 @@ async def add_member(cid: str, body: PrincipalIn) -> dict[str, Any]:
     return await _detail(cid, principal)
 
 
-@router.delete("/channels/{cid}/members/{member}", status_code=204)
+# ``:path``: a principal may hold a ``/`` (it is the token's user name).
+@router.delete("/channels/{cid}/members/{member:path}", status_code=204)
 async def remove_member(cid: str, member: str) -> Response:
     await _member(cid, store.caller(), owner=True)
     async with SessionLocal() as db:
@@ -269,7 +271,10 @@ async def reset_invite(cid: str) -> dict[str, str]:
 async def revoke_invite(cid: str) -> Response:
     await _member(cid, store.caller(), owner=True)
     async with SessionLocal() as db:
-        await cs.revoke_invite(db, cid)
+        try:
+            await cs.revoke_invite(db, cid)
+        except cs.ChannelRefused as refused:
+            raise _refused(refused) from None
     return Response(status_code=204)
 
 
