@@ -162,6 +162,15 @@ export async function runChannelSections({ check, eq, dom }) {
     check('validateChannelName: 1..120 characters on one line',
       C.validateChannelName('Release war room') === '' && C.validateChannelName('  ') === C.TEXTS.name
       && C.validateChannelName('a\nb') === C.TEXTS.name && C.validateChannelName('x'.repeat(121)) === C.TEXTS.name);
+    // the server counts UTF-16 units (HANA's NVARCHAR): 60 characters outside the BMP pass, 61 do not
+    check('validateChannelName: counted in UTF-16 units, as the server does',
+      C.validateChannelName('\u{1F600}'.repeat(60)) === '' && C.validateChannelName('\u{1F600}'.repeat(61)) === C.TEXTS.name
+      && C.validateChannelName('x'.repeat(120)) === '' && C.validateChannelName('x'.repeat(119) + '\u{1F600}') === C.TEXTS.name);
+    check('reconnectDelay: 1 s doubling to a 30 s ceiling',
+      eq([0, 1, 2, 3, 4, 5, 6, 50].map((n) => C.reconnectDelay(n)), [1000, 2000, 4000, 8000, 16000, 30000, 30000, 30000])
+      && C.reconnectDelay(-1) === 1000 && C.reconnectDelay(NaN) === 1000);
+    check('membersLabel: one person, one agent', C.membersLabel(1, 1) === 'Members: 1 person, 1 agent'
+      && C.membersLabel(3, 0) === 'Members: 3 people, 0 agents' && C.membersLabel(0, 2) === 'Members');
     check('mergeMessages: by id, ordered by position',
       eq(C.mergeMessages([{ id: 'b', position: 2, content: 'old' }], [{ id: 'a', position: 1 }, { id: 'b', position: 2, content: 'new' }]).map((m) => [m.id, m.content]),
         [['a', undefined], ['b', 'new']]));
@@ -306,7 +315,7 @@ export async function runChannelSections({ check, eq, dom }) {
     document.body.appendChild(mount);
     const view = createChannelView(mount, {
       notify: (t, k) => notes.push([t, k || 'info']), getMe: () => ({ principal: ME, developer: false }),
-      onChannel: (d) => changed.push(d), onGone: (id) => goneIds.push(id), reconnectMs: [30], readDelay: 10,
+      onChannel: (d) => changed.push(d), onGone: (id) => goneIds.push(id), backoff: () => 30, readDelay: 10,
     });
     await view.open('c1');
     await tick(40);
@@ -637,7 +646,7 @@ async function runPagingStopViewerIdle({ check, eq, dom }) {
     const mount = document.createElement('main');
     document.body.appendChild(mount);
     const notes = [];
-    const view = createChannelView(mount, { notify: (t, k) => notes.push([t, k || 'info']), getMe: () => ({ principal: ME }), reconnectMs: [30], readDelay: 10 });
+    const view = createChannelView(mount, { notify: (t, k) => notes.push([t, k || 'info']), getMe: () => ({ principal: ME }), backoff: () => 30, readDelay: 10 });
     const log = view.el.querySelector('.ch-log');
     // a laid-out log: 10 px per message, 100 px tall
     let top = 0;
@@ -720,7 +729,7 @@ async function runPagingStopViewerIdle({ check, eq, dom }) {
     const mount = document.createElement('main');
     document.body.appendChild(mount);
     const notes = [];
-    const view = createChannelView(mount, { notify: (t, k) => notes.push([t, k || 'info']), getMe: () => ({ principal: ME }), reconnectMs: [30], readDelay: 10 });
+    const view = createChannelView(mount, { notify: (t, k) => notes.push([t, k || 'info']), getMe: () => ({ principal: ME }), backoff: () => 30, readDelay: 10 });
     await view.open('c2');
     await tick(40);
     const $ = (s) => view.el.querySelector(s);
@@ -792,7 +801,7 @@ async function runPagingStopViewerIdle({ check, eq, dom }) {
     const mount = document.createElement('main');
     document.body.appendChild(mount);
     const view = createChannelView(mount, {
-      notify: () => {}, getMe: () => ({ principal: ME }), reconnectMs: [30], readDelay: 10,
+      notify: () => {}, getMe: () => ({ principal: ME }), backoff: () => 30, readDelay: 10,
       onOpenFile: (f) => { opened.push(f); viewer.open({ key: `chfile:${f.id}`, type: 'file', id: String(f.id), name: f.name, media_type: f.media_type, size: f.size, url: f.url }, { focus: true }); },
     });
     await view.open('c2');
@@ -877,7 +886,7 @@ async function runPagingStopViewerIdle({ check, eq, dom }) {
     }, calls, hub);
     const mount = document.createElement('main');
     document.body.appendChild(mount);
-    const view = createChannelView(mount, { notify: () => {}, getMe: () => ({ principal: ME }), idle: fake, reconnectMs: [20], readDelay: 10 });
+    const view = createChannelView(mount, { notify: () => {}, getMe: () => ({ principal: ME }), idle: fake, backoff: () => 20, readDelay: 10 });
     await view.open('c2');
     await tick(40);
     check('open while active: one stream', hub.opened() === 1 && !hub.signals[0].aborted);

@@ -15,6 +15,7 @@ import * as api from '../api.js';
 import {
   TEXTS, queueText, confirmText, awaitingFor, handOffText, mergeMessages, mergeMentions, lastPosition,
   mentionSegments, initials, timeOf, validateChannelName, hasEarlier, firstPosition, canStop, stoppedText,
+  reconnectDelay, membersLabel,
   CHANNEL_PAGE,
 } from '../channels.js';
 import { createComposer } from '../composer.js';
@@ -36,6 +37,8 @@ function button(label, className, onClick) {
   return b;
 }
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+/** A stream open at least this long counts as working (the reconnect back-off starts again). */
+const STABLE_STREAM_MS = 10000;
 const TURN_EVENTS = new Set(['text', 'tool', 'agent', 'file', 'note', 'usage', 'done', 'error']);
 const FINISHED = new Set(['done', 'failed', 'declined', 'skipped']);
 /** A catch-up reads at most this many pages of `?after=`; beyond it the newest page is read afresh. */
@@ -44,7 +47,7 @@ export const CATCH_UP_PAGES = 10;
 const noteOnly = (m) => !m.content && Array.isArray(m.parts) && m.parts.length > 0 && m.parts.every((p) => p?.type === 'note');
 
 /**
- * createChannelView(mount, {notify, getMe, getLimits, onChannel, onGone, onOpenFile, idle, reconnectMs, readDelay})
+ * createChannelView(mount, {notify, getMe, getLimits, onChannel, onGone, onOpenFile, idle, backoff, readDelay})
  * -> {el, open(id), close(), join(token), currentId(), newChannel(), members, focusComposer()}
  * `onChannel(detail | {id, unread})` keeps the sidebar and the title in step;
  * `onGone(id)` when the channel is gone for this user (left, deleted, 404);
@@ -53,7 +56,7 @@ const noteOnly = (m) => !m.content && Array.isArray(m.parts) && m.parts.length >
  */
 export function createChannelView(mount, {
   notify, getMe, getLimits = () => ({}), onChannel = null, onGone = null, onOpenFile = null, idle = null,
-  reconnectMs = [1000, 3000, 10000], readDelay = 600,
+  backoff = reconnectDelay, readDelay = 600,
 }) {
   // `watched`: the mentions this view saw open; only their outcomes go into the queue strip.
   // `earlier`: the oldest page loaded came back full (there may be more before it).
@@ -314,7 +317,7 @@ export function createChannelView(mount, {
     const ch = st.channel;
     const n = Array.isArray(ch?.members) ? ch.members.length : 0;
     membersBtn.textContent = n ? `Members \u00b7 ${n}` : 'Members';
-    membersBtn.setAttribute('aria-label', n ? `Members: ${n} people, ${(ch?.agents || []).length} agents` : 'Members');
+    membersBtn.setAttribute('aria-label', membersLabel(n, (ch?.agents || []).length));
     const text = typeof ch?.notice === 'string' && ch.notice.trim() ? ch.notice : TEXTS.notice;
     if (notice.textContent !== text) notice.textContent = text;
     members.update(ch);
@@ -624,7 +627,9 @@ export function createChannelView(mount, {
       const ctrl = new AbortController();
       controller = ctrl;
       let got = false;
+      let openedAt = 0;
       const opened = () => {
+        openedAt = Date.now();
         if (!live()) return;
         st.live.clear(); // the replay rebuilds them
         render();
@@ -642,8 +647,10 @@ export function createChannelView(mount, {
         if (e?.status === 404) { gone(st.id, TEXTS.notFound); return; }
       }
       if (ctrl.signal.aborted || !live()) return;
-      if (got) attempt = 0;
-      await sleep(reconnectMs[Math.min(attempt, reconnectMs.length - 1)]);
+      // the back-off starts again only after a stream that worked: it delivered an event or stayed
+      // open a while (one that opens and ends at once, e.g. a proxy in front of a stopped server, does not)
+      if (openedAt && (got || Date.now() - openedAt >= STABLE_STREAM_MS)) attempt = 0;
+      await sleep(backoff(attempt));
       attempt += 1;
       if (!live()) return;
       needCatchUp = true; // read what was missed once the next subscription is answered
@@ -839,6 +846,7 @@ export function createChannelView(mount, {
     },
     /** POST /channels/join {token} -> the channel, or null (the refusal shown). */
     async join(token) {
+      members.close(); // the channel opened by the link starts without the panel of the one before
       try {
         return await api.joinChannel(token);
       } catch (e) {
