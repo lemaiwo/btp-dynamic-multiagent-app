@@ -388,7 +388,7 @@ export function createMembersPanel({ notify, getMe, onChanged, onGone, searchDel
     const want = channel?.access === 'advanced' && getMe?.()?.developer === true ? 'advanced' : 'basic';
     if (catalog && catalogFor === want) return;
     try {
-      const c = await api.getCatalog(want);
+      const c = await api.getCatalog(want === 'advanced' ? 'advanced' : undefined);
       catalog = c && typeof c === 'object' ? c : { agents: [] };
       catalogFor = want;
     } catch { catalog = { agents: [] }; catalogFor = null; }
