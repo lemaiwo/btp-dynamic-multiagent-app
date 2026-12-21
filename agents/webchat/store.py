@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -452,8 +453,12 @@ async def finish_turn(
     content: str | None, parts: list[dict[str, Any]], model_json: str | None,
     error: str | None, title: str | None,
     model_usage: list[dict[str, Any]] | None = None,
+    release_lock: bool | Callable[[], bool] = True,
 ) -> None:
-    """Store the assistant message's outcome and release the run lock; a
+    """Store the assistant message's outcome and release the run lock (not
+    when ``release_lock`` is false, or a callable that answers false when it
+    is asked right before the write: a turn that was given up meanwhile,
+    whose lock its owner already released and may have taken again); a
     ``title`` replaces the default title only. ``model_usage``: the turn's
     per-model ledger rows, written after that commit in a transaction of
     their own (no FK: they survive the conversation's purge); a ledger
@@ -472,11 +477,12 @@ async def finish_turn(
                 model_json=model_json, error=(error or None) and error[:400])
         .execution_options(synchronize_session=False)
     )
-    await db.execute(
-        update(ChatConversation).where(ChatConversation.id == conversation_id)
-        .values(status="idle", updated_at=utcnow())
-        .execution_options(synchronize_session=False)
-    )
+    if release_lock() if callable(release_lock) else release_lock:
+        await db.execute(
+            update(ChatConversation).where(ChatConversation.id == conversation_id)
+            .values(status="idle", updated_at=utcnow())
+            .execution_options(synchronize_session=False)
+        )
     if title:
         await db.execute(
             update(ChatConversation)

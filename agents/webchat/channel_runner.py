@@ -106,7 +106,13 @@ WAIT_TTL_SECONDS = 3600.0
 SWEEP_SECONDS = 60.0
 MAX_WAITING_PER_PERSON = 5
 MAX_WAITING_PER_CHANNEL = 20
+# A turn asked to stop (its deadline, or a cancel) that has not ended is
+# cancelled again every STOP_WAIT_SECONDS, at most STOP_ROUNDS times; then it
+# is given up (``_give_up``). At shutdown the worker waits one such round.
 STOP_WAIT_SECONDS = 10.0
+STOP_ROUNDS = 6
+# The status a given-up turn's message is ended with (the chat's own).
+GIVEN_UP_STATUS = "canceled"
 
 # Fixed notes written into the thread (no input value in any of them).
 NOTE_UNAVAILABLE = "This agent did not answer: it is no longer available in this channel."
@@ -194,6 +200,9 @@ _confirmed: set[str] = set()
 # ``running``), and the running mentions somebody canceled.
 _running: dict[str, str] = {}
 _cancel_requested: set[str] = set()
+# mention id -> set when its running turn is asked to stop (a cancel), so the
+# worker starts its stop rounds at once rather than at the deadline.
+_stop_asked: dict[str, asyncio.Event] = {}
 _workers: dict[str, asyncio.Task] = {}
 _pending: set[str] = set()
 _sweeper: asyncio.Task | None = None
@@ -302,6 +311,9 @@ def _stop_turn_of(cid: str, mid: str) -> None:
     starts the turn, or the turn is live here and is cancelled."""
     if _running.get(cid) == mid:
         _cancel_requested.add(mid)
+        asked = _stop_asked.get(mid)
+        if asked is not None:
+            asked.set()
         run.cancel_turn(cid)
 
 
@@ -322,6 +334,23 @@ async def cancel(cid: str, mid: str, principal: str) -> dict[str, Any]:
     if not await _finish_mention(cid, mid, cq.OPEN, cq.FAILED, ERR_CANCELED):
         raise cs.ChannelRefused(409, NOT_OPEN)
     _stop_turn_of(cid, mid)
+    # The cancel has happened: what follows must not turn it into a 500. The
+    # rest of the chain also finds no hand-off and the sweep drops the chain.
+    try:
+        await _cancel_rest_of_chain(cid, mention)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("channel runner: canceling the rest of the chain of %s failed (%s)",
+                       mid, type(exc).__name__)
+    try:
+        await _release_chain(mention.chain_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("channel runner: chain release failed (%s)", type(exc).__name__)
+    async with SessionLocal() as db:
+        row = await cq.get_mention(db, cid, mid)
+        return (await cq.mentions_out(db, [row]))[0] if row is not None else {}
+
+
+async def _cancel_rest_of_chain(cid: str, mention: ChatChannelMention) -> None:
     async with SessionLocal() as db:
         others = await cq.open_in_chain_rows(db, mention.chain_id)
     stopped = 0
@@ -331,10 +360,6 @@ async def cancel(cid: str, mid: str, principal: str) -> dict[str, Any]:
             _stop_turn_of(cid, row.id)
     if stopped:
         await _note(cid, mention.agent_name, None, NOTE_CHAIN_CANCELED)
-    await _release_chain(mention.chain_id)
-    async with SessionLocal() as db:
-        row = await cq.get_mention(db, cid, mid)
-        return (await cq.mentions_out(db, [row]))[0] if row is not None else {}
 
 
 # ---------------------------------------------------------------------------
@@ -507,6 +532,7 @@ async def _turn(cid: str, mention: ChatChannelMention, chain: Chain, tier: str) 
         return await _skip(cid, mention, ERR_UNAVAILABLE, NOTE_UNAVAILABLE)
     prompt, file_gone = built
     _running[cid] = mention.id  # before the move: a cancel then finds it
+    _stop_asked[mention.id] = asked = asyncio.Event()
     try:
         async with SessionLocal() as db:
             if not await cq.move_mention(db, mention.id, (cq.QUEUED,), cq.RUNNING):
@@ -527,10 +553,12 @@ async def _turn(cid: str, mention: ChatChannelMention, chain: Chain, tier: str) 
             interactive=False)
         turn, queue = _start(data, chain.identity)
         if mention.id in _cancel_requested:  # canceled before the turn started
+            asked.set()
             run.cancel_turn(cid)
-        status, code = await _pump(cid, mention.id, message_id, turn, queue)
+        status, code = await _pump(cid, mention.id, message_id, turn, queue, asked)
     finally:
         _cancel_requested.discard(mention.id)
+        _stop_asked.pop(mention.id, None)
         if _running.get(cid) == mention.id:
             _running.pop(cid, None)
     if status == cq.DONE:
@@ -585,33 +613,45 @@ async def _relay(cid: str, mid: str, message_id: str, queue: asyncio.Queue,
             if stored is not None:
                 live.broadcast(cid, "message", stored)
         out = {**payload, "mention_id": mid}
-        log.append((event, out))
+        live.log_event(log, event, out)
         live.broadcast(cid, event, out)
     return status, code
 
 
 async def _pump(cid: str, mid: str, message_id: str, turn: run.Turn,
-                queue: asyncio.Queue) -> tuple[str, str | None]:
+                queue: asyncio.Queue,
+                asked: asyncio.Event | None = None) -> tuple[str, str | None]:
     """Relay the turn's events to the channel, each with ``mention_id``;
     the stored answer goes out as ``message`` right before ``done``. The
-    turn's ``outcome`` and the code of its ``error`` event. A turn still
-    running after :data:`TURN_SECONDS` is cancelled and answers ``timeout``,
-    unless it stored itself as ``done`` meanwhile (the deadline fired while
-    the answer was being stored): then the answer stands. Either way the
-    relay goes on until the turn has really ended, so the channel's run lock
-    is free before the worker takes the next mention: a later mention waits
-    for a turn that is slow to stop instead of failing on its lock."""
+    turn's ``outcome`` and the code of its ``error`` event.
+
+    A turn still running after :data:`TURN_SECONDS` is cancelled and answers
+    ``timeout``, unless it stored itself as ``done`` meanwhile (the deadline
+    fired while the answer was being stored): then the answer stands. A turn
+    asked to stop (the deadline, or ``asked``: a cancel) is waited for in
+    rounds of :data:`STOP_WAIT_SECONDS`, cancelled again each round with one
+    WARNING, so the run lock is free before the worker takes the next
+    mention. After :data:`STOP_ROUNDS` rounds it is given up
+    (:func:`_give_up`): ``timeout`` or ``canceled``, and the queue goes on."""
     log = live.live_log(cid)
+    relay = asyncio.ensure_future(_relay(cid, mid, message_id, queue, log))
+    waiter = asyncio.ensure_future(asked.wait()) if asked is not None else None
     try:
-        try:
-            async with asyncio.timeout(TURN_SECONDS) as deadline:
-                return await _relay(cid, mid, message_id, queue, log)
-        except TimeoutError:
-            if not deadline.expired():
-                raise
-        run.cancel_turn(cid)
-        status, _code = await _relay(cid, mid, message_id, queue, log)
-        return (cq.DONE, None) if status == cq.DONE else (cq.FAILED, ERR_TIMEOUT)
+        watched = {relay} if waiter is None else {relay, waiter}
+        await asyncio.wait(watched, timeout=TURN_SECONDS,
+                           return_when=asyncio.FIRST_COMPLETED)
+        if relay.done():
+            return relay.result()
+        reason = ERR_CANCELED if waiter is not None and waiter.done() else ERR_TIMEOUT
+        if reason == ERR_TIMEOUT:
+            run.cancel_turn(cid)  # a cancel has already sent its own
+        if not await _stop_in_rounds(cid, mid, relay):
+            await _give_up(cid, mid, message_id, turn, reason)
+            return cq.FAILED, reason
+        status, code = relay.result()
+        if reason == ERR_TIMEOUT:
+            return (cq.DONE, None) if status == cq.DONE else (cq.FAILED, ERR_TIMEOUT)
+        return status, code
     except asyncio.CancelledError:
         run.cancel_turn(cid)
         if turn.task is not None:
@@ -621,8 +661,55 @@ async def _pump(cid: str, mid: str, message_id: str, turn: run.Turn,
             await _finish_mention(cid, mid, (cq.RUNNING,), cq.FAILED, ERR_CANCELED)
         raise
     finally:
+        for task in (relay, waiter):
+            if task is not None and not task.done():
+                task.cancel()
         turn.unsubscribe(queue)
         live.end_live_log(cid, log)
+
+
+async def _stop_in_rounds(cid: str, mid: str, relay: asyncio.Future) -> bool:
+    """Wait for a turn that was asked to stop; whether it ended within
+    :data:`STOP_ROUNDS` rounds (each one that it did not is cancelled again
+    and logged)."""
+    for round_no in range(1, STOP_ROUNDS + 1):
+        done, _ = await asyncio.wait({relay}, timeout=STOP_WAIT_SECONDS)
+        if done:
+            return True
+        logger.warning("channel runner: the turn of mention %s in channel %s has not stopped "
+                       "(round %d of %d); cancelling it again", mid, cid, round_no, STOP_ROUNDS)
+        run.cancel_turn(cid)
+    return False
+
+
+async def _give_up(cid: str, mid: str, message_id: str, turn: run.Turn,
+                   reason: str) -> None:
+    """Let the queue go on past a turn whose task does not stop. The task
+    cannot be forced to end: it is detached (it leaves the live turns, and
+    when it ends at last it stores its message but leaves the run lock
+    alone); the channel's run lock is released here, so the next mention can
+    take it; the agent's message, if still ``running``, is ended as
+    :data:`GIVEN_UP_STATUS` (the detached task may store its own outcome over
+    it later). The mention itself is failed by the caller."""
+    run.detach_turn(turn)
+    try:
+        # Bounded: a store that hangs inside its transaction may hold the
+        # conversation row; the lock then stays taken (the next mentions fail
+        # as ``run_failed`` until the task ends or the app restarts).
+        async with asyncio.timeout(STOP_WAIT_SECONDS):
+            async with SessionLocal() as db:
+                await store.release_run(db, cid)
+                ended = await cq.end_agent_message(db, message_id, GIVEN_UP_STATUS)
+            if ended:
+                stored = await _stored(cid, message_id)
+                if stored is not None:
+                    live.broadcast(cid, "message", stored)
+    except Exception as exc:  # noqa: BLE001 - TimeoutError included; the startup sweep frees it
+        logger.warning("channel runner: releasing a given-up turn failed (%s)",
+                       type(exc).__name__)
+    logger.warning("channel runner: gave up on the turn of mention %s in channel %s after "
+                   "%d rounds (%s); its task runs on detached and the channel's run lock "
+                   "was released", mid, cid, STOP_ROUNDS, reason)
 
 
 async def _hand_off(cid: str, mention: ChatChannelMention, message_id: str) -> None:
@@ -729,3 +816,4 @@ async def stop() -> None:
     _confirmed.clear()
     _running.clear()
     _cancel_requested.clear()
+    _stop_asked.clear()

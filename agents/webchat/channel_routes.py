@@ -30,6 +30,7 @@ from agents.access import caller_is_developer
 from agents.auth import current_claims, require_user
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
+from agents.text_units import utf16_units
 from agents.webchat import channel_live as live
 from agents.webchat import channel_queue as cq
 from agents.webchat import channel_runner, run, store, uploads
@@ -110,11 +111,13 @@ def _refused(refused: cs.ChannelRefused) -> HTTPException:
 
 def _name(value: str) -> str:
     """The name made one line, refused (never cut) when it is blank or longer
-    than :data:`NAME_MAX` code points once made one line."""
+    than :data:`NAME_MAX` UTF-16 code units once made one line: the column
+    is ``String(120)``, and HANA's NVARCHAR counts a character outside the
+    BMP as two (``agents/text_units.py``)."""
     name = store.one_line(value, len(value))
     if not name:
         raise HTTPException(status_code=422, detail=EMPTY_NAME)
-    if len(name) > NAME_MAX:
+    if utf16_units(name) > NAME_MAX:
         raise HTTPException(status_code=422, detail=NAME_TOO_LONG)
     return name
 

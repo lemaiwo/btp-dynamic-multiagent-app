@@ -434,6 +434,19 @@ async def awaiting_counts(db: AsyncSession, cid: str, principal: str) -> tuple[i
     return await open_counts(db, cid, principal, (AWAITING,))
 
 
+async def end_agent_message(db: AsyncSession, message_id: str, status: str) -> bool:
+    """End an agent's message that is still ``running`` (a turn that was
+    given up: its task may store its own outcome over it later); whether it
+    moved. One conditional UPDATE judged by its rowcount."""
+    moved = await db.execute(
+        update(ChatMessage)
+        .where(ChatMessage.id == message_id, ChatMessage.status == RUNNING)
+        .values(status=status)
+        .execution_options(synchronize_session=False))
+    await db.commit()
+    return bool(moved.rowcount)
+
+
 async def open_in_chain_rows(db: AsyncSession, chain_id: str) -> list[ChatChannelMention]:
     """The chain's open (queued, waiting or running) mentions."""
     return list((await db.execute(

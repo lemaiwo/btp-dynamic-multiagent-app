@@ -512,3 +512,172 @@ async def test_a_channel_name_over_120_characters_is_refused_not_cut(client, age
     renamed = await client.patch(f"{CH}/{cid}", json={"name": long})
     assert renamed.status_code == 422 and renamed.json() == {
         "detail": channel_routes.NAME_TOO_LONG}
+
+
+# --- round 3: a turn that does not stop, the live log, cancel, mentions, names ---------
+
+def stubborn_store(monkeypatch, release: asyncio.Event) -> asyncio.Event:
+    """The first turn store hangs and absorbs every cancel until ``release``
+    is set (a turn whose task does not stop); the event answered is set once
+    that store has written."""
+    real = store.finish_turn
+    first = [True]
+    stored = asyncio.Event()
+
+    async def finish(db, **kw):
+        if not first[0]:
+            return await real(db, **kw)
+        first[0] = False
+        while not release.is_set():
+            try:
+                await release.wait()
+            except asyncio.CancelledError:
+                pass
+        try:
+            return await real(db, **kw)
+        finally:
+            stored.set()
+
+    monkeypatch.setattr(store, "finish_turn", finish)
+    return stored
+
+
+async def test_a_turn_that_does_not_stop_is_given_up_after_rounds(
+        client, agents, monkeypatch, caplog) -> None:
+    await plain_agent("helper")
+    await plain_agent("analyst")
+    cid = await channel(client, agents=("helper", "analyst"))
+    monkeypatch.setattr(cr, "TURN_SECONDS", 0.2)
+    monkeypatch.setattr(cr, "STOP_WAIT_SECONDS", 0.05)
+    release = asyncio.Event()
+    stored = stubborn_store(monkeypatch, release)
+    caplog.set_level("WARNING", logger=cr.__name__)
+    await say(client, cid, "@helper hang")
+    await say(client, cid, "@analyst next")
+    await settle(cid)
+    rows = await mentions(cid)
+    assert [(m.agent_name, m.status, m.error) for m in rows] == [
+        ("helper", "failed", "timeout"), ("analyst", "done", None)]
+    helper = rows[0]
+    rounds = [r.getMessage() for r in caplog.records
+              if "has not stopped" in r.getMessage()]
+    assert len(rounds) == cr.STOP_ROUNDS
+    assert all(cid in m and helper.id in m for m in rounds)
+    gave_up = [r.getMessage() for r in caplog.records if "gave up" in r.getMessage()]
+    assert len(gave_up) == 1 and cid in gave_up[0] and helper.id in gave_up[0]
+    # The given-up answer is shown as ended, not running.
+    answer = next(m for m in await messages(cid) if m.mention_id == helper.id
+                  and m.author_kind == "agent" and m.content != cr.NOTE_TIMEOUT)
+    assert answer.status == cr.GIVEN_UP_STATUS
+    # A later turn holds the lock when the detached task ends at last: it
+    # stores its message and leaves the lock alone.
+    async with SessionLocal() as s:
+        await s.execute(update(ChatConversation).where(ChatConversation.id == cid)
+                        .values(status="running"))
+        await s.commit()
+    release.set()
+    await asyncio.wait_for(stored.wait(), 5)
+    async with SessionLocal() as s:
+        assert (await s.get(ChatConversation, cid)).status == "running"
+        await s.execute(update(ChatConversation).where(ChatConversation.id == cid)
+                        .values(status="idle"))
+        await s.commit()
+
+
+async def test_a_canceled_turn_that_does_not_stop_is_given_up(
+        client, agents, monkeypatch, caplog) -> None:
+    await plain_agent("helper")
+    cid = await channel(client)
+    monkeypatch.setattr(cr, "STOP_WAIT_SECONDS", 0.05)
+    release = asyncio.Event()
+    stored = stubborn_store(monkeypatch, release)
+    agents.gate = asyncio.Event()
+    caplog.set_level("WARNING", logger=cr.__name__)
+    mid = (await say(client, cid, "@helper hang", user=BOB)).json()["mentions"][0]["id"]
+    await asyncio.wait_for(agents.started.wait(), 5)
+    r = await client.post(f"{CH}/{cid}/mentions/{mid}/cancel", headers=as_(BOB))
+    assert r.status_code == 200 and r.json()["error"] == "canceled"
+    agents.gate.set()
+    await settle(cid)  # long before TURN_SECONDS: the cancel starts the rounds
+    assert [(m.status, m.error) for m in await mentions(cid)] == [("failed", "canceled")]
+    assert len([r for r in caplog.records if "has not stopped" in r.getMessage()]) == (
+        cr.STOP_ROUNDS)
+    async with SessionLocal() as s:
+        assert (await s.get(ChatConversation, cid)).status == "idle"
+    await say(client, cid, "@helper again", user=BOB)
+    await settle(cid)
+    assert [m.status for m in await mentions(cid)] == ["failed", "done"]
+    release.set()
+    await asyncio.wait_for(stored.wait(), 5)
+    async with SessionLocal() as s:
+        assert (await s.get(ChatConversation, cid)).status == "idle"
+
+
+def test_the_live_log_merges_the_text_of_one_mention() -> None:
+    log = live.live_log("c-merge")
+    try:
+        sent = []
+        for i in range(live.REPLAYED * 3):
+            data = {"delta": f"{i} ", "mention_id": "m1"}
+            sent.append(data)
+            live.log_event(log, "text", data)
+        assert len(log) == 1
+        assert log[0] == ("text", {"delta": "".join(f"{i} " for i in range(live.REPLAYED * 3)),
+                                   "mention_id": "m1"})
+        assert sent[0] == {"delta": "0 ", "mention_id": "m1"}  # what was sent is untouched
+        live.log_event(log, "tool", {"name": "t", "mention_id": "m1"})
+        live.log_event(log, "text", {"delta": "a", "mention_id": "m1"})
+        live.log_event(log, "text", {"delta": "b", "mention_id": "m2"})
+        live.log_event(log, "text", {"delta": "c", "mention_id": "m2"})
+        assert [(e, d.get("delta")) for e, d in list(log)[1:]] == [
+            ("tool", None), ("text", "a"), ("text", "bc")]
+        sub = live.subscribe("c-merge", ALICE)
+        assert sub.queue.qsize() == 4
+        live.unsubscribe("c-merge", sub)
+    finally:
+        live.end_live_log("c-merge", log)
+
+
+async def test_a_cancel_that_happened_is_answered_whatever_fails_after_it(
+        client, agents, monkeypatch) -> None:
+    await plain_agent("helper")
+    await plain_agent("analyst")
+    cid = await channel(client, agents=("helper", "analyst"))
+    agents.gate = asyncio.Event()
+    r = await say(client, cid, "@helper and @analyst", user=BOB)
+    first, second = (m["id"] for m in r.json()["mentions"])
+    await asyncio.wait_for(agents.started.wait(), 5)
+
+    async def broken(*args, **kw):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(cr, "_note", broken)
+    monkeypatch.setattr(cr, "_release_chain", broken)
+    got = await client.post(f"{CH}/{cid}/mentions/{second}/cancel", headers=as_(BOB))
+    assert got.status_code == 200, got.text
+    assert (got.json()["id"], got.json()["error"]) == (second, "canceled")
+    monkeypatch.setattr(cq, "open_in_chain_rows", broken)
+    agents.gate.set()
+    await settle(cid)
+    assert {(m.status, m.error) for m in await mentions(cid)} == {("failed", "canceled")}
+    assert first
+
+
+def test_mentions_are_found_after_characters_whose_case_fold_is_longer() -> None:
+    from agents.webchat.channel_rules import parse_mentions
+
+    assert parse_mentions("straße @helper", ["helper"]) == ["helper"]
+    assert parse_mentions("ﬁx @Helper now", ["helper"]) == ["helper"]
+    assert parse_mentions("ßß @HELPER, @analyst", ["helper", "analyst"]) == [
+        "helper", "analyst"]
+    assert parse_mentions("ﬁx @helperx", ["helper"]) == []
+
+
+async def test_a_channel_name_is_counted_in_utf16_units(client, agents) -> None:
+    astral = "\U0001d49c"  # two UTF-16 units, one code point
+    r = await client.post(CH, json={"name": astral * 61})
+    assert r.status_code == 422 and r.json() == {"detail": channel_routes.NAME_TOO_LONG}
+    made = await client.post(CH, json={"name": astral * 60})
+    assert made.status_code == 201 and made.json()["name"] == astral * 60
+    renamed = await client.patch(f"{CH}/{made.json()['id']}", json={"name": "a" + astral * 60})
+    assert renamed.status_code == 422
