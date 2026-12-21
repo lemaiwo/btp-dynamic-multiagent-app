@@ -30,7 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.db import AgentConfig, InaQuery, ODataService, ina_entries, odata_entries
-from agents.registry import _MAX_DELEGATION_DEPTH as MAX_PEER_DEPTH
+from agents.registry import MAX_DELEGATION_DEPTH as MAX_PEER_DEPTH
 
 # A name character: what may continue an agent's name after the mention
 # (admin agent names are letters, digits, ``_``, ``-`` and spaces).

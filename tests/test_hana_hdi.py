@@ -210,6 +210,8 @@ def test_generation_20_adds_team_channels():
                   "chat_known_users", "chat_channel_mentions"):
         assert f"src/{table}.hdbtable" in FILES, table
     assert "PRIMARY KEY (principal)" in FILES["src/chat_known_users.hdbtable"]
+    assert _columns("chat_channel_mentions")[-3:] == [
+        "finished_at TIMESTAMP", "waiting_since TIMESTAMP", "PRIMARY KEY (id)"]
     assert FILES["src/uq_chat_channel_members.hdbindex"] == (
         "UNIQUE INDEX uq_chat_channel_members ON chat_channel_members "
         "(conversation_id, principal)\n")

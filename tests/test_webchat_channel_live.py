@@ -115,3 +115,16 @@ async def test_closing_a_channel_ends_every_stream() -> None:
     live.close_channel("c1")
     with pytest.raises(StopAsyncIteration):
         await pending
+
+
+async def test_membership_is_checked_before_anything_is_sent(monkeypatch) -> None:
+    async def gone(cid, principal):
+        return False
+
+    monkeypatch.setattr(live, "_still_member", gone)
+    log = live.live_log("c1")
+    log.append(("text", {"mention_id": "n", "delta": "secret"}))
+    gen = live.stream("c1", "mallory")
+    with pytest.raises(StopAsyncIteration):
+        await _next(gen)  # not even the replay
+    assert live._subscribers == {}
