@@ -66,7 +66,7 @@ DESCRIPTION_CHARS = 300
 PERSONAL_DATA_UNITS = 255
 INVITE_BYTES = 32
 MAX_TOKEN_CHARS = 200
-INVITE_PATH = "/chat#join="
+INVITE_PATH = "/chat#/join/"
 
 NOTICE = ("Agents' answers in this channel are visible to every member. An agent "
           "answers as the person who mentioned it, with that person's access.")
@@ -118,10 +118,12 @@ def token_hash(token: str) -> str:
 
 
 def invite_url(token: str) -> str:
-    """Where the invite link points. Relative, and the token in the fragment:
-    a browser never sends a fragment, so the token reaches no server or
-    approuter log; the web chat posts it to ``/chat/api/channels/join``."""
-    return f"{INVITE_PATH}{token}"
+    """Where the invite link points: ``<public base>/chat#/join/<token>``
+    (``auth.public_base_url``, the approuter's route; relative when it is not
+    set). The token is in the fragment: a browser never sends a fragment, so
+    it reaches no server or approuter log; the web chat posts it to
+    ``/chat/api/channels/join``."""
+    return f"{auth.public_base_url() or ''}{INVITE_PATH}{token}"
 
 
 # ---------------------------------------------------------------------------
@@ -362,7 +364,7 @@ async def list_messages(db: AsyncSession, cid: str, *, after: int = 0) -> list[d
         {"id": m.id, "position": m.position, "role": m.role, "author_kind": m.author_kind,
          "author": m.author, "author_name": m.author_name, "content": m.content,
          "parts": _parts(m.parts_json), "status": m.status,
-         "created_at": iso_utc(m.created_at)}
+         "created_at": iso_utc(m.created_at), "mention_id": m.mention_id}
         for m in rows
     ]
 

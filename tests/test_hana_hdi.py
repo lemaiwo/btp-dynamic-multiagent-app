@@ -201,9 +201,9 @@ def test_generation_20_adds_team_channels():
     assert 20 in hana_hdi.load_history()
     assert _columns("chat_conversations")[-2:] == [
         "kind NVARCHAR(16) DEFAULT 'chat' NOT NULL", "PRIMARY KEY (id)"]
-    assert _columns("chat_messages")[-4:] == [
+    assert _columns("chat_messages")[-5:] == [
         "author_kind NVARCHAR(16)", "author NVARCHAR(255)", "author_name NVARCHAR(255)",
-        "PRIMARY KEY (id)"]
+        "mention_id NVARCHAR(36)", "PRIMARY KEY (id)"]
     assert _columns("agent_configs")[-2:] == [
         "channel_safe INTEGER DEFAULT '0' NOT NULL", "PRIMARY KEY (id)"]
     for table in ("chat_channel_members", "chat_channel_agents", "chat_channel_invites",
