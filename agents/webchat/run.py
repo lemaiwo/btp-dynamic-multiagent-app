@@ -886,21 +886,24 @@ async def _finish(turn: Turn, rec: TurnRecorder | None, *, status: str,
                   title: str | None) -> None:
     """Store the outcome, then send ``title`` / ``done`` and close the turn.
 
-    The store runs in its own task and is awaited through ``shield``: a
-    cancel that lands meanwhile (``POST .../cancel`` racing the end of the
-    run, or shutdown) waits for the store to finish, closes the turn with
-    the outcome that was stored, and is raised afterwards.
+    The store runs in its own task and is awaited through ``shield``, as
+    often as cancels land meanwhile (``POST .../cancel`` racing the end of
+    the run, a team channel's stop rounds, or shutdown): it always finishes,
+    the turn is closed with the outcome that was stored, and the cancel is
+    raised afterwards.
     """
     store_task = asyncio.ensure_future(_finalize(
         turn, rec, status=status, content=content, model_json=model_json,
         error=error, title=title))
-    try:
-        await asyncio.shield(store_task)
-    except asyncio.CancelledError:
-        await store_task
-        _end(turn, status, title)
-        raise
+    canceled = False
+    while not store_task.done():
+        try:
+            await asyncio.shield(store_task)
+        except asyncio.CancelledError:
+            canceled = True
     _end(turn, status, title)
+    if canceled:
+        raise asyncio.CancelledError
 
 
 def _end(turn: Turn, status: str, title: str | None) -> None:

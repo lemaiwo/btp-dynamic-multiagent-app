@@ -33,7 +33,7 @@ from agents.db import (  # noqa: E402
 )
 from agents.webchat import channel_live as live  # noqa: E402
 from agents.webchat import channel_queue as cq  # noqa: E402
-from agents.webchat import channel_routes, store  # noqa: E402
+from agents.webchat import channel_routes, run, store  # noqa: E402
 from agents.webchat import channel_runner as cr  # noqa: E402
 from tests import test_webchat_channel_runner as harness  # noqa: E402
 from tests.test_webchat_channel_routes import (  # noqa: E402
@@ -681,3 +681,65 @@ async def test_a_channel_name_is_counted_in_utf16_units(client, agents) -> None:
     assert made.status_code == 201 and made.json()["name"] == astral * 60
     renamed = await client.patch(f"{CH}/{made.json()['id']}", json={"name": "a" + astral * 60})
     assert renamed.status_code == 422
+
+
+# --- round 4: a turn's store survives repeated cancels --------------------------------
+
+async def test_a_slow_store_keeps_the_answer_through_the_stop_rounds(
+        client, agents, monkeypatch) -> None:
+    await plain_agent("helper")
+    cid = await channel(client)
+    monkeypatch.setattr(cr, "TURN_SECONDS", 0.3)
+    monkeypatch.setattr(cr, "STOP_WAIT_SECONDS", 0.05)
+    slow_store(monkeypatch, 0.5)  # several cancels land while the answer is stored
+    await say(client, cid, "@helper go", user=BOB)
+    await settle(cid)
+    [row] = await mentions(cid)
+    assert (row.status, row.error) == ("done", None)
+    answer = next(m for m in await messages(cid)
+                  if m.mention_id == row.id and m.author_kind == "agent")
+    assert (answer.status, answer.content) == ("done", "helper answers.")
+
+
+def _bare_turn() -> run.Turn:
+    return run.Turn(conversation_id="c-finish", assistant_message_id="m-finish",
+                    principal=ALICE)
+
+
+async def _cancel_finish(monkeypatch, cancels: int) -> tuple[run.Turn, list[str]]:
+    seen: list[str] = []
+    started = asyncio.Event()
+
+    async def finalize(turn, rec, **kw):
+        started.set()
+        await asyncio.sleep(0.2)
+        seen.append(kw["status"])
+        turn.finalized = True
+
+    monkeypatch.setattr(run, "_finalize", finalize)
+    turn = _bare_turn()
+    queue = turn.subscribe()
+    task = asyncio.ensure_future(run._finish(turn, None, status="done", content="x",
+                                             model_json=None, error=None, title=None))
+    await asyncio.wait_for(started.wait(), 5)
+    for _ in range(cancels):
+        task.cancel()
+        await asyncio.sleep(0.02)
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    else:
+        raise AssertionError("the cancel was not raised after the store")
+    events = []
+    while not queue.empty():
+        item = queue.get_nowait()
+        if isinstance(item, tuple):
+            events.append(item[0])
+    return turn, seen + events
+
+
+async def test_a_turns_store_survives_one_or_several_cancels(monkeypatch) -> None:
+    for cancels in (1, 3):
+        turn, seen = await _cancel_finish(monkeypatch, cancels)
+        assert seen == ["done", "done"] and turn.closed and turn.finalized

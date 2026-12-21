@@ -4594,8 +4594,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     forced to end, is detached (`run.detach_turn`: out of the live turns, its
     listeners ended); the worker releases the channel's run lock, so the next
     mention takes it; the agent's message, if still `running`, is ended
-    `canceled`. When the detached task ends at last it stores its message over
-    that but leaves the run lock alone (`finish_turn(release_lock=...)`, asked
+    `canceled`. A turn's store survives any number of cancels (`run._finish`
+    shields it until it is done and raises the cancel afterwards), so the
+    rounds never lose an answer being stored. When the detached task ends at
+    last it stores its message over that but leaves the run lock alone (`finish_turn(release_lock=...)`, asked
     right before the write), so it never frees a later turn's lock. The release
     is bounded by 10 s: a store that hangs inside its transaction can hold the
     conversation row, and then the lock stays taken (the next mentions fail
@@ -4746,8 +4748,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     complete answer (a window of milliseconds); a cancel racing a hand-off's
     insert lets that hand-off run (the check and the insert are not under the
     cancel's lock); six or more open tabs of one person on one channel close
-    each other's stream in turn (each reconnects and closes the oldest); SSE
-    through the approuter not seen. Unit-tested only: never run on a landscape; the opt-in Postgres
+    each other's stream in turn (each reconnects and closes the oldest);
+    `release_lock` is decided before the conversation UPDATE is sent, so a
+    store that hangs inside that statement past the give-up can still free a
+    later turn's lock; a given-up turn's late answer is stored but not
+    broadcast (members see it after a reload), and its mention stays
+    `failed`; SSE through the approuter not seen. Unit-tested only: never run on a landscape; the opt-in Postgres
     and HANA suites and the HDI deploy of generation 20 were not run
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
     (the `user` scope) and `advanced`, granted by the `developer` OR the
