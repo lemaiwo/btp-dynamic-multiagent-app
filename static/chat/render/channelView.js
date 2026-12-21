@@ -10,7 +10,7 @@
 
 import * as api from '../api.js';
 import {
-  TEXTS, queueText, confirmText, awaitingFor, mergeMessages, mergeMentions, lastPosition,
+  TEXTS, queueText, confirmText, awaitingFor, handOffText, mergeMessages, mergeMentions, lastPosition,
   mentionSegments, initials, timeOf, validateChannelName,
 } from '../channels.js';
 import { createComposer } from '../composer.js';
@@ -45,7 +45,8 @@ export function createChannelView(mount, {
   notify, getMe, getLimits = () => ({}), onChannel = null, onGone = null, onOpenFile = null,
   reconnectMs = [1000, 3000, 10000], readDelay = 600,
 }) {
-  const st = { id: null, channel: null, messages: [], mentions: [], live: new Map(), seq: 0, lastRead: 0 };
+  // `watched`: the mentions this view saw open; only their outcomes go into the queue strip
+  const st = { id: null, channel: null, messages: [], mentions: [], live: new Map(), seq: 0, lastRead: 0, watched: new Set() };
   let controller = null;
   let readTimer = null;
   let shown = false;
@@ -255,10 +256,27 @@ export function createChannelView(mount, {
     members.update(ch);
   }
 
+  const OPEN = new Set(['queued', 'awaiting_confirm', 'running']);
+  function watch(list) {
+    for (const m of Array.isArray(list) ? list : []) if (m && m.id != null && OPEN.has(m.status)) st.watched.add(String(m.id));
+  }
+
+  /** Scroll to the person's message a hand-off chain started from, and mark it for a moment. */
+  function showMessage(id) {
+    const node = nodes.get(`m:${id}`);
+    if (!node) { notify(TEXTS.originGone, 'info'); return; }
+    node.setAttribute('tabindex', '-1');
+    node.scrollIntoView?.({ block: 'center', behavior: 'smooth' });
+    node.focus?.({ preventScroll: true });
+    node.classList.add('ch-flash');
+    setTimeout(() => node.classList.remove('ch-flash'), 1600);
+  }
+
   let queueSig = '';
   let confirmSig = '';
   function reflectQueue() {
-    const text = queueText(st.mentions);
+    watch(st.mentions);
+    const text = queueText(st.mentions, st.watched);
     if (text !== queueSig) {
       queueSig = text;
       queue.textContent = text;
@@ -266,16 +284,32 @@ export function createChannelView(mount, {
       queue.hidden = !text;
     }
     const mine = awaitingFor(st.mentions, me());
-    const sig = JSON.stringify([mine.map((m) => [m.id, m.agent]), [...busyConfirm], (st.channel?.members || []).length]);
+    const sig = JSON.stringify([mine.map((m) => [m.id, m.agent, m.handed_off_by, m.origin_message_id]), [...busyConfirm], (st.channel?.members || []).length]);
     if (sig === confirmSig) return;
     confirmSig = sig;
     confirms.replaceChildren();
     for (const m of mine) {
       const card = el('div', 'ch-confirm');
       card.setAttribute('role', 'group');
-      const qid = `ch-confirm-q-${String(m.id).replace(/[^A-Za-z0-9_-]/g, '')}`;
-      card.setAttribute('aria-labelledby', qid);
+      const safeId = String(m.id).replace(/[^A-Za-z0-9_-]/g, '');
+      const qid = `ch-confirm-q-${safeId}`;
       card.dataset.id = String(m.id);
+      const handed = handOffText(m);
+      if (handed) {
+        const line = el('p', 'ch-confirm-handoff');
+        const label = el('span', 'ch-confirm-handoff-text', handed);
+        label.id = `ch-confirm-h-${safeId}`;
+        line.appendChild(label);
+        const origin = typeof m.origin_message_id === 'string' && m.origin_message_id ? m.origin_message_id : '';
+        if (origin) {
+          line.appendChild(document.createTextNode(' '));
+          line.appendChild(button(TEXTS.showOrigin, 'ch-confirm-origin', () => showMessage(origin)));
+        }
+        card.appendChild(line);
+        card.setAttribute('aria-labelledby', `${label.id} ${qid}`);
+      } else {
+        card.setAttribute('aria-labelledby', qid);
+      }
       const q = el('p', 'ch-confirm-text', confirmText(m.agent, (st.channel?.members || []).length));
       q.id = qid;
       const row = el('div', 'ch-actions');
@@ -354,6 +388,7 @@ export function createChannelView(mount, {
       scheduleRead();
     } else if (ev.type === 'mention') {
       if (data.id == null) return;
+      st.watched.add(String(data.id)); // it moved while this view was open
       st.mentions = mergeMentions(st.mentions, [data]);
       const t = st.live.get(String(data.id));
       if (t && FINISHED.has(data.status) && t.message.status === 'running') t.message = { ...t.message, status: data.status === 'failed' ? 'failed' : 'done' };
@@ -446,7 +481,9 @@ export function createChannelView(mount, {
       if (st.id !== id) return;
       if (res?.message && res.message.id != null) st.messages = mergeMessages(st.messages, [res.message]);
       if (Array.isArray(res?.mentions)) {
-        st.mentions = mergeMentions(st.mentions, res.mentions.filter((m) => m && m.id != null)
+        const fresh = res.mentions.filter((m) => m && m.id != null);
+        for (const m of fresh) st.watched.add(String(m.id));
+        st.mentions = mergeMentions(st.mentions, fresh
           .map((m) => ({ requested_by: me(), message_id: res.message?.id, depth: 0, ...m })));
       }
       stick = true;
@@ -478,6 +515,7 @@ export function createChannelView(mount, {
     st.channel = null;
     st.messages = [];
     st.mentions = [];
+    st.watched.clear();
     st.live.clear();
     nodes.clear();
     list.replaceChildren();

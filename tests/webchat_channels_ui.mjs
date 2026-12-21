@@ -94,6 +94,22 @@ export async function runChannelSections({ check, eq, dom }) {
     check('queueText: "Running: @x · Waiting: @y, @z", the waiting-for-confirmation one said',
       C.queueText(ms) === 'Running: @btp-admin \u00b7 Waiting: @sap-orders (waiting for confirmation), @entitlement-analyst');
     check('queueText: empty when nothing runs or waits', C.queueText([{ status: 'done' }]) === '' && C.queueText(null) === '');
+    check('handOffText: "@x handed this to @y", nothing for a person\'s own mention',
+      C.handOffText({ agent: 'sap-orders', handed_off_by: 'btp-admin' }) === '@btp-admin handed this to @sap-orders'
+      && C.handOffText({ agent: 'a', handed_off_by: null }) === '' && C.handOffText({ agent: 'a', handed_off_by: 7 }) === '' && C.handOffText(null) === '');
+    check('outcomeText: the two outcomes with their own status only',
+      C.outcomeText({ status: 'skipped', error: 'too_many_waiting' }) === 'Too many mentions waiting for confirmation'
+      && C.outcomeText({ status: 'failed', error: 'credential_required' }) === 'Sign in again: this request expired'
+      && C.outcomeText({ status: 'failed', error: 'too_many_waiting' }) === '' && C.outcomeText({ status: 'skipped', error: 'not_member' }) === ''
+      && C.outcomeText({ status: 'skipped' }) === '');
+    const ended = [{ id: 'a', agent: 'x', status: 'skipped', error: 'too_many_waiting' }, { id: 'b', agent: 'y', status: 'failed', error: 'credential_required' },
+      { id: 'c', agent: 'z', status: 'queued', handed_off_by: 'x' }];
+    check('queueText: hand-off named, outcomes as "Not run", only the watched ones',
+      C.queueText(ended) === 'Waiting: @z (handed off by @x) \u00b7 Not run: @x (Too many mentions waiting for confirmation), @y (Sign in again: this request expired)'
+      && C.queueText(ended, new Set(['b'])) === 'Waiting: @z (handed off by @x) \u00b7 Not run: @y (Sign in again: this request expired)'
+      && C.queueText(ended.slice(0, 2), new Set()) === '');
+    check('queueText: at most 3 outcomes, the newest', C.queueText(['1', '2', '3', '4'].map((id) => ({ id, agent: `a${id}`, status: 'skipped', error: 'too_many_waiting' })))
+      .startsWith('Not run: @a2 '));
     check('confirmText: the agent, SAP as you, the member count',
       C.confirmText('sap-orders', 3) === '@sap-orders reads SAP as you; its answer is visible to all 3 members. Run?'
       && C.confirmText('x', 1).includes('visible to all members'));
@@ -225,6 +241,8 @@ export async function runChannelSections({ check, eq, dom }) {
         parts: [{ type: 'tool', id: 't1', name: 'list_entitlements', status: 'done', output: '12 services' }], status: 'done', created_at: '2026-12-20T08:01:00Z' },
     ];
     let mentions = [
+      // an outcome from the channel's history: not in the strip (this view never saw it open)
+      { id: 'n0', message_id: 'm1', agent: 'btp-admin', requested_by: ME, depth: 0, status: 'skipped', error: 'too_many_waiting' },
       { id: 'n1', message_id: 'm3', agent: 'btp-admin', requested_by: 'ann@example.org', requested_by_name: 'Ann', depth: 0, status: 'running' },
       { id: 'n2', message_id: 'm3', agent: 'sap-orders', requested_by: ME, requested_by_name: 'Wouter', depth: 0, status: 'awaiting_confirm' },
       { id: 'n3', message_id: 'm4', agent: 'sap-orders', requested_by: 'ann@example.org', requested_by_name: 'Ann', depth: 0, status: 'awaiting_confirm' },
@@ -334,6 +352,39 @@ export async function runChannelSections({ check, eq, dom }) {
     await tick(40);
     check('a refused message: the server\'s detail, the text back in the composer', notes.some(([t]) => t === 'text is required') && view.el.querySelector('textarea').value === 'x');
     view.el.querySelector('textarea').value = '';
+
+    // a hand-off waiting for my confirmation: who handed it on, and the message the chain started from
+    hub.push('mention', { id: 'n6', message_id: 'm5', agent: 'sap-orders', requested_by: ME, requested_by_name: 'Wouter', depth: 1, status: 'awaiting_confirm',
+      parent_mention_id: 'n1', handed_off_by: 'btp-admin <b>x</b>', origin_message_id: 'm1' });
+    await tick(20);
+    const hand = $$('.ch-confirm').find((c) => c.dataset.id === 'n6');
+    check('hand-off card: "@x handed this to @y" as text, then the question',
+      hand && hand.querySelector('.ch-confirm-handoff-text').textContent === '@btp-admin <b>x</b> handed this to @sap-orders' && !hand.querySelector('b')
+      && hand.querySelector('.ch-confirm-text').textContent.startsWith('@sap-orders reads SAP as you'));
+    check('hand-off card: labelled by the hand-off line and the question',
+      hand.getAttribute('aria-labelledby').split(' ').length === 2
+      && hand.getAttribute('aria-labelledby').split(' ').every((id) => !!view.el.querySelector(`#${id}`)));
+    const originBtn = hand.querySelector('button.ch-confirm-origin');
+    check('hand-off card: a button to the origin message', originBtn?.textContent === 'Show the message it started from' && originBtn.type === 'button');
+    originBtn.click();
+    const originNode = $$('article.ch-person')[0];
+    check('the origin message is marked and focusable', originNode.classList.contains('ch-flash') && originNode.getAttribute('tabindex') === '-1');
+    check('a person\'s own mention has no hand-off line', !$$('.ch-confirm').find((c) => c.dataset.id === 'n5')?.querySelector('.ch-confirm-handoff'));
+    check('the queue strip names the hand-off', $('.ch-queue').textContent.includes('@sap-orders (handed off by @btp-admin <b>x</b>, waiting for confirmation)'));
+    hub.push('mention', { id: 'n6', message_id: 'm5', agent: 'sap-orders', requested_by: ME, depth: 1, status: 'awaiting_confirm', handed_off_by: 'btp-admin', origin_message_id: 'gone' });
+    await tick(20);
+    $$('.ch-confirm').find((c) => c.dataset.id === 'n6').querySelector('button.ch-confirm-origin').click();
+    check('an origin message that is not loaded: a fixed note', notes.some(([t]) => t === 'That message is not loaded here.'));
+    // the two outcomes without a turn, worded in the strip
+    hub.push('mention', { id: 'n6', agent: 'sap-orders', requested_by: ME, depth: 1, status: 'skipped', error: 'too_many_waiting', handed_off_by: 'btp-admin' });
+    hub.push('mention', { id: 'n5', agent: 'sap-orders', requested_by: ME, depth: 0, status: 'failed', error: 'credential_required' });
+    await tick(20);
+    const strip = $('.ch-queue').textContent;
+    check('outcomes: "Not run" with the fixed texts; their cards are gone',
+      // in the order the mentions were made: n5 (my post) before n6 (the hand-off)
+      strip.includes('Not run: @sap-orders (Sign in again: this request expired), @sap-orders (Too many mentions waiting for confirmation)')
+      && !$$('.ch-confirm').some((c) => c.dataset.id === 'n5' || c.dataset.id === 'n6') && !$('.ch-queue').hidden);
+    check('the old outcome of the history stays out of the strip', (strip.match(/Too many mentions/g) || []).length === 1);
 
     // files of a channel: the channel's own route (another member gets 404 on /chat/api/files/{id})
     hub.push('message', { id: 'm8', position: 8, role: 'user', author_kind: 'person', author: 'ann@example.org', author_name: 'Ann', content: 'The export', parts: [], status: 'done', created_at: '2026-12-20T08:08:00Z',
