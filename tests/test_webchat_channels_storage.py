@@ -242,7 +242,9 @@ async def test_messages_after_a_position_carry_their_author() -> None:
         out = await cs.list_messages(db, conv.id, after=1)
     assert [m["position"] for m in out] == [2, 3]
     assert set(out[0]) == {"id", "position", "role", "author_kind", "author", "author_name",
-                           "content", "parts", "status", "created_at", "mention_id"}
+                           "content", "parts", "status", "created_at", "mention_id",
+                           "files"}
+    assert out[0]["files"] == []
     assert out[0]["mention_id"] is None and out[1]["mention_id"] == "mention-1"
     assert (out[0]["author_kind"], out[0]["author"], out[0]["author_name"]) == (
         "person", ALICE, "Alice")

@@ -102,7 +102,7 @@ from agents.odata.audit import ODATA_AUDIT_RETENTION_DAYS  # noqa: E402
 from agents.reconcile import run as reconcile_run  # noqa: E402
 from agents.reconcile import runs_store as reconcile_runs_store  # noqa: E402
 from agents.registry import registry  # noqa: E402
-from agents.webchat import routine_runner  # noqa: E402
+from agents.webchat import channel_runner, routine_runner  # noqa: E402
 from agents.webchat import run as webchat_run  # noqa: E402
 from agents.webchat import store as webchat_store  # noqa: E402
 from agents.webchat.channel_routes import router as webchat_channel_router  # noqa: E402
@@ -376,6 +376,11 @@ async def lifespan(app: FastAPI):
         chat_reset = await webchat_store.reset_running(session)
         # Reconciliation runs are tasks of one process too (agents/reconcile/run.py).
         swept_rc = await reconcile_runs_store.sweep_running_at_startup(session)
+    # Team channel mentions: a chain's token lived in the previous process's
+    # memory only, so every open mention fails as `interrupted`.
+    swept_mentions = await channel_runner.sweep_at_startup()
+    if swept_mentions:
+        logger.info("Marked %d open channel mention(s) as interrupted", swept_mentions)
     if chat_reset:
         logger.info("Reset %d ghost web chat conversation(s) to idle", chat_reset)
     if ide_reset:
@@ -471,6 +476,8 @@ async def lifespan(app: FastAPI):
     await ide_runner.cancel_all()
     # Routines first: each cancels its own turn and records `canceled`.
     await routine_runner.stop()
+    # Channel workers next: each cancels its turn and records the mention.
+    await channel_runner.stop()
     await webchat_run.cancel_all_chat_runs()
     await embedding_run.cancel_all()
     await reconcile_run.cancel_all()
