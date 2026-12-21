@@ -1673,6 +1673,111 @@ opaTest("the server's refusal of share_tools for an approving agent is shown und
     Then.iStopTheApp();
 });
 
+// --- channel_safe ---------------------------------------------------------------
+// "Safe for channels" (team channels): answers in a channel without asking the
+// person who mentioned the agent first. Always sent as a boolean.
+
+opaTest("switching on Safe for channels is saved, read back and tagged in the list", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents/100");
+
+    Then.waitFor({
+        id: "agentChannelSafeHint",
+        viewName: "AgentDetail",
+        success: function (element: UI5Element) {
+            Opa5.assert.strictEqual((element as Text).getText(false),
+                "Answers in team channels without asking the person who mentioned it first. Turn on only for agents whose answers every channel member may see. It also applies to agents this agent delegates to.",
+                "the hint explains what the switch skips");
+        }
+    });
+    When.waitFor({
+        id: "agentChannelSafe",
+        viewName: "AgentDetail",
+        actions: function (element: UI5Element | null) {
+            const toggle = element as Switch;
+            Opa5.assert.strictEqual(toggle.getState(), false, "an agent stored off shows it off");
+            toggle.setState(true);
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+
+    Then.waitFor({
+        controlType: "sap.m.ObjectStatus",
+        viewName: "Agents",
+        matchers: function (element: UI5Element) {
+            return (element as ObjectStatus).getText() === "Safe for channels";
+        },
+        visible: false,
+        success: function (tags: UI5Element[]) {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).channel_safe, true, "channel_safe is sent");
+            const shown = tags.filter((tag) => (tag as ObjectStatus).getVisible())
+                .map((tag) => ((tag.getBindingContext("agents")?.getObject() ?? {}) as { name?: string }).name);
+            Opa5.assert.deepEqual(shown, ["btp-agent"], "only btp-agent carries the tag");
+            HashChanger.getInstance().setHash("agents/100");
+        }
+    });
+
+    Then.waitFor({
+        id: "agentChannelSafe",
+        viewName: "AgentDetail",
+        matchers: function (element: UI5Element) {
+            return (element as Switch).getState() === true;
+        },
+        success: function () {
+            Opa5.assert.ok(true, "the stored value is read back on the detail page");
+        },
+        errorMessage: "channel_safe was not read back"
+    });
+    When.waitFor({
+        id: "agentChannelSafe",
+        viewName: "AgentDetail",
+        actions: function (element: UI5Element | null) {
+            (element as Switch).setState(false);
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+    Then.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).channel_safe, false,
+                "switching it off sends an explicit false, not an absent key");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("an agent loaded without channel_safe shows it off and sends false", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents");
+    // reset() runs when the app starts: drop the key after it (an older server).
+    When.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            delete (backend.agents.find((a) => a.id === 100) as { channel_safe?: boolean }).channel_safe;
+            HashChanger.getInstance().setHash("agents/100");
+        }
+    });
+    Then.waitFor({
+        id: "agentChannelSafe",
+        viewName: "AgentDetail",
+        success: function (element: UI5Element) {
+            Opa5.assert.strictEqual((element as Switch).getState(), false, "shown off");
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+    Then.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).channel_safe, false,
+                "an untouched save sends false");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
 // --- Available to Joule ------------------------------------------------------------
 // The switch follows the invoke switch: it needs an API slug (enabled while on),
 // is always sent as a boolean, and the server's refusal shows under it.
