@@ -36,7 +36,8 @@ USERS = [
 SAFE = {"btp-admin"}          # "Safe for channels"
 USER_IDENTITY = {"entitlement-analyst"}  # reads SAP as the signed-in user
 MAX_DEPTH = 5
-NOTICE = "Everything in this channel is visible to all its members, the agents\u2019 answers included. An agent runs as the person who mentioned it."
+NOTICE = ("Agents' answers in this channel are visible to every member. An agent "
+          "answers as the person who mentioned it, with that person's access.")
 ADVANCED_PEOPLE = "This channel has advanced agents: add only people with advanced access"
 ADVANCED_AGENT = "An advanced agent needs every member to have advanced access"
 NO_CHANNEL = "No such channel"
@@ -288,7 +289,7 @@ class ChannelFake:
             with self.lock:
                 ch = next((c for c in self.channels.values() if c["invite"] and c["invite"] == token), None)
                 if ch is None:
-                    return h.detail(404, "This invite link is not valid.")
+                    return h.detail(404, NO_CHANNEL)
                 if any(self.agents.get(a, {}).get("tier") == "advanced" for a in ch["agents"]) and not self.users[self.me]["advanced"]:
                     return h.detail(422, ADVANCED_PEOPLE)
                 ch["members"].setdefault(self.me, {"role": "member", "last_read": 0})
@@ -380,8 +381,9 @@ class ChannelFake:
             if method == "POST":
                 with self.lock:
                     ch["invite"] = secrets.token_urlsafe(32)
-                    # relative, the token in the fragment (it never reaches a server log)
-                    return h.send_json(201, {"url": f"/chat#join={ch['invite']}"})
+                    # as channels_store.invite_url without PUBLIC_BASE_URL: relative, the
+                    # token in the fragment (it never reaches a server log)
+                    return h.send_json(200, {"url": f"/chat#/join/{ch['invite']}"})
             if method == "DELETE":
                 with self.lock:
                     ch["invite"] = None

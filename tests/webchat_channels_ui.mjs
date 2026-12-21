@@ -106,6 +106,7 @@ export async function runChannelSections({ check, eq, dom }) {
       && C.parseChannelHash('#/c/1') === null && C.parseChannelHash('') === null && C.channelHash('a b') === '#/ch/a%20b');
     check('absoluteInviteUrl: the server\'s relative link made pasteable',
       C.absoluteInviteUrl('/chat#join=tok', 'https://app.example.org') === 'https://app.example.org/chat#join=tok'
+      && C.absoluteInviteUrl('https://ar.example.org/chat#/join/t', 'https://other') === 'https://ar.example.org/chat#/join/t'
       && C.absoluteInviteUrl('', 'https://x') === '');
     check('validateChannelName: 1..120 characters on one line',
       C.validateChannelName('Release war room') === '' && C.validateChannelName('  ') === C.TEXTS.name
@@ -351,7 +352,9 @@ export async function runChannelSections({ check, eq, dom }) {
     // the members panel
     console.log('\n== channels: the members panel ==');
     globalThis.navigator.clipboard = { writeText: async (t) => { calls.push({ method: 'CLIP', path: t }); } };
-    routes['GET /catalog?access=basic'] = { body: { agents: [{ name: 'btp-admin' }, { name: 'sap-orders' }, { name: 'entitlement-analyst', tier: 'basic' }] } };
+    const catalogAsked = [];
+    routes['GET /catalog'] = ({ path }) => { catalogAsked.push(path); return { body: { agents: [{ name: 'btp-admin' }, { name: 'sap-orders' }, { name: 'entitlement-analyst', tier: 'basic' }] } }; };
+    routes['GET /catalog?access=advanced'] = ({ path }) => { catalogAsked.push(path); return { body: { agents: [] } }; };
     routes['GET /users?q=*'] = ({ path }) => ({ body: path.includes('ann') ? [{ principal: 'ann@example.org', name: 'Ann Peeters', email: 'ann@example.org' }, { principal: 'anna@example.org', name: 'Anna <b>V</b>', email: 'anna@example.org' }] : [] });
     await view.open('c1');
     await tick(40);
@@ -391,12 +394,13 @@ export async function runChannelSections({ check, eq, dom }) {
     await tick();
     check('remove person: DELETE .../members/{principal}', calls.some((c) => c.method === 'DELETE' && c.path === '/channels/c1/members/ann%40example.org') && p$$('.ch-person-item').length === 2);
     const sel = p$('.ch-agent-select');
+    check('a basic channel asks GET /catalog (not ?access=advanced)', eq(catalogAsked, ['/catalog']));
     check('add agent: the chat-usable agents not yet in the channel', eq([...sel.options].map((o) => o.value), ['', 'entitlement-analyst']));
-    routes['POST /channels/c1/agents'] = { status: 422, body: { detail: 'Not every member has advanced access' } };
+    routes['POST /channels/c1/agents'] = { status: 422, body: { detail: 'An advanced agent needs every member to have advanced access' } };
     sel.value = 'entitlement-analyst';
     p$('form.ch-agent-add').requestSubmit();
     await tick();
-    check('add agent refused: the server\'s detail', notes.some(([t]) => t === 'Not every member has advanced access'));
+    check('add agent refused: the server\'s detail', notes.some(([t]) => t === 'An advanced agent needs every member to have advanced access'));
     routes['POST /channels/c1/agents'] = { status: 200, body: detail({ agents: [...detail().agents, { name: 'entitlement-analyst', tier: 'basic', answering: true }] }) };
     p$('.ch-agent-select').value = 'entitlement-analyst';
     p$('form.ch-agent-add').requestSubmit();
@@ -408,21 +412,21 @@ export async function runChannelSections({ check, eq, dom }) {
     check('remove agent: DELETE .../agents/{name}', calls.some((c) => c.method === 'DELETE' && c.path === '/channels/c1/agents/sap-orders'));
     // the invite link
     check('no link yet: the fixed text, Create invite link', p$('.ch-invite-state').textContent === C.TEXTS.inviteNone && p$('.ch-invite-reset').textContent === 'Create invite link');
-    routes['POST /channels/c1/invite'] = { status: 201, body: { url: '/chat#join=tok123' } };
+    routes['POST /channels/c1/invite'] = { body: { url: '/chat#/join/tok123' } };
     p$('.ch-invite-reset').click();
     await tick();
-    check('create: the link shown once with Copy, Reset and Revoke', p$('.ch-invite-url').value === `${dom.window.location.origin}/chat#join=tok123`
+    check('create: the link shown once with Copy, Reset and Revoke', p$('.ch-invite-url').value === `${dom.window.location.origin}/chat#/join/tok123`
       && p$('.ch-invite-reset').textContent === 'Reset link' && !!p$('.ch-invite-revoke'));
     p$('.ch-invite-copy').click();
     await tick();
-    check('Copy puts the link on the clipboard', calls.some((c) => c.method === 'CLIP' && c.path === `${dom.window.location.origin}/chat#join=tok123`) && notes.some(([t]) => t === C.TEXTS.copied));
+    check('Copy puts the link on the clipboard', calls.some((c) => c.method === 'CLIP' && c.path === `${dom.window.location.origin}/chat#/join/tok123`) && notes.some(([t]) => t === C.TEXTS.copied));
     routes['DELETE /channels/c1/invite'] = { status: 204, body: null };
     p$('.ch-invite-revoke').click();
     await tick();
     check('revoke: DELETE .../invite, the link gone', calls.some((c) => c.method === 'DELETE' && c.path === '/channels/c1/invite') && !p$('.ch-invite-url')
       && p$('.ch-invite-state').textContent === C.TEXTS.inviteNone);
     // rename (owner)
-    routes['PATCH /channels/c1'] = { body: { id: 'c1', name: 'War room 2' } };
+    routes['PATCH /channels/c1'] = { body: detail({ name: 'War room 2' }) };
     p$('.ch-rename').value = 'War room 2';
     p$('.ch-name-section form').requestSubmit();
     await tick();
@@ -431,10 +435,10 @@ export async function runChannelSections({ check, eq, dom }) {
     p$('.ch-delete').click();
     const ask = [...document.querySelectorAll('dialog.channel-confirm')].at(-1);
     check('Delete asks first', ask.open && ask.textContent.includes(C.TEXTS.confirmDelete));
-    routes['DELETE /channels/c1'] = { status: 409, body: { detail: 'An agent is answering in this channel.' } };
+    routes['DELETE /channels/c1'] = { status: 409, body: { detail: 'an agent is answering' } };
     ask.querySelector('.btn.danger').click();
     await tick();
-    check('delete refused (409): the server\'s detail', notes.some(([t]) => t === 'An agent is answering in this channel.'));
+    check('delete refused (409): the server\'s detail', notes.some(([t]) => t === 'an agent is answering'));
     view.members.close();
 
     // a member: Leave, no owner tools
@@ -452,13 +456,13 @@ export async function runChannelSections({ check, eq, dom }) {
     check('leave: POST .../leave, then gone', calls.some((c) => c.method === 'POST' && c.path === '/channels/c1/leave') && goneIds.at(-1) === 'c1' && !panel.open);
 
     // join by invite link and create
-    routes['POST /channels/join'] = ({ body }) => (body.token === 'good' ? { body: detail() } : { status: 404, body: { detail: 'This invite link is not valid.' } });
+    routes['POST /channels/join'] = ({ body }) => (body.token === 'good' ? { body: detail() } : { status: 404, body: { detail: 'No such channel' } });
     const joined = await view.join('good');
     const refused = await view.join('bad');
     check('join: POST /channels/join {token} answers the channel; a refusal shows the server\'s text', joined?.id === 'c1' && refused === null
-      && notes.some(([t]) => t === 'This invite link is not valid.'));
+      && notes.some(([t]) => t === 'No such channel'));
     let created = null;
-    routes['POST /channels'] = { status: 201, body: { id: 'c7', name: 'New one' } };
+    routes['POST /channels'] = { status: 201, body: detail({ id: 'c7', name: 'New one' }) };
     view.newChannel((c) => { created = c; });
     const cdlg = [...document.querySelectorAll('dialog.channel-create')].at(-1);
     cdlg.querySelector('form').requestSubmit();
