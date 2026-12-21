@@ -242,6 +242,9 @@ class Turn:
     task: asyncio.Task | None = None
     finalized: bool = False
     closed: bool = False
+    # Given up by whoever started it (``detach_turn``): its store leaves the
+    # conversation's run lock alone.
+    detached: bool = False
     started: float = field(default_factory=time.monotonic)
     # The turn's per-model token counts (agents/model_usage.py), bound in
     # ``_run`` and stored by ``_finalize`` on every outcome.
@@ -861,11 +864,14 @@ async def _finalize(turn: Turn, rec: TurnRecorder | None, *, status: str,
                 db, conversation_id=turn.conversation_id,
                 message_id=turn.assistant_message_id, status=status, content=content,
                 parts=parts, model_json=model_json, error=error, title=title,
-                model_usage=turn.usage_collector.rows(),
+                model_usage=turn.usage_collector.rows(), release_lock=lambda: not turn.detached,
             )
     except Exception as exc:  # noqa: BLE001
         logger.warning("webchat: storing turn %s failed (%s)", turn.assistant_message_id,
                        type(exc).__name__)
+        if turn.detached:
+            turn.finalized = True
+            return
         try:
             async with SessionLocal() as db:
                 await store.release_run(db, turn.conversation_id)
@@ -1031,6 +1037,20 @@ def start_turn(data: TurnInput, start_event: dict[str, Any]) -> tuple[Turn, asyn
     _tasks.add(task)
     task.add_done_callback(lambda t: _turn_done(turn, data, t))
     return turn, queue
+
+
+def detach_turn(turn: Turn) -> bool:
+    """Give up on a turn whose task does not stop (a task cannot be forced
+    to): it leaves the live turns, its listeners get the end, and when its
+    task ends at last it still stores its message but leaves the
+    conversation's run lock alone, which the caller releases (and a later
+    turn may hold by then). Whether it was the conversation's live turn."""
+    turn.detached = True
+    current = _turns.get(turn.conversation_id) is turn
+    if current:
+        _turns.pop(turn.conversation_id, None)
+    turn.close()
+    return current
 
 
 def cancel_turn(conversation_id: str) -> bool:

@@ -4586,13 +4586,28 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `TURN_SECONDS` (600) is cancelled and the relay waits for it to really end
     (so the run lock is free for the next mention): `failed` `timeout` with
     `This agent did not finish: its answer took longer than 10 minutes and was
-    stopped.`, unless it stored itself `done` meanwhile. **Cancel**: `POST
+    stopped.`, unless it stored itself `done` meanwhile. A turn asked to stop
+    (the deadline or a cancel) that has not ended is cancelled again every
+    `STOP_WAIT_SECONDS` (10) with one WARNING naming channel and mention, and
+    after `STOP_ROUNDS` (6) it is **given up** (`_give_up`, one WARNING): the
+    mention is `failed` `timeout` or `canceled`; the task, which cannot be
+    forced to end, is detached (`run.detach_turn`: out of the live turns, its
+    listeners ended); the worker releases the channel's run lock, so the next
+    mention takes it; the agent's message, if still `running`, is ended
+    `canceled`. When the detached task ends at last it stores its message over
+    that but leaves the run lock alone (`finish_turn(release_lock=...)`, asked
+    right before the write), so it never frees a later turn's lock. The release
+    is bounded by 10 s: a store that hangs inside its transaction can hold the
+    conversation row, and then the lock stays taken (the next mentions fail
+    `run_failed`) until the task ends or a restart. **Cancel**: `POST
     .../mentions/{mid}/cancel` by the person who asked or the owner (anyone else
     404 `No such mention`): an open mention is `failed` `canceled` (a running
     one's turn is cancelled and stores itself), one already final is 409 `This
     mention has already finished.`; a cancel ends the WHOLE chain: its other
     open mentions are canceled too with one note (`The rest of this request was
-    canceled: the agents it would still have reached will not answer.`).
+    canceled: the agents it would still have reached will not answer.`); a
+    failure after the cancel itself (the note, the rest of the chain, the chain
+    release) is logged by class and the canceled mention is answered.
     **Error codes of a mention**: `not_a_member`, `agent_unavailable`,
     `advanced_access`, `too_many_waiting`, `too_many_open` (status `skipped`);
     `credential_required`, `canceled`, `timeout`, `run_failed`,
@@ -4619,8 +4634,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     members, agents, status}`, `unread` the messages after the caller's
     `last_read_position`), `POST /channels` 201 `{name}` (`name` at most 1,000
     characters, made one line; blank 422 `name must not be empty`, over 120
-    code points 422 `name must be at most 120 characters`, never cut; the same
-    for `PATCH`), `GET /channels/{cid}` (`{id, name, owner, role, access, members:
+    UTF-16 code units (`agents/text_units.py`: the column is `String(120)` and
+    HANA counts a character outside the BMP as two) 422 `name must be at most
+    120 characters`, never cut; the same for `PATCH`), `GET /channels/{cid}` (`{id, name, owner, role, access, members:
     [{principal, name, role}], agents: [{name, description, tier,
     channel_safe, answering}], invite: {active}, notice}`; `answering` is
     `chat_usable` and allowed at the channel's access; `notice` the fixed
@@ -4659,7 +4675,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `MAX_STREAMS_PER_PERSON` (5) per person and channel (a new one closes the
     oldest); a subscriber whose queue holds `MAX_QUEUED` (1000) is dropped; a
     new subscriber first gets the newest `REPLAYED` (500) events of the
-    running turn. **Files**: `GET .../files/{fid}` (any member; `?inline=1`
+    running turn, in which consecutive `text` deltas of one mention are one
+    event (`channel_live.log_event`), so the replay holds the whole answer so
+    far. **Files**: `GET .../files/{fid}` (any member; `?inline=1`
     only for PNG, JPEG and PDF; `nosniff`, `private, no-store`) and `GET
     .../files/{fid}/preview` (the chat's preview answer, `preview_response`, an
     `inline` one pointing at the channel download), 404 `No such file`. The
@@ -4723,8 +4741,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     earlier answers; known users and channels in use are never purged, invite
     links never expire, there is no ownership transfer; under `OIDC_ISSUER`
     the signed-in-user rule refuses everyone (an OIDC token has neither
-    `user_name` nor `user_uuid`, as for the inbox); SSE through the approuter
-    not seen. Unit-tested only: never run on a landscape; the opt-in Postgres
+    `user_name` nor `user_uuid`, as for the inbox); a deadline that fires
+    while the relay reads a just-stored answer records `timeout` for a
+    complete answer (a window of milliseconds); a cancel racing a hand-off's
+    insert lets that hand-off run (the check and the insert are not under the
+    cancel's lock); six or more open tabs of one person on one channel close
+    each other's stream in turn (each reconnects and closes the oldest); SSE
+    through the approuter not seen. Unit-tested only: never run on a landscape; the opt-in Postgres
     and HANA suites and the HDI deploy of generation 20 were not run
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
     (the `user` scope) and `advanced`, granted by the `developer` OR the

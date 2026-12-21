@@ -60,7 +60,6 @@ def parse_mentions(text: str, agents: list[str], *, exclude: str | None = None) 
     if not isinstance(text, str) or not text or not agents:
         return []
     names = sorted((n for n in agents if n and n != exclude), key=len, reverse=True)
-    folded = text.casefold()
     found: list[str] = []
     start = 0
     while (at := text.find("@", start)) != -1:
@@ -69,7 +68,10 @@ def parse_mentions(text: str, agents: list[str], *, exclude: str | None = None) 
             continue
         for name in names:
             end = at + 1 + len(name)
-            if folded[at + 1:end] != name.casefold():
+            # Fold the slice of ``text`` itself: a fold of the whole text is
+            # longer than it after a sharp s or a ligature, so its indexes
+            # would not be those of ``text``.
+            if text[at + 1:end].casefold() != name.casefold():
                 continue
             if end < len(text) and _continues_name(text[end]):
                 continue

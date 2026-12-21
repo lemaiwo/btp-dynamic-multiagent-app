@@ -61,7 +61,9 @@ class Subscriber:
 # channel id -> principal -> that person's open streams.
 _subscribers: dict[str, dict[str, set[Subscriber]]] = {}
 # channel id -> the newest :data:`REPLAYED` events of the running turn (a late
-# subscriber gets them; a long turn's older events are dropped).
+# subscriber gets them). Consecutive ``text`` deltas of one mention are kept
+# as one event (:func:`log_event`), so the log holds the whole answer so far
+# and only a turn of more than :data:`REPLAYED` other events loses its oldest.
 _live: dict[str, deque[tuple[str, dict[str, Any]]]] = {}
 
 
@@ -135,6 +137,21 @@ def live_log(cid: str) -> deque[tuple[str, dict[str, Any]]]:
     log: deque[tuple[str, dict[str, Any]]] = deque(maxlen=REPLAYED)
     _live[cid] = log
     return log
+
+
+def log_event(log: deque[tuple[str, dict[str, Any]]], event: str,
+              data: dict[str, Any]) -> None:
+    """Add one event of the running turn to its log. A ``text`` delta that
+    follows a ``text`` delta of the same mention is merged into it (a new
+    dict: the one that was broadcast is never changed), so a replay gives
+    the whole text so far in few events instead of only its newest deltas."""
+    if event == "text" and log:
+        last_event, last = log[-1]
+        if last_event == "text" and last.get("mention_id") == data.get("mention_id"):
+            log[-1] = ("text", {**last, "delta": str(last.get("delta") or "")
+                                + str(data.get("delta") or "")})
+            return
+    log.append((event, data))
 
 
 def end_live_log(cid: str, log: deque[tuple[str, dict[str, Any]]]) -> None:
