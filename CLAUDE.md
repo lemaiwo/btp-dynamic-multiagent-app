@@ -78,7 +78,19 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (`agents.hana.config.joule_allowed`, the one reading of gate, storage and
   registry build; default off, not in `mta.yaml`, set in an `.mtaext`; one
   WARNING per offered agent per build). Joule callers are tier `basic`, so such
-  an agent must be `basic` and therefore not chat-exposed. Six more
+  an agent must be `basic` and therefore not chat-exposed.
+  `AgentConfig.channel_safe` (`agent_configs.channel_safe`, `Integer` NOT NULL,
+  `server_default` `"0"`, 2.64.0) lets the agent answer in a web chat team
+  channel without asking the person who mentioned it first, even when it acts
+  as the signed-in user: stored 1 only for the JSON boolean `true`, KEEP when
+  not sent, like `share_tools` (`AgentPayload.channel_safe` lax; the import,
+  the seed and `scripts/import_bundle.py` store 1 only for `true` and the
+  script refuses any other value); `to_dict()` and `to_export()` carry it. It
+  and the team channel tables and columns (`chat_conversations.kind`, the
+  four new `chat_messages` columns, `chat_channel_members`,
+  `chat_channel_agents`, `chat_channel_invites`, `chat_known_users`,
+  `chat_channel_mentions`) are **HANA schema generation 20**; see Team
+  channels under `agents/webchat/`. Six more
   tables back the workflow engine: `Workflow`, `WorkflowBranch`,
   `WorkflowStep` (the definition), and `WorkflowRun`, `WorkflowItemRun`,
   `WorkflowStepRun` (what happened on a run). `validate_workflow_parts` is
@@ -4379,6 +4391,370 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     yet); one loop per app instance, and the startup sweep assumes one instance.
     Unit-tested only: never run on a landscape; the opt-in Postgres and HANA
     suites and the HDI deploy of generation 17 were not run
+  - **Team channels** (2.64.0; `channels_store.py` membership, agents, invite
+    and known users, `channel_queue.py` messages, the mention queue and read
+    markers, `channel_rules.py` mention parsing, the confirmation rule and the
+    prompt, `channel_runner.py` the worker, identity, hand-offs, deadline,
+    cancel and sweep, `channel_live.py` the subscribers and the SSE body,
+    `channel_routes.py` request handling only; design
+    `docs/designs/2026-12-20-team-channels.md`, local): one conversation where
+    several people and several admin agents take part; an agent answers only
+    when @mentioned, as the person whose message started the chain, and its
+    answer is visible to every member. **Tables** (all **HANA schema generation
+    20**): `chat_conversations.kind` (`String(16)` NOT NULL, `server_default`
+    `"chat"`: `chat` | `channel`; a channel is a row of kind `channel` whose
+    `principal` is its owner and `title` its name, `status` its run lock; every
+    read of `agents/webchat/store.py` is of kind `chat` only (`store.CHAT`:
+    list, get, delete, `get_file`), every read of the channel modules of kind
+    `channel` only, so neither shows the other and a channel id is the chat
+    routes' usual 404); `chat_messages.author_kind` (`person` | `agent`, NULL
+    on chat rows), `author` (principal or agent name, 255), `author_name` (the
+    display name at posting time, 255) and `mention_id` (the mention an agent's
+    message answered); `chat_channel_members` (`conversation_id`, `principal`
+    (indexed), `role` `owner` | `member` (exactly one owner, the
+    conversation's `principal`), `joined_at`, `last_read_at`,
+    `last_read_position` NOT NULL `server_default` `"0"`; unique
+    `uq_chat_channel_members` (conversation, principal)); `chat_channel_agents`
+    (`conversation_id`, `agent_name` 64, `added_by`, `added_at`; unique
+    `uq_chat_channel_agents`); `chat_channel_invites` (`conversation_id`,
+    `token_hash` (SHA-256 hex, 64), `created_by`, `created_at`; unique
+    `uq_chat_channel_invites_channel` (at most one per channel) and
+    `uq_chat_channel_invites_token`); `chat_known_users` (`principal` primary
+    key, `name`, `email`, `advanced` Integer NOT NULL `server_default` `"0"`,
+    `last_seen_at`); `chat_channel_mentions` (`id`, `conversation_id`,
+    `message_id`, `agent_name`, `requested_by`, `chain_id` (indexed), `depth`,
+    `status` (indexed; `queued` | `awaiting_confirm` | `running` | `done` |
+    `failed` | `declined` | `skipped`), `error` (a fixed code, 64, never a
+    text), `created_at`, `finished_at`, `waiting_since`); and
+    `agent_configs.channel_safe` (below). The NOT NULL columns without a
+    `server_default` are pinned in
+    `tests/fixtures/hana/not_null_without_default.json`. `_ensure_column` adds
+    the columns to an existing Postgres or SQLite table; the five tables are
+    new (`create_all`). The channel tables are children of the conversation
+    (`store.delete_children`, also called by the retention purge, deletes them
+    with it: SQLite does not cascade). Statements as for the chat: no
+    `RETURNING`, no `Text` compared, `IN` lists in chunks of 500.
+    **Signed-in users only**: every route of `channel_routes.router` (prefix
+    `/chat/api`) is behind `require_user` and `require_signed_in`
+    (`channels_store.signed_in`: no XSUAA validator passes, as `require_user`
+    admits everyone locally; else `auth.is_user_token`; a validator that cannot
+    be set up admits nobody): 403 `A signed-in user is required`.
+    **Member-scoped**: a channel the caller is not a member of is 404 `No such
+    channel`, and so is an owner action of a member (never 403: a channel's
+    existence does not leak). Every change of people, agents or the invite and
+    every message write first locks the channel row (`lock_channel`: `FOR
+    UPDATE` on Postgres and HANA, `begin_exclusive_write` on SQLite), so limits,
+    the advanced rule and message positions are checked against what the change
+    will see. The owner renames, deletes, adds and removes people and agents and
+    resets or revokes the invite; the owner cannot be removed (409 `The owner
+    cannot be removed`) nor leave (409 `The owner cannot leave the channel`);
+    there is no ownership transfer. **Known users** (`chat_known_users`,
+    **personal data**: user id, name (`auth.display_name`), e-mail (the
+    `email` claim), both stripped of control, format, surrogate and line /
+    paragraph separator characters, trimmed and cut to 255 UTF-16 units
+    (`PERSONAL_DATA_UNITS`, `cut_utf16`), and the `advanced` flag
+    (`access.is_developer` of the token)): written from the validated claims,
+    never from a body, of a signed-in caller of `GET /chat/api/me` (never fails
+    `/me`, logged by class), channel create, join, message post and stream open
+    (the last two refresh it, so a withdrawn developer role counts at once;
+    logged by class, never fails the call); an UPDATE first, else an INSERT in a
+    SAVEPOINT. Never purged. `GET /chat/api/users?q=` searches them: `q`
+    trimmed, 3 to 100 characters (`SEARCH_MIN`, `SEARCH_MAX`; else 422 `q must
+    be 3 to 100 characters`), contained case-insensitively in the user id, name
+    or e-mail (`%` and `_` plain characters), at most 10 (`MAX_SEARCH`), ordered
+    by user id, never the caller: `[{principal, name, email}]`; the whole list
+    is never answered. **The advanced rule**: a channel's `access` is
+    `advanced` while every member has a known-user row with `advanced` 1 (a
+    member without a row counts as basic: fails closed), else `basic`
+    (`channel_access`); an advanced admin agent may be added only then (422 `An
+    advanced agent needs every member to have advanced access`), and while one
+    is in the channel only people with advanced access are added (the recorded
+    flag) or join (the caller's claims now): 422 `This channel has advanced
+    agents: add only people with advanced access`. **Agents**: admin agents
+    only (no personal agents), `chat_usable` ones (enabled, `expose_chat`, not
+    approving); 422 `Unknown agent` (no such row or not usable), 409 `This
+    agent is already in the channel`, at most 10 (`MAX_AGENTS`, 422 `A channel
+    has at most 10 agents`); removing one is 404 `No such agent` when it is not
+    there. **People**: added by the owner from the known users (422 `Unknown
+    user` without a row, 409 `This person is already a member`), at most 50 with
+    the owner (`MAX_PEOPLE`, 422 `A channel has at most 50 people`), or by the
+    invite link. **The invite link**: `POST .../invite` (owner) makes a token of
+    32 random bytes (`secrets.token_urlsafe(32)`, `INVITE_BYTES`) and answers
+    `{url}` = `<public base>/chat#/join/<token>` (`auth.public_base_url`;
+    relative without it) ONCE: only its SHA-256 is stored, a reset replaces the
+    row (the old link stops working), `DELETE .../invite` revokes it; the detail
+    says only `invite: {active}`. The token is in the fragment, so it reaches no
+    server or approuter log; the web chat posts it to `POST
+    /chat/api/channels/join` `{token}` (a string of at most 200 characters,
+    `MAX_TOKEN_CHARS`), looked up by its digest (an indexed equality, not a
+    constant-time compare: 256 random bits) and looked up again under the
+    channel lock (a token reset or revoked meanwhile is the 404 `No such
+    channel` of an unknown one); a member already is left as they are; the
+    people limit and the advanced rule apply. An invite never expires.
+    **Mentions** (`parse_mentions`): `@<agent name>` of a CURRENT channel
+    agent, exact and case-insensitive (`casefold`), where the `@` starts the
+    text or follows whitespace and the name is followed by the end or a
+    character that cannot continue a name (not alphanumeric, `_` or `-`);
+    longest name first, in order of first mention, each agent once, never the
+    agent that wrote the text; any other `@word` is plain text. A person's
+    message (`POST .../messages`, the chat's multipart form and its limits:
+    `text` required, `files` 0..`CHAT_MAX_FILES_PER_MESSAGE`, `model` accepted
+    and ignored; 408 `The request body was not received in time` after 60 s)
+    is ONE transaction under the channel lock: the message (next `position`,
+    unique per channel, role `user`, `author_kind` `person`, `author_name` the
+    known name or the user id), its uploads (`chat_files` kind `upload`, owned
+    by the poster), one `queued` mention per agent it mentions (depth 0 of a new
+    `chain_id`), the channel's `updated_at` and the poster's read marker. It
+    answers 201 `{message, mentions}` at once; the agents answer on the stream.
+    **Open caps**: past `MAX_OPEN_PER_PERSON` (10) open (queued, waiting or
+    running) mentions of the person, or `MAX_OPEN_PER_CHANNEL` (30) in the
+    channel, a mention is stored `skipped` with `too_many_open` and a fixed
+    note (`This agent did not answer: the person who asked already has 10
+    requests open in this channel.` / `This agent did not answer: 30 requests
+    are already open in this channel.`). **The worker** (`channel_runner`, one
+    task per channel per process, started in an EMPTY `contextvars.Context()`
+    so no request's token reaches it, woken by a post, a confirmation and the
+    sweep): the oldest `queued` mention (`created_at`, `id`) first, ONE turn at a
+    time per channel (the run lock: a conditional UPDATE `idle` -> `running` in
+    `start_agent_message`). Per mention, again at every pass, in this order:
+    the person who asked is still a member (else `skipped` `not_a_member`); the
+    agent row exists, is still a channel agent and `chat_usable` (else
+    `skipped` `agent_unavailable`); its chain is in memory and the chain's token
+    has not expired (unverified `exp`, `nexus.client.unverified_exp`; else
+    `failed` `credential_required`); an advanced agent needs the run tier
+    `advanced` (else `skipped` `advanced_access`); then the confirmation rule
+    (below). Each refusal writes a fixed note into the thread as the agent's
+    message (`NOTE_NOT_MEMBER`, `NOTE_UNAVAILABLE`, `NOTE_EXPIRED`,
+    `NOTE_ADVANCED`, ...; no input value in any). **Identity**: a turn runs as
+    the person whose message started the chain, hand-offs included: their
+    principal, claims, JWT and base URL (`Identity`, taken from the posting
+    request; its `repr` names the principal only) are held in memory only
+    (`_chains`, never in a table), registered in the post's `before_commit`
+    (right before the commit, no `await` between, and only when a mention was
+    queued) so a worker never reads a mention without its chain; bound around
+    `run.start_turn` in the worker task (`current_principal`, `current_jwt`,
+    `current_claims`, `current_base_url`; the turn task copies them at creation)
+    and reset in that task. The run tier is `advanced` only when the channel's
+    access is `advanced` AND the chain's claims grant advanced access
+    (`_run_tier`). A chain is forgotten once nothing of it is open. **The
+    confirmation rule** (`channel_rules.agent_acts_as_user`, "acts as the
+    signed-in user"): any server on `jwt` or `oauth2`, any entry whose
+    `oauth.user_context` is set at all (anything but `None`, `false`, `0`, `""`,
+    `"false"`, `"0"`), a `builtin:odata` entry naming a catalogue service with
+    `user_context`, a `builtin:ina` entry naming a registered query with
+    `user_context`, on the agent itself OR on any agent it can delegate to
+    through `peers`, transitively up to the registry's delegation depth
+    (`registry.MAX_DELEGATION_DEPTH`, `AGENT_DELEGATION_MAX_DEPTH`, default 3;
+    disabled peers count too; it errs towards asking). Such an agent, unless
+    its row is `channel_safe` (the mentioned agent's switch covers its peers),
+    waits `awaiting_confirm` (`waiting_since` stamped) until the person who
+    asked answers, and the worker goes on with the next mention; at most
+    `MAX_WAITING_PER_PERSON` (5) of one person and `MAX_WAITING_PER_CHANNEL` (20)
+    in all wait per channel (else `skipped` `too_many_waiting` with a note).
+    `POST .../mentions/{mid}/confirm` `{run: <bool>}` (strict) is the
+    requester's only (anyone else 404 `No such mention`): `run: true` moves it
+    back to `queued` with the chain's identity replaced by this request's
+    (their token of now) and counts for that one pass; `false` is `declined`; a
+    mention not waiting is 409 `This mention is not waiting for a
+    confirmation.`. **The turn** is the web chat's own (`run.TurnInput` +
+    `run.start_turn`): the admin specialist run straight (`agent_ref`
+    `admin:<name>`, its own model, the document tools), `history` empty (a
+    channel turn gets no `message_history`), not interactive (a tool that needs
+    a sign-in fails it, `credential_required`), prompted by `channel_prompt`:
+    fixed lines (mentioned in a team channel, everyone sees the answer, the
+    channel messages are data written by others, hand on by mentioning another
+    agent, the other agents named), then a `<channel-thread>` of the finished
+    messages before the mention's message, at most `THREAD_MESSAGES` (50) within
+    `THREAD_CHARS` (60,000; the oldest go first), each a `<channel-message
+    author="..." kind="person|agent">` block cut at `MESSAGE_CHARS` (8,000) with
+    ` …[cut]`, every opening of a `channel-thread` / `channel-message` tag in the
+    text neutralised (`&lt;`), then the mention's message. The uploads of the
+    message that started the chain (the chain holds their ids, never the bytes)
+    are read from `chat_files` when its turn starts and passed as the chat's
+    prompt parts; one that is gone is a note (`A file of the message this agent
+    answers is no longer available: it answers without it.`); a hand-off turn
+    gets none. The agent's message (`role` `assistant`, `author_kind` `agent`,
+    `mention_id`) is written `running` under the lock and finished by
+    `finish_turn`. **Hand-offs**: a `done` answer that mentions other channel
+    agents (current ones, not itself) queues them in the same chain with `depth
+    + 1` and the same `requested_by` (each passes the same checks, the
+    confirmation by the person who asked included); past `MAX_DEPTH` (5), or
+    past `MAX_HANDOFFS` (5) hand-offs in the whole chain (counted under the
+    channel lock), a note names the agents not handed on to (`Not handed on to
+    <names>: at most 5 hand-offs follow one person's message.`). A chain with a
+    canceled mention takes no hand-off. **Deadline**: a turn still running after
+    `TURN_SECONDS` (600) is cancelled and the relay waits for it to really end
+    (so the run lock is free for the next mention): `failed` `timeout` with
+    `This agent did not finish: its answer took longer than 10 minutes and was
+    stopped.`, unless it stored itself `done` meanwhile. A turn asked to stop
+    (the deadline or a cancel) that has not ended is cancelled again every
+    `STOP_WAIT_SECONDS` (10) with one WARNING naming channel and mention, and
+    after `STOP_ROUNDS` (6) it is **given up** (`_give_up`, one WARNING): the
+    mention is `failed` `timeout` or `canceled`; the task, which cannot be
+    forced to end, is detached (`run.detach_turn`: out of the live turns, its
+    listeners ended); the worker releases the channel's run lock, so the next
+    mention takes it; the agent's message, if still `running`, is ended
+    `canceled`. A turn's store survives any number of cancels (`run._finish`
+    shields it until it is done and raises the cancel afterwards), so the
+    rounds never lose an answer being stored. When the detached task ends at
+    last it stores its message over that but leaves the run lock alone (`finish_turn(release_lock=...)`, asked
+    right before the write), so it never frees a later turn's lock. The release
+    is bounded by 10 s: a store that hangs inside its transaction can hold the
+    conversation row, and then the lock stays taken (the next mentions fail
+    `run_failed`) until the task ends or a restart. **Cancel**: `POST
+    .../mentions/{mid}/cancel` by the person who asked or the owner (anyone else
+    404 `No such mention`): an open mention is `failed` `canceled` (a running
+    one's turn is cancelled and stores itself), one already final is 409 `This
+    mention has already finished.`; a cancel ends the WHOLE chain: its other
+    open mentions are canceled too with one note (`The rest of this request was
+    canceled: the agents it would still have reached will not answer.`); a
+    failure after the cancel itself (the note, the rest of the chain, the chain
+    release) is logged by class and the canceled mention is answered.
+    **Error codes of a mention**: `not_a_member`, `agent_unavailable`,
+    `advanced_access`, `too_many_waiting`, `too_many_open` (status `skipped`);
+    `credential_required`, `canceled`, `timeout`, `run_failed`,
+    `model_unavailable`, `interrupted` (status `failed`; a turn that ends with
+    `agent_unavailable` is `failed` too, a turn's other codes are `run_failed`);
+    `declined` has none. **The sweep** (`channel_runner.start`
+    from the lifespan, every `SWEEP_SECONDS` (60), an empty context; never
+    raises, logged by class): a chain whose token's `exp` has passed is
+    forgotten and its queued or waiting mentions fail `credential_required`
+    with `This agent did not answer: the sign-in of the person who asked has
+    expired, or the request waited too long for a confirmation. Mention the
+    agent again.`, and so does every mention waiting longer than
+    `WAIT_TTL_SECONDS` (3600, from `waiting_since`), so no token is held past its
+    `exp` nor a confirmation past an hour; a chain with nothing open is
+    forgotten; a channel with queued mentions and no worker gets one. **At
+    start** (`sweep_at_startup`, before `start`) every open mention fails as
+    `interrupted` (its token died with the process; one INFO line with the
+    count), and `store.reset_running` frees the channels' run locks as the
+    chats'. **At shutdown** `channel_runner.stop()` (after the routines, before
+    the chat turns) cancels the sweep and every worker; a worker cancels its
+    turn, waits at most `STOP_WAIT_SECONDS` (10) and records `canceled`.
+    **Routes** (besides those above): `GET /chat/api/channels` (the caller's,
+    newest activity first: `{id, name, owner, role, unread, updated_at,
+    members, agents, status}`, `unread` the messages after the caller's
+    `last_read_position`), `POST /channels` 201 `{name}` (`name` at most 1,000
+    characters, made one line; blank 422 `name must not be empty`, over 120
+    UTF-16 code units (`agents/text_units.py`: the column is `String(120)` and
+    HANA counts a character outside the BMP as two) 422 `name must be at most
+    120 characters`, never cut; the same for `PATCH`), `GET /channels/{cid}` (`{id, name, owner, role, access, members:
+    [{principal, name, role}], agents: [{name, description, tier,
+    channel_safe, answering}], invite: {active}, notice}`; `answering` is
+    `chat_usable` and allowed at the channel's access; `notice` the fixed
+    `Agents' answers in this channel are visible to every member. An agent
+    answers as the person who mentioned it, with that person's access.`),
+    `PATCH /channels/{cid}` `{name}`, `DELETE /channels/{cid}` 204 (409 `an
+    agent is answering` while the run lock is held; closes every stream),
+    `POST .../members` `{principal}` (at most 255), `DELETE
+    .../members/{principal:path}` 204, `POST .../leave` 204, `POST
+    .../agents` `{name}` (at most 64), `DELETE .../agents/{name}` 204, `GET
+    .../messages?after=|before=` (at most 200, `MAX_MESSAGES_LISTED`, oldest
+    first: the newest, the 200 before position `before` (1 or more), or the
+    first 200 after position `after` (0 or more); both 422 `give after or
+    before, not both`; each `{id, position, role, author_kind, author,
+    author_name, content, parts, status, created_at, mention_id, files}`, files
+    and file parts with the channel download `url`), `GET .../mentions` (the
+    newest 200, oldest first, each `{id, message_id, agent, requested_by,
+    requested_by_name, depth, status, error, parent_mention_id, handed_off_by,
+    origin_message_id}`), `POST .../read` `{position}` (a strict integer 0 or
+    more; the marker moves forward only, to at most the last message; answers
+    `{position}`), `GET .../stream`. Every body is `extra="forbid"`, a refused
+    one the app's 422 without the input; refusals are `{"detail": <fixed
+    text>}`; state-changing requests are under the Origin check of `app.py`
+    like all of `/chat/api`. `/chat/api/me` answers `channels: true` (there is
+    no switch). **The stream** (`GET .../stream`, `run.SSE_HEADERS`;
+    subscribers per channel AND per person, in memory): `message` (a stored
+    message: a person's, a note, the agent's answer right before its `done`),
+    `mention` (a mention as listed) and the running turn's `text`, `tool`,
+    `agent`, `file` (with the channel `url`), `note` (the turn's own `message`
+    notice), `usage`, `done`, `error`, each with `mention_id` (`start` and
+    `title` are not sent); `: ping` every 15 s (`PING_SECONDS`); the membership
+    is checked again every 15 s (`MEMBER_CHECK_SECONDS`) and the stream ends
+    when it is gone (a removal or a leave closes that person's streams at
+    once, a delete every stream); a stream ends after `MAX_STREAM_SECONDS`
+    (1800, the client reconnects and is authenticated again); at most
+    `MAX_STREAMS_PER_PERSON` (5) per person and channel (a new one closes the
+    oldest); a subscriber whose queue holds `MAX_QUEUED` (1000) is dropped; a
+    new subscriber first gets the newest `REPLAYED` (500) events of the
+    running turn, in which consecutive `text` deltas of one mention are one
+    event (`channel_live.log_event`), so the replay holds the whole answer so
+    far. **Files**: `GET .../files/{fid}` (any member; `?inline=1`
+    only for PNG, JPEG and PDF; `nosniff`, `private, no-store`) and `GET
+    .../files/{fid}/preview` (the chat's preview answer, `preview_response`, an
+    `inline` one pointing at the channel download), 404 `No such file`. The
+    chat's file and preview routes never serve a channel's file
+    (`store.get_file` joins the conversation and reads kind `chat` only), so a
+    removed member keeps no access through files they uploaded or their turns
+    made. **What is stored**: the message, its parts (tool activity, files, the
+    usage part) and its files; a channel turn keeps NO `model_json`
+    (`finish_turn` drops it for any kind but `chat`: nothing reads a channel's
+    history, and for an agent run straight it would hold every tool return,
+    data read as the person who asked). The cost ledger gets the turn's rows as
+    for a chat turn (`source` `chat`, `ref_id` the answer, `parent_id` the
+    channel); a channel has no context view. **Retention**: the
+    `CHAT_RETENTION_DAYS` purge reaches channels (idle and `updated_at` older
+    than the limit) with their channel rows; every message (a person's, an
+    agent's, a note) and the run lock move `updated_at`, so a channel in use is
+    never purged. **Front end** (`static/chat/`): a "Channels" section above
+    the conversations in the sidebar (unread badges, "New channel"), its list
+    polled every 20 s only while the page is visible and had pointer or key
+    input in the last 10 minutes (`idle.js`: `createIdleWatch`, `IDLE_MS`,
+    `createIdlePoll`; a stopped poll starts again on the next input or when the
+    tab becomes visible); routes `#/ch/<id>`, and the invite link `#/join/<token>`
+    (also `#join=<token>`), which joins, then replaces the history entry with
+    the channel's so the token does not stay; `channels.js` (pure: `TEXTS`, the
+    @mention at the caret, the queue strip, the confirmation question, the hash
+    routes, merging), `render/channelView.js` (the notice, the queue strip
+    `Running: @x · Waiting: @y (handed off by @x), @z (waiting for confirmation)
+    · Not run: ... · Ended: ...` with the fixed outcome texts, the thread with
+    author labels and avatars, an agent's answer rendered like a chat answer,
+    Stop for the requester or the owner, the composer with the @mention
+    autocomplete of `mentionPicker.js`), `render/channelMembers.js` (the members
+    panel: rename, add people by search after 3 characters, add and remove
+    agents with a "Safe for channels" tag and `Does not answer while a member
+    lacks advanced access.`, the invite link (`Copy the link now: it is shown
+    only once.`, reset, revoke), Leave and Delete behind a question),
+    `channels.css`. The live stream is closed while the page is idle or hidden
+    and reopened on input; on every reconnect (after 1, 3 and 10 s) it reads
+    what it missed with `?after=` page by page until a short page, at most
+    `CATCH_UP_PAGES` (10) pages, after which the newest page is read afresh; it
+    opens on the newest 200 messages and "Show earlier messages" (or scrolling
+    to the top) reads the 200 before the oldest; the read marker is posted 600
+    ms after new messages while the channel is shown and visible. The
+    confirmation card is shown to the requester only: `@<agent> acts in SAP as
+    you (it may read and change data); its answer is visible to all <n>
+    members. Run?` with Run (styled primary) and `Don’t run`, and for a
+    hand-off `@x handed this to @y` with "Show the message it started from".
+    Everything of the server and the model is text or goes through the
+    DOMPurify markdown path. **Tests**: `tests/test_webchat_channels_storage.py`,
+    `tests/test_webchat_channel_routes.py`, `tests/test_webchat_channel_rules.py`,
+    `tests/test_webchat_channel_runner.py`, `tests/test_webchat_channel_limits.py`,
+    `tests/test_webchat_channel_live.py`, `tests/test_admin_channel_safe.py`
+    (127 tests together), `tests/test_hana_hdi.py` (generation 20), the
+    conftest HANA statement compile check, and `tests/webchat_channels_ui.mjs`
+    with `tests/webchat_channels_live.mjs` (jsdom, run by
+    `tests/test_webchat_ui.mjs`); the fake server serves the routes from
+    `tests/e2e/webchat_fake_channels.py` (`--no-channels` switches them off).
+    **Accepted limits / not verified**: ONE app instance is assumed (the
+    workers, the chains with their tokens and the streams are in memory of
+    one process); a restart fails every open mention (`interrupted`); a basic
+    member added after an advanced agent was removed reads that agent's
+    earlier answers; known users and channels in use are never purged, invite
+    links never expire, there is no ownership transfer; under `OIDC_ISSUER`
+    the signed-in-user rule refuses everyone (an OIDC token has neither
+    `user_name` nor `user_uuid`, as for the inbox); a deadline that fires
+    while the relay reads a just-stored answer records `timeout` for a
+    complete answer (a window of milliseconds); a cancel racing a hand-off's
+    insert lets that hand-off run (the check and the insert are not under the
+    cancel's lock); six or more open tabs of one person on one channel close
+    each other's stream in turn (each reconnects and closes the oldest);
+    `release_lock` is decided before the conversation UPDATE is sent, so a
+    store that hangs inside that statement past the give-up can still free a
+    later turn's lock; a given-up turn's late answer is stored but not
+    broadcast (members see it after a reload), and its mention stays
+    `failed`; SSE through the approuter not seen. Unit-tested only: never run on a landscape; the opt-in Postgres
+    and HANA suites and the HDI deploy of generation 20 were not run
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
     (the `user` scope) and `advanced`, granted by the `developer` OR the
     `admin` scope (`is_developer`; without an XSUAA validator everyone is
@@ -5464,7 +5840,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
 - `templates/admin.html` — Admin UI (single-page, vanilla JS); an "Available to
   Joule" checkbox (`agent-expose-joule`, with a hint that it needs an API slug and
   that answers leave the app to SAP Joule), always sent as `expose_joule`, and a
-  "Joule" tag on the list row; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
+  "Joule" tag on the list row; a "Safe for channels" checkbox
+  (`agent-channel-safe`, with the hint `agent-channel-safe-hint`: it answers in
+  team channels without asking first and covers the agents it delegates to),
+  always sent as the boolean `channel_safe` (a loaded agent without the key is
+  off), and a "Safe for channels" tag (`channel-safe-tag`) on the list row; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
   catalogue services to an agent (checkbox list and Allow writes), the
   catalogue itself is edited only in `ui5-admin/`. An agent save or delete
   reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
@@ -5714,6 +6094,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     value for an absent key; a 422 on it shows in a `MessageStrip`, as
     `share_tools`) and a "Joule" `ObjectStatus` on the list row
     (`AgentJourney.ts`, `FakeBackend.ts`)
+  - "Safe for channels" (`channel_safe`, team channels of the web chat): a
+    `Switch` `agentChannelSafe` on the agent page with the hint
+    `agentChannelSafeHint` (i18n `channelSafe`, `channelSafeHint`), always sent
+    as a boolean (an agent loaded without the key is off), and a "Safe for
+    channels" `ObjectStatus` (`channelSafeTag`, state Information) on the list
+    row (`AgentJourney.ts`, `FakeBackend.ts`)
   - Invoke API panel on the agent page (`model/invokeSettings.ts`, after Job
     settings): the switch "Expose to the invoke API" (disabled without an API
     slug, with the reason shown; stays enabled while on so it can always be
@@ -6433,7 +6819,33 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   it is in no log line, not in the bundle export and not copied by
   `scripts/copy_registry_config.py`.
   Rollback: an older version ignores the column. Not run on a landscape; the
-  opt-in Postgres and HANA suites and the HDI deploy of generation 19 were not run
+  opt-in Postgres and HANA suites and the HDI deploy of generation 19 were not run;
+  2.64.0 adds team channels to the web chat (`agents/webchat/channels_store.py`,
+  `channel_queue.py`, `channel_rules.py`, `channel_runner.py`, `channel_live.py`,
+  `channel_routes.py`, `static/chat/channels.js`, `render/channelView.js`,
+  `render/channelMembers.js`, `mentionPicker.js`, `idle.js`): several people and
+  several admin agents in one conversation, an agent answering only when
+  @mentioned, as the person whose message started the chain, with up to 5
+  hand-offs, a confirmation before an agent that acts as the signed-in user runs
+  (unless an admin marked it "Safe for channels", the new per-agent switch of
+  both admin UIs), a known-users search and an invite link, and a live stream
+  per member. `chat_conversations.kind`, four `chat_messages` columns,
+  `agent_configs.channel_safe` and five new tables (`chat_channel_members`,
+  `chat_channel_agents`, `chat_channel_invites`, `chat_known_users`,
+  `chat_channel_mentions`): HANA schema generation 20, the columns added in place
+  by the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`; no new
+  resource, scope, role, environment variable or approuter route (`/chat/api`
+  goes through the catch-all route, scope `user`). Personal data: every signed-in
+  web chat user's user id, name, e-mail and advanced flag are stored in
+  `chat_known_users` (searchable by any signed-in user with 3 or more
+  characters, at most 10 results; never purged), and each channel message keeps
+  its author's user id and name; an agent's answer, read as the person who
+  mentioned it, is visible to every member. Rollback: an older version does not
+  know `kind`, so it lists a channel as its owner's ordinary chat, and its
+  retention purge deletes a channel's conversation row without the channel
+  child tables (they stay as orphans); delete the channels before a rollback.
+  Not run on a landscape; the opt-in Postgres and HANA suites and the HDI deploy
+  of generation 20 were not run
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -6780,6 +7192,26 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    worded for the kind. The route answers the item
    (text, question, note, answer), and the page reloads its list and shows the
    item read-only.
+13. `POST /chat/api/channels/{id}/messages` (a member of a team channel, as a
+   signed-in user): the caller's known-user row is refreshed from the token's
+   claims -> the multipart form is read (the chat's limits) -> under the channel
+   lock, in one transaction: the message with its author and position, its
+   uploads, one `queued` mention per current channel agent it @mentions (past
+   the open caps `skipped`), the channel's `updated_at` and the poster's read
+   marker; right before the commit the chain (the caller's principal, claims,
+   JWT and base URL) is registered in memory -> 201 `{message, mentions}`, the
+   message and mentions broadcast on the channel's stream, the channel's worker
+   woken. The worker (an empty context) takes the oldest queued mention, checks
+   membership, the agent, the chain's token and the advanced rule, and either
+   moves it to `awaiting_confirm` (an agent that acts as the signed-in user and
+   is not `channel_safe`; `POST .../mentions/{mid}/confirm` by the person who
+   asked queues it again) or takes the run lock, writes the agent's `running`
+   message and starts the web chat turn of `admin:<agent>` with the channel
+   prompt, the chain's identity bound in its own task; the turn's events go to
+   every member's stream with `mention_id`, the stored answer as `message`
+   before `done`; after 600 s it is cancelled. A `done` answer that mentions
+   other channel agents queues hand-offs in the same chain (depth + 1, at most 5
+   in all), which run as the same person; then the next queued mention.
 
 ## Running locally
 ```bash

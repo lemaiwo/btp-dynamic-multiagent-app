@@ -2,7 +2,7 @@
 // thumbnail fetched as a blob (the file route needs the X-Requested-With
 // header, which an <img src> cannot send).
 
-import { fileUrl, fetchFileBlob } from '../api.js';
+import { fileHref, fetchFileBlob } from '../api.js';
 import { formatSize, fileKind, isImageType } from '../util.js';
 import { isDashboardFile, dashboardStem } from './dashboard.js';
 
@@ -29,11 +29,12 @@ function icon(kind) {
 
 const thumbs = new Map(); // file id -> object URL promise
 
-function thumbnail(id) {
-  if (!thumbs.has(id)) {
-    thumbs.set(id, fetchFileBlob(id).then((b) => URL.createObjectURL(b)).catch(() => null));
+function thumbnail(id, href) {
+  const key = href || id;
+  if (!thumbs.has(key)) {
+    thumbs.set(key, fetchFileBlob(id, href).then((b) => URL.createObjectURL(b)).catch(() => null));
   }
-  return thumbs.get(id);
+  return thumbs.get(key);
 }
 
 export const NOT_IN_CONTEXT = 'not in context';
@@ -63,7 +64,8 @@ export function fileCard(file, { excludedIds, onOpen } = {}) {
   tile.className = 'file-tile';
   tile.appendChild(icon(kind));
   if (id && isImageType(file.media_type)) {
-    thumbnail(id).then((url) => {
+    const inline = fileHref(file, true);
+    thumbnail(id, inline.startsWith('/chat/api/channels/') ? inline : null).then((url) => {
       if (!url) return;
       const img = document.createElement('img');
       img.src = url;
@@ -101,7 +103,7 @@ export function fileCard(file, { excludedIds, onOpen } = {}) {
   if (id) {
     const a = document.createElement('a');
     a.className = 'file-download';
-    a.href = fileUrl(id);
+    a.href = fileHref({ ...file, id });
     a.setAttribute('download', file.name || '');
     a.textContent = 'Download';
     a.setAttribute('aria-label', `Download ${file.name || 'file'}`);

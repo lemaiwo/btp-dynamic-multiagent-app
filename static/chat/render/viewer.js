@@ -17,7 +17,9 @@
 //     noteSend(),               // a message was sent: auto-open is allowed again
 //     autoOpen(message),        // at `done` of a turn: open what decision 3 says, unless closed by the user
 //   }
-//   `api` = { filePreview(id), fileUrl(id, inline), fetchFileBlob(id) } (defaults to ../api.js);
+//   `api` = { filePreview(id), fileUrl(id, inline), fetchFileBlob(id, href) } (defaults to ../api.js;
+//   with `fileHref(file, inline)` and `filePreviewFor(file)` a file item that carries a channel
+//   `url` is downloaded, shown and previewed through its channel's routes);
 //   `onToggle(open)` is called on every open/close; `onClose()` after a close.
 // Pure helpers (exported for the tests): viewerItems, codeBlocks,
 // codeDownloadName, autoOpenItem, parseCsv, sheetTable, codeBody, MAX_ITEMS,
@@ -414,9 +416,13 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
   let seq = 0;
   let objectUrl = null;
   const closedByUser = new Set(); // conversation ids
-  const previews = new Map(); // file id -> preview answer (successes only)
+  const previews = new Map(); // file id (a channel file: its url) -> preview answer (successes only)
   let dashSpec = null; // the spec of the dashboard shown, for "Download HTML"
   const theme = () => (document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light');
+  // a channel's file carries its channel `url`: its download, inline view and preview go there
+  const hrefOf = (item, inline = false) => (typeof api.fileHref === 'function' ? api.fileHref(item, inline) : api.fileUrl(item.id, inline));
+  const previewOf = (item) => (typeof api.filePreviewFor === 'function' ? api.filePreviewFor(item) : api.filePreview(item.id));
+  const cacheKey = (item) => (typeof item.url === 'string' && item.url ? `url:${item.url}` : String(item.id));
 
   function all() { return [...items.files, ...items.code]; }
 
@@ -465,7 +471,7 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
     const text = status === 415 ? TEXT_NO_PREVIEW : status === 422 ? TEXT_UNREADABLE : TEXT_PREVIEW_FAILED;
     box.appendChild(el('p', null, text));
     const a = el('a', 'btn small', 'Download');
-    a.href = api.fileUrl(item.id);
+    a.href = hrefOf(item);
     a.setAttribute('download', item.name || '');
     box.appendChild(a);
     return box;
@@ -474,7 +480,8 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
   function inlineBody(preview, item) {
     const mt = String(preview.media_type || item.media_type || '');
     const wrap = el('div', 'viewer-inline');
-    const url = typeof preview.url === 'string' && preview.url.startsWith('/chat/api/files/') ? preview.url : api.fileUrl(item.id, true);
+    const own = hrefOf(item, true);
+    const url = !item.url && typeof preview.url === 'string' && preview.url.startsWith('/chat/api/files/') ? preview.url : own;
     if (mt === 'application/pdf') {
       const frame = el('iframe', 'viewer-frame');
       frame.title = item.name || 'PDF';
@@ -485,7 +492,7 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
       img.alt = item.name || '';
       wrap.appendChild(img);
       const mine = seq;
-      Promise.resolve(api.fetchFileBlob ? api.fetchFileBlob(item.id) : null).then((blob) => {
+      Promise.resolve(api.fetchFileBlob ? api.fetchFileBlob(item.id, item.url ? own : undefined) : null).then((blob) => {
         if (mine !== seq) return;
         if (!blob) { img.src = url; return; }
         revoke();
@@ -536,7 +543,7 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
       downloadCode.setAttribute('aria-label', `Download ${item.name}`);
     } else {
       meta.textContent = item.size != null ? formatSize(item.size) : '';
-      download.href = api.fileUrl(item.id);
+      download.href = hrefOf(item);
       download.setAttribute('download', item.name || '');
       download.setAttribute('aria-label', `Download ${item.name}`);
     }
@@ -552,17 +559,17 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
       body.replaceChildren(codeBody(item.code, item.lang));
       return;
     }
-    if (previews.has(item.id)) {
-      body.replaceChildren(previewBody(previews.get(item.id), item));
+    if (previews.has(cacheKey(item))) {
+      body.replaceChildren(previewBody(previews.get(cacheKey(item)), item));
       return;
     }
     const loading = el('p', 'viewer-muted viewer-loading', TEXT_LOADING);
     loading.setAttribute('role', 'status');
     body.replaceChildren(loading);
     try {
-      const preview = await api.filePreview(item.id);
+      const preview = await previewOf(item);
       if (mine !== seq) return;
-      if (preview && typeof preview === 'object') previews.set(item.id, preview);
+      if (preview && typeof preview === 'object') previews.set(cacheKey(item), preview);
       body.replaceChildren(previewBody(preview, item));
     } catch (e) {
       if (mine !== seq) return;

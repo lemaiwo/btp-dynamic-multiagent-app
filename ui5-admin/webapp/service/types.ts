@@ -333,6 +333,11 @@ export interface AgentInput {
      * `share_tools`) for an agent whose Bitbucket entry approves. Optional on
      * the wire (an absent key keeps what is stored); the form always sends it. */
     share_tools?: boolean;
+    /** "Safe for channels" (team channels): the agent answers in a web chat
+     * channel without first asking the person who mentioned it to confirm
+     * (its answer is visible to every channel member). Optional on the wire
+     * (an absent key keeps what is stored); the form always sends it. */
+    channel_safe?: boolean;
     expose_api: boolean;
     api_slug: string;
     run_as_principal: string;

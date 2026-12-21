@@ -79,6 +79,11 @@
                                     tooltip="{i18n>shareToolsTagTooltip}"
                                     state="Information"
                                     visible="{= ${agents>share_tools} === true }" />
+                                <ObjectStatus
+                                    text="{i18n>channelSafeTag}"
+                                    tooltip="{i18n>channelSafeTagTooltip}"
+                                    state="Information"
+                                    visible="{= ${agents>channel_safe} === true }" />
                             </VBox>
                             <HBox>
                                 <Button

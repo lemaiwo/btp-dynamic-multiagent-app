@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import json
 import unicodedata
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -30,6 +31,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.auth import current_principal
 from agents.db import (
+    ChatChannelAgent,
+    ChatChannelInvite,
+    ChatChannelMember,
+    ChatChannelMention,
     ChatConversation,
     ChatFile,
     ChatMessage,
@@ -47,7 +52,7 @@ MAX_TITLE_CHARS = 120
 MAX_MESSAGES = 500
 DEFAULT_LIST = 50
 MAX_LIST = 100
-_LIKE_ESCAPE = "\\"
+LIKE_ESCAPE = "\\"
 # Days a conversation is kept after its last activity; 0 keeps them all.
 # Read at import (a non-integer is the default, with a warning).
 CHAT_RETENTION_DAYS = env_int("CHAT_RETENTION_DAYS", 180, minimum=0)
@@ -88,6 +93,10 @@ def title_from(text: str) -> str:
 # Conversations
 # ---------------------------------------------------------------------------
 ORCHESTRATOR_NAME = "Orchestrator"
+# The kind of a regular conversation. Every read here is of this kind only:
+# a team channel (kind ``channel``, ``agents/webchat/channels_store.py``) is
+# never a chat, so the chat routes answer its id with their usual 404.
+CHAT = "chat"
 # ``update_conversation``: leave ``agent_ref`` as it is.
 KEEP = object()
 
@@ -130,9 +139,9 @@ async def create_conversation(
     return conv
 
 
-def _like(q: str) -> str:
-    escaped = (q.replace(_LIKE_ESCAPE, _LIKE_ESCAPE * 2)
-               .replace("%", _LIKE_ESCAPE + "%").replace("_", _LIKE_ESCAPE + "_"))
+def like_pattern(q: str) -> str:
+    escaped = (q.replace(LIKE_ESCAPE, LIKE_ESCAPE * 2)
+               .replace("%", LIKE_ESCAPE + "%").replace("_", LIKE_ESCAPE + "_"))
     return f"%{escaped.lower()}%"
 
 
@@ -141,10 +150,11 @@ async def list_conversations(
     limit: int = DEFAULT_LIST, before: datetime | None = None,
 ) -> list[ChatConversation]:
     """The caller's conversations, newest activity first."""
-    stmt = select(ChatConversation).where(ChatConversation.principal == principal)
+    stmt = select(ChatConversation).where(ChatConversation.principal == principal,
+                                          ChatConversation.kind == CHAT)
     if q:
         stmt = stmt.where(
-            func.lower(ChatConversation.title).like(_like(q), escape=_LIKE_ESCAPE)
+            func.lower(ChatConversation.title).like(like_pattern(q), escape=LIKE_ESCAPE)
         )
     if before is not None:
         stmt = stmt.where(ChatConversation.updated_at < before)
@@ -159,7 +169,8 @@ async def get_conversation(
     """The conversation, only when the caller owns it."""
     row = await db.execute(
         select(ChatConversation).where(
-            ChatConversation.id == cid, ChatConversation.principal == principal
+            ChatConversation.id == cid, ChatConversation.principal == principal,
+            ChatConversation.kind == CHAT,
         ).execution_options(populate_existing=True)
     )
     return row.scalar_one_or_none()
@@ -193,8 +204,11 @@ async def update_conversation(
     return fresh if fresh is not None else conv
 
 
-async def _delete_children(db: AsyncSession, ids: list[str]) -> None:
-    for model in (ReconcileRun, ChatFile, ChatMessage):
+async def delete_children(db: AsyncSession, ids: list[str]) -> None:
+    """The rows of every child table of these conversations, the team
+    channels' included (the retention purge reaches channels too)."""
+    for model in (ReconcileRun, ChatFile, ChatMessage, ChatChannelMention,
+                  ChatChannelInvite, ChatChannelAgent, ChatChannelMember):
         await db.execute(
             delete(model).where(model.conversation_id.in_(ids))
             .execution_options(synchronize_session=False)
@@ -207,13 +221,13 @@ async def delete_conversation(db: AsyncSession, cid: str, principal: str) -> boo
     result = await db.execute(
         delete(ChatConversation)
         .where(ChatConversation.id == cid, ChatConversation.principal == principal,
-               ChatConversation.status != "running")
+               ChatConversation.kind == CHAT, ChatConversation.status != "running")
         .execution_options(synchronize_session=False)
     )
     if not result.rowcount:
         await db.rollback()
         return False
-    await _delete_children(db, [cid])
+    await delete_children(db, [cid])
     await db.commit()
     return True
 
@@ -439,23 +453,36 @@ async def finish_turn(
     content: str | None, parts: list[dict[str, Any]], model_json: str | None,
     error: str | None, title: str | None,
     model_usage: list[dict[str, Any]] | None = None,
+    release_lock: bool | Callable[[], bool] = True,
 ) -> None:
-    """Store the assistant message's outcome and release the run lock; a
+    """Store the assistant message's outcome and release the run lock (not
+    when ``release_lock`` is false, or a callable that answers false when it
+    is asked right before the write: a turn that was given up meanwhile,
+    whose lock its owner already released and may have taken again); a
     ``title`` replaces the default title only. ``model_usage``: the turn's
     per-model ledger rows, written after that commit in a transaction of
     their own (no FK: they survive the conversation's purge); a ledger
-    failure is logged and never loses the turn."""
+    failure is logged and never loses the turn. A team channel's turn keeps
+    no ``model_json``: nothing reads a channel's history (each turn is
+    prompted from the thread), and for an agent run straight it would hold
+    every tool return, data read as the person who asked."""
+    kind = (await db.execute(
+        select(ChatConversation.kind).where(ChatConversation.id == conversation_id)
+    )).scalar_one_or_none()
+    if kind not in (None, CHAT):
+        model_json = None
     await db.execute(
         update(ChatMessage).where(ChatMessage.id == message_id)
         .values(status=status, content=content, parts_json=json.dumps(parts),
                 model_json=model_json, error=(error or None) and error[:400])
         .execution_options(synchronize_session=False)
     )
-    await db.execute(
-        update(ChatConversation).where(ChatConversation.id == conversation_id)
-        .values(status="idle", updated_at=utcnow())
-        .execution_options(synchronize_session=False)
-    )
+    if release_lock() if callable(release_lock) else release_lock:
+        await db.execute(
+            update(ChatConversation).where(ChatConversation.id == conversation_id)
+            .values(status="idle", updated_at=utcnow())
+            .execution_options(synchronize_session=False)
+        )
     if title:
         await db.execute(
             update(ChatConversation)
@@ -476,9 +503,15 @@ async def finish_turn(
 
 
 async def get_file(db: AsyncSession, fid: str, principal: str) -> ChatFile | None:
-    """The file with its bytes, only when the caller owns it."""
+    """The file with its bytes, only when the caller owns it and it belongs
+    to a chat conversation: a team channel's files are served by the
+    member-checked channel routes only (a removed member keeps no access
+    through the files their turns made)."""
     row = await db.execute(
-        select(ChatFile).where(ChatFile.id == fid, ChatFile.principal == principal)
+        select(ChatFile)
+        .join(ChatConversation, ChatConversation.id == ChatFile.conversation_id)
+        .where(ChatFile.id == fid, ChatFile.principal == principal,
+               ChatConversation.kind == CHAT)
     )
     return row.scalar_one_or_none()
 
@@ -534,7 +567,7 @@ async def purge_older_than(db: AsyncSession, days: int) -> int:
         )).scalars().all())
         removed = [cid for cid in chunk if cid not in kept]
         if removed:
-            await _delete_children(db, removed)
+            await delete_children(db, removed)
         removed_total += len(removed)
     await db.commit()
     return removed_total

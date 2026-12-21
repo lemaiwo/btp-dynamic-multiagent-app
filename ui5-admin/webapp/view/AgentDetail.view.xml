@@ -95,6 +95,15 @@
                                 visible="{= !!${agent>/errors/share_tools} }"
                                 class="sapUiTinyMarginTop" />
                         </VBox>
+
+                        <Label text="{i18n>channelSafe}" labelFor="agentChannelSafe" />
+                        <VBox>
+                            <Switch
+                                id="agentChannelSafe"
+                                state="{agent>/data/channel_safe}"
+                                ariaDescribedBy="agentChannelSafeHint" />
+                            <Text id="agentChannelSafeHint" text="{i18n>channelSafeHint}" class="sapUiTinyMarginTop" />
+                        </VBox>
                     </f:SimpleForm>
                 </Panel>
 

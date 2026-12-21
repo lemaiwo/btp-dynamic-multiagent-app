@@ -24,7 +24,7 @@ function generatedFiles(message) {
   for (const p of message.parts || []) {
     if (p.type === 'file' && !seen.has(p.file_id)) {
       seen.add(p.file_id);
-      out.push({ id: p.file_id, name: p.name, media_type: p.media_type, size: p.size, title: p.title, widgets: p.widgets });
+      out.push({ id: p.file_id, name: p.name, media_type: p.media_type, size: p.size, title: p.title, widgets: p.widgets, ...(typeof p.url === 'string' ? { url: p.url } : {}) });
     }
   }
   for (const f of message.files || []) {
@@ -127,6 +127,15 @@ export function usageLine(usage) {
   el.title = [...lines, total].join('\n');
   el.setAttribute('aria-label', `Usage: ${el.textContent}. ${lines.join('; ')}`);
   return el;
+}
+
+/**
+ * Fill an answer element (an element holding `.from`, `.activity-slot`,
+ * `.body`, `.files-slot`, `.error-slot` and `.usage-slot`) from a message;
+ * only the parts that changed are rebuilt. Also used by the channel view.
+ */
+export function updateAnswer(el, message, live, agentName = 'Agents', opts = {}) {
+  updateAssistant(el, message, live, agentName, opts);
 }
 
 function updateAssistant(el, message, live, agentName = 'Agents', { onOpenFile = null, onOpenCode = null } = {}) {
