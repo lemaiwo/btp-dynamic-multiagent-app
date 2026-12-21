@@ -29,6 +29,7 @@ from agents.access import caller_is_developer
 from agents.auth import current_claims, require_user
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
+from agents.webchat import channel_live as live
 from agents.webchat import channel_queue as cq
 from agents.webchat import channel_runner, run, store, uploads
 from agents.webchat import channels_store as cs
@@ -205,6 +206,7 @@ async def delete_channel(cid: str) -> Response:
         deleted = await cs.delete_channel(db, cid)
     if not deleted:
         raise HTTPException(status_code=409, detail=cs.RUNNING)
+    live.close_channel(cid)
     return Response(status_code=204)
 
 
@@ -232,6 +234,7 @@ async def remove_member(cid: str, member: str) -> Response:
             await cs.remove_member(db, cid, member)
         except cs.ChannelRefused as refused:
             raise _refused(refused) from None
+    live.close_member(cid, member)
     return Response(status_code=204)
 
 
@@ -244,6 +247,7 @@ async def leave_channel(cid: str) -> Response:
             await cs.remove_member(db, cid, principal, leaving=True)
         except cs.ChannelRefused as refused:
             raise _refused(refused) from None
+    live.close_member(cid, principal)
     return Response(status_code=204)
 
 
@@ -360,8 +364,7 @@ async def confirm_mention(cid: str, mid: str, body: ConfirmIn) -> dict[str, Any]
 async def channel_stream(cid: str) -> Response:
     principal = store.caller()
     await _member(cid, principal)
-    queue = channel_runner.subscribe(cid)
-    return StreamingResponse(channel_runner.stream(cid, principal, queue),
+    return StreamingResponse(live.stream(cid, principal),
                              media_type="text/event-stream", headers=run.SSE_HEADERS)
 
 

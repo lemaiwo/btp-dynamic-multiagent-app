@@ -1,0 +1,165 @@
+"""The live side of team channels: who listens to which channel and the SSE
+body of one member (design 2026-12-20, ``docs/designs`` local).
+
+Subscribers are kept per channel AND per person, so a removed member's (or
+one who left) streams are closed at once (:func:`close_member`), and a
+deleted channel's all of them (:func:`close_channel`). Each stream also
+re-checks the membership every :data:`MEMBER_CHECK_SECONDS`, whatever the
+traffic, before it sends anything more (a removal by any other path).
+
+A subscriber's queue is bounded (:data:`MAX_QUEUED`); one that falls that far
+behind is dropped (its stream ends; the client reconnects and catches up with
+``GET .../messages?after=``). The subscription is made inside the response
+body, so a client gone before the first send leaves nothing behind. Per
+process (one app instance, like the runner).
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+from collections.abc import AsyncIterator
+from dataclasses import dataclass, field
+from typing import Any
+
+from agents.db import SessionLocal
+from agents.webchat import channels_store as cs
+from agents.webchat import run
+
+logger = logging.getLogger(__name__)
+
+PING_SECONDS = 15.0
+MEMBER_CHECK_SECONDS = 15.0
+MAX_QUEUED = 1000
+REPLAYED = MAX_QUEUED // 2
+_END = object()
+
+
+@dataclass(eq=False)
+class Subscriber:
+    principal: str
+    queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=MAX_QUEUED))
+    closed: bool = False
+
+    def close(self) -> None:
+        """End the stream: it sends nothing more, at once."""
+        self.closed = True
+        try:
+            self.queue.put_nowait(_END)  # wakes a stream waiting for the next event
+        except asyncio.QueueFull:
+            pass  # a full queue wakes it anyway
+
+
+# channel id -> principal -> that person's open streams.
+_subscribers: dict[str, dict[str, set[Subscriber]]] = {}
+# channel id -> the running turn's events so far (a late subscriber gets them).
+_live: dict[str, list[tuple[str, dict[str, Any]]]] = {}
+
+
+def _all(cid: str) -> list[Subscriber]:
+    return [s for subs in _subscribers.get(cid, {}).values() for s in subs]
+
+
+def _remove(cid: str, sub: Subscriber) -> None:
+    people = _subscribers.get(cid)
+    if people is None:
+        return
+    subs = people.get(sub.principal)
+    if subs is not None:
+        subs.discard(sub)
+        if not subs:
+            people.pop(sub.principal, None)
+    if not people:
+        _subscribers.pop(cid, None)
+
+
+def broadcast(cid: str, event: str, data: dict[str, Any]) -> None:
+    """Send one event to every open stream of the channel; a subscriber whose
+    queue is full is dropped."""
+    for sub in _all(cid):
+        if sub.closed:
+            continue
+        try:
+            sub.queue.put_nowait((event, data))
+        except asyncio.QueueFull:
+            logger.info("channel stream: a subscriber fell behind and was dropped")
+            sub.close()
+            _remove(cid, sub)
+
+
+def subscribe(cid: str, principal: str) -> Subscriber:
+    """A new subscriber, given (the newest part of) the running turn's
+    events so far first."""
+    sub = Subscriber(principal)
+    for item in _live.get(cid, [])[-REPLAYED:]:
+        sub.queue.put_nowait(item)
+    _subscribers.setdefault(cid, {}).setdefault(principal, set()).add(sub)
+    return sub
+
+
+def unsubscribe(cid: str, sub: Subscriber) -> None:
+    sub.closed = True
+    _remove(cid, sub)
+
+
+def close_member(cid: str, principal: str) -> None:
+    """Close every stream of ``principal`` in the channel (removed, or left)."""
+    for sub in list(_subscribers.get(cid, {}).get(principal, ())):
+        sub.close()
+        _remove(cid, sub)
+
+
+def close_channel(cid: str) -> None:
+    for sub in _all(cid):
+        sub.close()
+    _subscribers.pop(cid, None)
+    _live.pop(cid, None)
+
+
+def live_log(cid: str) -> list[tuple[str, dict[str, Any]]]:
+    """Start the running turn's event log of the channel."""
+    log: list[tuple[str, dict[str, Any]]] = []
+    _live[cid] = log
+    return log
+
+
+def end_live_log(cid: str, log: list[tuple[str, dict[str, Any]]]) -> None:
+    if _live.get(cid) is log:
+        _live.pop(cid, None)
+
+
+async def _still_member(cid: str, principal: str) -> bool:
+    try:
+        async with SessionLocal() as db:
+            return await cs.membership(db, cid, principal) is not None
+    except Exception as exc:  # noqa: BLE001 - a read failure keeps the stream
+        logger.warning("channel stream: membership check failed (%s)", type(exc).__name__)
+        return True
+
+
+async def stream(cid: str, principal: str) -> AsyncIterator[bytes]:
+    """The SSE body of one member: the channel's events and ``: ping`` every
+    :data:`PING_SECONDS`; it ends when the member is no longer one. Binds
+    nothing across its ``yield``."""
+    sub = subscribe(cid, principal)
+    checked = time.monotonic()
+    try:
+        while not sub.closed:
+            try:
+                item = await asyncio.wait_for(sub.queue.get(), PING_SECONDS)
+            except TimeoutError:
+                item = None
+            if sub.closed or item is _END:
+                return
+            if time.monotonic() - checked >= MEMBER_CHECK_SECONDS:
+                if not await _still_member(cid, principal):
+                    return
+                checked = time.monotonic()
+            if item is None:
+                yield b": ping\n\n"
+            else:
+                event, data = item
+                yield run.frame(event, data)
+    finally:
+        unsubscribe(cid, sub)

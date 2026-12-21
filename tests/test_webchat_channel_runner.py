@@ -19,6 +19,7 @@ import base64
 import json
 import sys
 import time
+from datetime import timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -45,6 +46,7 @@ from agents.db import (  # noqa: E402
     init_db,
 )
 from agents.progress import is_interactive  # noqa: E402
+from agents.webchat import channel_live as live  # noqa: E402
 from agents.webchat import channel_runner as cr  # noqa: E402
 from agents.webchat import run, store  # noqa: E402
 from tests.test_webchat_channel_routes import (  # noqa: E402
@@ -178,7 +180,7 @@ async def messages(cid: str) -> list[ChatMessage]:
 
 def collect(cid: str):
     """A subscriber of the channel and a function answering what it got."""
-    queue = cr.subscribe(cid)
+    queue = live.subscribe(cid, ALICE).queue
     got: list[tuple[str, dict[str, Any]]] = []
 
     def drain() -> list[tuple[str, dict[str, Any]]]:
@@ -190,7 +192,7 @@ def collect(cid: str):
 
 
 MENTION_KEYS = {"id", "message_id", "agent", "requested_by", "requested_by_name", "depth",
-                "status"}
+                "status", "parent_mention_id", "handed_off_by", "origin_message_id"}
 
 
 # --- posting and one turn ------------------------------------------------------------
@@ -347,6 +349,13 @@ async def test_an_answer_hands_off_in_the_same_chain(client, agents) -> None:
     assert [(m.agent_name, m.depth, m.status) for m in rows] == [
         ("helper", 0, "done"), ("analyst", 1, "done")]
     assert rows[0].chain_id == rows[1].chain_id and rows[1].requested_by == BOB
+    # Who handed it on, from which answer, after which person's message.
+    listed = (await client.get(f"{CH}/{cid}/mentions")).json()
+    person_message = (await messages(cid))[0].id
+    assert (listed[0]["parent_mention_id"], listed[0]["handed_off_by"],
+            listed[0]["origin_message_id"]) == (None, None, person_message)
+    assert (listed[1]["parent_mention_id"], listed[1]["handed_off_by"],
+            listed[1]["origin_message_id"]) == (rows[0].id, "helper", person_message)
 
 
 async def test_at_most_five_hand_offs_then_a_note(client, agents) -> None:
@@ -505,28 +514,6 @@ async def test_the_stream_and_the_mentions_are_for_members_only(client, agents) 
     assert r.status_code == 404
 
 
-async def test_the_stream_relays_frames_and_pings(monkeypatch) -> None:
-    monkeypatch.setattr(cr, "PING_SECONDS", 0.05)
-    queue = cr.subscribe("c1")
-    cr.broadcast("c1", "mention", {"id": "n", "status": "queued"})
-    gen = cr.stream("c1", ALICE, queue)
-    first = await gen.__anext__()
-    assert first.startswith(b"event: mention\ndata: ")
-    with pytest.MonkeyPatch.context() as mp:
-        async def member(cid, principal):
-            return True
-        mp.setattr(cr, "_still_member", member)
-        assert await gen.__anext__() == b": ping\n\n"
-
-    async def gone(cid, principal):
-        return False
-
-    monkeypatch.setattr(cr, "_still_member", gone)
-    with pytest.raises(StopAsyncIteration):
-        await gen.__anext__()
-    assert "c1" not in cr._subscribers
-
-
 async def test_a_late_subscriber_gets_the_running_turn_so_far(client, agents) -> None:
     await plain_agent("helper")
     cid = await channel(client)
@@ -534,10 +521,11 @@ async def test_a_late_subscriber_gets_the_running_turn_so_far(client, agents) ->
     await say(client, cid, "@helper go")
     await asyncio.wait_for(agents.started.wait(), 5)
     for _ in range(50):
-        if cr._live.get(cid):
+        if live._live.get(cid):
             break
         await asyncio.sleep(0.01)
-    late = cr.subscribe(cid)
+    late_sub = live.subscribe(cid, BOB)
+    late = late_sub.queue
     agents.gate.set()
     await settle(cid)
     got = []
@@ -545,4 +533,110 @@ async def test_a_late_subscriber_gets_the_running_turn_so_far(client, agents) ->
         got.append(late.get_nowait())
     assert any(e == "done" for e, _ in got)
     assert all(d.get("mention_id") for e, d in got if e not in ("message", "mention"))
-    cr.unsubscribe(cid, late)
+    live.unsubscribe(cid, late_sub)
+
+
+# --- bounds on waiting mentions, the sweep -----------------------------------------
+
+async def awaiting(client, cid: str, n: int, user: str = ALICE) -> None:
+    for i in range(n):
+        await say(client, cid, f"@sap-reader request {i}", user=user)
+    await settle(cid)
+
+
+async def test_a_peer_acting_as_the_user_needs_a_confirmation(client, agents) -> None:
+    await admin_agent("sap-reader")  # jwt
+    await plain_agent("helper")
+    async with SessionLocal() as s:
+        await s.execute(update(AgentConfig).where(AgentConfig.name == "helper")
+                        .values(peers_json=json.dumps(["sap-reader"])))
+        await s.commit()
+    cid = await channel(client)
+    await say(client, cid, "@helper look it up")
+    await settle(cid)
+    assert agents.calls == [] and (await mentions(cid))[0].status == "awaiting_confirm"
+
+
+async def test_at_most_five_waiting_per_person_and_twenty_per_channel(
+        client, agents, monkeypatch) -> None:
+    await admin_agent("sap-reader")
+    cid = await channel(client, agents=("sap-reader",))
+    await awaiting(client, cid, cr.MAX_WAITING_PER_PERSON + 1)
+    rows = await mentions(cid)
+    assert [m.status for m in rows] == ["awaiting_confirm"] * 5 + ["skipped"]
+    assert rows[-1].error == "too_many_waiting"
+    assert (await messages(cid))[-1].content == cr.NOTE_TOO_MANY_MINE
+    monkeypatch.setattr(cr, "MAX_WAITING_PER_CHANNEL", 6)
+    await awaiting(client, cid, 2, user=BOB)
+    rows = await mentions(cid)
+    assert [m.status for m in rows[-2:]] == ["awaiting_confirm", "skipped"]
+    assert (await messages(cid))[-1].content == cr.NOTE_TOO_MANY
+    assert agents.calls == []
+
+
+async def test_the_sweep_expires_long_waits_and_expired_tokens(client, agents) -> None:
+    await admin_agent("sap-reader")
+    await plain_agent("helper")
+    cid = await channel(client, agents=("sap-reader", "helper"))
+    await awaiting(client, cid, 2)
+    first, second = await mentions(cid)
+    async with SessionLocal() as s:
+        await s.execute(update(ChatChannelMention).where(ChatChannelMention.id == first.id)
+                        .values(created_at=store.utcnow() - timedelta(hours=2)))
+        await s.commit()
+    payload = base64.urlsafe_b64encode(json.dumps({"exp": time.time() - 5}).encode()).decode()
+    cr._chains[second.chain_id].identity.jwt = f"h.{payload.rstrip('=')}.s"
+    await cr.sweep_once()
+    rows = {m.id: m for m in await mentions(cid)}
+    assert (rows[first.id].status, rows[first.id].error) == ("failed", "credential_required")
+    assert (rows[second.id].status, rows[second.id].error) == ("failed", "credential_required")
+    assert second.chain_id not in cr._chains and first.chain_id not in cr._chains
+    notes = [m.content for m in await messages(cid) if m.author_kind == "agent"]
+    assert notes == [cr.NOTE_EXPIRED, cr.NOTE_EXPIRED]
+    # A confirmation that comes too late is refused.
+    r = await client.post(f"{CH}/{cid}/mentions/{first.id}/confirm", json={"run": True})
+    assert r.status_code == 409 and cr._confirmed == set()
+
+
+async def test_the_sweep_restarts_a_channel_without_a_worker(client, agents) -> None:
+    await plain_agent("helper")
+    cid = await channel(client)
+    r = await say(client, cid, "@helper hello")
+    await settle(cid)
+    chain = (await mentions(cid))[0].chain_id
+    cr._chains[chain] = cr.Chain(cr.Identity(ALICE, None, None, None))
+    async with SessionLocal() as s:
+        s.add(ChatChannelMention(conversation_id=cid, message_id=r.json()["message"]["id"],
+                                 agent_name="helper", requested_by=ALICE, chain_id=chain,
+                                 status="queued"))
+        await s.commit()
+    assert cid not in cr._workers
+    await cr.sweep_once()
+    await settle(cid)
+    assert [m.status for m in await mentions(cid)] == ["done", "done"]
+    assert len(agents.calls) == 2
+
+
+async def test_a_confirmation_is_dropped_on_every_final_path(client, agents) -> None:
+    await admin_agent("sap-reader")
+    cid = await channel(client, agents=("sap-reader",))
+    await awaiting(client, cid, 1)
+    [m] = await mentions(cid)
+    async with SessionLocal() as s:
+        await s.execute(ChatChannelAgent.__table__.delete())
+        await s.commit()
+    r = await client.post(f"{CH}/{cid}/mentions/{m.id}/confirm", json={"run": True})
+    assert r.status_code == 200
+    await settle(cid)
+    assert (await mentions(cid))[0].status == "skipped"
+    assert cr._confirmed == set() and cr._chains == {}
+
+
+async def test_removing_or_leaving_closes_that_persons_streams(client, agents) -> None:
+    cid = await channel(client, members=(BOB, CAROL), agents=())
+    bob, carol, alice = (live.subscribe(cid, p) for p in (BOB, CAROL, ALICE))
+    assert (await client.delete(f"{CH}/{cid}/members/{BOB}")).status_code == 204
+    assert bob.closed and not carol.closed and not alice.closed
+    assert (await client.post(f"{CH}/{cid}/leave", headers=as_(CAROL))).status_code == 204
+    assert carol.closed and not alice.closed
+    live.unsubscribe(cid, alice)

@@ -381,6 +381,8 @@ async def lifespan(app: FastAPI):
     swept_mentions = await channel_runner.sweep_at_startup()
     if swept_mentions:
         logger.info("Marked %d open channel mention(s) as interrupted", swept_mentions)
+    # Its periodic sweep: expired tokens, confirmations waited too long.
+    channel_runner.start()
     if chat_reset:
         logger.info("Reset %d ghost web chat conversation(s) to idle", chat_reset)
     if ide_reset:
