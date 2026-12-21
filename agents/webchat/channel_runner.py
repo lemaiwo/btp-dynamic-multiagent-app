@@ -137,7 +137,7 @@ ERR_UNAVAILABLE = "agent_unavailable"
 ERR_ADVANCED = "advanced_access"
 ERR_NOT_MEMBER = "not_a_member"
 ERR_CREDENTIAL = "credential_required"
-ERR_CANCELED = "canceled"
+ERR_CANCELED = cq.CANCELED
 ERR_RUN_FAILED = "run_failed"
 ERR_TIMEOUT = "timeout"
 ERR_TOO_MANY = "too_many_waiting"
@@ -147,6 +147,8 @@ TURN_CODES = frozenset({ERR_CREDENTIAL, ERR_UNAVAILABLE, "model_unavailable", ER
 NO_MENTION = "No such mention"
 NOT_AWAITING = "This mention is not waiting for a confirmation."
 NOT_OPEN = "This mention has already finished."
+NOTE_CHAIN_CANCELED = ("The rest of this request was canceled: the agents it would still "
+                       "have reached will not answer.")
 
 
 @dataclass
@@ -242,7 +244,11 @@ async def post(cid: str, principal: str, text: str, uploads: list[Upload]) -> cq
     note = NOTE_TOO_MANY_OPEN_MINE if posted.capped_by == cq.PERSON else NOTE_TOO_MANY_OPEN
     for mention in posted.mentions:
         if mention["status"] == cq.SKIPPED:
-            await _note(cid, mention["agent"], mention["id"], note)
+            try:
+                await _note(cid, mention["agent"], mention["id"], note)
+            except Exception as exc:  # noqa: BLE001 - the message is stored
+                logger.warning("channel runner: a note could not be written (%s)",
+                               type(exc).__name__)
     if any(m["status"] == cq.QUEUED for m in posted.mentions):
         wake(cid)
     return posted
@@ -290,11 +296,23 @@ def _confirmed_meanwhile(row: ChatChannelMention | None) -> bool:
             and row.status in (cq.QUEUED, cq.RUNNING))
 
 
+def _stop_turn_of(cid: str, mid: str) -> None:
+    """Cancel the channel's turn when it is ``mid``'s. No await between the
+    check and the cancel: the worker either sees the request right after it
+    starts the turn, or the turn is live here and is cancelled."""
+    if _running.get(cid) == mid:
+        _cancel_requested.add(mid)
+        run.cancel_turn(cid)
+
+
 async def cancel(cid: str, mid: str, principal: str) -> dict[str, Any]:
     """Stop a mention for the person who asked or the channel's owner
     (anyone else: 404): a queued or waiting one is dropped, a running one's
     turn is cancelled (it stores itself). The mention is ``failed`` with
-    ``canceled``; one already final is a 409."""
+    ``canceled``; one already final is a 409. The rest of its chain ends with
+    it: the chain's other open mentions are canceled too (one fixed note),
+    and no hand-off is queued in a chain with a canceled mention
+    (``channel_queue.enqueue_handoffs``)."""
     async with SessionLocal() as db:
         mention = await cq.get_mention(db, cid, mid)
         member = await cs.membership(db, cid, principal)
@@ -303,13 +321,17 @@ async def cancel(cid: str, mid: str, principal: str) -> dict[str, Any]:
         raise cs.ChannelRefused(404, NO_MENTION)
     if not await _finish_mention(cid, mid, cq.OPEN, cq.FAILED, ERR_CANCELED):
         raise cs.ChannelRefused(409, NOT_OPEN)
-    if _running.get(cid) == mid:
-        # No await between: the worker either sees the request right after
-        # it starts the turn, or the turn is live here and is cancelled.
-        _cancel_requested.add(mid)
-        run.cancel_turn(cid)
-    else:
-        await _release_chain(mention.chain_id)
+    _stop_turn_of(cid, mid)
+    async with SessionLocal() as db:
+        others = await cq.open_in_chain_rows(db, mention.chain_id)
+    stopped = 0
+    for row in others:
+        if await _finish_mention(cid, row.id, cq.OPEN, cq.FAILED, ERR_CANCELED):
+            stopped += 1
+            _stop_turn_of(cid, row.id)
+    if stopped:
+        await _note(cid, mention.agent_name, None, NOTE_CHAIN_CANCELED)
+    await _release_chain(mention.chain_id)
     async with SessionLocal() as db:
         row = await cq.get_mention(db, cid, mid)
         return (await cq.mentions_out(db, [row]))[0] if row is not None else {}
@@ -573,9 +595,12 @@ async def _pump(cid: str, mid: str, message_id: str, turn: run.Turn,
     """Relay the turn's events to the channel, each with ``mention_id``;
     the stored answer goes out as ``message`` right before ``done``. The
     turn's ``outcome`` and the code of its ``error`` event. A turn still
-    running after :data:`TURN_SECONDS` is cancelled (it stores itself; its
-    last events are relayed for at most :data:`STOP_WAIT_SECONDS`) and
-    answers ``timeout``."""
+    running after :data:`TURN_SECONDS` is cancelled and answers ``timeout``,
+    unless it stored itself as ``done`` meanwhile (the deadline fired while
+    the answer was being stored): then the answer stands. Either way the
+    relay goes on until the turn has really ended, so the channel's run lock
+    is free before the worker takes the next mention: a later mention waits
+    for a turn that is slow to stop instead of failing on its lock."""
     log = live.live_log(cid)
     try:
         try:
@@ -585,10 +610,8 @@ async def _pump(cid: str, mid: str, message_id: str, turn: run.Turn,
             if not deadline.expired():
                 raise
         run.cancel_turn(cid)
-        with suppress(TimeoutError):
-            async with asyncio.timeout(STOP_WAIT_SECONDS):
-                await _relay(cid, mid, message_id, queue, log)
-        return cq.FAILED, ERR_TIMEOUT
+        status, _code = await _relay(cid, mid, message_id, queue, log)
+        return (cq.DONE, None) if status == cq.DONE else (cq.FAILED, ERR_TIMEOUT)
     except asyncio.CancelledError:
         run.cancel_turn(cid)
         if turn.task is not None:

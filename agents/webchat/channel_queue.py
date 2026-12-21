@@ -49,6 +49,7 @@ SKIPPED = "skipped"
 OPEN = (QUEUED, AWAITING, RUNNING)
 
 INTERRUPTED = "interrupted"
+CANCELED = "canceled"
 TOO_MANY_OPEN = "too_many_open"
 MAX_MENTIONS_LISTED = 200
 # Open (queued, waiting or running) mentions a message may add: per person
@@ -381,10 +382,18 @@ async def enqueue_handoffs(db: AsyncSession, cid: str, message_id: str, agents: 
     agents that are still in the channel, and at most ``max_handoffs``
     hand-offs in the whole chain (counted under the channel lock, so two
     answers of one chain never pass it together). The new mentions, and the
-    agents not handed on to because the chain had used them up."""
+    agents not handed on to because the chain had used them up. A chain with
+    a canceled mention takes no hand-off at all: a cancel ends the chain."""
     try:
         await cs.lock_channel(db, cid)
     except cs.ChannelRefused:
+        return [], []
+    canceled = (await db.execute(
+        select(ChatChannelMention.id)
+        .where(ChatChannelMention.chain_id == chain_id, ChatChannelMention.error == CANCELED)
+        .limit(1))).first()
+    if canceled is not None:
+        await db.rollback()
         return [], []
     current = set(await cs.agent_names(db, cid))
     targets = [a for a in agents if a in current]
@@ -423,6 +432,14 @@ async def move_mention(db: AsyncSession, mid: str, frm: tuple[str, ...], to: str
 async def awaiting_counts(db: AsyncSession, cid: str, principal: str) -> tuple[int, int]:
     """The channel's mentions waiting for a confirmation: the person's, all."""
     return await open_counts(db, cid, principal, (AWAITING,))
+
+
+async def open_in_chain_rows(db: AsyncSession, chain_id: str) -> list[ChatChannelMention]:
+    """The chain's open (queued, waiting or running) mentions."""
+    return list((await db.execute(
+        select(ChatChannelMention)
+        .where(ChatChannelMention.chain_id == chain_id, ChatChannelMention.status.in_(OPEN))
+        .order_by(ChatChannelMention.created_at))).scalars().all())
 
 
 async def open_waiting_in_chain(db: AsyncSession, chain_id: str) -> list[ChatChannelMention]:

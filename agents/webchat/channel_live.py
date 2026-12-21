@@ -33,6 +33,11 @@ logger = logging.getLogger(__name__)
 PING_SECONDS = 15.0
 MEMBER_CHECK_SECONDS = 15.0
 MAX_QUEUED = 1000
+# A stream ends after this long (the client reconnects, is authenticated
+# again and catches up); a person holds at most this many per channel (a new
+# one closes their oldest).
+MAX_STREAM_SECONDS = 1800.0
+MAX_STREAMS_PER_PERSON = 5
 REPLAYED = MAX_QUEUED // 2
 _END = object()
 
@@ -42,6 +47,7 @@ class Subscriber:
     principal: str
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=MAX_QUEUED))
     closed: bool = False
+    opened: float = field(default_factory=time.monotonic)
 
     def close(self) -> None:
         """End the stream: it sends nothing more, at once."""
@@ -96,7 +102,12 @@ def subscribe(cid: str, principal: str) -> Subscriber:
     sub = Subscriber(principal)
     for item in list(_live.get(cid, ())):
         sub.queue.put_nowait(item)
-    _subscribers.setdefault(cid, {}).setdefault(principal, set()).add(sub)
+    mine = _subscribers.setdefault(cid, {}).setdefault(principal, set())
+    while len(mine) >= MAX_STREAMS_PER_PERSON:
+        oldest = min(mine, key=lambda s: s.opened)
+        oldest.close()
+        mine.discard(oldest)
+    mine.add(sub)
     return sub
 
 
@@ -142,8 +153,9 @@ async def _still_member(cid: str, principal: str) -> bool:
 
 async def stream(cid: str, principal: str) -> AsyncIterator[bytes]:
     """The SSE body of one member: the channel's events and ``: ping`` every
-    :data:`PING_SECONDS`; it ends when the member is no longer one. Binds
-    nothing across its ``yield``."""
+    :data:`PING_SECONDS`; it ends when the member is no longer one, and
+    after :data:`MAX_STREAM_SECONDS` in any case (the client reconnects, so
+    its token is validated again). Binds nothing across its ``yield``."""
     sub = subscribe(cid, principal)
     try:
         # Removed between the route's check and the subscription: nothing,
@@ -151,9 +163,13 @@ async def stream(cid: str, principal: str) -> AsyncIterator[bytes]:
         if not await _still_member(cid, principal):
             return
         checked = time.monotonic()
+        ends = sub.opened + MAX_STREAM_SECONDS
         while not sub.closed:
+            left = ends - time.monotonic()
+            if left <= 0:
+                return
             try:
-                item = await asyncio.wait_for(sub.queue.get(), PING_SECONDS)
+                item = await asyncio.wait_for(sub.queue.get(), min(PING_SECONDS, left))
             except TimeoutError:
                 item = None
             if sub.closed or item is _END:

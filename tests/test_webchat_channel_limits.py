@@ -33,7 +33,7 @@ from agents.db import (  # noqa: E402
 )
 from agents.webchat import channel_live as live  # noqa: E402
 from agents.webchat import channel_queue as cq  # noqa: E402
-from agents.webchat import channel_routes  # noqa: E402
+from agents.webchat import channel_routes, store  # noqa: E402
 from agents.webchat import channel_runner as cr  # noqa: E402
 from tests import test_webchat_channel_runner as harness  # noqa: E402
 from tests.test_webchat_channel_routes import (  # noqa: E402
@@ -362,3 +362,137 @@ async def test_a_queued_mention_cannot_be_confirmed_in_advance(client, agents) -
         await s.execute(update(ChatChannelMention).where(ChatChannelMention.id == mid)
                         .values(status="declined"))
         await s.commit()
+
+
+# --- round 2: deadline and cancel edge cases, posting notes, stream bounds -------------
+
+def slow_store(monkeypatch, seconds: float, times: int = 1) -> None:
+    """The first ``times`` turn stores take ``seconds`` (a turn that is
+    storing itself when its deadline fires)."""
+    real = store.finish_turn
+    left = [times]
+
+    async def finish(db, **kw):
+        if left[0] > 0:
+            left[0] -= 1
+            await asyncio.sleep(seconds)
+        return await real(db, **kw)
+
+    monkeypatch.setattr(store, "finish_turn", finish)
+
+
+async def test_a_turn_that_stores_done_after_the_deadline_keeps_its_outcome(
+        client, agents, monkeypatch) -> None:
+    await plain_agent("helper")
+    await plain_agent("analyst")
+    cid = await channel(client, agents=("helper", "analyst"))
+    monkeypatch.setattr(cr, "TURN_SECONDS", 0.3)
+    slow_store(monkeypatch, 0.6)  # the deadline fires while the answer is stored
+    agents.answers = {"helper": ["Over to @analyst."]}
+    await say(client, cid, "@helper go", user=BOB)
+    await settle(cid)
+    rows = await mentions(cid)
+    assert [(m.agent_name, m.status, m.error) for m in rows] == [
+        ("helper", "done", None), ("analyst", "done", None)]
+    assert cr.NOTE_TIMEOUT not in [m.content for m in await messages(cid)]
+
+
+async def test_later_mentions_wait_for_a_turn_that_is_slow_to_stop(
+        client, agents, monkeypatch) -> None:
+    await plain_agent("helper")
+    await plain_agent("analyst")
+    cid = await channel(client, agents=("helper", "analyst"))
+    monkeypatch.setattr(cr, "TURN_SECONDS", 0.3)
+    monkeypatch.setattr(cr, "STOP_WAIT_SECONDS", 0.05)
+    slow_store(monkeypatch, 0.6)  # the stopped turn takes long to store itself
+    agents.gate = asyncio.Event()  # helper hangs until its deadline
+    await say(client, cid, "@helper hang")
+    await say(client, cid, "@analyst next")
+    await asyncio.wait_for(agents.started.wait(), 5)
+    await asyncio.sleep(0.35)
+    agents.gate.set()
+    await settle(cid)
+    rows = await mentions(cid)
+    assert [(m.agent_name, m.status, m.error) for m in rows] == [
+        ("helper", "failed", "timeout"), ("analyst", "done", None)]
+
+
+async def test_a_cancel_ends_the_whole_chain(client, agents) -> None:
+    await plain_agent("helper")
+    await plain_agent("analyst")
+    await plain_agent("expert")
+    cid = await channel(client, agents=("helper", "analyst", "expert"))
+    agents.answers = {"helper": ["Over to @expert."]}
+    agents.gate = asyncio.Event()
+    r = await say(client, cid, "@helper and @analyst", user=BOB)
+    first, second = (m["id"] for m in r.json()["mentions"])
+    await asyncio.wait_for(agents.started.wait(), 5)
+    got = await client.post(f"{CH}/{cid}/mentions/{second}/cancel", headers=as_(BOB))
+    assert got.status_code == 200 and got.json()["error"] == "canceled"
+    agents.gate.set()
+    await settle(cid)
+    rows = await mentions(cid)
+    assert [(m.agent_name, m.status, m.error) for m in rows] == [
+        ("helper", "failed", "canceled"), ("analyst", "failed", "canceled")]
+    assert [c["agent"] for c in agents.calls] == ["helper"]
+    notes = [m.content for m in await messages(cid) if m.content == cr.NOTE_CHAIN_CANCELED]
+    assert len(notes) == 1
+    assert first in {m.id for m in rows} and cr._chains == {}
+
+
+async def test_a_canceled_chain_takes_no_hand_offs(client, agents) -> None:
+    await plain_agent("helper")
+    await plain_agent("analyst")
+    cid = await channel(client, agents=("helper", "analyst"))
+    async with SessionLocal() as s:
+        s.add(ChatChannelMention(conversation_id=cid, message_id="m", agent_name="helper",
+                                 requested_by=ALICE, chain_id="c1", status="failed",
+                                 error="canceled"))
+        await s.commit()
+    async with SessionLocal() as s:
+        made, left = await cq.enqueue_handoffs(s, cid, "m", ["analyst"], requested_by=ALICE,
+                                               chain_id="c1", depth=1, max_handoffs=5)
+    assert (made, left) == ([], [])
+
+
+async def test_a_note_that_cannot_be_written_does_not_fail_the_post(
+        client, agents, monkeypatch) -> None:
+    await plain_agent("helper")
+    cid = await channel(client)
+    monkeypatch.setattr(cq, "MAX_OPEN_PER_PERSON", 0)
+
+    async def broken(*args, **kw):
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(cq, "post_agent_note", broken)
+    r = await say(client, cid, "@helper hi")
+    assert r.status_code == 201, r.text
+    assert r.json()["mentions"][0]["error"] == "too_many_open"
+
+
+async def test_a_stream_ends_after_its_lifetime(monkeypatch) -> None:
+    async def member(cid, principal):
+        return True
+
+    monkeypatch.setattr(live, "_still_member", member)
+    monkeypatch.setattr(live, "PING_SECONDS", 0.05)
+    monkeypatch.setattr(live, "MAX_STREAM_SECONDS", 0.2)
+    frames = []
+
+    async def read() -> None:
+        async for frame in live.stream("c-life", ALICE):
+            frames.append(frame)
+
+    await asyncio.wait_for(read(), 5)
+    assert frames and "c-life" not in live._subscribers
+
+
+def test_at_most_five_streams_per_person_and_channel() -> None:
+    subs = [live.subscribe("c-cap", ALICE) for _ in range(live.MAX_STREAMS_PER_PERSON + 1)]
+    other = live.subscribe("c-cap", BOB)
+    try:
+        assert subs[0].closed and not any(s.closed for s in subs[1:])
+        assert len(live._subscribers["c-cap"][ALICE]) == live.MAX_STREAMS_PER_PERSON
+        assert not other.closed
+    finally:
+        live.close_channel("c-cap")
