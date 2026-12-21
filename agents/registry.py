@@ -93,7 +93,10 @@ _MAX_AUTH_ROUNDS = int(os.environ.get("MCP_AUTH_MAX_ROUNDS", "2"))
 # legitimate configuration — two specialists that can each ask the other a
 # question — so cycles are not rejected at save time. They are bounded here
 # instead.
-_MAX_DELEGATION_DEPTH = int(os.environ.get("AGENT_DELEGATION_MAX_DEPTH", "3"))
+# How deep one delegation chain may go (``peers``); public: the channel
+# runner's confirmation rule follows peers to the same depth.
+MAX_DELEGATION_DEPTH = int(os.environ.get("AGENT_DELEGATION_MAX_DEPTH", "3"))
+_MAX_DELEGATION_DEPTH = MAX_DELEGATION_DEPTH  # the older private name
 _delegation_stack: ContextVar[tuple[str, ...]] = ContextVar(
     "delegation_stack", default=()
 )

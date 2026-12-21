@@ -29,7 +29,7 @@ from agents.access import BASIC, TIERS, caller_is_developer, is_approver
 from agents.auth import current_claims, current_principal, require_user
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
-from agents.webchat import context, preview, run, store, uploads, user_agents
+from agents.webchat import channels_store, context, preview, run, store, uploads, user_agents
 from agents.webchat.routines import MAX_ROUTINES, routines_enabled
 
 logger = logging.getLogger(__name__)
@@ -119,8 +119,21 @@ async def _out(db: Any, conv: Any, principal: str) -> dict[str, Any]:
     return store.conversation_out(conv, names.get(conv.agent_ref))
 
 
+async def _record_known_user() -> None:
+    """Team channels: the signed-in caller becomes a known user (name,
+    e-mail and advanced access from the validated claims), so a channel
+    owner can find and add them. Never fails ``/me``: logged by class."""
+    try:
+        async with SessionLocal() as db:
+            await channels_store.record_caller(db, store.caller(), current_claims.get())
+    except Exception as exc:  # noqa: BLE001 - a side effect of /me
+        logger.warning("webchat: the known user could not be recorded (%s)",
+                       type(exc).__name__)
+
+
 @router.get("/me")
 async def me() -> dict[str, Any]:
+    await _record_known_user()
     return {
         "principal": current_principal.get() or store.LOCAL_PRINCIPAL,
         "models": await run.catalog.listing(),
@@ -137,6 +150,8 @@ async def me() -> dict[str, Any]:
         "max_routines": MAX_ROUTINES,
         # The inbox link (agents/inbox_routes.py): approver or admin.
         "approver": is_approver(current_claims.get()),
+        # Team channels (agents/webchat/channel_routes.py).
+        "channels": True,
     }
 
 
@@ -364,6 +379,12 @@ async def file_preview(fid: str) -> Response:
         row = await store.get_file(db, fid, principal)
     if row is None:
         raise HTTPException(status_code=404, detail=FILE_NOT_FOUND)
+    return await preview_response(row)
+
+
+async def preview_response(row: Any, inline_url: str | None = None) -> JSONResponse:
+    """The preview answer of a stored file (also a team channel's, whose
+    ``inline_url`` replaces the chat download of an ``inline`` preview)."""
     no_store = {"Cache-Control": "private, no-store"}
     try:
         body = await asyncio.to_thread(preview.build_preview, row.media_type, row.name,
@@ -371,4 +392,6 @@ async def file_preview(fid: str) -> Response:
     except preview.PreviewError as refused:
         return JSONResponse(status_code=refused.status, content={"detail": refused.detail},
                             headers=no_store)
+    if inline_url is not None and body.get("kind") == "inline":
+        body = {**body, "url": inline_url}
     return JSONResponse(content=body, headers=no_store)

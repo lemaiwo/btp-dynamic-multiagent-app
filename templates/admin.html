@@ -539,6 +539,8 @@
                 <label><input type="checkbox" id="agent-expose-chat" checked> Available in chat</label>
                 <label><input type="checkbox" id="agent-share-tools"> Tools usable by personal agents</label>
                 <p class="hint" id="agent-share-tools-hint">A personal agent in the web chat may attach this agent's MCP servers and built-ins; not for an agent that approves pull requests</p>
+                <label><input type="checkbox" id="agent-channel-safe"> Safe for channels</label>
+                <p class="hint" id="agent-channel-safe-hint">Answers in team channels without asking the person who mentioned it first. Turn on only for agents whose answers every channel member may see. It also applies to agents this agent delegates to.</p>
                 <label>Tier
                     <select id="agent-tier">
                         <option value="basic">Basic</option>
@@ -816,7 +818,7 @@ async function loadAgents() {
                 <td style="max-width:280px">${escapeHtml(a.description)}${skillChips ? `<div style="margin-top:4px">${skillChips}</div>` : ''}</td>
                 <td style="max-width:260px;word-break:break-all">${urlCell}</td>
                 <td>${authCell}</td>
-                <td><span class="status-badge ${a.enabled ? 'on' : 'off'}">${a.enabled ? 'enabled' : 'disabled'}</span>${a.expose_invoke === true ? ' <span class="status-badge on invoke-tag" title="Exposed to the invoke API">Invoke</span>' : ''}${a.expose_joule === true ? ' <span class="status-badge on joule-tag" title="Available to SAP Joule">Joule</span>' : ''}${a.tier === 'advanced' ? ' <span class="status-badge on tier-tag" title="Reachable only by users with the developer role">Advanced</span>' : ''}${a.share_tools === true ? ' <span class="status-badge on share-tools-tag" title="Tools usable by personal agents in the web chat">Shared tools</span>' : ''}</td>
+                <td><span class="status-badge ${a.enabled ? 'on' : 'off'}">${a.enabled ? 'enabled' : 'disabled'}</span>${a.expose_invoke === true ? ' <span class="status-badge on invoke-tag" title="Exposed to the invoke API">Invoke</span>' : ''}${a.expose_joule === true ? ' <span class="status-badge on joule-tag" title="Available to SAP Joule">Joule</span>' : ''}${a.tier === 'advanced' ? ' <span class="status-badge on tier-tag" title="Reachable only by users with the developer role">Advanced</span>' : ''}${a.share_tools === true ? ' <span class="status-badge on share-tools-tag" title="Tools usable by personal agents in the web chat">Shared tools</span>' : ''}${a.channel_safe === true ? ' <span class="status-badge on channel-safe-tag" title="Answers in team channels without asking first">Safe for channels</span>' : ''}</td>
                 <td class="row-actions">
                     <button class="small secondary" onclick="editAgent(${a.id})">Edit</button>
                     ${a.expose_api ? `<button class="small secondary" onclick="runAgentNow(${a.id})">Run now</button>` : ''}
@@ -2608,6 +2610,7 @@ async function openAgentModal() {
     document.getElementById('agent-expose-chat').checked = true;
     document.getElementById('agent-tier').value = 'basic';
     setShareToolsField(false);
+    setChannelSafeField(false);
     document.getElementById('agent-expose-api').checked = false;
     document.getElementById('agent-api-slug').value = '';
     setInvokeForm(null);
@@ -2753,6 +2756,7 @@ async function editAgent(id) {
     document.getElementById('agent-expose-chat').checked = a.expose_chat !== false;
     document.getElementById('agent-tier').value = a.tier === 'advanced' ? 'advanced' : 'basic';
     setShareToolsField(a.share_tools === true);
+    setChannelSafeField(a.channel_safe === true);
     document.getElementById('agent-expose-api').checked = !!a.expose_api;
     document.getElementById('agent-api-slug').value = a.api_slug || '';
     setInvokeForm(a);
@@ -2798,6 +2802,8 @@ async function saveAgent() {
         tier: document.getElementById('agent-tier').value === 'advanced' ? 'advanced' : 'basic',
         // Always sent as a boolean: an absent key keeps what is stored.
         share_tools: readShareToolsField(),
+        // Always sent as a boolean: an absent key keeps what is stored.
+        channel_safe: readChannelSafeField(),
         expose_api: document.getElementById('agent-expose-api').checked,
         api_slug: document.getElementById('agent-api-slug').value.trim(),
         // Always sent: the server keeps a stored value for an absent key, so
@@ -4588,6 +4594,17 @@ function readShareToolsField() {
     return !!(el && el.checked);
 }
 
+// "Safe for channels" (team channels): the agent answers in a channel without
+// asking the person who mentioned it first. Null-safe like the one above.
+function setChannelSafeField(on) {
+    const el = document.getElementById('agent-channel-safe');
+    if (el) el.checked = on === true;
+}
+function readChannelSafeField() {
+    const el = document.getElementById('agent-channel-safe');
+    return !!(el && el.checked);
+}
+
 // The same fields saveAgent()/saveWorkflow() send, read the same way; kept
 // separate because those bodies are contract-checked by the test suite.
 function detailFormSnapshot(kind) {
@@ -4602,6 +4619,7 @@ function detailFormSnapshot(kind) {
                 model_name: v('agent-model-name'), deep: collectDeep(),
                 enabled: c('agent-enabled'), expose_chat: c('agent-expose-chat'),
                 tier: v('agent-tier'), share_tools: readShareToolsField(),
+                channel_safe: readChannelSafeField(),
                 expose_api: c('agent-expose-api'), api_slug: v('agent-api-slug'),
                 expose_invoke: c('agent-expose-invoke'), expose_joule: readJouleField(),
                 result_schema: v('agent-result-schema'),

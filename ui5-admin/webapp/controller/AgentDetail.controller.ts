@@ -46,6 +46,7 @@ const EMPTY_AGENT: AgentInput = {
     expose_chat: true,
     tier: "basic",
     share_tools: false,
+    channel_safe: false,
     expose_api: false,
     api_slug: "",
     run_as_principal: "",
@@ -254,6 +255,8 @@ export default class AgentDetail extends BaseController {
                 tier: agent.tier === "advanced" ? "advanced" : "basic",
                 // An older server sends no share_tools: off.
                 share_tools: agent.share_tools === true,
+                // An older server sends no channel_safe: off.
+                channel_safe: agent.channel_safe === true,
                 expose_api: agent.expose_api,
                 api_slug: agent.api_slug ?? "",
                 run_as_principal: agent.run_as_principal ?? "",
@@ -1140,6 +1143,7 @@ export default class AgentDetail extends BaseController {
         // Always sent: an absent key keeps what is stored on the server.
         toSave.tier = data.tier === "advanced" ? "advanced" : "basic";
         toSave.share_tools = data.share_tools === true;
+        toSave.channel_safe = data.channel_safe === true;
         toSave.result_schema = invoke.result_schema;
         toSave.invoke_limits = invoke.invoke_limits;
         // Decided before anything is read: whether this save gives writes

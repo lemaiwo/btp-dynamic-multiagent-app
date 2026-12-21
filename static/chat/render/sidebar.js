@@ -266,12 +266,84 @@ export function createSidebar(root, handlers) {
     return li;
   }
 
+  // ---- team channels: a section above the conversations (only when /me says `channels: true`) ----
+  function channelSection(state) {
+    const sec = document.createElement('section');
+    sec.className = 'sb-channels';
+    sec.setAttribute('aria-labelledby', 'sb-channels-title');
+    const head = document.createElement('div');
+    head.className = 'sb-channels-head';
+    const h = document.createElement('h3');
+    h.className = 'sb-group';
+    h.id = 'sb-channels-title';
+    h.textContent = 'Channels';
+    const add = document.createElement('button');
+    add.type = 'button';
+    add.className = 'icon-btn sb-channel-new';
+    add.setAttribute('aria-label', 'New channel');
+    add.title = 'New channel';
+    add.appendChild(svg('M12 5v14M5 12h14', 16));
+    add.addEventListener('click', () => handlers.onNewChannel?.());
+    head.append(h, add);
+    sec.appendChild(head);
+    const channels = Array.isArray(state.channels) ? state.channels : [];
+    if (!channels.length) {
+      const p = document.createElement('p');
+      p.className = 'sb-empty sb-channels-empty';
+      p.textContent = 'No channels yet.';
+      sec.appendChild(p);
+      return sec;
+    }
+    const ul = document.createElement('ul');
+    ul.className = 'sb-items';
+    for (const c of channels) {
+      const active = state.view === 'channel' && state.currentChannelId != null && String(c.id) === String(state.currentChannelId);
+      const li = document.createElement('li');
+      li.className = `conv channel${active ? ' active' : ''}`;
+      const a = document.createElement('a');
+      a.className = 'conv-link channel-link';
+      a.href = `#/ch/${encodeURIComponent(c.id)}`;
+      const hash = document.createElement('span');
+      hash.className = 'channel-hash';
+      hash.setAttribute('aria-hidden', 'true');
+      hash.textContent = '#';
+      const t = document.createElement('span');
+      t.className = 'conv-title';
+      t.textContent = c.name || 'Channel';
+      a.append(hash, t);
+      a.title = c.name || '';
+      const unread = Number.isInteger(c.unread) && c.unread > 0 && !active ? c.unread : 0;
+      if (unread) {
+        const badge = document.createElement('span');
+        badge.className = 'sb-count channel-unread';
+        badge.textContent = unread > 99 ? '99+' : String(unread);
+        badge.setAttribute('aria-hidden', 'true');
+        a.appendChild(badge);
+        a.classList.add('unread');
+      }
+      a.setAttribute('aria-label', unread ? `${c.name || 'Channel'}, ${unread} unread` : (c.name || 'Channel'));
+      if (active) a.setAttribute('aria-current', 'page');
+      a.addEventListener('click', () => handlers.onSelect?.(c.id));
+      if (c.status === 'running') {
+        const dot = document.createElement('span');
+        dot.className = 'dot running small';
+        dot.setAttribute('aria-label', 'an agent is answering');
+        li.appendChild(dot);
+      }
+      li.appendChild(a);
+      ul.appendChild(li);
+    }
+    sec.appendChild(ul);
+    return sec;
+  }
+
   function render(state) {
     current = state;
     const sig = JSON.stringify([
       state.conversations.map((c) => [c.id, c.title, c.updated_at, c.status, c.agent_ref, c.agent_name, c.access]),
       state.query, state.currentId, state.principal, renaming, state.view, state.routines === true,
-      state.approver === true, state.inboxCount ?? null,
+      state.approver === true, state.inboxCount ?? null, state.channelsOn === true, state.currentChannelId ?? null,
+      (state.channels || []).map((c) => [c.id, c.name, c.unread, c.status, c.role]),
     ]);
     if (sig === lastSig) return;
     lastSig = sig;
@@ -290,6 +362,7 @@ export function createSidebar(root, handlers) {
     if (search.value !== state.query) search.value = state.query;
     const groups = groupConversations(filterConversations(state.conversations, state.query));
     list.replaceChildren();
+    if (state.channelsOn === true) list.appendChild(channelSection(state));
     if (!groups.length) {
       const p = document.createElement('p');
       p.className = 'sb-empty';

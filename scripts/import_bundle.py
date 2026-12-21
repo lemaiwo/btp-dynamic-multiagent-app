@@ -18,7 +18,8 @@ gate (``upsert_agent``). A refused agent is rolled back, reported as
 skipped; the others are still imported, and the script exits 1. That differs
 from ``POST /admin/api/import``, which writes nothing at all when any entry is
 refused (one transaction, all-or-nothing). ``expose_invoke`` (and
-``share_tools`` and ``expose_joule``) must be a JSON boolean here: the HTTP import's lax boolean
+``share_tools``, ``expose_joule`` and ``channel_safe``) must be a JSON boolean here: the HTTP
+import's lax boolean
 reads the string "true" as true, so the script refuses any other value rather
 than silently storing "off".
 
@@ -90,6 +91,7 @@ ENABLED_REQUIRED = "enabled: Field required"
 EXPOSE_INVOKE_NOT_BOOLEAN = "expose_invoke: must be a JSON boolean (true or false)"
 SHARE_TOOLS_NOT_BOOLEAN = "share_tools: must be a JSON boolean (true or false)"
 EXPOSE_JOULE_NOT_BOOLEAN = "expose_joule: must be a JSON boolean (true or false)"
+CHANNEL_SAFE_NOT_BOOLEAN = "channel_safe: must be a JSON boolean (true or false)"
 
 
 async def import_bundle(bundle: dict) -> list[str]:
@@ -135,6 +137,11 @@ async def import_bundle(bundle: dict) -> list[str]:
                 failed.append(agent["name"])
                 print(f"  FAIL   agent {agent['name']}: {EXPOSE_JOULE_NOT_BOOLEAN}")
                 continue
+            # And for "Safe for channels".
+            if "channel_safe" in agent and not isinstance(agent["channel_safe"], bool):
+                failed.append(agent["name"])
+                print(f"  FAIL   agent {agent['name']}: {CHANNEL_SAFE_NOT_BOOLEAN}")
+                continue
             try:
                 await upsert_agent(
                     session,
@@ -166,6 +173,8 @@ async def import_bundle(bundle: dict) -> list[str]:
                     # The SAP Joule switch: absent keeps, `upsert_agent`
                     # stores 1 only for the JSON boolean true.
                     **({"expose_joule": agent["expose_joule"]} if "expose_joule" in agent else {}),
+                    # "Safe for channels": absent keeps, stored only for true.
+                    **({"channel_safe": agent["channel_safe"]} if "channel_safe" in agent else {}),
                 )
             except ValueError as e:
                 await session.rollback()

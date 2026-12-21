@@ -179,12 +179,44 @@ def test_generation_18_appends_kind_and_answer_to_workflow_approvals():
 def test_generation_19_appends_decided_by_name_to_workflow_approvals():
     """The decider's name (2.63.0): one nullable column appended to
     ``workflow_approvals`` (HDI alters the table in place); nothing undeployed."""
-    assert GEN == 19
+    assert GEN >= 19
     assert 19 in hana_hdi.load_history()
     lines = [line.strip().rstrip(",")
              for line in FILES["src/workflow_approvals.hdbtable"].splitlines()[1:-1]]
     assert lines[-3:] == ["answer NCLOB", "decided_by_name NVARCHAR(255)",
                           "PRIMARY KEY (id)"]
+
+
+def _columns(table: str) -> list[str]:
+    return [line.strip().rstrip(",")
+            for line in FILES[f"src/{table}.hdbtable"].splitlines()[1:-1]]
+
+
+def test_generation_20_adds_team_channels():
+    """Team channels (2.64.0): columns appended to ``chat_conversations``,
+    ``chat_messages`` and ``agent_configs`` (HDI alters them in place, the
+    NOT NULL ones with their default for the rows already there) and five new
+    tables; nothing undeployed."""
+    assert GEN == 20
+    assert 20 in hana_hdi.load_history()
+    assert _columns("chat_conversations")[-2:] == [
+        "kind NVARCHAR(16) DEFAULT 'chat' NOT NULL", "PRIMARY KEY (id)"]
+    assert _columns("chat_messages")[-5:] == [
+        "author_kind NVARCHAR(16)", "author NVARCHAR(255)", "author_name NVARCHAR(255)",
+        "mention_id NVARCHAR(36)", "PRIMARY KEY (id)"]
+    assert _columns("agent_configs")[-2:] == [
+        "channel_safe INTEGER DEFAULT '0' NOT NULL", "PRIMARY KEY (id)"]
+    for table in ("chat_channel_members", "chat_channel_agents", "chat_channel_invites",
+                  "chat_known_users", "chat_channel_mentions"):
+        assert f"src/{table}.hdbtable" in FILES, table
+    assert "PRIMARY KEY (principal)" in FILES["src/chat_known_users.hdbtable"]
+    assert _columns("chat_channel_mentions")[-3:] == [
+        "finished_at TIMESTAMP", "waiting_since TIMESTAMP", "PRIMARY KEY (id)"]
+    assert FILES["src/uq_chat_channel_members.hdbindex"] == (
+        "UNIQUE INDEX uq_chat_channel_members ON chat_channel_members "
+        "(conversation_id, principal)\n")
+    assert FILES["src/uq_chat_channel_invites_token.hdbindex"] == (
+        "UNIQUE INDEX uq_chat_channel_invites_token ON chat_channel_invites (token_hash)\n")
 
 
 def test_a_unique_constraint_and_a_partial_index_are_plain_unique_indexes():
