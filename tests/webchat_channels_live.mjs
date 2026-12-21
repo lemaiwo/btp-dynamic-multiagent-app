@@ -35,7 +35,7 @@ export async function runChannelLiveSections({ check, eq, dom }) {
     const mount = document.createElement('main');
     document.body.appendChild(mount);
     const idle = fakeIdle();
-    const view = createChannelView(mount, { notify: () => {}, getMe: () => ({ principal: ME }), idle, reconnectMs: [20], readDelay: 10 });
+    const view = createChannelView(mount, { notify: () => {}, getMe: () => ({ principal: ME }), idle, backoff: () => 20, readDelay: 10 });
     const texts = () => [...view.el.querySelectorAll('article.ch-person .ch-text')].map((p) => p.textContent);
     return { calls, hub, routes, view, idle, texts, done: () => { view.close(); mount.remove(); } };
   }
@@ -116,6 +116,50 @@ export async function runChannelLiveSections({ check, eq, dom }) {
       && !t.view.el.querySelector('.ch-earlier').hidden);
     check('the read marker is the newest shown', t.calls.some((c) => c.path === '/channels/c3/read' && c.body.position === 2952));
     t.done();
+  }
+
+  console.log('\n== channels: the members button and a join ==');
+  {
+    const t = setup([person(1)], { 'POST /channels/join': { body: detail } });
+    await t.view.open('c3');
+    await tick(40);
+    const btn = t.view.el.querySelector('.ch-members-btn');
+    check('the members button says "1 person, 1 agent"', btn.getAttribute('aria-label') === 'Members: 1 person, 1 agent');
+    btn.click();
+    await tick(20);
+    const wasOpen = t.view.members.isOpen();
+    const joined = await t.view.join('tok');
+    check('a join link followed while the members panel is open closes the panel', wasOpen && joined?.id === 'c3' && !t.view.members.isOpen());
+    t.done();
+  }
+
+  console.log('\n== channels: the reconnect back-off ==');
+  {
+    // the stream fails 4 times (a stopped server), then opens and ends at once, then opens with an event
+    const seen = [];
+    let fails = 4;
+    const t = setup([person(1)]);
+    const inner = globalThis.fetch;
+    globalThis.fetch = (url, init) => {
+      if (String(url).endsWith('/stream') && fails > 0) { fails -= 1; return Promise.reject(new TypeError('Failed to fetch')); }
+      return inner(url, init);
+    };
+    const view2 = (await import('../static/chat/render/channelView.js')).createChannelView(document.createElement('main'), {
+      notify: () => {}, getMe: () => ({ principal: ME }), readDelay: 10, backoff: (n) => { seen.push(n); return 5; },
+    });
+    t.done();
+    await view2.open('c3');
+    await tick(80);
+    check('a stopped server: the wait grows with every failed attempt', eq(seen, [0, 1, 2, 3]));
+    t.hub.end(); // opened, nothing received, ended at once
+    await tick(40);
+    check('a stream that opened and ended at once does not reset the back-off', seen.at(-1) === 4);
+    t.hub.push('message', { ...person(2), content: 'Hello' });
+    await tick(20);
+    t.hub.end();
+    await tick(40);
+    check('a stream that delivered an event resets it', seen.at(-1) === 0);
+    view2.close();
   }
 
   console.log('\n== channels: the stopped line, once per mention ==');

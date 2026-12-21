@@ -125,11 +125,25 @@ export function absoluteInviteUrl(url, origin) {
 function safeDecode(s) { try { return decodeURIComponent(s); } catch { return s; } }
 export const channelHash = (id) => `#/ch/${encodeURIComponent(id)}`;
 
-/** A channel name: trimmed, 1..120 characters, one line, no control characters. '' when fine. */
+/** A channel name: trimmed, 1..120 characters, one line, no control characters. '' when fine.
+ * Counted as the server counts it, in UTF-16 units (HANA's NVARCHAR counts a character outside
+ * the BMP as two): JS `.length` is that count, so 60 such characters pass and 61 do not. */
 export function validateChannelName(name) {
   const v = typeof name === 'string' ? name.trim() : '';
-  if (!v || Array.from(v).length > 120 || /[\u0000-\u001f\u007f]/.test(v)) return TEXTS.name;
+  if (!v || v.length > 120 || /[\u0000-\u001f\u007f]/.test(v)) return TEXTS.name;
   return '';
+}
+
+/** The wait before reconnect attempt `n` (0 = the first): 1 s doubling to a 30 s ceiling. */
+export function reconnectDelay(n) {
+  const k = Number.isInteger(n) && n > 0 ? Math.min(n, 5) : 0;
+  return Math.min(30000, 1000 * 2 ** k);
+}
+
+/** The members button's accessible name: 'Members: 1 person, 2 agents'; 'Members' with nobody. */
+export function membersLabel(people, agents) {
+  if (!people) return 'Members';
+  return `Members: ${people} ${people === 1 ? 'person' : 'people'}, ${agents} ${agents === 1 ? 'agent' : 'agents'}`;
 }
 
 // The server's rule (agents/webchat/channel_rules.py `parse_mentions`), mirrored exactly:
