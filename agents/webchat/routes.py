@@ -379,6 +379,12 @@ async def file_preview(fid: str) -> Response:
         row = await store.get_file(db, fid, principal)
     if row is None:
         raise HTTPException(status_code=404, detail=FILE_NOT_FOUND)
+    return await preview_response(row)
+
+
+async def preview_response(row: Any, inline_url: str | None = None) -> JSONResponse:
+    """The preview answer of a stored file (also a team channel's, whose
+    ``inline_url`` replaces the chat download of an ``inline`` preview)."""
     no_store = {"Cache-Control": "private, no-store"}
     try:
         body = await asyncio.to_thread(preview.build_preview, row.media_type, row.name,
@@ -386,4 +392,6 @@ async def file_preview(fid: str) -> Response:
     except preview.PreviewError as refused:
         return JSONResponse(status_code=refused.status, content={"detail": refused.detail},
                             headers=no_store)
+    if inline_url is not None and body.get("kind") == "inline":
+        body = {**body, "url": inline_url}
     return JSONResponse(content=body, headers=no_store)
