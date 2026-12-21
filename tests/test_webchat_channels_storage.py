@@ -233,12 +233,17 @@ async def test_messages_after_a_position_carry_their_author() -> None:
         db.add_all([ChatMessage(conversation_id=conv.id, position=p, role="user",
                                 content=f"m{p}", author_kind="person", author=ALICE,
                                 author_name="Alice")
-                    for p in (1, 2, 3)])
+                    for p in (1, 2)])
+        # An agent's answer carries the mention it answered (Task 2 writes it).
+        db.add(ChatMessage(conversation_id=conv.id, position=3, role="assistant",
+                           content="m3", author_kind="agent", author="helper",
+                           author_name="helper", mention_id="mention-1"))
         await db.commit()
         out = await cs.list_messages(db, conv.id, after=1)
     assert [m["position"] for m in out] == [2, 3]
     assert set(out[0]) == {"id", "position", "role", "author_kind", "author", "author_name",
-                           "content", "parts", "status", "created_at"}
+                           "content", "parts", "status", "created_at", "mention_id"}
+    assert out[0]["mention_id"] is None and out[1]["mention_id"] == "mention-1"
     assert (out[0]["author_kind"], out[0]["author"], out[0]["author_name"]) == (
         "person", ALICE, "Alice")
 

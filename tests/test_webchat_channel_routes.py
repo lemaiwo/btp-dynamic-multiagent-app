@@ -380,7 +380,7 @@ async def test_the_advanced_rules_for_agents_and_people(client, validator) -> No
     assert (await client.post(f"{CH}/{cid}/members", json={"principal": CAROL})
             ).status_code == 200
     url = (await client.post(f"{CH}/{cid}/invite")).json()["url"]
-    token = url.split("#join=", 1)[1]
+    token = url.split("#/join/", 1)[1]
     r = await client.post(f"{CH}/join", json={"token": token}, headers=as_(BOB))
     assert r.status_code == 422 and r.json() == advanced_only
 
@@ -397,20 +397,23 @@ async def test_a_basic_caller_cannot_create_an_advanced_agent_channel(client, va
 
 # --- invite and join ------------------------------------------------------------
 
-async def test_the_invite_link_is_shown_once_and_a_reset_replaces_it(client) -> None:
+async def test_the_invite_link_is_shown_once_and_a_reset_replaces_it(
+        client, monkeypatch) -> None:
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://approuter.example.com/")
     cid = (await make(client))["id"]
     r = await client.post(f"{CH}/{cid}/invite")
     assert r.status_code == 200 and set(r.json()) == {"url"}
     url = r.json()["url"]
-    assert url.startswith("/chat#join=")
-    token = url.split("#join=", 1)[1]
+    assert url.startswith("https://approuter.example.com/chat#/join/")
+    assert len(url.split("#/join/", 1)[1]) >= 43
+    token = url.split("#/join/", 1)[1]
     detail = (await client.get(f"{CH}/{cid}")).json()
     assert detail["invite"] == {"active": True} and token not in str(detail)
     r = await client.post(f"{CH}/join", json={"token": token}, headers=as_(BOB))
     assert r.status_code == 200 and r.json()["role"] == "member" and r.json()["id"] == cid
     again = await client.post(f"{CH}/join", json={"token": token}, headers=as_(BOB))
     assert again.status_code == 200 and again.json()["role"] == "member"
-    newer = (await client.post(f"{CH}/{cid}/invite")).json()["url"].split("#join=", 1)[1]
+    newer = (await client.post(f"{CH}/{cid}/invite")).json()["url"].split("#/join/", 1)[1]
     r = await client.post(f"{CH}/join", json={"token": token}, headers=as_(CAROL))
     assert r.status_code == 404 and r.json() == {"detail": "No such channel"}
     assert token not in r.text
@@ -428,14 +431,14 @@ async def test_joining_a_full_channel_is_refused(client) -> None:
         s.add_all([ChatChannelMember(conversation_id=cid, principal=f"p{n}@x", role="member")
                    for n in range(49)])
         await s.commit()
-    token = (await client.post(f"{CH}/{cid}/invite")).json()["url"].split("#join=", 1)[1]
+    token = (await client.post(f"{CH}/{cid}/invite")).json()["url"].split("#/join/", 1)[1]
     r = await client.post(f"{CH}/join", json={"token": token}, headers=as_(BOB))
     assert r.status_code == 422 and r.json() == {"detail": "A channel has at most 50 people"}
 
 
 async def test_joining_records_the_signed_in_caller_as_a_known_user(client, validator) -> None:
     cid = (await make(client))["id"]
-    token = (await client.post(f"{CH}/{cid}/invite")).json()["url"].split("#join=", 1)[1]
+    token = (await client.post(f"{CH}/{cid}/invite")).json()["url"].split("#/join/", 1)[1]
     r = await client.post(f"{CH}/join", json={"token": token}, headers=as_(BOB))
     assert r.status_code == 200
     assert {m["principal"]: m["name"] for m in r.json()["members"]} == {
@@ -454,3 +457,10 @@ async def test_messages_are_listed_after_a_position(client) -> None:
     r = await client.get(f"{CH}/{cid}/messages", params={"after": 1})
     assert r.status_code == 200 and [m["content"] for m in r.json()] == ["m2", "m3"]
     assert (await client.get(f"{CH}/{cid}/messages", params={"after": -1})).status_code == 422
+
+
+async def test_without_a_public_base_the_invite_link_is_relative(client, monkeypatch) -> None:
+    monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
+    monkeypatch.delenv("A2A_PUBLIC_URL", raising=False)
+    cid = (await make(client))["id"]
+    assert (await client.post(f"{CH}/{cid}/invite")).json()["url"].startswith("/chat#/join/")

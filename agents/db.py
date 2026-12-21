@@ -2136,6 +2136,9 @@ class ChatMessage(Base):
     author_kind: Mapped[str | None] = mapped_column(String(16), nullable=True)
     author: Mapped[str | None] = mapped_column(String(255), nullable=True)
     author_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # The ``chat_channel_mentions`` row an agent's message answered (NULL for
+    # a person's message and on chat rows).
+    mention_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
 
 
 class ChatFile(Base):
@@ -2738,6 +2741,7 @@ async def _create_and_migrate() -> None:
         await _ensure_column(conn, "chat_messages", "author_kind", "VARCHAR(16)")
         await _ensure_column(conn, "chat_messages", "author", "VARCHAR(255)")
         await _ensure_column(conn, "chat_messages", "author_name", "VARCHAR(255)")
+        await _ensure_column(conn, "chat_messages", "mention_id", "VARCHAR(36)")
         await _ensure_column(
             conn, "agent_configs", "channel_safe", "INTEGER NOT NULL DEFAULT 0"
         )
