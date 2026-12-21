@@ -143,8 +143,12 @@ async def stream(cid: str, principal: str) -> AsyncIterator[bytes]:
     :data:`PING_SECONDS`; it ends when the member is no longer one. Binds
     nothing across its ``yield``."""
     sub = subscribe(cid, principal)
-    checked = time.monotonic()
     try:
+        # Removed between the route's check and the subscription: nothing,
+        # not even the replay.
+        if not await _still_member(cid, principal):
+            return
+        checked = time.monotonic()
         while not sub.closed:
             try:
                 item = await asyncio.wait_for(sub.queue.get(), PING_SECONDS)

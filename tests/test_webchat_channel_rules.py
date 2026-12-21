@@ -178,3 +178,9 @@ async def test_a_peer_acting_as_the_user_counts_and_a_cycle_ends() -> None:
         assert await cr.agent_acts_as_user(s, d0) is False
         await s.execute(delete(AgentConfig))
         await s.commit()
+
+
+def test_the_peer_bound_is_the_registrys_public_delegation_bound() -> None:
+    from agents import registry
+
+    assert cr.MAX_PEER_DEPTH == registry.MAX_DELEGATION_DEPTH

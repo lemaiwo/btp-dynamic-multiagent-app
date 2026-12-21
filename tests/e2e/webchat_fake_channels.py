@@ -190,8 +190,10 @@ class ChannelFake:
         return out
 
     def mention_out(self, mt: dict) -> dict:
-        return {k: mt[k] for k in ("id", "message_id", "agent", "requested_by", "requested_by_name", "depth", "status",
-                                   "parent_mention_id", "handed_off_by", "origin_message_id")}
+        out = {k: mt[k] for k in ("id", "message_id", "agent", "requested_by", "requested_by_name", "depth", "status",
+                                  "parent_mention_id", "handed_off_by", "origin_message_id")}
+        out["error"] = mt.get("error")  # a fixed code (too_many_waiting, credential_required, ...) or None
+        return out
 
     # ---- live ----
     def broadcast(self, cid: str, event: str, data: dict) -> None:
@@ -225,7 +227,7 @@ class ChannelFake:
                     self.turn(cid, nxt)
                 except Exception:  # noqa: BLE001 - a fake: never let the thread die
                     with self.lock:
-                        nxt["status"] = "failed"
+                        nxt["status"], nxt["error"] = "failed", "run_failed"
                         self.broadcast(cid, "error", {"mention_id": nxt["id"], "code": "run_failed", "message": "The run failed."})
                         self.broadcast(cid, "mention", self.mention_out(nxt))
                 with self.lock:

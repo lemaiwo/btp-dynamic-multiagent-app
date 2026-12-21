@@ -47,6 +47,7 @@ from agents.db import (  # noqa: E402
 )
 from agents.progress import is_interactive  # noqa: E402
 from agents.webchat import channel_live as live  # noqa: E402
+from agents.webchat import channel_queue as cq  # noqa: E402
 from agents.webchat import channel_runner as cr  # noqa: E402
 from agents.webchat import run, store  # noqa: E402
 from tests.test_webchat_channel_routes import (  # noqa: E402
@@ -192,7 +193,7 @@ def collect(cid: str):
 
 
 MENTION_KEYS = {"id", "message_id", "agent", "requested_by", "requested_by_name", "depth",
-                "status", "parent_mention_id", "handed_off_by", "origin_message_id"}
+                "status", "error", "parent_mention_id", "handed_off_by", "origin_message_id"}
 
 
 # --- posting and one turn ------------------------------------------------------------
@@ -580,9 +581,10 @@ async def test_the_sweep_expires_long_waits_and_expired_tokens(client, agents) -
     cid = await channel(client, agents=("sap-reader", "helper"))
     await awaiting(client, cid, 2)
     first, second = await mentions(cid)
+    assert first.waiting_since is not None
     async with SessionLocal() as s:
         await s.execute(update(ChatChannelMention).where(ChatChannelMention.id == first.id)
-                        .values(created_at=store.utcnow() - timedelta(hours=2)))
+                        .values(waiting_since=store.utcnow() - timedelta(hours=2)))
         await s.commit()
     payload = base64.urlsafe_b64encode(json.dumps({"exp": time.time() - 5}).encode()).decode()
     cr._chains[second.chain_id].identity.jwt = f"h.{payload.rstrip('=')}.s"
@@ -590,6 +592,8 @@ async def test_the_sweep_expires_long_waits_and_expired_tokens(client, agents) -
     rows = {m.id: m for m in await mentions(cid)}
     assert (rows[first.id].status, rows[first.id].error) == ("failed", "credential_required")
     assert (rows[second.id].status, rows[second.id].error) == ("failed", "credential_required")
+    listed = {m["id"]: m for m in (await client.get(f"{CH}/{cid}/mentions")).json()}
+    assert listed[first.id]["error"] == "credential_required"
     assert second.chain_id not in cr._chains and first.chain_id not in cr._chains
     notes = [m.content for m in await messages(cid) if m.author_kind == "agent"]
     assert notes == [cr.NOTE_EXPIRED, cr.NOTE_EXPIRED]
@@ -640,3 +644,45 @@ async def test_removing_or_leaving_closes_that_persons_streams(client, agents) -
     assert (await client.post(f"{CH}/{cid}/leave", headers=as_(CAROL))).status_code == 204
     assert carol.closed and not alice.closed
     live.unsubscribe(cid, alice)
+
+
+async def test_the_wait_counts_from_when_the_mention_started_waiting(client, agents) -> None:
+    await admin_agent("sap-reader")
+    cid = await channel(client, agents=("sap-reader",))
+    await awaiting(client, cid, 1)
+    [m] = await mentions(cid)
+    async with SessionLocal() as s:  # queued for long before it started to wait
+        await s.execute(update(ChatChannelMention).where(ChatChannelMention.id == m.id)
+                        .values(created_at=store.utcnow() - timedelta(hours=3)))
+        await s.commit()
+    await cr.sweep_once()
+    assert (await mentions(cid))[0].status == "awaiting_confirm"
+
+
+async def test_a_skipped_mention_answers_its_error(client, agents) -> None:
+    await admin_agent("sap-reader")
+    cid = await channel(client, agents=("sap-reader",))
+    await awaiting(client, cid, cr.MAX_WAITING_PER_PERSON + 1)
+    last = (await client.get(f"{CH}/{cid}/mentions")).json()[-1]
+    assert (last["status"], last["error"]) == ("skipped", "too_many_waiting")
+    assert all(m["error"] is None for m in (await client.get(f"{CH}/{cid}/mentions")).json()[:-1])
+
+
+async def test_a_worker_that_takes_the_mention_right_after_the_commit_finds_its_chain(
+        client, agents, monkeypatch) -> None:
+    await plain_agent("helper")
+    cid = await channel(client)
+    real = cq.message_out
+
+    async def worker_first(db, c, mid):
+        cr._pending.add(c)  # a worker already running takes the new mention now
+        await cr._work(c)
+        return await real(db, c, mid)
+
+    monkeypatch.setattr(cq, "message_out", worker_first)
+    await say(client, cid, "@helper look", files={"files": ("shot.png", PNG, "image/png")})
+    monkeypatch.setattr(cq, "message_out", real)
+    [m] = await mentions(cid)
+    assert (m.status, m.error) == ("done", None)
+    [call] = agents.calls
+    assert len(call["binary"]) == 1 and call["binary"][0].data == PNG

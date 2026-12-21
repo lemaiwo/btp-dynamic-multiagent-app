@@ -2454,6 +2454,11 @@ class ChatChannelMention(Base):
     finished_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # When the mention last started to wait for its confirmation (the wait
+    # is bounded from here, not from ``created_at``).
+    waiting_since: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
 
 
 class McpOAuthToken(Base):
@@ -2742,6 +2747,8 @@ async def _create_and_migrate() -> None:
         await _ensure_column(conn, "chat_messages", "author", "VARCHAR(255)")
         await _ensure_column(conn, "chat_messages", "author_name", "VARCHAR(255)")
         await _ensure_column(conn, "chat_messages", "mention_id", "VARCHAR(36)")
+        await _ensure_column(conn, "chat_channel_mentions", "waiting_since",
+                             "TIMESTAMP WITH TIME ZONE")
         await _ensure_column(
             conn, "agent_configs", "channel_safe", "INTEGER NOT NULL DEFAULT 0"
         )

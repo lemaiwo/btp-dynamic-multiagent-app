@@ -164,7 +164,6 @@ _chains: dict[str, Chain] = {}
 _confirmed: set[str] = set()
 _workers: dict[str, asyncio.Task] = {}
 _pending: set[str] = set()
-_subscribers: dict[str, set[asyncio.Queue]] = {}
 _sweeper: asyncio.Task | None = None
 
 
@@ -192,15 +191,21 @@ async def post(cid: str, principal: str, text: str, uploads: list[Upload]) -> cq
     """Store a person's message (``ChannelRefused`` 404 when the caller is
     not a member) and queue its mentions under the caller's identity."""
     chain_id = str(uuid4())
+    identity = Identity.bound(principal)
+
+    def register(message_id: str, file_ids: list[str], mentions: int) -> None:
+        # Before the commit: a running worker may take a mention at once.
+        if mentions:
+            chain = Chain(identity)
+            if uploads:
+                chain.uploads[message_id] = list(zip(uploads, file_ids))
+            _remember(chain_id, chain)
+
+    # A failed commit leaves a chain with nothing open: the sweep forgets it.
     async with SessionLocal() as db:
         posted = await cq.post_person_message(
             db, cid, principal, text, [(u.name, u.media_type, u.data) for u in uploads],
-            chain_id=chain_id)
-    if posted.mentions:
-        chain = Chain(Identity.bound(principal))
-        if uploads:
-            chain.uploads[posted.message["id"]] = list(zip(uploads, posted.file_ids))
-        _remember(chain_id, chain)
+            chain_id=chain_id, before_commit=register)
     live.broadcast(cid, "message", posted.message)
     for mention in posted.mentions:
         live.broadcast(cid, "mention", mention)
@@ -566,9 +571,9 @@ async def sweep_at_startup() -> int:
 def start() -> None:
     """Start the periodic sweep (an empty context: no request's token)."""
     global _sweeper
-    if _sweeper is None or _sweeper.done():
-        _sweeper = asyncio.get_running_loop().create_task(
-            _sweep_loop(), context=contextvars.Context())
+    loop = asyncio.get_running_loop()
+    if _sweeper is None or _sweeper.done() or _sweeper.get_loop() is not loop:
+        _sweeper = loop.create_task(_sweep_loop(), context=contextvars.Context())
 
 
 async def stop() -> None:

@@ -13,6 +13,7 @@ SAP HANA). No token is ever written here.
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any
@@ -83,7 +84,7 @@ def mention_out(row: ChatChannelMention, name: str | None, *,
     started with (``origin_message_id``; for ``depth`` 0 its own message)."""
     return {"id": row.id, "message_id": row.message_id, "agent": row.agent_name,
             "requested_by": row.requested_by, "requested_by_name": name or row.requested_by,
-            "depth": row.depth, "status": row.status,
+            "depth": row.depth, "status": row.status, "error": row.error,
             "parent_mention_id": parent[0], "handed_off_by": parent[1],
             "origin_message_id": row.message_id if row.depth == 0 else origin}
 
@@ -245,10 +246,15 @@ def _enqueue(db: AsyncSession, cid: str, message_id: str, agents: list[str], *,
 
 async def post_person_message(db: AsyncSession, cid: str, principal: str, text: str,
                               uploads: list[tuple[str, str, bytes]], *,
-                              chain_id: str) -> Posted:
+                              chain_id: str,
+                              before_commit: Callable[[str, list[str], int], None] | None = None,
+                              ) -> Posted:
     """A person's message with its uploads and one ``queued`` mention per
     channel agent it mentions (depth 0 of ``chain_id``); the poster has read
-    up to it. One transaction under the channel lock (404 when it is gone)."""
+    up to it. One transaction under the channel lock (404 when it is gone).
+    ``before_commit(message_id, file_ids, mentions)`` runs right before the
+    commit, with no ``await`` between: what the worker needs for a mention
+    exists before any worker can read the mention."""
     await cs._lock(db, cid)
     if await cs.membership(db, cid, principal) is None:
         raise await cs._refuse(db, 404, cs.NOT_FOUND)
@@ -274,6 +280,9 @@ async def post_person_message(db: AsyncSession, cid: str, principal: str, text: 
                ChatChannelMember.last_read_position < position)
         .values(last_read_position=position, last_read_at=now)
         .execution_options(synchronize_session=False))
+    await db.flush()
+    if before_commit is not None:
+        before_commit(msg.id, [f.id for f in files], len(mentions))
     await db.commit()
     out = await message_out(db, cid, msg.id)
     return Posted(message=out or {}, mentions=await mentions_out(db, mentions),
@@ -346,8 +355,11 @@ async def enqueue_handoffs(db: AsyncSession, cid: str, message_id: str, agents: 
 async def move_mention(db: AsyncSession, mid: str, frm: tuple[str, ...], to: str, *,
                        error: str | None = None) -> bool:
     """``frm`` -> ``to`` in one conditional ``UPDATE``; whether it moved. A
-    final status stamps ``finished_at``."""
+    final status stamps ``finished_at``, a move to ``awaiting_confirm``
+    ``waiting_since``."""
     values: dict[str, Any] = {"status": to}
+    if to == AWAITING:
+        values["waiting_since"] = store.utcnow()
     if to not in OPEN:
         values.update(finished_at=store.utcnow(), error=error)
     result = await db.execute(
@@ -380,7 +392,9 @@ async def open_waiting_in_chain(db: AsyncSession, chain_id: str) -> list[ChatCha
 async def awaiting_older_than(db: AsyncSession, cutoff: Any) -> list[ChatChannelMention]:
     return list((await db.execute(
         select(ChatChannelMention)
-        .where(ChatChannelMention.status == AWAITING, ChatChannelMention.created_at < cutoff)
+        .where(ChatChannelMention.status == AWAITING,
+               func.coalesce(ChatChannelMention.waiting_since,
+                             ChatChannelMention.created_at) < cutoff)
         .order_by(ChatChannelMention.created_at))).scalars().all())
 
 
