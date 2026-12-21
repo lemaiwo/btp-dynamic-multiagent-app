@@ -6,11 +6,12 @@ Run:  .venv/bin/python -m pytest tests/test_webchat_channel_rules.py -q
 
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
 import pytest
-from sqlalchemy import delete
+from sqlalchemy import delete, select
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -99,7 +100,6 @@ async def test_agent_acts_as_user_reads_the_catalogue() -> None:
         s.add(InaQuery(name="q1", title="Q", purpose="p", destination="D", user_context=1,
                        query="Q1", package="p"))
         await s.commit()
-    import json
 
     def agent(extra):
         return AgentConfig(name="a", mcp_url="https://x.example", auth_mode="none",
@@ -151,3 +151,30 @@ def test_the_window_keeps_the_newest_within_its_bounds() -> None:
     assert "…[cut]" in cr.message_block(cr.ThreadMessage("A", "person", "y" * 9000))
     no_thread = cr.channel_prompt("BTP", AGENTS, [], cr.ThreadMessage("A", "person", "@BTP"))
     assert "<channel-thread>" not in no_thread
+
+
+async def test_a_peer_acting_as_the_user_counts_and_a_cycle_ends() -> None:
+    await init_db()
+
+    def agent(name, *, mode="none", peers=()):
+        return AgentConfig(name=name, description="d", instructions="i",
+                           mcp_url="https://x.example", auth_mode=mode,
+                           peers_json=json.dumps(list(peers)))
+
+    async with SessionLocal() as s:
+        await s.execute(delete(AgentConfig))
+        s.add_all([agent("front", peers=["middle"]), agent("middle", peers=["back", "front"]),
+                   agent("back", mode="jwt", peers=["front"]),
+                   agent("loop-a", peers=["loop-b"]), agent("loop-b", peers=["loop-a"])])
+        await s.commit()
+        rows = {r.name: r for r in (await s.execute(select(AgentConfig))).scalars().all()}
+        assert await cr.agent_acts_as_user(s, rows["front"]) is True  # through two peers
+        assert await cr.agent_acts_as_user(s, rows["loop-a"]) is False  # a cycle ends
+        deep = [agent(f"d{i}", peers=[f"d{i + 1}"]) for i in range(cr.MAX_PEER_DEPTH + 1)]
+        s.add_all(deep + [agent(f"d{cr.MAX_PEER_DEPTH + 1}", mode="jwt")])
+        await s.commit()
+        d0 = (await s.execute(select(AgentConfig).where(AgentConfig.name == "d0"))).scalar_one()
+        # Beyond the delegation bound a peer is never reached.
+        assert await cr.agent_acts_as_user(s, d0) is False
+        await s.execute(delete(AgentConfig))
+        await s.commit()

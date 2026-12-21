@@ -11,7 +11,8 @@ whether an agent acts as the signed-in user, and the prompt an agent gets
   admin marked the agent ``channel_safe``: any server on ``jwt`` or
   ``oauth2``, any destination entry with ``user_context``, a
   ``builtin:odata`` entry naming a catalogue service with ``user_context``,
-  a ``builtin:ina`` entry naming a registered query with ``user_context``.
+  a ``builtin:ina`` entry naming a registered query with ``user_context``,
+  on the agent itself or on any peer it can delegate to (transitively).
   It errs towards asking: a ``user_context`` that is set at all counts.
 * :func:`channel_prompt` -- the thread up to the mention, each message in a
   delimited block with its author, as data (the delimiter tags neutralised in
@@ -29,6 +30,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.db import AgentConfig, InaQuery, ODataService, ina_entries, odata_entries
+from agents.registry import _MAX_DELEGATION_DEPTH as MAX_PEER_DEPTH
 
 # A name character: what may continue an agent's name after the mention
 # (admin agent names are letters, digits, ``_``, ``-`` and spaces).
@@ -116,10 +118,29 @@ def acts_as_user(servers: list[dict[str, Any]], *, odata_user: set[str],
     return False
 
 
+async def _reachable(db: AsyncSession, row: AgentConfig) -> list[AgentConfig]:
+    """``row`` and every agent it can delegate to through ``peers``, level by
+    level up to :data:`MAX_PEER_DEPTH` (the registry's delegation bound),
+    each once (a cycle ends). Disabled peers count too: towards asking."""
+    seen = {row.name}
+    found = [row]
+    level = [row]
+    for _ in range(MAX_PEER_DEPTH):
+        names = sorted({p for r in level for p in r.peers if isinstance(p, str)} - seen)
+        if not names:
+            break
+        level = list((await db.execute(
+            select(AgentConfig).where(AgentConfig.name.in_(names)))).scalars().all())
+        seen.update(names)
+        found.extend(level)
+    return found
+
+
 async def agent_acts_as_user(db: AsyncSession, row: AgentConfig) -> bool:
-    """:func:`acts_as_user` of a stored agent, with the identity of the
-    catalogue services and registered queries it names read now."""
-    servers = row.mcp_servers
+    """:func:`acts_as_user` of a stored agent AND the peers it can delegate
+    to (a peer runs with the same identity), with the identity of the
+    catalogue services and registered queries they name read now."""
+    servers = [s for agent in await _reachable(db, row) for s in agent.mcp_servers]
     services = sorted({n for b in odata_entries(servers) for n in _names(b, "services")})
     queries = sorted({n for b in ina_entries(servers) for n in _names(b, "queries")})
     odata_user: set[str] = set()

@@ -121,9 +121,13 @@ class ChannelFake:
                     break
         return found
 
-    def enqueue(self, cid: str, message_id: str, agent: str, by: str, depth: int, chain: str) -> dict:
+    def enqueue(self, cid: str, message_id: str, agent: str, by: str, depth: int, chain: str,
+                parent: dict | None = None) -> dict:
         mt = {"id": self.nid("n"), "message_id": message_id, "agent": agent, "requested_by": by,
               "requested_by_name": self.users.get(by, {}).get("name", by), "depth": depth, "status": "queued",
+              "parent_mention_id": parent["id"] if parent else None,
+              "handed_off_by": parent["agent"] if parent else None,
+              "origin_message_id": parent["origin_message_id"] if parent else message_id,
               "chain_id": chain, "confirmed": False}
         self.mentions[cid].append(mt)
         self.wake[cid].set()
@@ -186,7 +190,8 @@ class ChannelFake:
         return out
 
     def mention_out(self, mt: dict) -> dict:
-        return {k: mt[k] for k in ("id", "message_id", "agent", "requested_by", "requested_by_name", "depth", "status")}
+        return {k: mt[k] for k in ("id", "message_id", "agent", "requested_by", "requested_by_name", "depth", "status",
+                                   "parent_mention_id", "handed_off_by", "origin_message_id")}
 
     # ---- live ----
     def broadcast(self, cid: str, event: str, data: dict) -> None:
@@ -257,7 +262,8 @@ class ChannelFake:
             send("done", {"message_id": msg["id"], "status": "done", "duration_ms": usage["duration_ms"]})
             self.broadcast(cid, "mention", self.mention_out(mt))
             if handoff:
-                nm = self.enqueue(cid, msg["id"], "entitlement-analyst", mt["requested_by"], mt["depth"] + 1, mt["chain_id"])
+                nm = self.enqueue(cid, msg["id"], "entitlement-analyst", mt["requested_by"], mt["depth"] + 1, mt["chain_id"],
+                                  parent=mt)
                 self.broadcast(cid, "mention", self.mention_out(nm))
 
     # ---- HTTP ----

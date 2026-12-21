@@ -74,15 +74,47 @@ async def _names(db: AsyncSession, principals: list[str]) -> dict[str, str | Non
     return out
 
 
-def mention_out(row: ChatChannelMention, name: str | None) -> dict[str, Any]:
+def mention_out(row: ChatChannelMention, name: str | None, *,
+                parent: tuple[str | None, str | None] = (None, None),
+                origin: str | None = None) -> dict[str, Any]:
+    """A mention as members read it. A hand-off (``depth`` > 0) names the
+    mention whose answer handed it on (``parent_mention_id``), the agent that
+    wrote that answer (``handed_off_by``) and the person's message the chain
+    started with (``origin_message_id``; for ``depth`` 0 its own message)."""
     return {"id": row.id, "message_id": row.message_id, "agent": row.agent_name,
             "requested_by": row.requested_by, "requested_by_name": name or row.requested_by,
-            "depth": row.depth, "status": row.status}
+            "depth": row.depth, "status": row.status,
+            "parent_mention_id": parent[0], "handed_off_by": parent[1],
+            "origin_message_id": row.message_id if row.depth == 0 else origin}
+
+
+async def _lineage(db: AsyncSession, rows: list[ChatChannelMention],
+                   ) -> tuple[dict[str, tuple[str | None, str | None]], dict[str, str]]:
+    """For the hand-offs among ``rows``: the answering message's mention and
+    author by message id, and each chain's first message by chain id."""
+    handoffs = [r for r in rows if r.depth > 0]
+    parents: dict[str, tuple[str | None, str | None]] = {}
+    origins: dict[str, str] = {}
+    for chunk in _chunks(sorted({r.message_id for r in handoffs})):
+        found = await db.execute(select(ChatMessage.id, ChatMessage.mention_id,
+                                        ChatMessage.author)
+                                 .where(ChatMessage.id.in_(chunk)))
+        parents.update({m.id: (m.mention_id, m.author) for m in found.all()})
+    for chunk in _chunks(sorted({r.chain_id for r in handoffs})):
+        found = await db.execute(
+            select(ChatChannelMention.chain_id, ChatChannelMention.message_id)
+            .where(ChatChannelMention.chain_id.in_(chunk), ChatChannelMention.depth == 0))
+        origins.update({c: m for c, m in found.all()})
+    return parents, origins
 
 
 async def mentions_out(db: AsyncSession, rows: list[ChatChannelMention]) -> list[dict[str, Any]]:
     names = await _names(db, [r.requested_by for r in rows])
-    return [mention_out(r, names.get(r.requested_by)) for r in rows]
+    parents, origins = await _lineage(db, rows)
+    return [mention_out(r, names.get(r.requested_by),
+                        parent=parents.get(r.message_id, (None, None)) if r.depth else (None, None),
+                        origin=origins.get(r.chain_id))
+            for r in rows]
 
 
 async def get_mention(db: AsyncSession, cid: str, mid: str) -> ChatChannelMention | None:
@@ -324,6 +356,38 @@ async def move_mention(db: AsyncSession, mid: str, frm: tuple[str, ...], to: str
         .values(**values).execution_options(synchronize_session=False))
     await db.commit()
     return bool(result.rowcount)
+
+
+async def awaiting_counts(db: AsyncSession, cid: str, principal: str) -> tuple[int, int]:
+    """The channel's mentions waiting for a confirmation: the person's, all."""
+    rows = (await db.execute(
+        select(ChatChannelMention.requested_by, func.count())
+        .where(ChatChannelMention.conversation_id == cid, ChatChannelMention.status == AWAITING)
+        .group_by(ChatChannelMention.requested_by))).all()
+    counts = {who: n for who, n in rows}
+    return counts.get(principal, 0), sum(counts.values())
+
+
+async def open_waiting_in_chain(db: AsyncSession, chain_id: str) -> list[ChatChannelMention]:
+    """The chain's mentions that are queued or wait for a confirmation."""
+    return list((await db.execute(
+        select(ChatChannelMention)
+        .where(ChatChannelMention.chain_id == chain_id,
+               ChatChannelMention.status.in_((QUEUED, AWAITING)))
+        .order_by(ChatChannelMention.created_at))).scalars().all())
+
+
+async def awaiting_older_than(db: AsyncSession, cutoff: Any) -> list[ChatChannelMention]:
+    return list((await db.execute(
+        select(ChatChannelMention)
+        .where(ChatChannelMention.status == AWAITING, ChatChannelMention.created_at < cutoff)
+        .order_by(ChatChannelMention.created_at))).scalars().all())
+
+
+async def channels_with_queued(db: AsyncSession) -> list[str]:
+    return list((await db.execute(
+        select(ChatChannelMention.conversation_id)
+        .where(ChatChannelMention.status == QUEUED).distinct())).scalars().all())
 
 
 async def is_channel_agent(db: AsyncSession, cid: str, name: str) -> bool:
