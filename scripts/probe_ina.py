@@ -23,7 +23,7 @@ destination and proxy helpers of ``probe_odata_connectivity.py``; nothing of
 the app is imported.
 
 Recording an exchange (``--dump DIR``, added 2026-11-04 for the first real
-SIA exchange): the RAW JSON of ``GetServerInfo`` (``server_info.json``), of
+the recorded system exchange): the RAW JSON of ``GetServerInfo`` (``server_info.json``), of
 the query's describe answer (``describe.json``) and, with ``--run``, of one
 ``Analytics`` read (``<label>.request.json`` and ``<label>.response.json``,
 ``--label`` defaults to ``run``) is written to DIR; stdout still shows only
@@ -42,7 +42,7 @@ app's ``variable_submit_request`` before the read, on the same instance, and
 takes the text attributes from its answer (``batch`` sends the two as one
 ``{"Batch": [...]}`` instead), ``--top N`` sets the rows asked for and
 ``--close`` releases the instance afterwards (firefly's ``Close`` action).
-On SIA (2026-11-04) the read alone, also with both mandatory variables and
+On the recorded system (2026-11-04) the read alone, also with both mandatory variables and
 in either variable form, was refused ("all mandatory variables need
 values"); the batch was answered with the submit's ``Cube`` alone, no grid;
 ``--submit separate --variable-form sap --structure <real name>`` was
@@ -58,7 +58,7 @@ order over all rows (``value_order``), the rows and ``TupleCount`` /
 ``TupleCountTotal``, never a value.
 ``--sort-form`` tries other readings of a measure sort (``structure``: the
 measure structure as its ``Dimension``, 2.37.1's form; ``rows``: the first
-row dimension). On SIA (2026-11-05) the default form, a measure without
+row dimension). On the recorded system (2026-11-05) the default form, a measure without
 ``Dimension`` as SAP's own client writes it, gave the rows in descending
 value order with the full ``TupleCountTotal``, and a ``MemberKey`` sort of
 the dimension descending key order; with two ``--group-by`` dimensions the
@@ -320,7 +320,7 @@ def _row(name: str, texts: dict[str, str] | None, submit: bool) -> dict[str, Any
     """A Rows entry: the read lists the key (``<dim>.KEY``) and the text the
     submit answer named and hides totals (firefly's
     ``QInAField.exportComponentWithStructure``; a dimension's
-    ``ResultSetFields`` was ignored by SIA, run 7); the submit keeps the
+    ``ResultSetFields`` was ignored by the recorded system, run 7); the submit keeps the
     plain form."""
     entry: dict[str, Any] = {"Name": name, "Axis": "Rows"}
     if not submit:

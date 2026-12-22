@@ -4,7 +4,7 @@ The client runs on the real ``destination_http_client`` (``DestinationAuth``,
 and for the OnPremise case the ``OnPremiseRouter``); only the destination
 service, the connectivity tokens and SAP behind them are doubles
 (``httpx.MockTransport``). The answers are the synthetic fixtures in
-``tests/fixtures/ina/``, shaped after what SIA answered the probe
+``tests/fixtures/ina/``, shaped after what the recorded system answered the probe
 (``scripts/probe_ina.py``): ``GetServerInfo`` with its services and
 capabilities, a query description, a result grid, and the message of an
 unknown query.
@@ -283,7 +283,7 @@ async def test_run_sends_the_analytics_request_exactly():
                 },
                 "Sort": [
                     # A measure sort names no dimension (firefly's form, which
-                    # SIA applied on 2026-11-05).
+                    # the recorded system applied on 2026-11-05).
                     {"SortType": "Measure", "MeasureName": "0AMOUNT", "Direction": "Desc"},
                     {"Dimension": "0CALMONTH", "SortType": "MemberKey", "Direction": "Asc"},
                 ],
@@ -341,7 +341,7 @@ async def test_run_sends_the_analytics_request_exactly():
                     "ResultFormat": "Version2",
                     "ResultEncoding": "None",
                     # One row more than top: it tells "there is more" from "that is
-                    # all"; no MaxResultRecords (with it SIA added total rows).
+                    # all"; no MaxResultRecords (with it the recorded system added total rows).
                     "SubSetDescription": {
                         "RowFrom": 0,
                         "RowTo": 51,

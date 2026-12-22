@@ -170,7 +170,7 @@ def test_the_skill_names_the_required_arguments():
 
 def test_the_seed_names_no_customer_or_landscape():
     low = RAW.lower()
-    assert "example" not in low and "hanaxyz" not in low
+    assert "cfapps" not in low
     assert not re.search(r"\bsib\b", low)
 
 

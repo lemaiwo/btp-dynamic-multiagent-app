@@ -61,7 +61,7 @@ def main() -> None:
     check("a subject with no separator is all title", title == "SAP XYZ/100 daily status", title)
     check("and has no subline", subline == "", subline)
 
-    # 'XYZ/100 -- status -- 2026-09-22' should keep the first dash as the split:
+    # 'the recorded system/100 -- status -- 2026-09-22' should keep the first dash as the split:
     # the date is what trails, and the title may well contain a dash itself.
     title, subline = split_subject("A -- B -- C")
     check("splits once, at the first separator", title == "A", title)

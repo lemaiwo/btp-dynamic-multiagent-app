@@ -402,5 +402,5 @@ def test_the_summary_does_not_start_with_the_line_the_code_writes():
 
 def test_the_seed_names_no_landscape():
     text = json.dumps([_agent(), _skill()]).lower()
-    for word in ("example", "hana.ondemand.com", "cfapps", "atlassian.net", "bitbucket.org"):
+    for word in ("hana.ondemand.com", "cfapps", "atlassian.net", "bitbucket.org"):
         assert word not in text

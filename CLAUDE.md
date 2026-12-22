@@ -6497,7 +6497,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   generation 9 (one new table, a column added to each of two tables in place by the HDI
   deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource, environment
   variable or role; the 3D overview of the catalogue graph. Unverified on a landscape: the
-  InA data read (recorded and synthetic shapes only, no SIA query was named for this
+  InA data read (recorded and synthetic shapes only, no query was named for this
   release) and the generic kind (run locally only, against the recorded `$metadata` of
   A4H's `ZAGENT_DATA_SRV`: A4H is not reachable from BTP); 2.36.0 lets an admin switch
   the catalogue's embeddings on, compute the vectors and deploy an embedding model in

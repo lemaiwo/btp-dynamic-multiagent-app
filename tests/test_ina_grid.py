@@ -1,6 +1,6 @@
-"""The grid reader of a run (``agents/ina/grid.py``): SIA's Version2 answer.
+"""The grid reader of a run (``agents/ina/grid.py``): the recorded system's Version2 answer.
 
-``tests/fixtures/ina/run_sia_grid.json`` is the grid SIA (S/4HANA 2022,
+``tests/fixtures/ina/run_sia_grid.json`` is the grid the recorded system (S/4HANA 2022,
 SAP_BW 757) answered on 2026-11-04 (run 8: two row dimensions, each asked
 for its key and text attribute, totals hidden, ``RowTo`` 4), with every
 member key, text, amount and count replaced by synthetic ones and the
@@ -254,7 +254,7 @@ def test_an_older_definition_reads_the_measures_structure():
 
 def test_the_columns_follow_the_member_indexes_of_the_measures():
     """The measure structure carries no attributes: a column's member index
-    is the measure's place in the request (seen for one measure on SIA; a
+    is the measure's place in the request (seen for one measure on the recorded system; a
     run of several is refused by ``plan_run`` until the order is verified,
     so the plan is made by hand)."""
     payload = grid(["0CALMONTH"], [["202601"]], ["0AMOUNT", "0QUANTITY"],
@@ -315,7 +315,7 @@ MANGLES: dict[str, Callable[[dict], None]] = {
     "a size that does not match": _set(_mi(rows_axis, 1), "Size", 3),
     "no key attribute": lambda g: SUPPLIER(g)["Attributes"].pop(0),
     "a key that is no string": lambda g: KEY(g)["Values"].__setitem__(0, 101),
-    # 7 is firefly's ERROR; only 1 (no value) was seen on SIA and is read.
+    # 7 is firefly's ERROR; only 1 (no value) was seen on the recorded system and is read.
     "a key with an exception": lambda g: KEY(g)["ValuesException"].__setitem__(0, 7),
     "a key without its exceptions": _del(KEY, "ValuesException"),
     "fewer key exceptions than keys": lambda g: KEY(g)["ValuesException"].pop(),
@@ -682,7 +682,7 @@ def test_an_answer_without_a_not_assigned_member_has_no_such_key():
 
 
 def test_a_no_value_mark_on_a_cell_is_still_refused(caplog):
-    """No cell mark was seen on SIA (every ``Exceptions`` was 0): a cell
+    """No cell mark was seen on the recorded system (every ``Exceptions`` was 0): a cell
     marked 1 is refused as before, not read as null."""
     payload = fixture("run_sia_not_assigned.json")
     cells(payload)["Exceptions"]["Values"] = [1, 0]

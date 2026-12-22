@@ -6,7 +6,7 @@ neither module passes the size cap. Pure functions, no I/O: the client hands
 helpers here (:func:`shown_name`, :func:`fits_name` and the cleaners the
 grid reader shares) are the one place SAP's names and labels are cleaned.
 
-Verified against SIA (S/4HANA 2022, SAP_BW 757;
+Verified against the recorded system (S/4HANA 2022, SAP_BW 757;
 ``tests/fixtures/ina/describe_sia.json``, recorded 2026-11-04): the ``Cube``
 with its ``Dimensions`` (the measure structure is ``DimensionType`` 2 under
 a generated name, its members keyed ``<structure>.KEY``), and the
@@ -14,7 +14,7 @@ a generated name, its members keyed ``<structure>.KEY``), and the
 ``MultipleValues`` / ``FilterCapability.ComparisonGroup`` and name the
 dimension their values belong to (``DimensionReference``). Every variable
 of both recorded queries is ``SingleValue``: the ``Interval`` / ``Range``
-and ``MultipleValues`` readings are inferred, not seen on SIA.
+and ``MultipleValues`` readings are inferred, not seen on the recorded system.
 """
 
 from __future__ import annotations
@@ -37,7 +37,7 @@ from .models import InaDefinition, InaDimension, InaMeasure, InaName, InaVariabl
 _MAX_SCANNED = 2000
 
 # The structure of the measures (key figures) on the Columns axis, by the
-# name of the synthetic examples; SIA's has a generated name and is told by
+# name of the synthetic examples; the recorded system's has a generated name and is told by
 # its type.
 MEASURES_DIMENSION = "Measures"
 _MEASURE_STRUCTURE_TYPE = 2
@@ -106,7 +106,7 @@ class InaDescription:
 
 def _variable_type(raw: dict[str, Any]) -> str:
     """The values a variable takes: ``SelectionType`` when the answer has
-    one; else SIA's form, ``FilterCapability.ComparisonGroup`` (``Interval``
+    one; else the recorded system's form, ``FilterCapability.ComparisonGroup`` (``Interval``
     or ``Range`` is an interval, ``SingleValue`` one value) and
     ``MultipleValues`` (exactly ``true``: several). ``VariableType`` says what
     kind of variable it is (``DimensionMemberVariable``,
@@ -143,7 +143,7 @@ def _is_mandatory(value: object) -> bool | None:
     return None
 
 
-# SIA's spelling (and SAP's InA client's): ``InputType``.
+# the recorded system's spelling (and SAP's InA client's): ``InputType``.
 _INPUT_TYPES = {"mandatory": True, "mandatorynotinitial": True, "optional": False}
 
 
@@ -152,7 +152,7 @@ def _variable_is_mandatory(raw: dict[str, Any], position: int) -> bool:
 
     Two markers are known: ``Mandatory`` (the spellings of
     :func:`_is_mandatory`) and ``InputType`` (``Mandatory``,
-    ``MandatoryNotInitial`` or ``Optional``, as SIA sends it). A variable is
+    ``MandatoryNotInitial`` or ``Optional``, as the recorded system sends it). A variable is
     mandatory when either says so, and optional only when every marker it
     carries was read and says optional. A variable with no marker, or a
     marker of another value or type (``Mandatory: null``, ``"yes"``, ``2``;
@@ -189,7 +189,7 @@ def _variable_is_mandatory(raw: dict[str, Any], position: int) -> bool:
 
 
 def _variable_key_field(raw: dict[str, Any]) -> str | None:
-    """``<DimensionReference.Name>.KEY``: the field SIA's describe names a
+    """``<DimensionReference.Name>.KEY``: the field the recorded system's describe names a
     variable's value by, and the only one its VariableSubmit took (recorded
     run 5). None when the reference is missing or the name would not pass
     the gate."""

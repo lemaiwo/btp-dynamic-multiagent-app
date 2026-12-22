@@ -1,8 +1,8 @@
 """The run of the InA client (``InaClient.run``): three requests on one
 query instance in one SAP session.
 
-What SIA answered on 2026-11-04 (runs 5 to 8): values reach SAP only through
-a VariableSubmit of their own (SIA has no ``DirectVariableTransfer``); the
+What the recorded system answered on 2026-11-04 (runs 5 to 8): values reach SAP only through
+a VariableSubmit of their own (the recorded system has no ``DirectVariableTransfer``); the
 read then runs on the same ``InstanceId`` and asks for the text attributes
 the submit answer named; a Close releases the instance. Covered: the order
 and the shape of the three requests, one new instance per run, the cookies a
@@ -315,7 +315,7 @@ async def test_an_older_definition_sends_and_reads_the_measures_structure():
 
 
 async def test_the_recorded_sia_run_end_to_end():
-    """SIA's describe, submit and grid answers (sanitised, runs 5 and 8)."""
+    """the recorded system's describe, submit and grid answers (sanitised, runs 5 and 8)."""
     described = read_description(fixture("describe_sia.json")["Cube"]).definition
     sap = Sap()
     sap.submit_answers = [fixture("submit_sia.json")]
