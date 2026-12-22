@@ -1,5 +1,6 @@
 {
   "name": "ui5-ide",
+  "license": "Apache-2.0",
   "version": "1.0.0",
   "private": true,
   "description": "ABAP Assistant: SAPUI5 app for the dynamic multi-agent app",

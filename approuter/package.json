@@ -1,5 +1,6 @@
 {
   "name": "pydantic-agent-approuter",
+  "license": "Apache-2.0",
   "version": "1.0.0",
   "scripts": {
     "start": "node node_modules/@sap/approuter/approuter.js"
