@@ -5,7 +5,7 @@ arguments may be (``plan_run``: every cap and rule, refused with a code of
 the closed list and a text that names the argument, never the value), what
 ``read_description`` makes of an odd description (cleaned, cut, skipped,
 capped: always something the save-time gate takes), the three requests of a
-run in the form SIA answered (VariableSubmit, read, Close) and the text
+run in the form the recorded system answered (VariableSubmit, read, Close) and the text
 attributes a submit answer names. The grid reader is
 ``tests/test_ina_grid.py``; the client suite (``tests/test_ina_client.py``)
 runs the same paths through the real HTTP client.
@@ -156,7 +156,7 @@ ONE_MEASURE = "measures: one measure per run until the column order is verified"
      ["0AMOUNT", "0AMOUNT"], ["0AMOUNT", "0UNKNOWN"]],
 )
 def test_more_than_one_measure_is_refused_until_the_column_order_is_verified(measures):
-    """Every grid SIA answered held ONE measure; with several, nothing in the
+    """Every grid the recorded system answered held ONE measure; with several, nothing in the
     answer names the measure of a column, so a wrong guess would be wrong
     numbers under the right names. Refused until a probe verifies the order;
     the text is fixed and names no measure."""
@@ -332,10 +332,10 @@ def test_an_unreadable_mandatory_value_is_not_made_optional_by_input_type(caplog
     assert len(caplog.records) == 1 and "variable 3" in caplog.records[0].getMessage()
 
 
-# -------------------------------------------------- the describe answer of SIA
-# ``describe_sia.json`` is the describe answer SIA (S/4HANA 2022, SAP_BW 757)
+# -------------------------------------------------- the describe answer of the recorded system
+# ``describe_sia.json`` is the describe answer the recorded system (S/4HANA 2022, SAP_BW 757)
 # gave on 2026-11-04 for the CDS query 2CCMMPURORDQUERY, session ids replaced:
-# SIA marks a mandatory variable with ``InputType`` (``Mandatory``,
+# the recorded system marks a mandatory variable with ``InputType`` (``Mandatory``,
 # ``MandatoryNotInitial`` or ``Optional``), never with ``Mandatory``.
 
 SIA_MANDATORY = ["!CDS_P_P_DISPLAYCURRENCY", "!CDS_P_P_DATEFUNCTION"]
@@ -483,8 +483,8 @@ def test_a_description_without_dimensions_is_sap_error(cube):
     assert info.value.code == "sap_error"
 
 
-# ------------------------------------------------ the run SIA answered (run 5)
-# Recorded 2026-11-04: SIA refuses a read whose variables travel in its own
+# ------------------------------------------------ the run the recorded system answered (run 5)
+# Recorded 2026-11-04: the recorded system refuses a read whose variables travel in its own
 # ``Definition`` (no ``DirectVariableTransfer``). It answered with a grid only
 # when a ``VariableSubmit`` (a copy of the read with
 # ``ProcessingDirectives.ProcessingStep``) came first, as a request of its own,
@@ -574,7 +574,7 @@ def sia_texts(group_by: list[str]) -> dict[str, str]:
 
 
 def test_the_read_asks_each_row_dimension_for_its_key_and_text_and_hides_totals():
-    """Run 8, the read SIA answered with keys and texts: each Rows entry
+    """Run 8, the read the recorded system answered with keys and texts: each Rows entry
     lists its key and text attribute and hides the totals; no
     ``MaxResultRecords``, ``RowTo`` is top + 1."""
     plan = replace(sia_plan(group_by=SIA_ROWS, top=3), texts=sia_texts(SIA_ROWS))
@@ -660,7 +660,7 @@ def test_the_submit_is_sent_in_the_form_sia_accepted():
 
 def test_the_text_attributes_the_submit_answer_names():
     """Only the submit answer's ``Cube`` names a text attribute for most
-    dimensions (11 of 35 on SIA; the describe answer names 1)."""
+    dimensions (11 of 35 on the recorded system; the describe answer names 1)."""
     assert sia_texts([*SIA_ROWS, "2CCMMPURORDSPND-COMPANYCODE"]) == {
         "2CIMMPURGORG": "2CIMMPURGORG.LONG_TEXT",
         "2CI_SUPPLIER_CDS": "2CI_SUPPLIER_CDS.LONG_TEXT",
@@ -706,9 +706,9 @@ def sort_of(plan: RunPlan) -> list[dict[str, Any]]:
 def test_a_sort_on_a_measure_names_the_measure_and_no_dimension():
     """firefly's form (``QInASort.exportMeasureSorting``: ``SortType``,
     ``Direction``, ``MeasureName``; a measure sort has no dimension of its
-    own), which SIA applied on 2026-11-05: the rows came back in descending
+    own), which the recorded system applied on 2026-11-05: the rows came back in descending
     value order. With the measure structure as ``Dimension`` (what 2.37.1
-    sent) SIA ignored the sort and answered in key order."""
+    sent) the recorded system ignored the sort and answered in key order."""
     plan = sia_plan(group_by=[COSTCENTER], top=5,
                     order=[{"by": "ELTUIDCMP1", "direction": "desc"}])
     assert sort_of(plan) == [
@@ -716,7 +716,7 @@ def test_a_sort_on_a_measure_names_the_measure_and_no_dimension():
 
 
 def test_a_sort_on_a_dimension_is_by_its_member_key():
-    """The form SIA applied on 2026-11-05 (rows in descending key order)."""
+    """The form the recorded system applied on 2026-11-05 (rows in descending key order)."""
     plan = sia_plan(group_by=[COSTCENTER], top=5,
                     order=[{"by": COSTCENTER, "direction": "desc"}])
     assert sort_of(plan) == [{"Dimension": COSTCENTER, "SortType": "MemberKey",
@@ -745,7 +745,7 @@ def test_a_run_without_order_sends_no_sort():
 
 def test_an_older_description_falls_back_to_measures_and_the_variable_name():
     """A row described before 2.37.1 holds neither name: the request keeps
-    the form it had (which SIA refuses; Describe again to fix it)."""
+    the form it had (which the recorded system refuses; Describe again to fix it)."""
     d = InaDefinition.model_validate({
         "measures": [{"name": "M"}],
         "variables": [{"name": "!V", "mandatory": True}],

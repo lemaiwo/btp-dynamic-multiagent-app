@@ -66,7 +66,7 @@ async def test_server_info_is_fetched_once_per_destination_and_user_and_its_toke
         assert post.headers["Content-Type"] == "application/json"
         # The destination's credential travels as for any destination request.
         assert post.headers["Authorization"] == "Bearer dest-token"
-        assert post.url.host == "sia.example.test"
+        assert post.url.host == "ina.example.test"
 
 
 async def test_each_signed_in_user_has_a_session_of_their_own():

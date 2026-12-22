@@ -1,8 +1,8 @@
 """The run of the InA client (``InaClient.run``): three requests on one
 query instance in one SAP session.
 
-What SIA answered on 2026-11-04 (runs 5 to 8): values reach SAP only through
-a VariableSubmit of their own (SIA has no ``DirectVariableTransfer``); the
+What the recorded system answered on 2026-11-04 (runs 5 to 8): values reach SAP only through
+a VariableSubmit of their own (the recorded system has no ``DirectVariableTransfer``); the
 read then runs on the same ``InstanceId`` and asks for the text attributes
 the submit answer named; a Close releases the instance. Covered: the order
 and the shape of the three requests, one new instance per run, the cookies a
@@ -222,15 +222,15 @@ def _hangs(seconds: float):
 
 
 def _fails(request: httpx.Request) -> httpx.Response:
-    raise httpx.ConnectError("refused https://sia.internal/?sap-password=hunter2")
+    raise httpx.ConnectError("refused https://ina.internal/?sap-password=hunter2")
 
 
 @pytest.mark.parametrize(
     "answer",
     [
-        httpx.Response(500, text="<html>Dump at https://sia.internal/x</html>"),
+        httpx.Response(500, text="<html>Dump at https://ina.internal/x</html>"),
         httpx.Response(403, headers={"x-csrf-token": "Required"}),
-        {"Messages": [{"Type": 2, "Text": "Close refused at https://sia.internal"}]},
+        {"Messages": [{"Type": 2, "Text": "Close refused at https://ina.internal"}]},
         _fails,
         _hangs(5),
     ],
@@ -249,7 +249,7 @@ async def test_a_close_that_fails_never_fails_the_run_and_logs_the_class_only(
     lines = [r.getMessage() for r in caplog.records]
     assert any("query instance was not closed" in line for line in lines), lines
     for line in lines:
-        for leaked in ("sia.internal", "hunter2", "Dump", "refused", "csrf-", "sess-"):
+        for leaked in ("ina.internal", "hunter2", "Dump", "refused", "csrf-", "sess-"):
             assert leaked not in line
 
 
@@ -315,7 +315,7 @@ async def test_an_older_definition_sends_and_reads_the_measures_structure():
 
 
 async def test_the_recorded_sia_run_end_to_end():
-    """SIA's describe, submit and grid answers (sanitised, runs 5 and 8)."""
+    """the recorded system's describe, submit and grid answers (sanitised, runs 5 and 8)."""
     described = read_description(fixture("describe_sia.json")["Cube"]).definition
     sap = Sap()
     sap.submit_answers = [fixture("submit_sia.json")]

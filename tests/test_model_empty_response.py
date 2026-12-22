@@ -1,6 +1,6 @@
 """An empty model response is not replayed to the OpenAI-compatible endpoint.
 
-Seen on acc/AI with ``gpt-5.6-terra`` (2026-10-14): after a tool call the
+Seen on a landscape with ``gpt-5.6-terra`` (2026-10-14): after a tool call the
 model answered with no text and no tool call; pydantic-ai keeps that
 ``ModelResponse`` in the history and asks again, and ``OpenAIChatModel`` maps
 it to an assistant message with ``content: null`` and no ``tool_calls``, which

@@ -3,7 +3,7 @@
 pydantic-ai 1.72 maps OpenAI usage through genai-prices and swallows every
 error of that mapping, answering zero tokens; with the genai-prices versions
 in use (0.1.9 locally, 0.2.1 on the platform) every chat answer that carries
-``completion_tokens_details`` counted 0 in / 0 out (seen on acc/AI). The model
+``completion_tokens_details`` counted 0 in / 0 out (seen on a landscape). The model
 class reads the counts as the answer says them.
 """
 from __future__ import annotations

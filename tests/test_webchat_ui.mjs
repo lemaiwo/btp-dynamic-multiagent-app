@@ -539,7 +539,7 @@ console.log('\n== the viewer (addendum f) ==');
     filePreview: async (id) => {
       calls.push(id);
       if (id === 'g1') return { kind: 'sheets', name: 'report.xlsx', truncated: false, sheets: [
-        { name: 'Entitlements', columns: ['A', 'B', 'C'], rows: [['Subaccount', 'Service', 'Spare'], ['b-fdn-dev', '<b>x</b>', 3], [null, null, null]], row_count: 3, truncated: false },
+        { name: 'Entitlements', columns: ['A', 'B', 'C'], rows: [['Subaccount', 'Service', 'Spare'], ['acme-core-dev', '<b>x</b>', 3], [null, null, null]], row_count: 3, truncated: false },
         { name: 'Summary', columns: ['A', 'B'], rows: [['Checked', '2026-10-31']], row_count: 1, truncated: false }] };
       if (id === 'd1') return { kind: 'document', name: 'r.docx', truncated: false, blocks: [{ type: 'heading', level: 1, text: 'Review' }, { type: 'paragraph', text: '<img src=x onerror=alert(1)>' }, { type: 'list', ordered: true, items: ['one', 'two'] }, { type: 'table', rows: [['h1', 'h2'], ['a', 'b']] }] };
       throw Object.assign(new Error('415'), { status: 415, detail: 'No preview for this file type' });

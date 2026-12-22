@@ -2,7 +2,7 @@
 behind ``httpx.MockTransport``. No network.
 
 * :func:`fixture` reads ``tests/fixtures/ina/``;
-* :func:`grid` builds a result grid in the Version2 columnar form SIA
+* :func:`grid` builds a result grid in the Version2 columnar form the recorded system
   answered (``run_sia_grid.json``, recorded 2026-11-04);
 * :class:`Sap` answers ``GetServerInfo`` (a new CSRF token and session
   cookie per call) and ``GetResponse`` from a queue per kind of request
@@ -59,7 +59,7 @@ def grid(
     structure: str = "Measures",
     total: int | None = None,
 ) -> dict[str, Any]:
-    """A result grid in the Version2 columnar form SIA answered
+    """A result grid in the Version2 columnar form the recorded system answered
     (``run_sia_grid.json``): per row dimension a member table (the key
     attribute ``<dim>.KEY``, and ``<dim>.LONG_TEXT`` when ``texts`` holds one
     text per row and dimension), the tuples as member indexes, the measure
@@ -124,7 +124,7 @@ def grid(
     }
 
 
-# What SIA answered to a Close (run 8): an information message, no error.
+# What the recorded system answered to a Close (run 8): an information message, no error.
 CLOSED = {
     "Messages": [{
         "Type": 0, "MessageClass": "BW_BICS", "Number": 13, "OlapMessageClass": 1,
@@ -229,7 +229,7 @@ class Sap:
 
 DESTINATION = "SIA_INA"
 QUERY = "ZQ_SALES_01"
-SIA_URL = "https://sia.example.test:44300"
+SIA_URL = "https://ina.example.test:44300"
 ALICE = "alice@example.com"
 BOB = "bob@example.com"
 

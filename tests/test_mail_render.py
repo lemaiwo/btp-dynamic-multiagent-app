@@ -46,22 +46,22 @@ def check(label: str, condition: bool, detail: str = "") -> None:
 
 def main() -> None:
     print("\n== split_subject ==")
-    # The workflows send 'SAP SIA/100 daily status -- 2026-09-22'. The date is
+    # The workflows send 'SAP XYZ/100 daily status -- 2026-09-22'. The date is
     # the agent's, copied from the data; splitting it out gives the header band
     # a subline without asking the model for a second argument.
-    title, subline = split_subject("SAP SIA/100 daily status -- 2026-09-22")
-    check("splits the title off the double dash", title == "SAP SIA/100 daily status", title)
+    title, subline = split_subject("SAP XYZ/100 daily status -- 2026-09-22")
+    check("splits the title off the double dash", title == "SAP XYZ/100 daily status", title)
     check("keeps the tail as the subline", subline == "2026-09-22", subline)
 
-    title, subline = split_subject("SAP SIA/100 job runs — 20260922")
-    check("splits on an em dash too", title == "SAP SIA/100 job runs", title)
+    title, subline = split_subject("SAP XYZ/100 job runs — 20260922")
+    check("splits on an em dash too", title == "SAP XYZ/100 job runs", title)
     check("keeps the em dash tail", subline == "20260922", subline)
 
-    title, subline = split_subject("SAP SIA/100 daily status")
-    check("a subject with no separator is all title", title == "SAP SIA/100 daily status", title)
+    title, subline = split_subject("SAP XYZ/100 daily status")
+    check("a subject with no separator is all title", title == "SAP XYZ/100 daily status", title)
     check("and has no subline", subline == "", subline)
 
-    # 'SIA/100 -- status -- 2026-09-22' should keep the first dash as the split:
+    # 'the recorded system/100 -- status -- 2026-09-22' should keep the first dash as the split:
     # the date is what trails, and the title may well contain a dash itself.
     title, subline = split_subject("A -- B -- C")
     check("splits once, at the first separator", title == "A", title)
@@ -259,12 +259,12 @@ def main() -> None:
     print("\n== the report shell ==")
     doc = render_report_html(
         "All clear.\n\n## Totals\n\n- 12 jobs",
-        title="SAP SIA/100 job runs",
+        title="SAP XYZ/100 job runs",
         subline="20260922",
         status="ok",
         footer="Automated report",
     )
-    check("the title is in the document", "SAP SIA/100 job runs" in doc, doc[:200])
+    check("the title is in the document", "SAP XYZ/100 job runs" in doc, doc[:200])
     check("so is the subline", "20260922" in doc, doc[:400])
     check("the body markdown is rendered", "<li" in doc, doc)
     check("the verdict is carried over", "All clear." in doc, doc)

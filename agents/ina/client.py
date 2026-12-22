@@ -4,11 +4,11 @@ One client serves one registered query (``agents/ina/models.py``) for one
 call. It is handed an ``httpx.AsyncClient`` built by
 ``agents.destination_auth.destination_http_client(..., connectivity=...)``,
 so the host and the credential are decided per request by
-``DestinationAuth`` -- an OnPremise destination (SIA is one) goes through the
+``DestinationAuth`` -- an OnPremise destination (the recorded system is one) goes through the
 connectivity proxy -- and this module only ever sends the two relative paths
 of the protocol below.
 
-The protocol (design addendum (k), part 2 point 2, and what SIA parsed for
+The protocol (design addendum (k), part 2 point 2, and what the recorded system parsed for
 ``scripts/probe_ina.py``):
 
 * ``GET /sap/bw/ina/GetServerInfo`` with ``X-CSRF-Token: Fetch``. Its answer
@@ -20,9 +20,9 @@ The protocol (design addendum (k), part 2 point 2, and what SIA parsed for
   ``Metadata`` request for :meth:`InaClient.describe`, and for
   :meth:`InaClient.run` three ``Analytics`` requests on one query instance
   (``DataSource.InstanceId``, ``ina`` and 16 random hex digits per run), as
-  SIA answered them on 2026-11-04 when ``scripts/probe_ina.py`` sent them
+  the recorded system answered them on 2026-11-04 when ``scripts/probe_ina.py`` sent them
   (this client's own sequence has not run there yet): a VariableSubmit when
-  the run has variables (SIA takes values only so), the read, and a Close
+  the run has variables (the recorded system takes values only so), the read, and a Close
   that releases the instance. All carry ``Options: ["StatefulServer"]``: the InA state
   lives in the SAP session the cookie names. The cookies an answer sets join
   the session for the next request of the run and for later calls; the read

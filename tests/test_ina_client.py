@@ -4,7 +4,7 @@ The client runs on the real ``destination_http_client`` (``DestinationAuth``,
 and for the OnPremise case the ``OnPremiseRouter``); only the destination
 service, the connectivity tokens and SAP behind them are doubles
 (``httpx.MockTransport``). The answers are the synthetic fixtures in
-``tests/fixtures/ina/``, shaped after what SIA answered the probe
+``tests/fixtures/ina/``, shaped after what the recorded system answered the probe
 (``scripts/probe_ina.py``): ``GetServerInfo`` with its services and
 capabilities, a query description, a result grid, and the message of an
 unknown query.
@@ -283,7 +283,7 @@ async def test_run_sends_the_analytics_request_exactly():
                 },
                 "Sort": [
                     # A measure sort names no dimension (firefly's form, which
-                    # SIA applied on 2026-11-05).
+                    # the recorded system applied on 2026-11-05).
                     {"SortType": "Measure", "MeasureName": "0AMOUNT", "Direction": "Desc"},
                     {"Dimension": "0CALMONTH", "SortType": "MemberKey", "Direction": "Asc"},
                 ],
@@ -341,7 +341,7 @@ async def test_run_sends_the_analytics_request_exactly():
                     "ResultFormat": "Version2",
                     "ResultEncoding": "None",
                     # One row more than top: it tells "there is more" from "that is
-                    # all"; no MaxResultRecords (with it SIA added total rows).
+                    # all"; no MaxResultRecords (with it the recorded system added total rows).
                     "SubSetDescription": {
                         "RowFrom": 0,
                         "RowTo": 51,
@@ -486,7 +486,7 @@ async def test_an_unknown_query_is_query_unknown():
 
 async def test_another_sap_message_is_sap_error_cut_and_masked():
     text = (
-        "Fehler bei https://sia.internal:44300/sap/bw/ina?sap-password=hunter2 "
+        "Fehler bei https://ina.internal:44300/sap/bw/ina?sap-password=hunter2 "
         "Authorization: Bearer abc.def.ghi " + "y" * 900
     )
     sap = Sap()
@@ -502,7 +502,7 @@ async def test_another_sap_message_is_sap_error_cut_and_masked():
     assert error.code == "sap_error"
     assert len(error.message) <= 500
     assert "[url]" in error.message
-    for leaked in ("hunter2", "sia.internal", "abc.def.ghi", "information"):
+    for leaked in ("hunter2", "ina.internal", "abc.def.ghi", "information"):
         assert leaked not in error.message
 
 
@@ -558,7 +558,7 @@ async def test_a_407_of_the_connectivity_proxy_is_proxy_refused():
         return httpx.Response(407, json={"error": "tenant-zone-9"})
 
     http = destination_http_client(
-        OnPremiseResolver(url="http://sia.internal:44300", name=DESTINATION),
+        OnPremiseResolver(url="http://ina.internal:44300", name=DESTINATION),
         server_key="builtin:ina",
         connectivity=FakeConnectivity(),
         transport=httpx.MockTransport(lambda r: httpx.Response(500)),
@@ -582,7 +582,7 @@ async def test_an_onpremise_destination_is_reached_through_the_proxy():
     sap = Sap()
     sap.answers = [fixture("describe_ok.json")]
     http = destination_http_client(
-        OnPremiseResolver(url="http://sia.internal:44300", name=DESTINATION),
+        OnPremiseResolver(url="http://ina.internal:44300", name=DESTINATION),
         server_key="builtin:ina",
         connectivity=FakeConnectivity(),
         transport=httpx.MockTransport(lambda r: httpx.Response(500)),
@@ -606,8 +606,8 @@ async def test_an_onpremise_destination_is_reached_through_the_proxy():
 @pytest.mark.parametrize(
     ("exc", "code"),
     [
-        (httpx.ReadTimeout("timed out at https://sia.internal/?token=abc"), "timeout"),
-        (httpx.ConnectError("refused https://sia.internal/?token=abc"), "unreachable"),
+        (httpx.ReadTimeout("timed out at https://ina.internal/?token=abc"), "timeout"),
+        (httpx.ConnectError("refused https://ina.internal/?token=abc"), "unreachable"),
     ],
 )
 async def test_a_transport_failure_maps_to_its_code(exc, code):
@@ -630,7 +630,7 @@ async def test_a_transport_failure_maps_to_its_code(exc, code):
     )
     error = await refused(client.describe())
     assert error.code == code
-    assert "abc" not in error.message and "sia.internal" not in error.message
+    assert "abc" not in error.message and "ina.internal" not in error.message
 
 
 async def test_the_call_deadline_is_timeout(monkeypatch):

@@ -578,7 +578,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   genai-prices versions in use (0.1.9 locally, 0.2.1 on the platform: it is
   not pinned) the mapping hands back a field `RequestUsage` does not take, so
   every chat answer with `completion_tokens_details` counted 0 in / 0 out
-  (seen on acc/AI 2026-10-31 with `gpt-5.6-terra` and `gpt-4o`; the Claude
+  (seen on a landscape 2026-10-31 with `gpt-5.6-terra` and `gpt-4o`; the Claude
   deployments were not affected). `_get_stream_options` no longer strips
   `stream_options` (AI Core accepts `include_usage`, checked on the three
   deployed model families); `AICORE_STREAM_USAGE=0` strips it again for a
@@ -3344,7 +3344,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Denied in ABAP Assistant sessions (not in `READONLY_POLICY`). Unit-tested
   only
   (`tests/test_confluence_tools.py`, `tests/test_confluence_registration.py`);
-  first landscape test planned on b-fdn-dev with the `JIRA` destination
+  first landscape test planned on acme-core-dev with the `JIRA` destination
 - `agents/confluence_text.py` — storage-format XHTML to plain text, standard
   library `HTMLParser` only: headings `#`, lists `- ` / `1. `, tables `| a |
   b |` with `| --- |` after the first row, macros `[macro: name]` plus title
@@ -6469,7 +6469,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `admin` scope); schema generation 6 is deployed by it; 2.29.0 adds the context view of a
   conversation (`agents/webchat/context.py`): no new resource, variable,
   table or column (`CHAT_CONTEXT_WINDOWS` is optional and not in the
-  descriptor); 2.29.1 is the fix of the first signed-in test on acc/AI: the
+  descriptor); 2.29.1 is the fix of the first signed-in test on a landscape: the
   token counts of AI Core's GPT deployments (every usage line, the context
   view's measured size) were 0 (`SAPAICoreModel` reads them directly now and
   asks a stream for its usage chunk; `AICORE_STREAM_USAGE=0` strips
@@ -6489,7 +6489,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   catalogue graph (`agents/data_catalog/`: three new tables, HANA schema generation 8,
   optional `AICORE_EMBEDDING_MODEL` / `DATA_CATALOG_EMBEDDINGS`, not in the descriptor)
   and the InA probe `scripts/probe_ina.py`; 2.34.1 is the fix of the first signed-in look at
-  the catalogue on acc/AI (hint completeness counts only admin-written hints, the graph opens
+  the catalogue on a landscape (hint completeness counts only admin-written hints, the graph opens
   without fields, the detail Name column, the context view lists an admin agent's own tools):
   no descriptor change besides the version; 2.35.0 adds `builtin:ina` (`agents/ina/`: the
   table `ina_queries`), the kind `generic` of an OData service (`odata_services.kind`) and
@@ -6497,7 +6497,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   generation 9 (one new table, a column added to each of two tables in place by the HDI
   deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`); no new resource, environment
   variable or role; the 3D overview of the catalogue graph. Unverified on a landscape: the
-  InA data read (recorded and synthetic shapes only, no SIA query was named for this
+  InA data read (recorded and synthetic shapes only, no query was named for this
   release) and the generic kind (run locally only, against the recorded `$metadata` of
   A4H's `ZAGENT_DATA_SRV`: A4H is not reachable from BTP); 2.36.0 lets an admin switch
   the catalogue's embeddings on, compute the vectors and deploy an embedding model in

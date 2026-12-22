@@ -507,9 +507,9 @@ def test_the_gate_never_imports_the_database_module():
     subprocess.run([sys.executable, "-c", code], cwd=ROOT, check=True)
 
 
-# ------------------------------------- what SIA's run needs from the description
-# The measure structure's real name (SIA's is generated, ``ELTUID...``) and,
-# per variable, the key of the dimension its values belong to: SIA accepted
+# ------------------------------------- what the recorded system's run needs from the description
+# The measure structure's real name (the recorded system's is generated, ``ELTUID...``) and,
+# per variable, the key of the dimension its values belong to: the recorded system accepted
 # a VariableSubmit only in that form (recorded 2026-11-04, run 5).
 
 

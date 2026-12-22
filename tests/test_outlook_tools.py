@@ -541,7 +541,7 @@ async def test_send_mail_renders_markdown_as_a_report():
     seen, http = _recorder()
     client = OutlookClient(http, mailbox="agent@example.com", recipients=["team@example.com"])
     await client.send_mail(
-        "SAP SIA/100 daily status -- 2026-09-22",
+        "SAP XYZ/100 daily status -- 2026-09-22",
         "Needs attention.\n\n## Resources\n\n| Server | CPU |\n| --- | --- |\n| s01 | 96 |",
         status="attention",
     )
@@ -558,12 +558,12 @@ async def test_send_mail_renders_markdown_as_a_report():
 async def test_send_mail_keeps_the_subject_and_reuses_its_date():
     seen, http = _recorder()
     client = OutlookClient(http, mailbox="agent@example.com", recipients=["team@example.com"])
-    await client.send_mail("SAP SIA/100 job runs -- 20260922", "All clear.")
+    await client.send_mail("SAP XYZ/100 job runs -- 20260922", "All clear.")
     message = seen["json"]["message"]
 
     # The subject Graph sends is untouched -- the renderer only borrows it.
-    assert message["subject"] == "SAP SIA/100 job runs -- 20260922"
-    assert "SAP SIA/100 job runs" in message["body"]["content"]
+    assert message["subject"] == "SAP XYZ/100 job runs -- 20260922"
+    assert "SAP XYZ/100 job runs" in message["body"]["content"]
     assert "20260922" in message["body"]["content"]
 
 

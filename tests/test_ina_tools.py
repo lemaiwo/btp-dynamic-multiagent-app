@@ -12,7 +12,7 @@ Covered: what each tool answers and what it leaves out; a name the entry does
 not hold, a query without a description and every argument the client
 refuses are answered before anything is sent, without the name the model
 sent; the client's answer is passed through, a truncated one with its hint,
-an ordered one in SAP's order (the sort in the form SIA applied, recorded
+an ordered one in SAP's order (the sort in the form the recorded system applied, recorded
 2026-11-05), a "not assigned" row as a null key with its hint, one over the
 result cap refused; failures are ``{"error": {...}}``, never an
 exception; and the fixed-form activity lines.
@@ -294,7 +294,7 @@ async def test_run_query_passes_the_clients_answer_through():
 
 
 async def test_run_query_with_variables_end_to_end_on_the_answers_sia_gave():
-    """SIA's describe, VariableSubmit and grid answers (recorded 2026-11-04,
+    """the recorded system's describe, VariableSubmit and grid answers (recorded 2026-11-04,
     sanitised): the values go in the submit, named by their dimension's key;
     the read asks for the texts the submit answer named; the rows come back
     with their texts, the instance is closed."""
@@ -347,7 +347,7 @@ def sia_world(answer: str) -> World:
 
 async def test_run_query_ordered_by_the_measure_on_the_answer_sia_gave():
     """Top 5 cost centres by value (recorded 2026-11-05, sanitised): the
-    sort goes out in the form SIA applied, in the submit and the read, and
+    sort goes out in the form the recorded system applied, in the submit and the read, and
     the rows come back in SAP's order, truncated, the cost centre without a
     value as a row with a null key."""
     w = sia_world("run_sia_ordered.json")
@@ -565,7 +565,7 @@ def test_a_stored_description_that_is_not_valid_is_logged_once_by_name(caplog):
 
 async def test_an_unexpected_failure_is_a_fixed_error_and_one_log_line(caplog):
     def boom(name: str) -> Any:
-        raise RuntimeError("https://sia.example.test/secret?token=abc")
+        raise RuntimeError("https://ina.example.test/secret?token=abc")
 
     caplog.set_level(logging.WARNING, logger="agents.ina.tools")
     broken = ina_toolset({"queries": [SALES]}, auth_mode="destination",

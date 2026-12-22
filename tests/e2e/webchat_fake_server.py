@@ -173,15 +173,15 @@ def dashboard_spec(title: str = "BTP spend, dev landscape") -> dict:
             {"type": "area", "title": "API calls per day", "data": {"columns": ["Day", "Approuter", "Backend", "A2A"], "rows": calls},
              "x": "Day", "y": ["Approuter", "Backend", "A2A"], "stacked": True, "unit": "", "format": "number", "size": 1},
             {"type": "pie", "title": "October spend by subaccount", "data": {"columns": ["Subaccount", "Spend"],
-             "rows": [["b-fdn-dev", 1120], ["b-int-dev", 760], ["b-ui-dev", 420], ["b-sbx", 210], ["b-ai-dev", 127]]},
+             "rows": [["acme-core-dev", 1120], ["acme-int-dev", 760], ["acme-ui-dev", 420], ["acme-sbx", 210], ["acme-ai-dev", 127]]},
              "x": "Subaccount", "y": ["Spend"], "stacked": False, "unit": "€", "format": "currency", "size": 1},
             {"type": "scatter", "title": "Memory against monthly cost per app", "data": {"columns": ["App", "Memory GB", "Cost"],
              "rows": [["agent-app", 2, 96], ["approuter", 0.5, 22], ["mcp-btp", 1, 48], ["mcp-arc1", 1.5, 70], ["cap-orders", 1, 51],
                       ["ui5-host", 0.25, 12], ["jobs", 0.5, 27], ["ide-api", 2.5, 118]]},
              "x": "Memory GB", "y": ["Cost"], "stacked": False, "unit": "€", "format": "currency", "size": 1},
             {"type": "table", "title": "Top entitlements by spend", "data": {"columns": ["Subaccount", "Service", "Plan", "Spend"],
-             "rows": [["b-fdn-dev", "hana-cloud", "hana", 980], ["b-int-dev", "integrationsuite", "enterprise_agreement", 640],
-                      ["b-ui-dev", "workzone", "standard", 210], ["b-fdn-dev", "destination", "lite", 0]]}, "size": 1},
+             "rows": [["acme-core-dev", "hana-cloud", "hana", 980], ["acme-int-dev", "integrationsuite", "enterprise_agreement", 640],
+                      ["acme-ui-dev", "workzone", "standard", 210], ["acme-core-dev", "destination", "lite", 0]]}, "size": 1},
         ],
     }
 
@@ -257,7 +257,7 @@ ADMIN_INSTRUCTIONS = {
 }
 ADMIN_AGENT_SKILLS = {"btp-admin": ["btp-naming-conventions"], "entitlement-analyst": ["report-layout"]}
 ADMIN_SKILL_TEXT = {
-    "btp-naming-conventions": "# Naming\n\nSubaccounts: <b>-<area>-<env> (b-fdn-dev). Spaces: dev | test | prod. Service instances: <app>-<service> "
+    "btp-naming-conventions": "# Naming\n\nSubaccounts: <b>-<area>-<env> (acme-core-dev). Spaces: dev | test | prod. Service instances: <app>-<service> "
                               "(agent-registry-db). Destinations: UPPER_SNAKE (S4H_DEV, JIRA).",
     "report-layout": "# Platform review layout\n\n1. Summary (five lines at most).\n2. One table per subaccount: service, plan, assigned, used, spare.\n"
                      "3. Actions, ordered by money saved.",
@@ -322,18 +322,18 @@ def preview_of(f: dict) -> tuple[int, dict]:
         return 200, {"kind": "inline", "name": name, "media_type": mt, "url": f"/chat/api/files/{f['id']}?inline=1"}
     if mt == MEDIA_TYPES[8]:
         ent = [["Subaccount", "Service", "Plan", "Assigned", "Used", "Spare"],
-               ["b-fdn-dev", "hana-cloud", "hana", 2, 1, 1],
-               ["b-fdn-dev", "xsuaa", "application", 20, 11, 9],
-               ["b-fdn-dev", "destination", "lite", 20, 8, 12],
-               ["b-fdn-dev", "jobscheduler", "standard", 5, 3, 2],
-               ["b-fdn-dev", "connectivity", "lite", 1, 1, 0],
-               ["b-int-dev", "integrationsuite", "enterprise_agreement", 1, 0, 1],
-               ["b-int-dev", "destination", "lite", 10, 4, 6],
-               ["b-int-dev", "xsuaa", "application", 10, 3, 7],
-               ["b-ui-dev", "html5-apps-repo", "app-runtime", 3, 3, 0],
-               ["b-ui-dev", "html5-apps-repo", "app-host", 2, 2, 0],
-               ["b-ui-dev", "workzone", "standard", 1, 1, 0],
-               ["b-ui-dev", "xsuaa", "application", 10, 6, 4],
+               ["acme-core-dev", "hana-cloud", "hana", 2, 1, 1],
+               ["acme-core-dev", "xsuaa", "application", 20, 11, 9],
+               ["acme-core-dev", "destination", "lite", 20, 8, 12],
+               ["acme-core-dev", "jobscheduler", "standard", 5, 3, 2],
+               ["acme-core-dev", "connectivity", "lite", 1, 1, 0],
+               ["acme-int-dev", "integrationsuite", "enterprise_agreement", 1, 0, 1],
+               ["acme-int-dev", "destination", "lite", 10, 4, 6],
+               ["acme-int-dev", "xsuaa", "application", 10, 3, 7],
+               ["acme-ui-dev", "html5-apps-repo", "app-runtime", 3, 3, 0],
+               ["acme-ui-dev", "html5-apps-repo", "app-host", 2, 2, 0],
+               ["acme-ui-dev", "workzone", "standard", 1, 1, 0],
+               ["acme-ui-dev", "xsuaa", "application", 10, 6, 4],
                [None, None, None, None, None, None],
                ["Total", None, None, 85, 43, 42]]
         summary = [["Checked on", "2026-10-31"], ["Subaccounts", 3], ["Services with spare quota", 8],
@@ -344,20 +344,20 @@ def preview_of(f: dict) -> tuple[int, dict]:
     if mt == MEDIA_TYPES[7]:
         return 200, {"kind": "document", "name": name, "truncated": False, "blocks": [
             {"type": "heading", "level": 1, "text": "Platform review: dev subaccounts"},
-            {"type": "paragraph", "text": "This review covers the three subaccounts of the Infrabel-dev directory as of 31 October 2026. It lists the entitlements nobody uses and what to do with them."},
+            {"type": "paragraph", "text": "This review covers the three subaccounts of the Example-dev directory as of 31 October 2026. It lists the entitlements nobody uses and what to do with them."},
             {"type": "heading", "level": 2, "text": "Findings"},
             {"type": "list", "ordered": False, "items": [
-                "b-fdn-dev holds one spare hana-cloud unit, which bills every month.",
-                "integrationsuite on b-int-dev has no tenant since July.",
+                "acme-core-dev holds one spare hana-cloud unit, which bills every month.",
+                "integrationsuite on acme-int-dev has no tenant since July.",
                 "xsuaa headroom on all three is free and can stay."]},
             {"type": "heading", "level": 2, "text": "Entitlements with spare quota"},
             {"type": "table", "rows": [["Subaccount", "Service", "Plan", "Spare"],
-                                       ["b-fdn-dev", "hana-cloud", "hana", "1"],
-                                       ["b-fdn-dev", "destination", "lite", "12"],
-                                       ["b-int-dev", "integrationsuite", "enterprise_agreement", "1"]]},
+                                       ["acme-core-dev", "hana-cloud", "hana", "1"],
+                                       ["acme-core-dev", "destination", "lite", "12"],
+                                       ["acme-int-dev", "integrationsuite", "enterprise_agreement", "1"]]},
             {"type": "heading", "level": 2, "text": "Actions"},
             {"type": "list", "ordered": True, "items": [
-                "Release the spare hana-cloud unit on b-fdn-dev.",
+                "Release the spare hana-cloud unit on acme-core-dev.",
                 "Ask the integration team whether the integrationsuite entitlement is still planned.",
                 "Repeat this check monthly from the pipeline."]},
             {"type": "paragraph", "text": "Prepared by btp-admin and entitlement-analyst."}]}
@@ -370,21 +370,21 @@ def preview_of(f: dict) -> tuple[int, dict]:
 
 ANSWER_MD = """## Unused entitlements in the dev subaccount
 
-I checked the three subaccounts of the **Infrabel-dev** directory. Two of them
+I checked the three subaccounts of the **Example-dev** directory. Two of them
 hold entitlements that no service instance uses.
 
 | Subaccount | Service | Plan | Assigned | Used |
 | --- | --- | --- | --- | --- |
-| b-fdn-dev | hana-cloud | hana | 2 | 1 |
-| b-fdn-dev | xsuaa | application | 20 | 11 |
-| b-int-dev | integrationsuite | enterprise_agreement | 1 | 0 |
-| b-ui-dev | html5-apps-repo | app-runtime | 3 | 3 |
+| acme-core-dev | hana-cloud | hana | 2 | 1 |
+| acme-core-dev | xsuaa | application | 20 | 11 |
+| acme-int-dev | integrationsuite | enterprise_agreement | 1 | 0 |
+| acme-ui-dev | html5-apps-repo | app-runtime | 3 | 3 |
 
 What I would do, in this order:
 
-1. Release the spare `hana-cloud` quota on **b-fdn-dev** (it bills).
+1. Release the spare `hana-cloud` quota on **acme-core-dev** (it bills).
 2. Leave `xsuaa` alone: the plan is free and the headroom is useful.
-3. Ask the integration team whether `integrationsuite` on **b-int-dev** is still planned.
+3. Ask the integration team whether `integrationsuite` on **acme-int-dev** is still planned.
 
 The same check as a script, if you want to repeat it from a pipeline:
 
@@ -399,7 +399,7 @@ def entitlements(subaccount: str) -> list[dict]:
     ).stdout
     return json.loads(out)["entitledServices"]
 
-for sa in ("b-fdn-dev", "b-int-dev", "b-ui-dev"):
+for sa in ("acme-core-dev", "acme-int-dev", "acme-ui-dev"):
     for svc in entitlements(sa):
         for plan in svc["servicePlans"]:
             if plan["amount"] > plan.get("usage", 0):
@@ -410,9 +410,9 @@ How the pieces relate:
 
 ```mermaid
 flowchart LR
-    D[Directory Infrabel-dev] --> A[b-fdn-dev]
-    D --> B[b-int-dev]
-    D --> C[b-ui-dev]
+    D[Directory Example-dev] --> A[acme-core-dev]
+    D --> B[acme-int-dev]
+    D --> C[acme-ui-dev]
     A --> H[(hana-cloud x2)]
     A --> X[xsuaa x20]
     B --> I[integrationsuite x1]
@@ -525,19 +525,19 @@ class Store:
         am["parts"] = [
             {"type": "note", "text": "Reading the screenshot"},
             {"type": "agent", "id": "a1", "agent": "btp-admin", "parent": None, "status": "done",
-             "prompt": "Which subaccounts of the Infrabel-dev directory have entitlements with spare quota? The screenshot shows the directory.",
-             "output": "3 subaccounts; b-fdn-dev has 2 services with unused quota (Destination 8 of 20, Job Scheduling 3 of 5).",
+             "prompt": "Which subaccounts of the Example-dev directory have entitlements with spare quota? The screenshot shows the directory.",
+             "output": "3 subaccounts; acme-core-dev has 2 services with unused quota (Destination 8 of 20, Job Scheduling 3 of 5).",
              "duration_ms": 6420, "usage": {"input_tokens": 1820, "output_tokens": 260, "requests": 3, "model": "gpt-5.6-terra"}},
             {"type": "tool", "id": "t1", "agent": "btp-admin", "agent_id": "a1", "name": "list_subaccounts", "status": "done",
-             "args": "directory=Infrabel-dev", "output": "3 subaccounts", "duration_ms": 1380},
+             "args": "directory=Example-dev", "output": "3 subaccounts", "duration_ms": 1380},
             {"type": "tool", "id": "t2", "agent": "btp-admin", "agent_id": "a1", "name": "list_entitlements", "status": "done",
-             "args": "subaccount=b-fdn-dev", "output": "12 services, 2 with spare quota", "duration_ms": 2240},
+             "args": "subaccount=acme-core-dev", "output": "12 services, 2 with spare quota", "duration_ms": 2240},
             {"type": "agent", "id": "a2", "agent": "entitlement-analyst", "parent": "a1", "status": "done",
              "prompt": "Rank these 12 entitlements by unused quota and flag the ones nobody used in 90 days.",
              "output": "2 flagged: Destination (8/20, no instance since July), Job Scheduling (3/5).",
              "duration_ms": 1810, "usage": {"input_tokens": 640, "output_tokens": 95, "requests": 1, "model": "gpt-5.6-terra"}},
             {"type": "tool", "id": "t3", "agent": "entitlement-analyst", "agent_id": "a2", "name": "usage_history", "status": "done",
-             "args": "subaccount=b-fdn-dev days=90", "output": "2 services without usage", "duration_ms": 910},
+             "args": "subaccount=acme-core-dev days=90", "output": "2 services without usage", "duration_ms": 910},
             {"type": "tool", "id": "t4", "agent": None, "agent_id": None, "name": "create_workbook", "status": "done",
              "args": "title=entitlements rows=12", "output": "entitlements.xlsx (6 KB)", "duration_ms": 420},
             {"type": "text", "text": ANSWER_MD},
@@ -1717,16 +1717,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             a1_start = time.monotonic()
             agent("a1", "btp-admin", "running", parent=None,
-                  prompt="Which subaccounts of the Infrabel-dev directory have entitlements with spare quota? " + text[:200])
+                  prompt="Which subaccounts of the Example-dev directory have entitlements with spare quota? " + text[:200])
             note("Asking btp-admin")
             nap(0.5)
-            tool("t1", "list_subaccounts", "running", agent="btp-admin", agent_id="a1", args="directory=Infrabel-dev")
+            tool("t1", "list_subaccounts", "running", agent="btp-admin", agent_id="a1", args="directory=Example-dev")
             note("btp-admin is listing the subaccounts")
             nap(1.4)
             if canceled():
                 return
             tool("t1", "list_subaccounts", "done", agent="btp-admin", agent_id="a1", output="3 subaccounts", duration_ms=int(1400 * SLOW))
-            tool("t2", "list_entitlements", "running", agent="btp-admin", agent_id="a1", args="subaccount=b-fdn-dev")
+            tool("t2", "list_entitlements", "running", agent="btp-admin", agent_id="a1", args="subaccount=acme-core-dev")
             note("btp-admin is reading the entitlements")
             nap(1.4)
             if canceled():
@@ -1738,7 +1738,7 @@ class Handler(BaseHTTPRequestHandler):
                   prompt="Rank these 12 entitlements by unused quota and flag the ones nobody used in 90 days.")
             note("btp-admin is asking entitlement-analyst")
             nap(0.4)
-            tool("t3", "usage_history", "running", agent="entitlement-analyst", agent_id="a2", args="subaccount=b-fdn-dev days=90")
+            tool("t3", "usage_history", "running", agent="entitlement-analyst", agent_id="a2", args="subaccount=acme-core-dev days=90")
             nap(1.2)
             if canceled():
                 return
@@ -1752,7 +1752,7 @@ class Handler(BaseHTTPRequestHandler):
             if canceled():
                 return
             agent("a1", "btp-admin", "done", parent=None,
-                  output="3 subaccounts; b-fdn-dev has 2 services with unused quota (Destination 8 of 20, Job Scheduling 3 of 5).",
+                  output="3 subaccounts; acme-core-dev has 2 services with unused quota (Destination 8 of 20, Job Scheduling 3 of 5).",
                   duration_ms=int((time.monotonic() - a1_start) * 1000),
                   usage={"input_tokens": 1820, "output_tokens": 260, "requests": 3, "model": conv["model_name"] or "gpt-5.6-terra"})
             tool("t4", "create_workbook", "running", agent=None, agent_id=None, args="title=entitlements rows=12")

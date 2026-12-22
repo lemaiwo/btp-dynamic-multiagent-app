@@ -253,7 +253,7 @@ async def test_a_mandatory_variable_is_a_refusal_before_the_run_is_sent(client, 
 
 
 async def test_a_sia_description_makes_the_test_refuse_before_the_run_is_sent(client, remote):
-    # SIA's describe answer (2026-11-04) marks its mandatory variables with
+    # the recorded system's describe answer (2026-11-04) marks its mandatory variables with
     # ``InputType``; a Test of the described query sent a run without them,
     # and SAP refused it (``run_sia_variables_missing.json``).
     remote.sap.answers = [fixture("describe_sia.json"), fixture("run_sia_variables_missing.json")]
@@ -275,11 +275,11 @@ async def test_a_test_sap_refuses_is_the_clients_code(client, remote):
         await client.post(BASE, json=query(definition=optional_variables()))
     ).status_code == 201
     remote.sap.answers = [httpx.Response(500, json={"Messages": [
-        {"Type": 2, "Text": f"Fehler {SECRET} at https://sia.internal/x?sap-password=p"}
+        {"Type": 2, "Text": f"Fehler {SECRET} at https://ina.internal/x?sap-password=p"}
     ]})]
     r = await client.post(f"{ONE}/test")
     assert r.status_code == 502 and r.headers["x-ina-error"] == "sap_error"
-    assert "sia.internal" not in r.text and "sap-password" not in r.text
+    assert "ina.internal" not in r.text and "sap-password" not in r.text
 
 
 async def test_a_disabled_query_may_be_tested(client, remote):
@@ -349,14 +349,14 @@ async def test_a_stray_value_error_inside_the_client_is_no_destination_text(
     client, remote, created, monkeypatch, caplog
 ):
     async def broken(self):
-        raise ValueError(f"field {SECRET} at https://sia.internal/x")
+        raise ValueError(f"field {SECRET} at https://ina.internal/x")
 
     monkeypatch.setattr(admin_calls.InaClient, "describe", broken)
     with caplog.at_level(logging.WARNING):
         r = await client.post(f"{ONE}/describe")
     assert r.status_code == 502 and r.headers["x-ina-error"] == "destination_error"
     assert r.json() == {"detail": admin_calls._FAILED_TEXT}
-    assert SECRET not in caplog.text and "sia.internal" not in caplog.text
+    assert SECRET not in caplog.text and "ina.internal" not in caplog.text
     assert "ValueError" in caplog.text
 
 

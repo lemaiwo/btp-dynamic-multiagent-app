@@ -46,7 +46,7 @@ def check(label: str, condition: bool, detail: str = "") -> None:
 
 
 USER = "user-abc"
-SERVER = "https://arc1.example.com/SIA/100/mcp"
+SERVER = "https://arc1.example.com/XYZ/100/mcp"
 OTHER_SERVER = "https://other.example.com/mcp"
 
 messages: list[tuple[str, str]] = []

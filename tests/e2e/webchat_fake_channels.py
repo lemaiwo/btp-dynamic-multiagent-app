@@ -47,7 +47,7 @@ ADVANCED_PEOPLE = "This channel has advanced agents: add only people with advanc
 ADVANCED_AGENT = "An advanced agent needs every member to have advanced access"
 NO_CHANNEL = "No such channel"
 
-BTP_ANSWER = """**Destination** in `b-fdn-dev`: 8 of 20 instances used, none created since July.
+BTP_ANSWER = """**Destination** in `acme-core-dev`: 8 of 20 instances used, none created since July.
 
 | Service | Used | Quota |
 |---|---:|---:|
@@ -55,7 +55,7 @@ BTP_ANSWER = """**Destination** in `b-fdn-dev`: 8 of 20 instances used, none cre
 | Job Scheduling | 3 | 5 |
 
 @entitlement-analyst can you check which of these nobody used in the last 90 days?"""
-ANALYST_ANSWER = "Nobody used **Job Scheduling** in `b-fdn-dev` in the last 90 days (3 of 5 instances idle); Destination is in use daily. I would release 2 Job Scheduling instances."
+ANALYST_ANSWER = "Nobody used **Job Scheduling** in `acme-core-dev` in the last 90 days (3 of 5 instances idle); Destination is in use daily. I would release 2 Job Scheduling instances."
 
 
 def iso(dt: datetime) -> str:
@@ -157,7 +157,7 @@ class ChannelFake:
         n1 = self.enqueue(cid, m1["id"], "btp-admin", "ann.peeters@example.org", 0, "k1")
         n1["status"] = "done"
         self.add_message(cid, "agent", "btp-admin", BTP_ANSWER.split("\n\n@")[0], at=t0 + timedelta(minutes=1), mention_id=n1["id"], parts=[
-            {"type": "tool", "id": "t1", "name": "list_entitlements", "status": "done", "args": "subaccount=b-fdn-dev", "output": "12 services, 2 with spare quota", "duration_ms": 1400},
+            {"type": "tool", "id": "t1", "name": "list_entitlements", "status": "done", "args": "subaccount=acme-core-dev", "output": "12 services, 2 with spare quota", "duration_ms": 1400},
             {"type": "usage", "input_tokens": 1820, "output_tokens": 260, "total_tokens": 2080, "requests": 3, "model": "gpt-5.6-terra", "duration_ms": 6100}])
         m3 = self.add_message(cid, "person", "bram.claes@example.org", "Thanks. @entitlement-analyst which of those did nobody use since July?", at=t0 + timedelta(minutes=4))
         self.enqueue(cid, m3["id"], "entitlement-analyst", "bram.claes@example.org", 0, "k2")["status"] = "awaiting_confirm"
@@ -283,7 +283,7 @@ class ChannelFake:
         if stopped():
             return
         tool = "list_entitlements" if agent == "btp-admin" else "usage_history"
-        send("tool", {"id": f"{mid}-t", "agent": agent, "agent_id": None, "name": tool, "status": "running", "args": "subaccount=b-fdn-dev"})
+        send("tool", {"id": f"{mid}-t", "agent": agent, "agent_id": None, "name": tool, "status": "running", "args": "subaccount=acme-core-dev"})
         self.nap(1.4)
         if stopped():
             return
