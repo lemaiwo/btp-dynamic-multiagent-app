@@ -1,0 +1,29 @@
+SAP BTP Dynamic Multi-Agent
+Copyright 2026 Wouter Lemaire
+
+Licensed under the Apache License, Version 2.0 (see LICENSE).
+
+This product includes the following third-party work.
+
+SAP hana-cli
+  The SQL of the builtin:hana checks (agents/hana/checks/) is derived from
+  SAP hana-cli 4.202609.0, bin/<command>.js and utils/*.js
+  (https://github.com/SAP-samples/hana-developer-cli-tool-example),
+  Copyright SAP SE or an SAP affiliate company, licensed under the
+  Apache License, Version 2.0. Changes: rewritten as Python constants,
+  literals replaced by bind parameters, adapted to on-premise SAP HANA 2.0
+  views. Each check names its source file.
+
+Vendored browser libraries (unmodified, minified builds; each file keeps its
+own licence header; sources and versions are listed in static/vendor/README.md
+and ui5-ide/webapp/vendor/README.md, and the same files are copied to
+ui5-admin/webapp/vendor/):
+  marked         MIT
+  DOMPurify      Apache-2.0 or MPL-2.0
+  mermaid        MIT
+  highlight.js   BSD-3-Clause
+  jsdiff (diff)  BSD-3-Clause
+
+SAP and other SAP products and services mentioned herein are trademarks or
+registered trademarks of SAP SE. This project is not affiliated with or
+endorsed by SAP SE.

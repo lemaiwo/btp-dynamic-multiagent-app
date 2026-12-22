@@ -706,3 +706,8 @@ directory, a 256 MB address-space limit and a CPU limit, and is killed on
 timeout. There is no network only because `socket` and `urllib.request`
 are not importable; egress is not blocked, and the pre-imported modules
 reach the interpreter transitively (`typing.sys`). Treat it accordingly.
+
+## License
+
+Copyright 2026 Wouter Lemaire. Licensed under the [Apache License, Version 2.0](LICENSE).
+Third-party work and its licences are listed in [NOTICE](NOTICE).
