@@ -1,5 +1,6 @@
 {
   "name": "ui5-admin",
+  "license": "Apache-2.0",
   "version": "1.0.0",
   "private": true,
   "description": "SAPUI5 admin application for the dynamic multi-agent app",

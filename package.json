@@ -1,5 +1,6 @@
 {
   "name": "pydantic-agent-dev",
+  "license": "Apache-2.0",
   "private": true,
   "description": "Dev-only tooling for the Python app: a DOM for the report-rendering tests. Not deployed — mta.yaml ignores this file, package-lock.json and node_modules/.",
   "scripts": {
