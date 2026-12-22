@@ -25,7 +25,7 @@ message passes, cleaned, URL- and credential-masked
 ``InaError`` that names the argument and the rule, never a value the caller
 sent.
 
-Verified against SIA (S/4HANA 2022, SAP_BW 757), recorded 2026-11-04:
+Verified against the recorded system (S/4HANA 2022, SAP_BW 757), recorded 2026-11-04:
 the describe (``tests/fixtures/ina/describe_sia.json``: the ``Cube`` with its
 ``Dimensions``, the measure structure ``DimensionType`` 2 under a generated
 name, its members keyed ``<structure>.KEY``; the ``Variables``, which say
@@ -33,31 +33,31 @@ name, its members keyed ``<structure>.KEY``; the ``Variables``, which say
 and a run, which is three requests on one ``DataSource.InstanceId`` in one
 stateful SAP session (``agents/ina/client.py`` sends them):
 
-1. :func:`variable_submit_request`, only when the run has variables: SIA has
+1. :func:`variable_submit_request`, only when the run has variables: the recorded system has
    no ``DirectVariableTransfer``, so values in the read alone are not taken
    ("the query can only run once all mandatory variables have values",
    ``run_sia_variables_missing.json``). Each value is named by the key of
    the variable's dimension. Its answer's ``Cube`` names the text attribute
    of a dimension (``submit_sia.json``), which the describe answer does not.
 2. :func:`analytics_request`, the read: each row dimension lists its key
-   and text attribute (without them SIA sent no member keys) and hides its
-   totals (without that SIA sent subtotal and total rows); ``RowTo`` is
+   and text attribute (without them the recorded system sent no member keys) and hides its
+   totals (without that the recorded system sent subtotal and total rows); ``RowTo`` is
    ``top + 1`` and cuts the rows, no ``MaxResultRecords``, as in the reads
-   SIA answered so (``run_sia_grid.json``).
-3. :func:`close_request`, which releases the instance (SIA answered
+   the recorded system answered so (``run_sia_grid.json``).
+3. :func:`close_request`, which releases the instance (the recorded system answered
    "Query ... has been closed").
 
-A ``Sort`` (recorded 2026-11-05): SIA applied a measure sort in SAP's own
+A ``Sort`` (recorded 2026-11-05): the recorded system applied a measure sort in SAP's own
 client's form, without a ``Dimension`` (with the measure structure as
 ``Dimension``, the 2.37.1 form, it was ignored), and a dimension sort by
 ``MemberKey`` (:func:`_sort_entry`). Verified with one row dimension; with
-two, SIA sorted the whole result by the measure, across the first
-dimension's groups (seen once; no ``PreserveGrouping`` is sent, SIA lists no
+two, the recorded system sorted the whole result by the measure, across the first
+dimension's groups (seen once; no ``PreserveGrouping`` is sent, the recorded system lists no
 ``SortTypesBreakGrouping``). Each kind was seen alone: a list of several is
 sent in the order given, as that client sends it. The submit carries the
 sort too.
 
-Not seen on SIA: a read of several measures (the column order would be
+Not seen on the recorded system: a read of several measures (the column order would be
 inferred, so :func:`check_caps` refuses more than one measure per run until a
 probe verifies it), a ``Filter`` (no recorded request held one; the submit
 carries it too), and variables of type interval or multiple (their reading
@@ -132,7 +132,7 @@ _ORDER_KEYS = frozenset({"by", "direction"})
 
 _CAPABILITY = re.compile(r"[A-Za-z0-9_.\-]{1,128}")
 # SAP's text for a query it does not know, in the two languages seen so far
-# ("Query X ist unbekannt" on SIA).
+# ("Query X ist unbekannt" on the recorded system).
 # The name is one token (an InA query name has no white space); anything
 # between it and the phrase ("Query X, variable Y not found") is another message.
 _UNKNOWN_QUERY = re.compile(
@@ -222,7 +222,7 @@ class RunPlan:
     # The measure structure the measures are members of, on Columns.
     structure: str = MEASURES_DIMENSION
     # The key attribute of each row dimension: the described key field, else
-    # `<dimension>.KEY` (SIA's `KeyAttribute`).
+    # `<dimension>.KEY` (the recorded system's `KeyAttribute`).
     keys: dict[str, str] = field(default_factory=dict)
     # The text attribute of a row dimension, when the VariableSubmit answer
     # named one (`text_attributes`); set by the client before the read.
@@ -274,7 +274,7 @@ def check_caps(
         if len(value) < minimum:
             raise _refuse(where, f"at least {minimum} {kind}")
     if len(measures) > 1:
-        # Every grid SIA answered held one measure. With several, nothing in
+        # Every grid the recorded system answered held one measure. With several, nothing in
         # the answer names the measure of a column (the structure comes back
         # without attributes), so a wrong reading of the order would be wrong
         # numbers under the right names: refused until a probe verifies it.
@@ -341,15 +341,15 @@ def key_of(dimension: InaDimension) -> str:
 
 
 def _sort_entry(name: str, direction: str, *, measure: bool) -> dict[str, str]:
-    """One entry of a run's ``Sort``, in the form SIA applied (recorded
+    """One entry of a run's ``Sort``, in the form the recorded system applied (recorded
     2026-11-05 with ``scripts/probe_ina.py``: rows in descending value order,
     and in descending key order): a measure as SAP's own InA client writes
     it (SAPUI5 ``sap/sac/df/firefly/ff4400.olap.providers.js``,
     ``QInASort.exportMeasureSorting``: ``SortType`` ``Measure``,
     ``MeasureName``, ``Direction``) and with NO ``Dimension``: a measure sort
     has none of its own, and with the measure structure named there (what
-    2.37.1 sent) SIA ignored the sort and answered in key order. With two
-    row dimensions SIA sorted all rows by the measure, not within the first
+    2.37.1 sent) the recorded system ignored the sort and answered in key order. With two
+    row dimensions the recorded system sorted all rows by the measure, not within the first
     dimension's groups (seen once). A row
     dimension is sorted by its key (``SortType`` ``MemberKey``, its name as
     ``Dimension``). ``direction`` is ``asc`` or ``desc`` (checked by the
@@ -453,7 +453,7 @@ def plan_run(
             if not isinstance(value, list):
                 raise _refuse(where, f"a list of 1 to {MAX_IN_VALUES} values")
             elements = _elements("in", value, where)
-        # SIA's form (recorded run 5): the value named by its dimension's
+        # the recorded system's form (recorded run 5): the value named by its dimension's
         # key, each element marked inclusive.
         inclusive: list[dict[str, Any]] = [{**e, "IsExcluding": False} for e in elements]
         wire_variables.append(
@@ -481,7 +481,7 @@ def plan_run(
 
 def data_source(query: str, package: str, instance_id: str = "") -> dict[str, str]:
     """``DataSource`` of a request; ``PackageName`` is left out when blank,
-    as in the request SIA accepted. ``InstanceId`` names the query instance
+    as in the request the recorded system accepted. ``InstanceId`` names the query instance
     a run's VariableSubmit, read and Close share in the SAP session."""
     source = {"ObjectName": query, "Type": "Query"}
     if package:
@@ -492,7 +492,7 @@ def data_source(query: str, package: str, instance_id: str = "") -> dict[str, st
 
 
 def describe_request(capabilities: list[str], source: dict[str, str]) -> dict[str, Any]:
-    """The ``GetResponse`` body of a describe: the envelope SIA parsed."""
+    """The ``GetResponse`` body of a describe: the envelope the recorded system parsed."""
     return {
         "ClientInfo": CLIENT_INFO,
         "Metadata": {
@@ -508,9 +508,9 @@ def describe_request(capabilities: list[str], source: dict[str, str]) -> dict[st
 
 def _row(plan: RunPlan, name: str, *, submit: bool) -> dict[str, Any]:
     """A row dimension of a request. The read lists the key attribute and
-    the text attribute (when known) -- without them SIA sent no member keys
+    the text attribute (when known) -- without them the recorded system sent no member keys
     at all (run 6) -- and hides the totals; the submit keeps the plain form
-    SIA accepted (runs 5 to 8)."""
+    the recorded system accepted (runs 5 to 8)."""
     entry: dict[str, Any] = {"Name": name, "Axis": "Rows"}
     if not submit:
         attributes = [plan.keys.get(name) or f"{name}.KEY"]
@@ -539,7 +539,7 @@ def _run_body(
         "UseDefaultAttributeKey": False,
     }
     if submit:
-        # As SIA accepted it as a submit (runs 5 to 8); the reads that came
+        # As the recorded system accepted it as a submit (runs 5 to 8); the reads that came
         # back without totals (runs 7, 8) left it out.
         feature["MaxResultRecords"] = plan.top + 1
     definition: dict[str, Any] = {
@@ -575,7 +575,7 @@ def _run_body(
 def analytics_request(
     capabilities: list[str], source: dict[str, str], plan: RunPlan
 ) -> dict[str, Any]:
-    """The ``GetResponse`` body of a run's read, in the form SIA answered
+    """The ``GetResponse`` body of a run's read, in the form the recorded system answered
     with keys and texts (run 8): each row dimension lists its key and text
     attribute (``plan.keys``, ``plan.texts``) and hides its totals, and
     ``RowTo`` is ``top + 1``."""
@@ -585,11 +585,11 @@ def analytics_request(
 def variable_submit_request(
     capabilities: list[str], source: dict[str, str], plan: RunPlan
 ) -> dict[str, Any]:
-    """The VariableSubmit SIA needs before a read with variables, sent as a
-    request of its own on the read's ``InstanceId`` (SIA has no
+    """The VariableSubmit the recorded system needs before a read with variables, sent as a
+    request of its own on the read's ``InstanceId`` (the recorded system has no
     ``DirectVariableTransfer``: values in the read alone are not taken; a
     ``Batch`` of the two was answered with the submit's ``Cube`` alone).
-    The body is the read of the form SIA accepted as a submit in runs 5 to 8
+    The body is the read of the form the recorded system accepted as a submit in runs 5 to 8
     (row dimensions without attributes, ``MaxResultRecords``) with
     ``ProcessingDirectives.ProcessingStep``. SAP's own InA client does the
     same (SAPUI5 ``sap/sac/df/firefly``, ``ff4400.olap.providers.js``,

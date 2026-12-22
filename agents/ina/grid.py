@@ -5,7 +5,7 @@ Pure functions, no I/O, for :mod:`agents.ina.client`, which hands
 (``protocol.RunPlan``: the measures, the row dimensions with the key and text
 attribute the read asked for, ``top``).
 
-The form is the one SIA (S/4HANA 2022, SAP_BW 757) answered on 2026-11-04
+The form is the one the recorded system (S/4HANA 2022, SAP_BW 757) answered on 2026-11-04
 (``tests/fixtures/ina/run_sia_grid.json``, recorded run 8, sanitised): the
 ``Version2`` result format, columnar.
 
@@ -43,7 +43,7 @@ A value SAP marks (a key's ``ValuesException`` or a cell's ``Exceptions``
 other than 0) or sends as no number (a null or a text cell) is refused as
 well, never read as null (a missing number would read as data), with a text
 of its own (:data:`VALUE_REFUSED`: the model tells the user instead of
-retrying). The one exception is the mark SIA was seen to send (2026-11-05,
+retrying). The one exception is the mark the recorded system was seen to send (2026-11-05,
 ``run_sia_ordered.json``, ``run_sia_not_assigned.json``): a member key marked
 :data:`NO_VALUE` (1, SAP's own client reads it as ``NULL_VALUE``) is the
 dimension's "not assigned" member, key ``""``, whose cell is a plain number;
@@ -117,7 +117,7 @@ VALUE_REASONS: tuple[str, ...] = ("cell_exception", "cell_null", "cell_text", "k
 SIZE_REASONS: tuple[str, ...] = ("too_many_rows", "too_many_cells")
 REFUSAL_REASONS: tuple[str, ...] = FORM_REASONS + VALUE_REASONS + SIZE_REASONS
 
-# The one key mark seen on SIA (2026-11-05): ``ValuesException`` 1 on a
+# The one key mark seen on the recorded system (2026-11-05): ``ValuesException`` 1 on a
 # dimension's "not assigned" member (key ""), which SAP's own client maps to
 # ``ValueException.NULL_VALUE`` (SAPUI5 ``sap/sac/df/firefly/ff4310.olap.impl.js``,
 # ``QInAConverter.setupValueException``: 0 normal, 1 null value, 7 error, ...).

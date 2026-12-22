@@ -253,7 +253,7 @@ async def test_a_mandatory_variable_is_a_refusal_before_the_run_is_sent(client, 
 
 
 async def test_a_sia_description_makes_the_test_refuse_before_the_run_is_sent(client, remote):
-    # SIA's describe answer (2026-11-04) marks its mandatory variables with
+    # the recorded system's describe answer (2026-11-04) marks its mandatory variables with
     # ``InputType``; a Test of the described query sent a run without them,
     # and SAP refused it (``run_sia_variables_missing.json``).
     remote.sap.answers = [fixture("describe_sia.json"), fixture("run_sia_variables_missing.json")]
