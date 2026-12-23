@@ -1,0 +1,282 @@
+"""The connector type registry.
+
+One :class:`ConnectorType` per type of the catalogue (2.66.0: ``mcp``,
+``outlook_mail``, ``outlook_calendar``, ``gmail``, ``agent_tools``). A type
+knows how to read its configuration (``check_config``, through
+``agents.connectors.config``), what a sign-in asks for (``scopes``) and under
+which key its token is kept (``sign_in_key``), what kind of identity it uses
+(``kind``), which of its tools wait for the user's confirmation card
+(``actions``), and, filled by the later tasks of the plan, how to build its
+toolset for a turn (``build_toolset``), the card of an action (``card``) and
+how a confirmed action is sent (``execute``).
+
+**The sign-in key.** One sign-in per OAuth client: ``connector:microsoft:``
+plus the first 16 hex digits of SHA-256 over ``<tenant>|<client id>`` (both
+lower-cased: a GUID's case names the same tenant and client), and
+``connector:google:`` over the client id, so mail and calendar on one app
+registration share one token row and one "Connected as". An ``mcp`` entry on
+``oauth2`` keys by its normalized URL, as an admin agent's server does
+(``agents.oauth2.normalize_mcp_url``), so DCR works unchanged and one sign-in
+also serves an admin agent on the same URL. No other entry has a sign-in.
+
+Standard library only at import; ``agents.oauth2`` (which loads the model
+layer) is imported inside ``mcp``'s ``sign_in_key``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+from dataclasses import dataclass
+from typing import Any, Protocol, runtime_checkable
+
+from agents.connectors import config as cc
+
+KINDS = ("personal", "single_sign_on", "shared", "agent_tools")
+
+MICROSOFT_BASE_SCOPES = ("offline_access", "openid", "profile", "User.Read")
+GMAIL_SCOPES = (
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.compose",
+)
+MAIL_SEND_ACTIONS = ("mail_send", "mail_send_reply", "mail_send_draft")
+CALENDAR_WRITE_ACTIONS = (
+    "calendar_create_event", "calendar_update_event", "calendar_cancel_event",
+)
+# A generic MCP tool not in ``direct_tools``: one action, the tool's name
+# goes into the stored arguments (card title "Run <tool>").
+MCP_RUN_ACTION = "run_tool"
+
+_LATER = "filled by a later task of the connector library plan"
+
+
+@dataclass(frozen=True)
+class FieldSpec:
+    """One field of a type's configuration or secret, as ``GET
+    /admin/api/connectors/types`` lists it for the admin UIs."""
+
+    key: str
+    kind: str  # text | guid | bool | int | domains | names | url | select | object
+    required: bool = False
+    secret: bool = False
+
+    def as_dict(self) -> dict[str, Any]:
+        return {"key": self.key, "kind": self.kind, "required": self.required,
+                "secret": self.secret}
+
+
+@runtime_checkable
+class ConnectorType(Protocol):
+    """What every registered type provides."""
+
+    name: str
+    label: str
+
+    def check_config(self, config: Any) -> dict[str, Any]: ...
+    def check_secret(self, config: dict[str, Any], secret: Any) -> dict[str, Any] | None: ...
+    def needs_secret(self, config: dict[str, Any]) -> bool: ...
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]: ...
+    def sign_in_key(self, config: dict[str, Any]) -> str | None: ...
+    def kind(self, config: dict[str, Any]) -> str: ...
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]: ...
+    def build_toolset(self, context: Any) -> Any: ...
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]: ...
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]: ...
+    def describe(self) -> dict[str, Any]: ...
+
+
+class BaseType:
+    """The shared part of every type; ``build_toolset``, ``card`` and
+    ``execute`` raise until the type's task fills them."""
+
+    name = ""
+    label = ""
+    fields: tuple[FieldSpec, ...] = ()
+    kind_by_auth: dict[str, str] = {}
+
+    def check_config(self, config: Any) -> dict[str, Any]:
+        return cc.check_config(self.name, config)
+
+    def check_secret(self, config: dict[str, Any], secret: Any) -> dict[str, Any] | None:
+        return cc.check_secret(self.name, config, secret)
+
+    def needs_secret(self, config: dict[str, Any]) -> bool:
+        return cc.needs_secret(self.name, config)
+
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return ()
+
+    def sign_in_key(self, config: dict[str, Any]) -> str | None:
+        return None
+
+    def kind(self, config: dict[str, Any]) -> str:
+        return "personal"
+
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return ()
+
+    def build_toolset(self, context: Any) -> Any:
+        raise NotImplementedError(_LATER)
+
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        raise NotImplementedError(_LATER)
+
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
+        raise NotImplementedError(_LATER)
+
+    def describe(self) -> dict[str, Any]:
+        """The item of ``GET /admin/api/connectors/types``: the fields and the
+        scopes a sign-in asks for at the least (``allow_send`` adds
+        ``Mail.Send``)."""
+        return {
+            "type": self.name,
+            "label": self.label,
+            "kind_by_auth": dict(self.kind_by_auth),
+            "fields": [f.as_dict() for f in self.fields],
+            "scopes": list(self.scopes({})),
+        }
+
+
+def _short_digest(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+_SECRET_FIELD = FieldSpec("client_secret", "text", required=True, secret=True)
+
+
+class _MicrosoftType(BaseType):
+    kind_by_auth = {"oauth2": "personal"}
+
+    def sign_in_key(self, config: dict[str, Any]) -> str | None:
+        tenant = str(config.get("tenant") or "").lower()
+        client_id = str(config.get("client_id") or "").lower()
+        return f"connector:microsoft:{_short_digest(f'{tenant}|{client_id}')}"
+
+
+class OutlookMailType(_MicrosoftType):
+    name = "outlook_mail"
+    label = "Outlook mail"
+    fields = (
+        FieldSpec("tenant", "text", required=True),
+        FieldSpec("client_id", "guid", required=True),
+        FieldSpec("allow_send", "bool"),
+        FieldSpec("recipient_domains", "domains"),
+        _SECRET_FIELD,
+    )
+
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        base = (*MICROSOFT_BASE_SCOPES, "Mail.ReadWrite")
+        return (*base, "Mail.Send") if config.get("allow_send") is True else base
+
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return MAIL_SEND_ACTIONS if config.get("allow_send") is True else ()
+
+
+class OutlookCalendarType(_MicrosoftType):
+    name = "outlook_calendar"
+    label = "Outlook calendar"
+    fields = (
+        FieldSpec("tenant", "text", required=True),
+        FieldSpec("client_id", "guid", required=True),
+        FieldSpec("allow_write", "bool"),
+        FieldSpec("attendee_domains", "domains"),
+        FieldSpec("max_window_days", "int"),
+        _SECRET_FIELD,
+    )
+
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        # Calendars.Read.Shared: findMeetingTimes reads the attendees' free/busy.
+        return (*MICROSOFT_BASE_SCOPES, "Calendars.ReadWrite", "Calendars.Read.Shared")
+
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return CALENDAR_WRITE_ACTIONS if config.get("allow_write") is True else ()
+
+
+class GmailType(BaseType):
+    name = "gmail"
+    label = "Gmail"
+    kind_by_auth = {"oauth2": "personal"}
+    fields = (
+        FieldSpec("client_id", "text", required=True),
+        FieldSpec("allow_send", "bool"),
+        FieldSpec("recipient_domains", "domains"),
+        _SECRET_FIELD,
+    )
+
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        # gmail.compose also allows sending: sending is limited by the send
+        # tools not being registered without allow_send.
+        return GMAIL_SCOPES
+
+    def sign_in_key(self, config: dict[str, Any]) -> str | None:
+        return f"connector:google:{_short_digest(str(config.get('client_id') or ''))}"
+
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return MAIL_SEND_ACTIONS if config.get("allow_send") is True else ()
+
+
+class McpType(BaseType):
+    name = "mcp"
+    label = "MCP server"
+    kind_by_auth = {
+        "jwt": "single_sign_on",
+        "oauth2": "personal",
+        "destination": "shared",
+        "destination+user_context": "single_sign_on",
+    }
+    fields = (
+        FieldSpec("url", "url", required=True),
+        FieldSpec("auth_mode", "select", required=True),
+        FieldSpec("oauth", "object"),
+        FieldSpec("destination", "text"),
+        FieldSpec("user_context", "bool"),
+        FieldSpec("direct_tools", "names"),
+        FieldSpec("hidden_tools", "names"),
+        FieldSpec("client_secret", "text", secret=True),
+    )
+
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        oauth = config.get("oauth")
+        if config.get("auth_mode") != "oauth2" or not isinstance(oauth, dict):
+            return ()
+        return tuple(str(oauth.get("scope") or "").split())
+
+    def sign_in_key(self, config: dict[str, Any]) -> str | None:
+        if config.get("auth_mode") != "oauth2":
+            return None
+        from agents.oauth2 import normalize_mcp_url
+
+        return normalize_mcp_url(str(config.get("url") or ""))
+
+    def kind(self, config: dict[str, Any]) -> str:
+        mode = config.get("auth_mode")
+        if mode == "oauth2":
+            return "personal"
+        if mode == "destination" and config.get("user_context") is not True:
+            return "shared"
+        return "single_sign_on"
+
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return (MCP_RUN_ACTION,)
+
+
+class AgentToolsType(BaseType):
+    name = "agent_tools"
+    label = "Tools of an admin agent"
+    kind_by_auth = {"agent": "agent_tools"}
+    fields = (FieldSpec("agent", "select", required=True),)
+
+    def kind(self, config: dict[str, Any]) -> str:
+        return "agent_tools"
+
+
+TYPES: dict[str, BaseType] = {
+    kind.name: kind
+    for kind in (McpType(), OutlookMailType(), OutlookCalendarType(), GmailType(),
+                 AgentToolsType())
+}
+
+
+def get_type(name: Any) -> BaseType:
+    """The registered type ``name``; any other value is the ``type`` refusal."""
+    cc.check_type(name)
+    return TYPES[name]

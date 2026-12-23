@@ -61,6 +61,7 @@ from agents.bitbucket_config import clean_entry as clean_bitbucket_entry
 from agents.builtins import BUILTIN_URLS, is_builtin_url
 from agents.chat_app import dynamic_chat_app
 from agents.confluence_tools import BUILTIN_CONFLUENCE_URL, normalize_spaces
+from agents.connectors.store import check_connector_reach
 from agents.db import (
     ARIBA_MODE_MESSAGE,
     ARIBA_SINGLE_ENTRY_MESSAGE,
@@ -2101,6 +2102,14 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
                 expose_invoke=invoke_on,
                 share_tools=share_on,
                 expose_joule=joule_on,
+            )
+            # And for an agent the connector catalogue offers.
+            await check_connector_reach(
+                session,
+                name=payload.name,
+                stored_name=old_name,
+                servers=prepared,
+                tier=payload.tier if payload.tier is not None else (row.tier or "basic"),
             )
             skills_json = await normalize_skills_json(session, payload.skills)
 
