@@ -12,6 +12,7 @@
 import { formatElapsed, formatTokens } from '../util.js';
 import { activitySummary, activityTree, usagePart } from '../state.js';
 import { toSafeHtml } from './markdown.js';
+import { memoryLine } from '../memory.js';
 
 const PREVIEW_MAX = 400;
 
@@ -218,6 +219,44 @@ function usageFooter(usage) {
   if (usage.requests) bits.push(count(Number(usage.requests), 'request', 'requests'));
   li.textContent = `Total · ${bits.join(' · ')}`;
   return li;
+}
+
+/**
+ * The agent memory lines of an answer ("Saved to memory: <title>", the title a
+ * link that opens the Memory page on that note; "Removed from memory: <title>"),
+ * shown under the strip and not folded into it: every save is seen. The title
+ * is the model's text and goes in as text only. null when there are none.
+ */
+export function memoryLines(message) {
+  const parts = (message?.parts || []).filter((p) => p.type === 'memory');
+  if (!parts.length) return null;
+  const ul = document.createElement('ul');
+  ul.className = 'memory-lines';
+  ul.setAttribute('aria-label', 'Memory');
+  for (const p of parts) {
+    const line = memoryLine(p);
+    const li = document.createElement('li');
+    li.className = `memory-line ${p.action === 'saved' ? 'saved' : 'deleted'}`;
+    const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    icon.setAttribute('viewBox', '0 0 24 24');
+    icon.setAttribute('width', '14');
+    icon.setAttribute('height', '14');
+    icon.setAttribute('aria-hidden', 'true');
+    const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+    path.setAttribute('d', p.action === 'saved' ? 'M6 3h12v18l-6-4-6 4V3z' : 'M5 7h14M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3');
+    icon.appendChild(path);
+    li.append(icon, document.createTextNode(line.lead));
+    const title = document.createElement(line.link ? 'a' : 'span');
+    title.className = 'memory-title';
+    title.textContent = line.title;
+    if (line.link) {
+      title.href = line.link;
+      title.title = 'Open this note on the Memory page';
+    }
+    li.appendChild(title);
+    ul.appendChild(li);
+  }
+  return ul;
 }
 
 /** Build (or rebuild) the strip. Open states are kept across rebuilds. */
