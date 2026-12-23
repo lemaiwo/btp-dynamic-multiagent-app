@@ -471,7 +471,7 @@ export default class FakeBackend {
             id: this.nextId++, name, description: `${name} description`,
             instructions: "Do the thing.",
             mcp_servers: [{ url: "https://x.hana.ondemand.com/mcp", auth_mode: "jwt" }],
-            skills: [], enabled: true, expose_chat: true, tier: "basic", share_tools: false, channel_safe: false,
+            skills: [], enabled: true, expose_chat: true, tier: "basic", share_tools: false, channel_safe: false, chat_memory: true,
             expose_api: false, api_slug: "", run_as_principal: "", run_prompt: "",
             run_timeout_seconds: 1800, peers: [], model_name: "",
             deep: { ...DEEP_DEFAULTS },
