@@ -798,7 +798,9 @@ async def _run(turn: Turn, data: TurnInput) -> None:
             if counter is not None:
                 counter.value += 1
             # The answering agent's memory (nothing when it is off).
-            build = getattr(registry, "build", None)
+            # The build, when there is one (an unloaded registry raises on it).
+            build = getattr(registry, "build", None) if getattr(
+                registry, "loaded", False) else None
             memory = await memory_tools.for_turn(
                 wanted=data.memory, principal=data.principal, scope=runner.memory_scope,
                 conversation_id=data.conversation_id, emit=rec.memory,

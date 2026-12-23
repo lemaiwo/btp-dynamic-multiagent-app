@@ -298,17 +298,22 @@ async def index_block(db: Any, principal: str, scope: str) -> str:
 def scope_of(target: Any) -> str | None:
     """The memory scope of a resolved ``agent_ref`` (``user_agents.RefTarget``):
     ``orchestrator``, ``admin:<name>`` while that agent's ``chat_memory`` is
-    on, ``mine:<id>``; ``None`` (no memory) otherwise."""
+    on, ``mine:<id>``; ``None`` (no memory) otherwise. A target without what
+    its scope needs (an admin row or a string name, a personal row with a
+    string id) has no memory; this never raises."""
     kind = getattr(target, "kind", None)
     scope = None
     if kind == "orchestrator":
         scope = ms.ORCHESTRATOR
     elif kind == "admin":
+        name = getattr(target, "name", None)
         row = getattr(target, "admin_row", None)
-        if row is not None and row.chat_memory:
-            scope = f"{ms.ADMIN_PREFIX}{target.name}"
-    elif kind == "mine" and getattr(target, "user_row", None) is not None:
-        scope = f"{ms.MINE_PREFIX}{target.user_row.id}"
+        if isinstance(name, str) and row is not None and getattr(row, "chat_memory", 0):
+            scope = f"{ms.ADMIN_PREFIX}{name}"
+    elif kind == "mine":
+        rid = getattr(getattr(target, "user_row", None), "id", None)
+        if isinstance(rid, str):
+            scope = f"{ms.MINE_PREFIX}{rid}"
     # A scope the store would refuse gives no memory at all, rather than
     # tools whose every save fails.
     return scope if scope is not None and ms.scope_kind(scope) is not None else None

@@ -15,6 +15,7 @@ from __future__ import annotations
 import os
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -388,3 +389,17 @@ def test_own_tool_names_see_function_tools_through_wrappers_and_prefixes(real_ag
     assert {"memory_list", "src_other"} <= names
     assert mt.takes_memory(agent, None, "orchestrator") is False
     assert mt.takes_memory(Agent(TestModel(), toolsets=[prefixed]), None, "x") is True
+
+
+@pytest.mark.parametrize("target", [
+    SimpleNamespace(kind="mine", name="Helper", user_row=SimpleNamespace()),  # no id
+    SimpleNamespace(kind="mine", name="Helper", user_row=SimpleNamespace(id=7)),
+    SimpleNamespace(kind="mine", name="Helper"),  # no row
+    SimpleNamespace(kind="admin", admin_row=SimpleNamespace(chat_memory=1)),  # no name
+    SimpleNamespace(kind="admin", name=None, admin_row=SimpleNamespace(chat_memory=1)),
+    SimpleNamespace(kind="admin", name="btp-admin", admin_row=SimpleNamespace()),
+    SimpleNamespace(), None, "agent_unavailable",
+])
+def test_a_target_without_what_its_scope_needs_has_no_memory(target):
+    """A target that lacks an id or a name gives no memory; it never raises."""
+    assert mt.scope_of(target) is None
