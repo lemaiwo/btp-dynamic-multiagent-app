@@ -25,9 +25,9 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
+from agents.memory_activity import is_memory_tool
+from agents.memory_activity import preview_args as memory_preview_args
 from agents.progress import ProgressUpdate, current_progress
-from agents.webchat.memory_activity import is_memory_tool
-from agents.webchat.memory_activity import preview_args as memory_preview_args
 
 # The app-level id of the run being recorded (a ``job_runs`` id), bound by
 # :func:`recording` next to the progress sink, so it reaches delegated peers
@@ -119,7 +119,7 @@ def redact_args(tool_name: Any, args: Any) -> Any:
     rule) and ``sheets`` as a count (:func:`_upload_preview`); for its
     ``update_register`` only ``rows`` as a count (:func:`_register_preview`).
     For the web chat's memory tools only ``scope``, ``note_id`` and the
-    lengths of ``title`` and ``content`` (``agents/webchat/memory_activity.py``).
+    lengths of ``title`` and ``content`` (``agents/memory_activity.py``).
     It fails
     closed: arguments handed over as JSON text are read as such, and any
     shape other than an object whose ``sql`` is a string (or, for

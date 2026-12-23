@@ -290,8 +290,8 @@ def test_an_inactive_turn_stores_what_it_got():
 def test_the_activity_lines_are_fixed(tool, content, line):
     from types import SimpleNamespace
 
+    from agents.memory_activity import activity_summary
     from agents.registry import _short_tool_output
-    from agents.webchat.memory_activity import activity_summary
     assert activity_summary(tool, content) == line
     assert _short_tool_output(SimpleNamespace(tool_name=tool, content=content)) == line
     assert activity_summary("other_tool", content) is None

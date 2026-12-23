@@ -4781,7 +4781,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     and HANA suites and the HDI deploy of generation 20 were not run
   - **Agent memory** (2.65.0; `memory_store.py` the rules, CRUD and the user's
     switch, `memory_tools.py` the four tools, the instructions, the index and
-    the turn, `memory_routes.py` the HTTP routes, `memory_activity.py` the
+    the turn, `memory_routes.py` the HTTP routes, `agents/memory_activity.py` the
     fixed previews (standard library only), and `turn_stream.py` / `turn_prompt.py`,
     which `run.py` was split into; design
     `docs/designs/2026-12-22-agent-memory.md`, local): agents remember lasting
@@ -4880,7 +4880,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     user deletes is not sent again with a later turn's history. The
     `parts_json` of the turn holds the fixed activity lines below and the
     `memory` part with the title the user was shown. The tool cards keep only the fixed
-    lines of `memory_activity.py` (`activity_summary`, hooked into
+    lines of `agents/memory_activity.py` (`activity_summary`, hooked into
     `registry._short_tool_output`: `memory_list: n notes`, `memory_read: 1
     note`, `memory_save: saved`, `memory_delete: deleted`, `error: <code>` (a
     code outside `ERROR_CODES` as `memory_unavailable`), `<tool>: no
@@ -7112,7 +7112,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   Not run on a landscape; the opt-in Postgres and HANA suites and the HDI deploy
   of generation 20 were not run;
   2.65.0 adds agent memory to the web chat (`agents/webchat/memory_store.py`,
-  `memory_tools.py`, `memory_routes.py`, `memory_activity.py`,
+  `memory_tools.py`, `memory_routes.py`, `agents/memory_activity.py`,
   `static/chat/memory.js`, `render/memory.js`, `render/memoryEditor.js`,
   `memory.css`): the agent a user's web chat conversation or routine runs
   with (the orchestrator, an admin agent run straight, a personal agent) gets

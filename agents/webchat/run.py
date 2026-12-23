@@ -95,6 +95,8 @@ from agents import model_usage
 from agents.access import BASIC, current_access
 from agents.db import SessionLocal
 from agents.errors import describe_exception, mask_text
+from agents.memory_activity import is_error as memory_error
+from agents.memory_activity import is_memory_tool
 from agents.nexus.context import ORCHESTRATOR, PERSONAL_AGENT, calling_agent, nexus_run
 from agents.oauth2 import OAuthAuthorizationRequired
 from agents.progress import ProgressUpdate, current_progress
@@ -114,8 +116,6 @@ from agents.webchat.docgen import (
     current_chat_run,
     docgen_toolset,
 )
-from agents.webchat.memory_activity import is_error as memory_error
-from agents.webchat.memory_activity import is_memory_tool
 
 # Split out of this module and re-exported, so `run.<name>` keeps working:
 # the live turns and their SSE body, the prompt and the stored history.

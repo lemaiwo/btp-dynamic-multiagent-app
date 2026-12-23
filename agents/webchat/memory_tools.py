@@ -33,7 +33,7 @@ What the turn stores keeps no note text (:meth:`MemoryTurn.stored`): the
 ``content`` argument of a ``memory_save`` call, the content of a
 ``memory_read`` return and the first lines of a ``memory_list`` return become
 :data:`REDACTED`, and a refused call's argument errors a fixed text; the tool
-cards keep the fixed lines of ``memory_activity.py``. So a note the user
+cards keep the fixed lines of ``agents/memory_activity.py``. So a note the user
 deletes on the Memory page is not sent again with a later turn's history.
 (What the model wrote about a note in its answer is kept, as any answer.)
 
@@ -75,8 +75,8 @@ from pydantic_ai.toolsets import (
 
 from agents.db import SessionLocal
 from agents.ide.models import iso_utc
+from agents.memory_activity import NOTE_ID_RE, TOOL_NAMES
 from agents.webchat import memory_store as ms
-from agents.webchat.memory_activity import NOTE_ID_RE, TOOL_NAMES
 from agents.webchat.store import one_line
 
 logger = logging.getLogger(__name__)

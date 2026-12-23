@@ -80,11 +80,11 @@ from agents.db import (
     get_orchestrator_instructions,
 )
 from agents.deep import DeepConfig, deep_toolset
+from agents.memory_activity import TOOL_NAMES as MEMORY_TOOL_NAMES
 from agents.multipart_form import count_pdf_pages
 from agents.registry import _approves, hana_withheld
 from agents.webchat import memory_store, memory_tools, run, store, uploads, user_agents
 from agents.webchat.docgen import TOOL_NAMES
-from agents.webchat.memory_activity import TOOL_NAMES as MEMORY_TOOL_NAMES
 
 logger = logging.getLogger(__name__)
 

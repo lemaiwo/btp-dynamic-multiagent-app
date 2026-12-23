@@ -1,6 +1,8 @@
 """What the previews of a run keep of the four memory tools
-(``agents/webchat/memory_tools.py``): standard library only, so the registry
-and ``agents/run_activity.py`` read it without importing the web chat.
+(``agents/webchat/memory_tools.py``): standard library only and outside the
+web chat package, like ``agents/tool_results.py``, so the registry and
+``agents/run_activity.py`` read it without importing the web chat (the
+registry must never import it: ``tests/test_webchat_user_agents.py``).
 
 A note is the user's personal data, and the user can delete it on the Memory
 page; a preview is stored with the conversation (``parts_json``), so it keeps

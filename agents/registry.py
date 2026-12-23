@@ -55,6 +55,7 @@ from agents.ide.readonly import ReadOnlyGuard
 from agents.ina import BUILTIN_INA_URL
 from agents.ina.tools import NoUsableQueryError, attached_queries
 from agents.ina.tools import activity_summary as ina_activity_summary
+from agents.memory_activity import activity_summary as memory_activity_summary
 from agents.odata import BUILTIN_ODATA_URL
 from agents.odata.tools import NoUsableServiceError, attached_services
 from agents.reconcile.config import endpoint_key
@@ -67,7 +68,6 @@ from agents.shared import (
 )
 from agents.sharepoint_tools import BUILTIN_SHAREPOINT_URL
 from agents.sharepoint_tools import activity_summary as sharepoint_activity_summary
-from agents.webchat.memory_activity import activity_summary as memory_activity_summary
 
 logger = logging.getLogger(__name__)
 
