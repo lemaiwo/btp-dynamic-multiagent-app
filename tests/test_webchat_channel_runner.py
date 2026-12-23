@@ -687,3 +687,19 @@ async def test_a_worker_that_takes_the_mention_right_after_the_commit_finds_its_
     assert (m.status, m.error) == ("done", None)
     [call] = agents.calls
     assert len(call["binary"]) == 1 and call["binary"][0].data == PNG
+
+
+async def test_stop_forgets_the_tasks_of_a_loop_that_is_gone() -> None:
+    """A sweeper and a worker left by an event loop that has since closed (an
+    earlier test's, which started the app's lifespan) are forgotten, not
+    awaited: on Python 3.11 ``asyncio.gather`` of a done task schedules its
+    callback on that task's loop and raised "Event loop is closed"."""
+    async def started_elsewhere() -> None:
+        cr.start()
+        cr._workers["c-old"] = asyncio.get_running_loop().create_task(asyncio.sleep(3600))
+        await asyncio.sleep(0)
+
+    await asyncio.to_thread(asyncio.run, started_elsewhere())  # cancels both, then closes
+    assert cr._sweeper is not None and cr._sweeper.done()
+    await cr.stop()
+    assert cr._sweeper is None and cr._workers == {}
