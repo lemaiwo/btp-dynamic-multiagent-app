@@ -351,12 +351,17 @@ def _agent_of(seen: Seen) -> Agent:
     return Agent(FunctionModel(stream_function=seen.stream, model_name="spec"))
 
 
+TITLE = "Code word T1tle-xyz"
+
+
 def _save_read_then_answer(messages):
     returns = _returns(messages[-1:])
     if not returns:
-        return ("memory_save", {"title": "Code word", "content": SECRET})
+        return ("memory_save", {"title": TITLE, "content": SECRET})
     if returns[0].tool_name == "memory_save":
         return ("memory_read", {"note_id": returns[0].content["note_id"]})
+    if returns[0].tool_name == "memory_read":
+        return ("memory_list", {})
     return "Noted."
 
 
@@ -379,18 +384,22 @@ async def test_note_text_is_not_kept_in_the_history_or_the_tool_cards(
                           files=[("text", (None, "And now?"))])
     assert r.status_code == 200
     history = script.messages[first_turn_calls]
-    assert SECRET not in str(history)
+    assert SECRET not in str(history) and TITLE not in str(history)
     assert mt.REDACTED in str(history)
+    assert r.text.rstrip().endswith("}") and '"status": "done"' in r.text
     detail = (await client.get(f"{API}/conversations/{cid}")).json()
     assert SECRET not in json.dumps(detail)
     cards = [p for m in detail["messages"] for p in m["parts"] if p["type"] == "tool"]
     assert [(c["name"], c["output"]) for c in cards] == [
-        ("memory_save", "memory_save: saved"), ("memory_read", "memory_read: 1 note")]
+        ("memory_save", "memory_save: saved"), ("memory_read", "memory_read: 1 note"),
+        ("memory_list", "memory_list: 1 note")]
     async with SessionLocal() as s:
         stored = (await s.execute(ChatMessage.__table__.select().where(
             ChatMessage.conversation_id == cid))).mappings().all()
     assert not any(SECRET in (row["model_json"] or "") + (row["parts_json"] or "")
                    for row in stored)
+    # The title stays only in the visible "saved" part, never in the history.
+    assert not any(TITLE in (row["model_json"] or "") for row in stored)
 
 
 async def test_a_refused_memory_call_is_an_error_card(client, monkeypatch, real_agents_and_mcp):
@@ -549,3 +558,44 @@ async def test_the_context_view_lists_memory_and_counts_the_index(client):
     index_and_instructions = len(mt.INSTRUCTIONS) + len("Works on BTP")
     assert on["history"]["estimated_tokens"] - off["history"]["estimated_tokens"] >= \
         index_and_instructions // 4
+
+
+class _Build:
+    """A build object that can be remembered (a real BuildResult can)."""
+
+    def __init__(self, orchestrator, specialists) -> None:
+        self.orchestrator = orchestrator
+        self.specialists = specialists
+        self.in_flight = None
+        self.shared_toolsets = {}
+
+
+async def test_the_context_view_leaves_out_memory_an_agent_cannot_take(
+        client, monkeypatch, real_agents_and_mcp):
+    """An agent with a tool of a memory name runs without memory: the
+    context view says so too, before and after a turn."""
+    await _admin_agent("btp-admin", 1)
+    spec = Seen()
+    specialist = _agent_of(spec)
+
+    @specialist.tool_plain
+    def memory_save() -> str:
+        """The agent's own tool of that name."""
+        return "own"
+
+    build = _Build(Agent(FunctionModel(stream_function=Seen().stream)),
+                   {"btp-admin": specialist})
+    monkeypatch.setattr(run, "registry", SimpleNamespace(
+        orchestrator=build.orchestrator, loaded=True, build=build))
+    r = await client.post(f"{API}/conversations", json={"agent_ref": "admin:btp-admin"})
+    cid = r.json()["id"]
+    out = (await client.get(f"{API}/conversations/{cid}/context")).json()
+    assert not [t for t in out["tools"] if t["kind"] == "memory"]
+    await client.post(f"{API}/conversations/{cid}/messages", files=[("text", (None, "x"))])
+    assert len(last_prompt(spec)) == 1
+    out = (await client.get(f"{API}/conversations/{cid}/context")).json()
+    assert not [t for t in out["tools"] if t["kind"] == "memory"]
+    # The orchestrator of the same build still has memory.
+    r = await client.post(f"{API}/conversations", json={})
+    out = (await client.get(f"{API}/conversations/{r.json()['id']}/context")).json()
+    assert [t for t in out["tools"] if t["kind"] == "memory"]

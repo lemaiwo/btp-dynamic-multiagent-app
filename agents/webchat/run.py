@@ -798,9 +798,11 @@ async def _run(turn: Turn, data: TurnInput) -> None:
             if counter is not None:
                 counter.value += 1
             # The answering agent's memory (nothing when it is off).
+            build = getattr(registry, "build", None)
             memory = await memory_tools.for_turn(
                 wanted=data.memory, principal=data.principal, scope=runner.memory_scope,
-                conversation_id=data.conversation_id, emit=rec.memory)
+                conversation_id=data.conversation_id, emit=rec.memory,
+                agent=runner.agent, build=build)
             # The register's run id: every model call of the turn, delegated
             # agents and sub-agents included, shares it (sync managers, so
             # they bind and reset in this task).
@@ -816,7 +818,7 @@ async def _run(turn: Turn, data: TurnInput) -> None:
                         toolsets=[docgen_toolset(), *mem.toolsets],
                         usage_limits=run_usage_limits(),
                         event_stream_handler=rec.handler,
-                    ), memory, agent=runner.nexus_agent,
+                    ), memory, agent=runner.nexus_agent, build=build,
                     fresh=lambda: all(p["type"] == "note" for p in rec.parts))
             output = result.output
             content = output if isinstance(output, str) else str(output)

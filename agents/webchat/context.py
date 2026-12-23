@@ -533,6 +533,24 @@ async def describe(conv: ChatConversation, principal: str,
     }
 
 
+def _takes_memory(target: Any, scope: str) -> bool:
+    """``memory_tools.takes_memory`` for the agent the next turn would run:
+    an agent with a tool of a memory name runs without memory (a personal
+    agent is built per turn: only a clash its turns met is known). Never
+    raises."""
+    try:
+        build = getattr(run.registry, "build", None)
+        if target.kind == "orchestrator":
+            agent = run.registry.orchestrator
+        elif target.kind == "admin":
+            agent = (getattr(build, "specialists", None) or {}).get(target.name)
+        else:
+            agent = None
+        return memory_tools.takes_memory(agent, build, scope)
+    except Exception:  # noqa: BLE001 - the context view never fails on it
+        return True
+
+
 async def _memory(db: Any, conv: ChatConversation, principal: str, target: Any,
                   tools: list[dict[str, Any]]) -> list[str]:
     """The agent memory of the next turn, by ``memory_tools.for_turn``'s
@@ -542,6 +560,7 @@ async def _memory(db: Any, conv: ChatConversation, principal: str, target: Any,
     scope = None if isinstance(target, str) else memory_tools.scope_of(target)
     if (scope is None or not memory_store.memory_enabled_feature()
             or getattr(conv, "kind", store.CHAT) != store.CHAT
+            or not _takes_memory(target, scope)
             or not await memory_store.memory_enabled(db, principal)):
         return []
     tools += [{"kind": "memory", "name": n} for n in MEMORY_TOOL_NAMES]

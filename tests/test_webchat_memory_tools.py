@@ -216,19 +216,20 @@ def _turn_messages() -> list:
     return [
         ModelRequest(parts=[UserPromptPart(content=["<memory-index>x</memory-index>", "Hi"])]),
         ModelResponse(parts=[
-            ToolCallPart("memory_save", {"title": "Role", "content": SECRET}, "c1"),
+            ToolCallPart("memory_save", {"title": "Role " + SECRET, "content": SECRET,
+                                         "scope": "shared", "text": SECRET}, "c1"),
             ToolCallPart("memory_save", '{"title": "Role", "content": "%s"}' % SECRET, "c2"),
-            ToolCallPart("memory_read", {"note_id": "n1"}, "c3"),
+            ToolCallPart("memory_read", {"note_id": "0b5c6c51-8d6b"}, "c3"),
             ToolCallPart("memory_list", {}, "c4"),
             ToolCallPart("memory_save", "not json " + SECRET, "c6"),
             ToolCallPart("other_tool", {"content": "kept"}, "c5"),
         ]),
         ModelRequest(parts=[
-            ToolReturnPart("memory_save", {"note_id": "n1", "title": "Role", "scope": "agent",
-                                           "saved": "created"}, "c1"),
-            ToolReturnPart("memory_read", {"note_id": "n1", "title": "Role",
+            ToolReturnPart("memory_save", {"note_id": "n1", "title": "Role " + SECRET,
+                                           "scope": "agent", "saved": "created"}, "c1"),
+            ToolReturnPart("memory_read", {"note_id": "n1", "title": "Role " + SECRET,
                                            "content": SECRET}, "c3"),
-            ToolReturnPart("memory_list", {"notes": [{"note_id": "n1", "title": "Role",
+            ToolReturnPart("memory_list", {"notes": [{"note_id": "n1", "title": SECRET,
                                                       "summary": SECRET}]}, "c4"),
             RetryPromptPart(content=[{"type": "string_type", "loc": ("content",),
                                       "msg": "x", "input": SECRET}],
@@ -245,10 +246,24 @@ def test_the_stored_turn_keeps_no_note_text():
     messages = _turn_messages()
     stored = memory.stored(messages)
     dumped = ModelMessagesTypeAdapter.dump_json(stored).decode()
-    assert SECRET not in dumped and "<memory-index>" not in dumped
-    assert dumped.count(mt.REDACTED) == 4  # two save calls, one read, one list summary
-    assert mt.REFUSED_ARGS in dumped
-    assert '"title":"Role"' in dumped and '"kept"' in dumped
+    assert SECRET not in dumped and "<memory-index>" not in dumped and "Role" not in dumped
+    assert mt.REFUSED_ARGS in dumped and '"kept"' in dumped
+    by_id = {p.tool_call_id: p for m in stored for p in m.parts
+             if p.part_kind == "tool-call"}
+    # Ids and scope are kept, title and content are the placeholder, any
+    # other key of a memory call is dropped; the pairing stays.
+    assert by_id["c1"].args == {"title": mt.REDACTED, "content": mt.REDACTED,
+                                "scope": "shared"}
+    assert by_id["c3"].args == {"note_id": "0b5c6c51-8d6b"}
+    assert by_id["c6"].args == {}
+    returns = {p.tool_name: p.content for p in stored[2].parts
+               if p.part_kind == "tool-return"}
+    assert returns["memory_save"] == {"note_id": "n1", "title": mt.REDACTED,
+                                      "scope": "agent", "saved": "created"}
+    assert returns["memory_read"] == {"note_id": "n1", "title": mt.REDACTED,
+                                      "content": mt.REDACTED}
+    assert returns["memory_list"] == {"notes": [{"note_id": "n1", "title": mt.REDACTED,
+                                                 "summary": mt.REDACTED}]}
     # A message without note text is the original object.
     assert stored[-1] is messages[-1] and stored[1] is not messages[1]
 
@@ -332,3 +347,44 @@ async def test_other_refusals_are_raised(message, fresh):
 
     with pytest.raises(UserError):
         await mt.run_turn(call, active, agent="a", fresh=lambda: fresh)
+
+
+class _Build:
+    """Stands in for a registry build (weakly referenced, like BuildResult)."""
+
+
+async def test_a_clash_is_remembered_for_its_build_only():
+    from pydantic_ai.exceptions import UserError
+    build, other = _Build(), _Build()
+    active = mt.MemoryTurn(toolsets=["x"], instructions="i", index="ix", scope="admin:a")
+
+    async def call(memory):
+        if memory is active:
+            raise UserError("conflicts with existing tool from x: 'memory_save'")
+        return "ok"
+
+    await mt.run_turn(call, active, agent="a", fresh=lambda: True, build=build)
+    assert mt.takes_memory(None, build, "admin:a") is False
+    assert mt.takes_memory(None, build, "orchestrator") is True
+    assert mt.takes_memory(None, other, "admin:a") is True  # a reload's new build
+
+
+def test_own_tool_names_see_function_tools_through_wrappers_and_prefixes(real_agents_and_mcp):
+    # real_agents_and_mcp: script-style suites stub pydantic-ai's Agent at import.
+    from pydantic_ai import Agent
+    from pydantic_ai.models.test import TestModel
+    from pydantic_ai.toolsets import FunctionToolset
+
+    def memory_list() -> str:
+        return ""
+
+    def other() -> str:
+        return ""
+
+    plain = FunctionToolset([memory_list])
+    prefixed = FunctionToolset([other]).prefixed("src")
+    agent = Agent(TestModel(), toolsets=[plain.filtered(lambda ctx, t: True), prefixed])
+    names = mt.own_tool_names(agent)
+    assert {"memory_list", "src_other"} <= names
+    assert mt.takes_memory(agent, None, "orchestrator") is False
+    assert mt.takes_memory(Agent(TestModel(), toolsets=[prefixed]), None, "x") is True

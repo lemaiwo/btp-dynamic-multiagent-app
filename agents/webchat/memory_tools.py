@@ -52,6 +52,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+import weakref
 from dataclasses import dataclass, field, replace
 from typing import Any, Awaitable, Callable
 
@@ -65,12 +66,17 @@ from pydantic_ai.messages import (
     ToolReturnPart,
     UserPromptPart,
 )
-from pydantic_ai.toolsets import FunctionToolset
+from pydantic_ai.toolsets import (
+    CombinedToolset,
+    FunctionToolset,
+    PrefixedToolset,
+    WrapperToolset,
+)
 
 from agents.db import SessionLocal
 from agents.ide.models import iso_utc
 from agents.webchat import memory_store as ms
-from agents.webchat.memory_activity import TOOL_NAMES
+from agents.webchat.memory_activity import NOTE_ID_RE, TOOL_NAMES
 from agents.webchat.store import one_line
 
 logger = logging.getLogger(__name__)
@@ -315,6 +321,7 @@ class MemoryTurn:
     toolsets: list = field(default_factory=list)
     instructions: str | None = None
     index: str | None = None
+    scope: str | None = None
 
     def prompt(self, prompt: list[Any]) -> list[Any]:
         """``prompt`` with the index right before the user's text (last)."""
@@ -344,29 +351,53 @@ class MemoryTurn:
         return _redacted(part)
 
 
+def _stored_args(args: Any) -> dict[str, Any]:
+    """What the stored copy keeps of a memory call's arguments: ``note_id``
+    (only in the id form, else the placeholder) and ``scope`` (only
+    ``agent`` or ``shared``) as sent, ``title`` and ``content`` as
+    :data:`REDACTED`, every other key dropped; unreadable arguments are
+    ``{}``."""
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except ValueError:
+            return {}
+    if not isinstance(args, dict):
+        return {}
+    kept: dict[str, Any] = {}
+    for key in ("note_id", "title", "content", "scope"):
+        if key not in args:
+            continue
+        value = args[key]
+        if key == "note_id" and isinstance(value, str) and NOTE_ID_RE.fullmatch(value):
+            kept[key] = value
+        elif key == "scope" and value in (AGENT, SHARED):
+            kept[key] = value
+        else:
+            kept[key] = REDACTED
+    return kept
+
+
+def _note_kept(note: Any, *keys: str) -> Any:
+    return {**note, **{k: REDACTED for k in keys if k in note}} if isinstance(note, dict) \
+        else note
+
+
 def _redacted(part: Any) -> Any:
-    """``part`` without note text, or ``part`` itself when it holds none."""
+    """``part`` without note text and titles (ids, scope and the pairing are
+    kept), or ``part`` itself when it is no memory tool's."""
     name = getattr(part, "tool_name", None)
     if name not in TOOL_NAMES:
         return part
-    if isinstance(part, ToolCallPart) and name == "memory_save":
-        args = part.args
-        if isinstance(args, str):
-            try:
-                args = json.loads(args)
-            except ValueError:
-                args = None
-        if not isinstance(args, dict):  # unreadable arguments are not kept
-            return replace(part, args={})
-        return replace(part, args={**args, "content": REDACTED}) if "content" in args else part
+    if isinstance(part, ToolCallPart):
+        return replace(part, args=_stored_args(part.args))
     if isinstance(part, ToolReturnPart) and isinstance(part.content, dict):
         content = part.content
-        if name == "memory_read" and "content" in content:
-            return replace(part, content={**content, "content": REDACTED})
         if name == "memory_list" and isinstance(content.get("notes"), list):
-            notes = [{**n, "summary": REDACTED} if isinstance(n, dict) else n
-                     for n in content["notes"]]
+            notes = [_note_kept(n, "title", "summary") for n in content["notes"]]
             return replace(part, content={**content, "notes": notes})
+        if "error" not in content:
+            return replace(part, content=_note_kept(content, "title", "content", "summary"))
     if isinstance(part, RetryPromptPart) and not isinstance(part.content, str):
         return replace(part, content=REFUSED_ARGS)
     return part
@@ -375,14 +406,91 @@ def _redacted(part: Any) -> Any:
 INACTIVE = MemoryTurn()
 
 
+# The agents that cannot take the memory tools, per build: a build (a reload
+# makes a new one) maps to the scopes whose agent has a tool of a memory
+# name. Keyed by identity (a dataclass build is not hashable) and held by a
+# weak reference, so a retired build is forgotten with it and a new build at
+# the same address is not mistaken for it; a build object that takes no weak
+# reference (a test's namespace) remembers nothing.
+_clashes: dict[int, tuple[weakref.ref, set[str]]] = {}
+
+
+def _clash_scopes(build: Any) -> set[str]:
+    entry = _clashes.get(id(build))
+    return entry[1] if entry is not None and entry[0]() is build else set()
+
+
+def own_tool_names(agent: Any) -> set[str]:
+    """The tool names an agent's toolsets declare without any I/O: function
+    tools, through wrappers, combinations and prefixes. An MCP server's
+    tools are not known before a run (``run_turn`` catches those)."""
+    names: set[str] = set()
+
+    def walk(toolset: Any, prefix: str) -> None:
+        if isinstance(toolset, FunctionToolset):
+            names.update(prefix + name for name in toolset.tools)
+        elif isinstance(toolset, CombinedToolset):
+            for child in toolset.toolsets:
+                walk(child, prefix)
+        elif isinstance(toolset, PrefixedToolset):
+            walk(toolset.wrapped, f"{prefix}{toolset.prefix}_")
+        elif isinstance(toolset, WrapperToolset):
+            walk(toolset.wrapped, prefix)
+
+    for toolset in getattr(agent, "toolsets", None) or []:
+        walk(toolset, "")
+    return names
+
+
+def _note_clash(build: Any, scope: str | None) -> bool:
+    """Remember that ``scope``'s agent of ``build`` cannot take the memory
+    tools; whether that is new."""
+    if build is None or scope is None:
+        return False
+    if scope in _clash_scopes(build):
+        return False
+    try:
+        ref = weakref.ref(build)
+    except TypeError:
+        return True
+    for key in [k for k, (r, _) in _clashes.items() if r() is None]:
+        del _clashes[key]
+    entry = _clashes.get(id(build))
+    if entry is None or entry[0]() is not build:
+        entry = _clashes[id(build)] = (ref, set())
+    entry[1].add(scope)
+    return True
+
+
+def takes_memory(agent: Any, build: Any, scope: str | None) -> bool:
+    """Whether ``agent`` (``scope``'s, of ``build``) can take the four
+    tools: no clash remembered for this build and no own tool of their names
+    that can be seen without I/O. Never raises (true when it cannot tell:
+    ``run_turn`` is the last check)."""
+    try:
+        if build is not None and scope in _clash_scopes(build):
+            return False
+        return not (own_tool_names(agent) & set(TOOL_NAMES)) if agent is not None else True
+    except Exception:  # noqa: BLE001 - a check, never a failure
+        return True
+
+
 async def for_turn(*, wanted: bool, principal: str, scope: str | None,
                    conversation_id: str | None,
-                   emit: Callable[[dict[str, Any]], None]) -> MemoryTurn:
+                   emit: Callable[[dict[str, Any]], None],
+                   agent: Any = None, build: Any = None) -> MemoryTurn:
     """The memory of one turn, or :data:`INACTIVE`. ``wanted`` is the
     entry point's (``TurnInput.memory``), ``scope`` the answering agent's
-    (:func:`scope_of`). A failure to read the switch or the notes is logged
-    by class and the turn runs without memory."""
+    (:func:`scope_of`), ``agent`` and ``build`` the agent that answers and
+    the registry build it comes from (:func:`takes_memory`: an agent with a
+    tool of a memory name runs without memory, one WARNING per build). A
+    failure to read the switch or the notes is logged by class and the turn
+    runs without memory."""
     if not wanted or scope is None or not ms.memory_enabled_feature():
+        return INACTIVE
+    if not takes_memory(agent, build, scope):
+        if _note_clash(build, scope):
+            _warn_clash(scope)
         return INACTIVE
     try:
         async with SessionLocal() as db:
@@ -395,7 +503,13 @@ async def for_turn(*, wanted: bool, principal: str, scope: str | None,
     ctx = MemoryContext(principal=principal, scope=scope, conversation_id=conversation_id,
                         emit=emit)
     return MemoryTurn(toolsets=[MemoryTools(ctx).toolset()], instructions=INSTRUCTIONS,
-                      index=index)
+                      index=index, scope=scope)
+
+
+def _warn_clash(scope: str) -> None:
+    # A personal agent's name is the user's text: its scope names it by id.
+    logger.warning("webchat: agent of memory scope '%s' has a tool named like a memory "
+                   "tool; its turns run without memory", scope)
 
 
 def _conflict(exc: BaseException) -> bool:
@@ -407,18 +521,21 @@ def _conflict(exc: BaseException) -> bool:
 
 
 async def run_turn(call: Callable[[MemoryTurn], Awaitable[Any]], memory: MemoryTurn, *,
-                   agent: str, fresh: Callable[[], bool]) -> tuple[Any, MemoryTurn]:
+                   agent: str, fresh: Callable[[], bool],
+                   build: Any = None) -> tuple[Any, MemoryTurn]:
     """``call(memory)``, the turn's run; when the agent's own tools hold a
     tool named like a memory tool (pydantic-ai refuses the run before the
     first model request), the run once more without memory, with one
     WARNING naming ``agent``. ``fresh`` says whether nothing was shown yet;
     otherwise the refusal is raised as it is. Answers the result and the
-    memory the run had."""
+    memory the run had. The clash is remembered for ``build``, so the next
+    turns of that agent start without memory (:func:`takes_memory`)."""
     try:
         return await call(memory), memory
     except Exception as exc:
         if memory is INACTIVE or not _conflict(exc) or not fresh():
             raise
+    _note_clash(build, memory.scope)
     logger.warning("webchat: agent '%s' has a tool named like a memory tool; this turn "
                    "runs without memory", agent)
     return await call(INACTIVE), INACTIVE
