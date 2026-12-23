@@ -1875,18 +1875,26 @@ def memory_title(text: str) -> str:
     return line if len(line) <= 80 else line[:79] + "\u2026"
 
 
-def memory_resolve(scope: str) -> tuple[str, str | None, bool]:
-    """(kind, name, exists) of an agent scope, as the backend names it: an admin
-    agent keeps its name when it is gone, a deleted personal agent's name is None."""
+# admin agents whose memory an admin switched off: their notes are kept, not used
+MEMORY_OFF_AGENTS = {"entitlement-analyst"}
+
+
+def memory_resolve(scope: str) -> tuple[str, str | None, bool, bool]:
+    """(kind, name, exists, active) of an agent scope, as the backend names it: an
+    admin agent keeps its name when it is gone, a deleted personal agent's name is
+    None; `active` is false for an agent with memory switched off or one that
+    needs access the user does not have."""
     if scope == "orchestrator":
-        return "orchestrator", "Orchestrator", True
+        return "orchestrator", "Orchestrator", True, True
     if scope.startswith("admin:"):
         name = scope[6:]
-        return "admin", name, any(a["name"] == name for a in ADMIN_AGENTS)
+        exists = any(a["name"] == name for a in ADMIN_AGENTS)
+        active = exists and name not in MEMORY_OFF_AGENTS and (DEVELOPER or name not in ADVANCED_ADMIN)
+        return "admin", name, exists, active
     if scope.startswith("mine:"):
         a = STORE.my_agents.get(scope[5:])
-        return "mine", (a["name"] if a else None), a is not None
-    return "admin", None, False
+        return "mine", (a["name"] if a else None), a is not None, a is not None
+    return "admin", None, False, False
 
 
 MEMORY = MemoryFake(resolve=memory_resolve)

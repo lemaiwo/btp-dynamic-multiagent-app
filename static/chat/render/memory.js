@@ -11,7 +11,7 @@
 
 import * as api from '../api.js';
 import { formatWhen, localOffset } from '../routines.js';
-import { TEXTS, normalizeMemory, totalNotes, byText, fullText, countText, scopeView } from '../memory.js';
+import { TEXTS, normalizeMemory, totalNotes, byText, fullText, countText, scopeView, deleteNoteText } from '../memory.js';
 import { createMemoryEditor } from './memoryEditor.js';
 
 function el(tag, className, text) {
@@ -133,7 +133,7 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
 
   function section(s) {
     const lim = limits();
-    const sec = el('section', `list-section memory-scope${s.kind === 'shared' ? ' shared' : ''}${s.gone ? ' gone' : ''}`);
+    const sec = el('section', `list-section memory-scope${s.kind === 'shared' ? ' shared' : ''}${s.gone ? ' gone' : ''}${s.inactive ? ' inactive' : ''}`);
     sec.dataset.scope = s.scope;
     const hid = `memory-scope-${++seqIds}`;
     sec.setAttribute('aria-labelledby', hid);
@@ -143,7 +143,9 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
     if (s.kindLabel) h.appendChild(el('span', 'memory-kind', s.kindLabel));
     if (s.gone && s.title !== TEXTS.gone) h.appendChild(el('span', 'memory-gone', TEXTS.gone));
     sh.append(h, el('span', 'section-count', countText(s.notes.length, lim.notes)));
-    sec.append(sh, el('p', 'memory-sub', s.sub));
+    const sub = el('p', 'memory-sub', s.sub);
+    sub.id = `${hid}-sub`;
+    sec.append(sh, sub);
 
     if (!s.notes.length) sec.appendChild(el('p', 'memory-empty', TEXTS.empty));
     else {
@@ -154,8 +156,10 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
     const full = s.notes.length >= lim.notes;
     const foot = el('div', 'memory-scope-actions');
     const add = button('Add a note', 'btn small memory-add', () => ed.openNew(s, lim));
-    add.disabled = full || s.gone;
+    add.disabled = full || s.gone || s.inactive;
     foot.appendChild(add);
+    // a section nothing can be added to says why: its own line under the heading
+    if ((s.gone || s.inactive) && !full) add.setAttribute('aria-describedby', sub.id);
     if (full) {
       const hint = el('p', 'memory-full', fullText(lim.notes));
       hint.id = `${hid}-full`;
@@ -216,7 +220,7 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
   }
 
   function askDeleteNote(n) {
-    ask({ title: TEXTS.delete_note_title, text: `“${n.title}” is deleted. No agent reads it again.`, ok: TEXTS.delete_ok }, async () => {
+    ask({ title: TEXTS.delete_note_title, text: deleteNoteText(n.title), ok: TEXTS.delete_ok }, async () => {
       try {
         await api.deleteMemoryNote(n.id);
         notify(TEXTS.deleted);

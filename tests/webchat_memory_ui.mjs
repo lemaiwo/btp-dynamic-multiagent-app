@@ -48,6 +48,21 @@ export async function runMemorySections({ check, eq }) {
       && M.parseMemoryHash('#/memoryx') === null && M.parseMemoryHash('#/routines') === null);
     check('memoryLine: saved links the note, deleted does not', eq(M.memoryLine({ action: 'saved', note_id: 'n1', title: 'T' }), { lead: 'Saved to memory: ', title: 'T', link: '#/memory?note=n1' })
       && eq(M.memoryLine({ action: 'deleted', note_id: 'n1', title: 'T' }), { lead: 'Removed from memory: ', title: 'T', link: null }));
+    check('memoryLine: a save to "About me" says it reaches all agents; an agent save and a removal do not',
+      M.memoryLine({ action: 'saved', note_id: 'n1', title: 'T', scope: 'shared' }).lead === 'Saved to memory (About me, used by all your agents): '
+      && M.memoryLine({ action: 'saved', note_id: 'n1', title: 'T', scope: 'admin:btp-admin' }).lead === 'Saved to memory: '
+      && M.memoryLine({ action: 'deleted', note_id: 'n1', title: 'T', scope: 'shared' }).lead === 'Removed from memory: ');
+    // m1: `active`
+    const act = (over) => M.scopeView({ scope: 'admin:x', kind: 'admin', name: 'x', exists: true, notes: [], ...over });
+    check('scopeView: active false -> inactive, with the fixed hint as its line', act({ active: false }).inactive === true
+      && act({ active: false }).sub === 'This agent does not use memory for you at the moment. You can still read, edit and delete these notes.');
+    check('scopeView: a scope without `active` (or active true) counts as active', act({}).inactive === false && act({ active: true }).inactive === false && act({}).sub === M.TEXTS.agent_sub);
+    check('scopeView: a gone agent is "gone", not "inactive"; About me is never inactive',
+      act({ exists: false, active: false }).gone && !act({ exists: false, active: false }).inactive
+      && M.scopeView({ scope: 'shared', kind: 'shared', active: false, notes: [] }).inactive === false);
+    // M2: the delete question claims only what the backend does
+    check('deleteNoteText: the note is deleted and agents no longer get it, nothing more',
+      M.deleteNoteText('Role') === '“Role” is deleted. Agents no longer get it.' && !/again|never|everywhere/i.test(M.deleteNoteText('Role')));
   }
 
   console.log('\n== memory: the part and its line in an answer ==');
@@ -76,7 +91,7 @@ export async function runMemorySections({ check, eq }) {
     const list = createMessageList(col, {});
     const evil = '<img src=x onerror=alert(1)>';
     const stored = { id: 'm1', role: 'assistant', status: 'done', content: 'Noted.', files: [],
-      parts: [{ type: 'text', text: 'Noted.' }, { type: 'memory', action: 'saved', note_id: 'n1', title: evil, scope: 'shared' },
+      parts: [{ type: 'text', text: 'Noted.' }, { type: 'memory', action: 'saved', note_id: 'n1', title: evil, scope: 'admin:btp-admin' },
         { type: 'memory', action: 'deleted', note_id: 'n2', title: 'Old system', scope: 'shared' }] };
     list.render({ id: 'c', messages: [{ id: 'u1', role: 'user', content: 'Remember that I like tables', files: [] }, stored] });
     const lines = [...col.querySelectorAll('.memory-line')];
@@ -93,7 +108,9 @@ export async function runMemorySections({ check, eq }) {
     check('live: no line before the event', !col.querySelector('.memory-line'));
     const after = applyEvent(live, { type: 'memory', data: { action: 'saved', note_id: 'n8', title: 'Works on acme-dev', scope: 'shared' } });
     list.render({ id: 'c', messages: [after] }, { live: true });
-    check('live: the line appears with the event', col.querySelector('.memory-line')?.textContent === 'Saved to memory: Works on acme-dev');
+    check('live: a save to About me appears with the event, worded apart and marked "shared"',
+      col.querySelector('.memory-line')?.textContent === 'Saved to memory (About me, used by all your agents): Works on acme-dev'
+      && col.querySelector('.memory-line').classList.contains('shared') && !lines[0].classList.contains('shared'));
     box.remove();
   }
 
@@ -208,6 +225,8 @@ export async function runMemorySections({ check, eq }) {
     await tick();
     q('button.memory-delete').click();
     check('editor Delete asks first, naming the note', confirmDlg().open && confirmDlg().textContent.includes('Answers in English'));
+    check('editor Delete: the question claims only that the note goes and agents no longer get it',
+      confirmDlg().querySelector('p').textContent === M.deleteNoteText('Answers in English'));
     calls.length = 0;
     confirmDlg().querySelector('button.btn:not(.danger)').click();
     await tick();
@@ -242,6 +261,33 @@ export async function runMemorySections({ check, eq }) {
     q('form').requestSubmit();
     await tick();
     check('Add: 201 closes the editor', !dlg().open && notes.some(([t]) => t === M.TEXTS.created));
+    // the agent stopped using memory between the list and the save: the real route's string 422
+    sections()[1].querySelector('button.memory-add').click();
+    await tick();
+    q('input.memory-title-input').value = 'Report day';
+    q('textarea.memory-content').value = 'Monday.';
+    routes['POST /my/memory/notes'] = { status: 422, body: { detail: 'scope: not a memory you can write to' } };
+    q('form').requestSubmit();
+    await tick();
+    check('Add refused 422 (not writable): the server text in the error line, the editor stays open',
+      dlg().open && q('.form-error').textContent === 'scope: not a memory you can write to');
+    dlg().close();
+
+    // m1: a scope whose agent does not use memory for the user now
+    memory.scopes[1].active = false;
+    await page.load();
+    const inact = sections()[1];
+    check('active false: the section is marked and says why, with the fixed hint',
+      inact.classList.contains('inactive') && inact.querySelector('.memory-sub').textContent === 'This agent does not use memory for you at the moment. You can still read, edit and delete these notes.');
+    check('active false: Add a note is disabled and described by that hint; the notes can still be opened and deleted',
+      inact.querySelector('button.memory-add').disabled && inact.querySelector('button.memory-add').getAttribute('aria-describedby') === inact.querySelector('.memory-sub').id
+      && !inact.querySelector('.memory-open').disabled && !inact.querySelector('.memory-delete-btn').disabled && !inact.querySelector('button.memory-forget-scope').disabled);
+    inact.querySelector('.memory-delete-btn').click();
+    check('row Delete: the same question as the editor\'s', confirmDlg().open && confirmDlg().querySelector('p').textContent === M.deleteNoteText('Dev landscape'));
+    confirmDlg().querySelector('button.btn:not(.danger)').click();
+    delete memory.scopes[1].active;
+    await page.load();
+    check('no `active` key: the section counts as active', !sections()[1].classList.contains('inactive') && !sections()[1].querySelector('button.memory-add').disabled);
 
     // the limit: Add disabled with a hint
     memory.scopes[0].notes = Array.from({ length: 50 }, (_, i) => note({ id: `f${i}`, title: `Note ${i}` }));

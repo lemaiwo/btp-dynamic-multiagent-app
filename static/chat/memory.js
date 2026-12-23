@@ -18,6 +18,7 @@ export const TEXTS = {
   agent_sub: 'Only this agent reads these notes.',
   gone: 'Agent no longer exists',
   gone_sub: 'No agent reads these notes any more.',
+  inactive_sub: 'This agent does not use memory for you at the moment. You can still read, edit and delete these notes.',
   by_agent: 'Saved by the agent',
   by_user: 'Edited by you',
   empty: 'No notes yet.',
@@ -52,6 +53,8 @@ export function fullText(limit) { return `This memory is full (${fmt(limit)} not
 export function titleLengthText(limit) { return `Write a title of 1 to ${fmt(limit)} characters.`; }
 export function contentLengthText(limit) { return `Write 1 to ${fmt(limit)} characters.`; }
 export function countText(n, limit) { return `${fmt(n)} of ${fmt(limit)}`; }
+/** The question before one note is deleted: it claims no more than that the note goes and agents no longer get it. */
+export function deleteNoteText(title) { return `“${title}” is deleted. Agents no longer get it.`; }
 
 export const KIND_LABELS = { orchestrator: 'Orchestrator', admin: 'Admin agent', mine: 'Personal agent' };
 
@@ -75,17 +78,21 @@ function noteOf(n) {
 }
 
 /**
- * One scope as the page shows it: {scope, kind, title, kindLabel, sub, gone, notes}.
+ * One scope as the page shows it: {scope, kind, title, kindLabel, sub, gone, inactive, notes}.
  * The shared scope is "About me"; a scope whose agent is gone keeps its name
- * (when there is one) and is marked "Agent no longer exists".
+ * (when there is one) and is marked "Agent no longer exists". A scope with
+ * `active: false` (its agent does not use memory for this user now) is
+ * `inactive`: its notes stay readable, nothing is added there; a scope
+ * without the key counts as active.
  */
 export function scopeView(s) {
   const scope = str(s?.scope);
   const kind = s?.kind === 'shared' || scope === 'shared' ? 'shared' : (KIND_LABELS[s?.kind] ? s.kind : '');
   const gone = kind !== 'shared' && s?.exists === false;
+  const inactive = kind !== 'shared' && !gone && s?.active === false;
   const name = str(s?.name).trim();
   const notes = (Array.isArray(s?.notes) ? s.notes : []).filter((n) => n && typeof n === 'object' && n.id != null).map(noteOf);
-  if (kind === 'shared') return { scope, kind, title: TEXTS.about_me, kindLabel: '', sub: TEXTS.about_me_sub, gone: false, notes };
+  if (kind === 'shared') return { scope, kind, title: TEXTS.about_me, kindLabel: '', sub: TEXTS.about_me_sub, gone: false, inactive: false, notes };
   const title = name || (kind === 'orchestrator' ? KIND_LABELS.orchestrator : TEXTS.gone);
   return {
     scope,
@@ -93,8 +100,9 @@ export function scopeView(s) {
     title,
     // no tag that repeats the title ("Orchestrator Orchestrator")
     kindLabel: KIND_LABELS[kind] && KIND_LABELS[kind] !== title ? KIND_LABELS[kind] : '',
-    sub: gone ? TEXTS.gone_sub : TEXTS.agent_sub,
+    sub: gone ? TEXTS.gone_sub : (inactive ? TEXTS.inactive_sub : TEXTS.agent_sub),
     gone,
+    inactive,
     notes,
   };
 }
@@ -165,11 +173,18 @@ export function parseMemoryHash(hash) {
   return { note };
 }
 
+export const LINE_LEADS = {
+  saved: 'Saved to memory: ',
+  // a save to "About me" reaches every agent of the user: it is worded apart
+  saved_shared: 'Saved to memory (About me, used by all your agents): ',
+  deleted: 'Removed from memory: ',
+};
+
 /** The words of a `memory` part: {lead, title, link} (link only for a save with a note id). */
 export function memoryLine(part) {
   const saved = part?.action === 'saved';
   return {
-    lead: saved ? 'Saved to memory: ' : 'Removed from memory: ',
+    lead: saved ? (part?.scope === 'shared' ? LINE_LEADS.saved_shared : LINE_LEADS.saved) : LINE_LEADS.deleted,
     title: str(part?.title) || 'a note',
     link: saved && part?.note_id != null && part.note_id !== '' ? memoryHash(part.note_id) : null,
   };

@@ -19,6 +19,7 @@
 .memory-gone { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
 .memory-scope.gone .section-head h3 { color: var(--muted); }
 .memory-sub { margin: 0 4px 8px; font-size: 13px; color: var(--muted); }
+.memory-scope.inactive .memory-sub { padding: 6px 10px; margin: 0 0 8px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-2); }
 .memory-empty { margin: 0; padding: 14px 4px; font-size: 13.5px; color: var(--faint); border-top: 1px solid var(--line); }
 .row.memory-row { grid-template-columns: minmax(0, 1fr) auto; padding-left: 10px; }
 .memory-open {
@@ -50,6 +51,9 @@
 .memory-line { display: flex; align-items: baseline; gap: 6px; font-size: 13px; color: var(--muted); min-width: 0; }
 .memory-line svg { flex: none; align-self: center; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .memory-line.saved svg { color: var(--accent); }
+/* a save to "About me" reaches every agent: it stands out from an agent-only save */
+.memory-line.shared { color: var(--ink-2); flex-wrap: wrap; row-gap: 0; }
+.memory-line.shared .memory-title { max-width: 100%; }
 .memory-line .memory-title { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--ink-2); font-weight: 600; }
 .memory-line a.memory-title { color: var(--accent); text-decoration: none; }
 .memory-line a.memory-title:hover { text-decoration: underline; }

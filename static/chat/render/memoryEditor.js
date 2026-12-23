@@ -10,7 +10,7 @@
 import * as api from '../api.js';
 import { field } from './agentEditor.js';
 import { formatWhen, localOffset } from '../routines.js';
-import { LIMITS, TEXTS, validateNote, newNoteBody, noteBody, byText, codePoints, utf16Units } from '../memory.js';
+import { LIMITS, TEXTS, validateNote, newNoteBody, noteBody, byText, codePoints, utf16Units, deleteNoteText } from '../memory.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -146,7 +146,7 @@ export function createMemoryEditor({ notify, ask, onChanged, now = () => new Dat
     });
     ui.del.addEventListener('click', () => {
       if (busy || noteId == null) return;
-      ask({ title: TEXTS.delete_note_title, text: `“${ui.title.value}” is deleted. No agent reads it again.`, ok: TEXTS.delete_ok }, async () => {
+      ask({ title: TEXTS.delete_note_title, text: deleteNoteText(ui.title.value), ok: TEXTS.delete_ok }, async () => {
         busy = true;
         try {
           await api.deleteMemoryNote(noteId);

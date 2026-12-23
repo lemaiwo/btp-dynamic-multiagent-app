@@ -236,7 +236,7 @@ export function memoryLines(message) {
   for (const p of parts) {
     const line = memoryLine(p);
     const li = document.createElement('li');
-    li.className = `memory-line ${p.action === 'saved' ? 'saved' : 'deleted'}`;
+    li.className = `memory-line ${p.action === 'saved' ? 'saved' : 'deleted'}${p.scope === 'shared' ? ' shared' : ''}`;
     const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
     icon.setAttribute('viewBox', '0 0 24 24');
     icon.setAttribute('width', '14');
