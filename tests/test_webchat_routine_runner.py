@@ -237,7 +237,11 @@ async def test_a_due_routine_runs_once_into_a_new_conversation(monkeypatch):
     assert msgs[0].content == "Summarise the news."
     assert msgs[1].content == "The news: all quiet."
     assert msgs[1].model_json  # stored like any turn: the next turn's history
-    assert script.prompts == ["Summarise the news."]
+    # A routine's turn has the owner's memory: its index comes before the
+    # prompt (agents/webchat/memory_tools.py).
+    [prompt] = script.prompts
+    assert prompt.startswith("<memory-index>")
+    assert prompt.endswith("</memory-index>Summarise the news.")
 
 
 async def test_the_run_has_no_token_no_claims_tier_basic_and_is_not_interactive(monkeypatch):

@@ -428,7 +428,10 @@ async def test_the_second_turn_gets_the_first_as_history(client, monkeypatch,
     sent = script.seen[1]
     prompts = [p.content for m in sent if isinstance(m, ModelRequest)
                for p in m.parts if isinstance(p, UserPromptPart)]
-    assert prompts[0] == ["first question"] and prompts[-1] == ["second question"]
+    # The turn's memory index goes before the text and is not kept in the
+    # history (agents/webchat/memory_tools.py).
+    assert prompts[0] == ["first question"] and prompts[-1][-1] == "second question"
+    assert len(prompts[-1]) == 2 and prompts[-1][0].startswith("<memory-index>")
     assert (await conversation_row(cid)).title == "Kept title"
 
 

@@ -109,7 +109,7 @@ from agents.shared import (
     registered_name,
     run_usage_limits,
 )
-from agents.webchat import store, user_agents
+from agents.webchat import memory_tools, store, user_agents
 from agents.webchat.docgen import (
     TOOL_NAMES,
     ChatRunContext,
@@ -513,6 +513,12 @@ class TurnRecorder:
         self.turn.publish("note", {"text": text})
         self._noted = True
 
+    def memory(self, data: dict[str, Any]) -> None:
+        """A note the agent saved or deleted (``memory_tools``)."""
+        self.parts.append({"type": "memory", **data})
+        self.turn.publish("memory", data)
+        self._touch()
+
     def message(self, text: str) -> None:
         self.parts.append({"type": "note", "text": text})
         self.turn.publish("message", {"text": text})
@@ -724,6 +730,10 @@ class TurnInput:
     # False for a turn nobody watches (a routine, agents/webchat/routine_runner.py):
     # a tool that needs a sign-in then fails fast instead of waiting for a click.
     interactive: bool = True
+    # Agent memory may be on (memory_tools.for_turn decides): set only by
+    # prepare_turn, for a regular conversation or a routine; a team channel
+    # builds its TurnInput itself and stays without.
+    memory: bool = False
 
 
 class _Unattended:
@@ -763,6 +773,7 @@ async def prepare_turn(db: Any, conv: Any, *, principal: str, text: str,
         access=access,
         title=title,
         interactive=interactive,
+        memory=getattr(conv, "kind", store.CHAT) == store.CHAT,
     )
     return data, {
         "user_message_id": rows.user_message_id,
@@ -787,6 +798,8 @@ class Runner:
     # The name the agent register is told for this run: a personal agent's own
     # name is user text and never leaves, so it logs as ``PERSONAL_AGENT``.
     nexus_agent: str = ORCHESTRATOR
+    # The agent's memory scope (memory_tools.scope_of); None: no memory.
+    memory_scope: str | None = None
 
 
 def _model_id(model: Any) -> str | None:
@@ -825,14 +838,16 @@ async def resolve_runner(data: TurnInput) -> Runner:
         raise AgentUnavailable(target)
     if target.kind == "orchestrator":
         return Runner(registry.orchestrator, ORCHESTRATOR_AGENT, catalog.build(data.model_name),
-                      data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR)
+                      data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR,
+                      memory_scope=memory_tools.scope_of(target))
     build = registry.build
     if target.kind == "admin":
         specialist = build.specialists.get(target.name)
         if specialist is None:
             raise AgentUnavailable(user_agents.AGENT_UNAVAILABLE)
         return Runner(specialist, target.name, None, _model_id(specialist.model),
-                      counter=getattr(build, "in_flight", None), nexus_agent=target.name)
+                      counter=getattr(build, "in_flight", None), nexus_agent=target.name,
+                      memory_scope=memory_tools.scope_of(target))
     model, model_name = await _personal_model(target.user_row.model_name, data.model_name)
     agent, note = await user_agents.build_personal_agent(target.user_row, model=model,
                                                          build=build)
@@ -840,7 +855,8 @@ async def resolve_runner(data: TurnInput) -> Runner:
     # (addendum (g)) use its MCP clients, which a reload must not close
     # mid-turn.
     return Runner(agent, target.name, None, _model_id(model) or model_name, note=note,
-                  counter=getattr(build, "in_flight", None), nexus_agent=PERSONAL_AGENT)
+                  counter=getattr(build, "in_flight", None), nexus_agent=PERSONAL_AGENT,
+                  memory_scope=memory_tools.scope_of(target))
 
 
 async def _save_generated(turn: Turn, name: str, media_type: str, data: bytes) -> dict[str, Any]:
@@ -943,6 +959,10 @@ async def _run(turn: Turn, data: TurnInput) -> None:
             counter = runner.counter
             if counter is not None:
                 counter.value += 1
+            # The answering agent's memory (nothing when it is off).
+            memory = await memory_tools.for_turn(
+                wanted=data.memory, principal=data.principal, scope=runner.memory_scope,
+                conversation_id=data.conversation_id, emit=rec.memory)
             # The register's run id: every model call of the turn, delegated
             # agents and sub-agents included, shares it (sync managers, so
             # they bind and reset in this task).
@@ -950,17 +970,18 @@ async def _run(turn: Turn, data: TurnInput) -> None:
                     calling_agent(runner.nexus_agent), \
                     model_usage.collecting(turn.usage_collector):
                 result = await runner.agent.run(
-                    data.prompt,
+                    memory.prompt(data.prompt),
                     message_history=data.history or None,
                     model=runner.model,
-                    toolsets=[docgen_toolset()],
+                    instructions=memory.instructions,
+                    toolsets=[docgen_toolset(), *memory.toolsets],
                     usage_limits=run_usage_limits(),
                     event_stream_handler=rec.handler,
                 )
             output = result.output
             content = output if isinstance(output, str) else str(output)
             model_json = ModelMessagesTypeAdapter.dump_json(
-                without_tool_files(result.new_messages())).decode("utf-8")
+                without_tool_files(memory.stored(result.new_messages()))).decode("utf-8")
             status = "done"
             # Whatever is still open is closed first, so the usage part is
             # the last part and its event comes after every agent frame.

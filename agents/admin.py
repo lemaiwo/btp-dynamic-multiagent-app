@@ -1288,6 +1288,11 @@ class AgentPayload(BaseModel):
     # off (`channel_safe_kwargs`).
     channel_safe: bool | None = None
     _channel_safe_json_true: bool = PrivateAttr(default=False)
+    # --- agent memory (web chat, design 2026-12-22) --- lax boolean like
+    # channel_safe; None (absent or null) keeps the stored value, a new row
+    # is ON (`chat_memory_kwargs`).
+    chat_memory: bool | None = None
+    _chat_memory_json_true: bool = PrivateAttr(default=False)
 
     @model_validator(mode="wrap")
     @classmethod
@@ -1297,6 +1302,7 @@ class AgentPayload(BaseModel):
             model._share_tools_json_true = data.get("share_tools") is True
             model._expose_joule_json_true = data.get("expose_joule") is True
             model._channel_safe_json_true = data.get("channel_safe") is True
+            model._chat_memory_json_true = data.get("chat_memory") is True
         return model
 
     @field_validator("share_tools")
@@ -1531,6 +1537,17 @@ class AgentPayload(BaseModel):
         if strict:
             return {"channel_safe": self._channel_safe_json_true}
         return {"channel_safe": self.channel_safe is True}
+
+    def chat_memory_kwargs(self, *, strict: bool = False) -> dict[str, Any]:
+        """``upsert_agent``'s ``chat_memory`` when the client sent one;
+        nothing (KEEP: the stored value, ON for a new row) otherwise.
+        ``strict`` (the import and the seed): on only for the JSON boolean
+        true of the body."""
+        if self.chat_memory is None:
+            return {}
+        if strict:
+            return {"chat_memory": self._chat_memory_json_true}
+        return {"chat_memory": self.chat_memory is True}
 
     def to_servers_list(self) -> list[dict[str, Any]]:
         return _servers_list(self.mcp_servers)
@@ -1775,6 +1792,7 @@ async def api_create_agent(payload: AgentPayload) -> dict[str, Any]:
                 **payload.share_tools_kwargs(),
                 **payload.joule_kwargs(),
                 **payload.channel_safe_kwargs(),
+                **payload.chat_memory_kwargs(),
             )
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
@@ -2044,6 +2062,8 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
         joule_on = payload.joule_kwargs().get("expose_joule", bool(row.expose_joule))
         channel_safe_on = payload.channel_safe_kwargs().get(
             "channel_safe", bool(row.channel_safe))
+        chat_memory_on = payload.chat_memory_kwargs().get(
+            "chat_memory", bool(row.chat_memory))
         try:
             primary, extras, primary_oauth_json = prepare_servers(
                 payload.to_servers_list(), row
@@ -2159,6 +2179,8 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
         row.expose_joule = 1 if joule_on else 0
         # --- team channels --- read by the channel runner per turn.
         row.channel_safe = 1 if channel_safe_on else 0
+        # --- agent memory --- read by the web chat turn (no reload needed).
+        row.chat_memory = 1 if chat_memory_on else 0
         if "result_schema" in invoke:
             schema = invoke["result_schema"]
             row.result_schema_json = json.dumps(schema) if schema is not None else None
@@ -3431,6 +3453,7 @@ async def api_import(payload: ImportPayload = Body(...)) -> dict[str, Any]:
                         **agent.share_tools_kwargs(strict=True),
                         **agent.joule_kwargs(strict=True),
                         **agent.channel_safe_kwargs(strict=True),
+                        **agent.chat_memory_kwargs(strict=True),
                     )
                 except ValueError as e:
                     errors.append(f"Agent '{agent.name}': {e}")
@@ -3718,6 +3741,7 @@ async def seed_from_file_if_empty(seed_path: Path) -> None:
                     **payload.share_tools_kwargs(strict=True),
                     **payload.joule_kwargs(strict=True),
                     **payload.channel_safe_kwargs(strict=True),
+                    **payload.chat_memory_kwargs(strict=True),
                 )
             except ValueError as e:
                 logger.warning("Skipping invalid seed entry '%s': %s",

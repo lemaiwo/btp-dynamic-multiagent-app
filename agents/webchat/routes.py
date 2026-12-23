@@ -29,7 +29,16 @@ from agents.access import BASIC, TIERS, caller_is_developer, is_approver
 from agents.auth import current_claims, current_principal, require_user
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
-from agents.webchat import channels_store, context, preview, run, store, uploads, user_agents
+from agents.webchat import (
+    channels_store,
+    context,
+    memory_store,
+    preview,
+    run,
+    store,
+    uploads,
+    user_agents,
+)
 from agents.webchat.routines import MAX_ROUTINES, routines_enabled
 
 logger = logging.getLogger(__name__)
@@ -152,6 +161,8 @@ async def me() -> dict[str, Any]:
         "approver": is_approver(current_claims.get()),
         # Team channels (agents/webchat/channel_routes.py).
         "channels": True,
+        # Agent memory (agents/webchat/memory_routes.py).
+        "memory": memory_store.memory_enabled_feature(),
     }
 
 

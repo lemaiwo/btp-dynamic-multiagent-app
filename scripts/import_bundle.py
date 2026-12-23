@@ -92,6 +92,7 @@ EXPOSE_INVOKE_NOT_BOOLEAN = "expose_invoke: must be a JSON boolean (true or fals
 SHARE_TOOLS_NOT_BOOLEAN = "share_tools: must be a JSON boolean (true or false)"
 EXPOSE_JOULE_NOT_BOOLEAN = "expose_joule: must be a JSON boolean (true or false)"
 CHANNEL_SAFE_NOT_BOOLEAN = "channel_safe: must be a JSON boolean (true or false)"
+CHAT_MEMORY_NOT_BOOLEAN = "chat_memory: must be a JSON boolean (true or false)"
 
 
 async def import_bundle(bundle: dict) -> list[str]:
@@ -142,6 +143,11 @@ async def import_bundle(bundle: dict) -> list[str]:
                 failed.append(agent["name"])
                 print(f"  FAIL   agent {agent['name']}: {CHANNEL_SAFE_NOT_BOOLEAN}")
                 continue
+            # And for "Agent memory".
+            if "chat_memory" in agent and not isinstance(agent["chat_memory"], bool):
+                failed.append(agent["name"])
+                print(f"  FAIL   agent {agent['name']}: {CHAT_MEMORY_NOT_BOOLEAN}")
+                continue
             try:
                 await upsert_agent(
                     session,
@@ -175,6 +181,9 @@ async def import_bundle(bundle: dict) -> list[str]:
                     **({"expose_joule": agent["expose_joule"]} if "expose_joule" in agent else {}),
                     # "Safe for channels": absent keeps, stored only for true.
                     **({"channel_safe": agent["channel_safe"]} if "channel_safe" in agent else {}),
+                    # "Agent memory": absent keeps (a new agent: on), stored
+                    # 1 only for true.
+                    **({"chat_memory": agent["chat_memory"]} if "chat_memory" in agent else {}),
                 )
             except ValueError as e:
                 await session.rollback()

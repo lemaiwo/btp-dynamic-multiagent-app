@@ -31,7 +31,16 @@ from agents.access import ADVANCED, BASIC, agent_allowed, caller_is_developer, t
 from agents.auth import require_user
 from agents.db import SessionLocal, SkillConfig
 from agents.multipart_form import FormRefused, FormSpec, read_multipart
-from agents.webchat import my_draft, my_store, routine_routes, routine_store, run, store
+from agents.webchat import (
+    memory_routes,
+    memory_store,
+    my_draft,
+    my_store,
+    routine_routes,
+    routine_store,
+    run,
+    store,
+)
 from agents.webchat import my_models as m
 from agents.webchat import user_agents as ua
 
@@ -230,6 +239,9 @@ async def delete_my_agent(aid: str) -> Response:
         # transaction (``last_error`` ``agent_unavailable``).
         await routine_store.disable_for_agent(db, principal, f"{ua.MINE_PREFIX}{row.id}",
                                               commit=False)
+        # Its memory notes go with it (the user's shared notes stay).
+        await memory_store.delete_scope(db, principal, f"{memory_store.MINE_PREFIX}{row.id}",
+                                        commit=False)
         await my_store.delete_agent(db, row)
     return Response(status_code=204)
 
@@ -404,3 +416,6 @@ async def import_bundle(
 # Routines (``routine_routes``: ``/chat/api/my/routines``)
 # ---------------------------------------------------------------------------
 router.include_router(routine_routes.router)
+
+# Agent memory (``memory_routes``: ``/chat/api/my/memory``)
+router.include_router(memory_routes.router)

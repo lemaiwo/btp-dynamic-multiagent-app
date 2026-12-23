@@ -197,15 +197,14 @@ def test_generation_20_adds_team_channels():
     ``chat_messages`` and ``agent_configs`` (HDI alters them in place, the
     NOT NULL ones with their default for the rows already there) and five new
     tables; nothing undeployed."""
-    assert GEN == 20
+    assert GEN >= 20
     assert 20 in hana_hdi.load_history()
     assert _columns("chat_conversations")[-2:] == [
         "kind NVARCHAR(16) DEFAULT 'chat' NOT NULL", "PRIMARY KEY (id)"]
     assert _columns("chat_messages")[-5:] == [
         "author_kind NVARCHAR(16)", "author NVARCHAR(255)", "author_name NVARCHAR(255)",
         "mention_id NVARCHAR(36)", "PRIMARY KEY (id)"]
-    assert _columns("agent_configs")[-2:] == [
-        "channel_safe INTEGER DEFAULT '0' NOT NULL", "PRIMARY KEY (id)"]
+    assert "channel_safe INTEGER DEFAULT '0' NOT NULL" in _columns("agent_configs")
     for table in ("chat_channel_members", "chat_channel_agents", "chat_channel_invites",
                   "chat_known_users", "chat_channel_mentions"):
         assert f"src/{table}.hdbtable" in FILES, table
@@ -217,6 +216,26 @@ def test_generation_20_adds_team_channels():
         "(conversation_id, principal)\n")
     assert FILES["src/uq_chat_channel_invites_token.hdbindex"] == (
         "UNIQUE INDEX uq_chat_channel_invites_token ON chat_channel_invites (token_hash)\n")
+
+
+def test_generation_21_adds_agent_memory():
+    """Agent memory (2.65.0): ``agent_configs.chat_memory`` appended (HDI
+    alters the table in place, on for the rows already there) and two new
+    tables; nothing undeployed."""
+    assert GEN == 21
+    assert 21 in hana_hdi.load_history()
+    assert _columns("agent_configs")[-3:] == [
+        "channel_safe INTEGER DEFAULT '0' NOT NULL",
+        "chat_memory INTEGER DEFAULT '1' NOT NULL", "PRIMARY KEY (id)"]
+    notes = _columns("chat_memory_notes")
+    assert "content NCLOB NOT NULL" in notes and "title NVARCHAR(80) NOT NULL" in notes
+    assert notes[-1] == "PRIMARY KEY (id)"
+    assert _columns("chat_user_settings") == [
+        "principal NVARCHAR(255) NOT NULL", "memory_enabled INTEGER DEFAULT '1' NOT NULL",
+        "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL",
+        "PRIMARY KEY (principal)"]
+    assert FILES["src/ix_chat_memory_notes_scope.hdbindex"] == (
+        "INDEX ix_chat_memory_notes_scope ON chat_memory_notes (principal, scope)\n")
 
 
 def test_a_unique_constraint_and_a_partial_index_are_plain_unique_indexes():
