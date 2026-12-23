@@ -709,6 +709,13 @@ class AgentConfig(Base):
     channel_safe: Mapped[int] = mapped_column(
         Integer, nullable=False, default=0, server_default="0"
     )
+    # --- agent memory (design 2026-12-22, HANA generation 21) --- 1: a web
+    # chat conversation that runs this agent straight gets the user's memory
+    # (agents/webchat/memory_tools.py). ON by default, unlike the switches
+    # above; a writer that sends it stores 1 only for the JSON boolean true.
+    chat_memory: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
 
     @property
     def mcp_servers(self) -> list[dict[str, Any]]:
@@ -807,6 +814,7 @@ class AgentConfig(Base):
             "share_tools": bool(self.share_tools),
             "expose_joule": bool(self.expose_joule),
             "channel_safe": bool(self.channel_safe),
+            "chat_memory": bool(self.chat_memory),
             **self._invoke_dict(),
         }
 
@@ -839,6 +847,7 @@ class AgentConfig(Base):
             "share_tools": bool(self.share_tools),
             "expose_joule": bool(self.expose_joule),
             "channel_safe": bool(self.channel_safe),
+            "chat_memory": bool(self.chat_memory),
             **self._invoke_dict(),
         }
 
@@ -2324,6 +2333,60 @@ class ChatRoutine(Base):
     )
 
 
+# --- Agent memory (design 2026-12-22, HANA schema generation 21) -----------
+class ChatMemoryNote(Base):
+    """One note of a user's agent memory (agents/webchat/memory_store.py).
+
+    ``scope`` is ``shared`` (the "About me" notes every agent reads),
+    ``orchestrator``, ``admin:<agent name>`` or ``mine:<personal agent id>``;
+    a scope whose agent went away keeps its notes until the user deletes them.
+    ``updated_by`` is ``agent`` (a memory tool) or ``user`` (the Memory page);
+    ``conversation_id`` the conversation of the agent's last write (no key:
+    deleting the conversation leaves the note). ``content`` is ``Text``:
+    never compared, ordered or grouped in SQL. Personal data under the user's
+    control: kept until deleted, never in an export or an admin route.
+    """
+
+    __tablename__ = "chat_memory_notes"
+    __table_args__ = (
+        Index("ix_chat_memory_notes_scope", "principal", "scope"),
+    )
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=_chat_uuid)
+    principal: Mapped[str] = mapped_column(String(255), nullable=False)
+    scope: Mapped[str] = mapped_column(String(80), nullable=False)
+    title: Mapped[str] = mapped_column(String(80), nullable=False)
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    updated_by: Mapped[str] = mapped_column(String(16), nullable=False)
+    conversation_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+
+
+class ChatUserSettings(Base):
+    """A web chat user's own settings: one row per principal, written the
+    first time a setting is changed (no row: every setting at its default).
+    ``memory_enabled`` 0 switches the user's agent memory off; the notes
+    stay."""
+
+    __tablename__ = "chat_user_settings"
+
+    principal: Mapped[str] = mapped_column(String(255), primary_key=True)
+    memory_enabled: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_chat_now,
+        server_default=func.now(),
+    )
+
+
 # --- Team channels (design 2026-12-20, HANA schema generation 20) ----------
 # A channel is a ``chat_conversations`` row of kind ``channel``; these tables
 # are its children (``agents/webchat/channels_store.py`` deletes them with it,
@@ -2754,6 +2817,11 @@ async def _create_and_migrate() -> None:
                              "TIMESTAMP WITH TIME ZONE")
         await _ensure_column(
             conn, "agent_configs", "channel_safe", "INTEGER NOT NULL DEFAULT 0"
+        )
+        # Agent memory (2.65.0); chat_memory_notes / chat_user_settings are
+        # new (create_all).
+        await _ensure_column(
+            conn, "agent_configs", "chat_memory", "INTEGER NOT NULL DEFAULT 1"
         )
         await _backfill_ide_revisions(conn)
         await _resync_ide_revisions(conn)
@@ -3939,6 +4007,9 @@ async def upsert_agent(
     # --- team channels --- KEEP (not sent) preserves what is stored; for a
     # new row it means off. Stored 1 only for ``True``.
     channel_safe: bool | _Keep = KEEP,
+    # --- agent memory --- KEEP (not sent) preserves what is stored; for a
+    # new row it means ON. Sent, it is stored 1 only for ``True``.
+    chat_memory: bool | _Keep = KEEP,
 ) -> AgentConfig:
     """Create or update the agent named ``name``.
 
@@ -4000,6 +4071,10 @@ async def upsert_agent(
     channel_safe_on = (
         bool(existing is not None and existing.channel_safe)
         if isinstance(channel_safe, _Keep) else channel_safe is True
+    )
+    chat_memory_on = (
+        (existing is None or bool(existing.chat_memory))
+        if isinstance(chat_memory, _Keep) else chat_memory is True
     )
     # Same rule: only the boolean True shares.
     share_on = (
@@ -4098,6 +4173,7 @@ async def upsert_agent(
         row.share_tools = 1 if share_on else 0
         row.expose_joule = 1 if joule_on else 0
         row.channel_safe = 1 if channel_safe_on else 0
+        row.chat_memory = 1 if chat_memory_on else 0
     else:
         existing.description = description
         existing.instructions = instructions
@@ -4137,6 +4213,7 @@ async def upsert_agent(
         existing.share_tools = 1 if share_on else 0
         existing.expose_joule = 1 if joule_on else 0
         existing.channel_safe = 1 if channel_safe_on else 0
+        existing.chat_memory = 1 if chat_memory_on else 0
         row = existing
     if commit:
         await session.commit()

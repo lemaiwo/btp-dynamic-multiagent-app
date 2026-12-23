@@ -338,6 +338,10 @@ export interface AgentInput {
      * (its answer is visible to every channel member). Optional on the wire
      * (an absent key keeps what is stored); the form always sends it. */
     channel_safe?: boolean;
+    /** "Memory in the web chat": the agent keeps per-user notes between web chat
+     * conversations. On by default. Optional on the wire (an absent key keeps
+     * what is stored); the form always sends it. */
+    chat_memory?: boolean;
     expose_api: boolean;
     api_slug: string;
     run_as_principal: string;

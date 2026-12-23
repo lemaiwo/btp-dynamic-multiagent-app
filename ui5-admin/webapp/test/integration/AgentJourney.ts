@@ -1778,6 +1778,111 @@ opaTest("an agent loaded without channel_safe shows it off and sends false", fun
     Then.iStopTheApp();
 });
 
+// --- chat_memory ----------------------------------------------------------------
+// "Memory in the web chat": on by default, always sent as a boolean, tag in the
+// list only when it is off.
+
+opaTest("switching off Memory in the web chat is saved, read back and tagged in the list", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents/100");
+
+    Then.waitFor({
+        id: "agentChatMemoryHint",
+        viewName: "AgentDetail",
+        success: function (element: UI5Element) {
+            Opa5.assert.strictEqual((element as Text).getText(false),
+                "Lets this agent remember notes per user between web chat conversations. Each user sees and deletes their own notes.",
+                "the hint explains what the switch does");
+        }
+    });
+    When.waitFor({
+        id: "agentChatMemory",
+        viewName: "AgentDetail",
+        actions: function (element: UI5Element | null) {
+            const toggle = element as Switch;
+            Opa5.assert.strictEqual(toggle.getState(), true, "an agent stored on shows it on");
+            toggle.setState(false);
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+
+    Then.waitFor({
+        controlType: "sap.m.ObjectStatus",
+        viewName: "Agents",
+        matchers: function (element: UI5Element) {
+            return (element as ObjectStatus).getText() === "No memory";
+        },
+        visible: false,
+        success: function (tags: UI5Element[]) {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).chat_memory, false, "chat_memory is sent");
+            const shown = tags.filter((tag) => (tag as ObjectStatus).getVisible())
+                .map((tag) => ((tag.getBindingContext("agents")?.getObject() ?? {}) as { name?: string }).name);
+            Opa5.assert.deepEqual(shown, ["btp-agent"], "only btp-agent carries the tag");
+            HashChanger.getInstance().setHash("agents/100");
+        }
+    });
+
+    Then.waitFor({
+        id: "agentChatMemory",
+        viewName: "AgentDetail",
+        matchers: function (element: UI5Element) {
+            return (element as Switch).getState() === false;
+        },
+        success: function () {
+            Opa5.assert.ok(true, "the stored value is read back on the detail page");
+        },
+        errorMessage: "chat_memory was not read back"
+    });
+    When.waitFor({
+        id: "agentChatMemory",
+        viewName: "AgentDetail",
+        actions: function (element: UI5Element | null) {
+            (element as Switch).setState(true);
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+    Then.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).chat_memory, true,
+                "switching it on again sends an explicit true");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("an agent loaded without chat_memory shows it on and sends true", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents");
+    // reset() runs when the app starts: drop the key after it (an older server).
+    When.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            delete (backend.agents.find((a) => a.id === 100) as { chat_memory?: boolean }).chat_memory;
+            HashChanger.getInstance().setHash("agents/100");
+        }
+    });
+    Then.waitFor({
+        id: "agentChatMemory",
+        viewName: "AgentDetail",
+        success: function (element: UI5Element) {
+            Opa5.assert.strictEqual((element as Switch).getState(), true, "shown on");
+        }
+    });
+    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+    Then.waitFor({
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).chat_memory, true,
+                "an untouched save sends true");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
 // --- Available to Joule ------------------------------------------------------------
 // The switch follows the invoke switch: it needs an API slug (enabled while on),
 // is always sent as a boolean, and the server's refusal shows under it.

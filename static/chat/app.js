@@ -1,4 +1,4 @@
-// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines, #/ch/<id>, #/join/<token>), store wiring, streaming
+// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines, #/memory[?note=<id>], #/ch/<id>, #/join/<token>), store wiring, streaming
 // turns; the Basic | Advanced access switch of addendum (d) (developers only:
 // it PATCHes the open conversation, is the default of the next one and is
 // remembered per principal), the catalogue per access and the picker.
@@ -11,6 +11,8 @@ import { createComposer } from './composer.js';
 import { createAgentsPage } from './render/agents.js';
 import { createAgentEditor } from './render/agentEditor.js';
 import { createRoutinesPage } from './render/routines.js';
+import { createMemoryPage } from './render/memory.js';
+import { parseMemoryHash, memoryHash } from './memory.js';
 import { createChannelView } from './render/channelView.js';
 import { parseChannelHash, channelHash } from './channels.js';
 import { createIdleWatch, createIdlePoll } from './idle.js';
@@ -146,6 +148,7 @@ const sidebar = createSidebar(sidebarEl, {
   onNew: () => { setSidebar(false); composer.clearFiles(); goTo(null); },
   onAgents: () => setSidebar(false),
   onRoutines: () => setSidebar(false),
+  onMemory: () => setSidebar(false),
   onNewChannel: () => {
     setSidebar(false);
     channelView.newChannel((ch) => {
@@ -528,6 +531,7 @@ const agentsPage = createAgentsPage(pageEl, {
   notify,
   getModels: () => store.get().me?.models || [],
   isDeveloper,
+  memoryOn: () => memoryOn(),
   onChanged: (d) => store.set({ catalog: d.catalog, myAgents: d.agents, catalogAccess: d.catalogAccess || 'basic' }),
   onChat: async (ref, name, agent) => {
     // an advanced agent needs an advanced conversation; otherwise the switch's value
@@ -548,9 +552,13 @@ const routinesPage = createRoutinesPage(pageEl, {
   onRunFinished: () => refreshList(), // the run's conversation exists now
 });
 function routinesOn() { return store.get().me?.routines === true; }
+// ---------- Memory page (shown only when /me says `memory: true`) ----------
+const memoryPage = createMemoryPage(pageEl, { notify });
+function memoryOn() { return store.get().me?.memory === true; }
 
-/** 'chat' | 'agents' | 'routines' | 'channel': any other view hides the log, the composer and the pickers. */
-function showView(view) {
+const PAGE_LABELS = { routines: 'Routines', memory: 'Memory' };
+/** 'chat' | 'agents' | 'routines' | 'memory' | 'channel': any other view hides the log, the composer and the pickers. */
+function showView(view, { note = null } = {}) {
   const page = view !== 'chat';
   store.set({ view });
   if (page) viewer.close(false);
@@ -558,7 +566,7 @@ function showView(view) {
   logEl.hidden = page;
   composerWrap.hidden = page;
   pageEl.hidden = !page || view === 'channel';
-  pageEl.setAttribute('aria-label', view === 'routines' ? 'Routines' : 'Agents and skills');
+  pageEl.setAttribute('aria-label', PAGE_LABELS[view] || 'Agents and skills');
   agentSel.parentElement.hidden = page;
   modelSel.parentElement.hidden = page;
   usageChip.hidden = page || usageChip.hidden;
@@ -566,6 +574,7 @@ function showView(view) {
   reflectAccess();
   if (view === 'agents') agentsPage.show(); else agentsPage.hide();
   if (view === 'routines') routinesPage.show(); else routinesPage.hide();
+  if (view === 'memory') memoryPage.show(note); else memoryPage.hide();
 }
 
 // ---------- router ----------
@@ -629,6 +638,16 @@ async function route() {
     routeSeq++;
     store.set({ currentId: null, conversation: null, context: null, contextError: false });
     showView('routines');
+    return;
+  }
+  const mem = parseMemoryHash(location.hash);
+  if (mem) {
+    if (!memoryOn()) { goTo(null); return; }
+    routeSeq++;
+    store.set({ currentId: null, conversation: null, context: null, contextError: false });
+    // a note link (#/memory?note=<id>) opens that note once; the hash goes back to the page
+    if (mem.note != null) history.replaceState(null, '', memoryHash());
+    showView('memory', { note: mem.note });
     return;
   }
   if (store.get().view !== 'chat') showView('chat');
@@ -815,11 +834,11 @@ function renderMessages() {
 store.subscribe((s) => {
   sidebar.render({
     conversations: s.conversations, query: s.query, currentId: s.currentId,
-    principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true,
+    principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true, memory: s.me?.memory === true,
     approver: s.me?.approver === true, inboxCount: s.inboxCount ?? null,
     channelsOn: s.me?.channels === true, channels: s.channels, currentChannelId: s.currentChannelId,
   });
-  const title = s.view === 'agents' ? 'Agents & skills' : s.view === 'routines' ? 'Routines'
+  const title = s.view === 'agents' ? 'Agents & skills' : PAGE_LABELS[s.view] ? PAGE_LABELS[s.view]
     : s.view === 'channel' ? `# ${s.channelTitle || 'Channel'}`
       : (s.conversation?.title || s.me?.app_name || 'SAP BTP Multi-Agent');
   if (titleEl.textContent !== title) {

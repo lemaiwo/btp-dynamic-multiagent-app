@@ -70,6 +70,14 @@ export function createSidebar(root, handlers) {
   routinesLink.appendChild(svg('M12 7v5l3 2M12 3a9 9 0 100 18 9 9 0 000-18z', 16));
   routinesLink.appendChild(document.createTextNode('Routines'));
   routinesLink.addEventListener('click', () => handlers.onRoutines?.());
+  // Memory: shown only when /me says `memory: true`
+  const memoryLink = document.createElement('a');
+  memoryLink.className = 'sb-link sb-memory';
+  memoryLink.href = '#/memory';
+  memoryLink.hidden = true;
+  memoryLink.appendChild(svg('M6 3h12v18l-6-4-6 4V3z', 16));
+  memoryLink.appendChild(document.createTextNode('Memory'));
+  memoryLink.addEventListener('click', () => handlers.onMemory?.());
   // Inbox: a page of its own (/inbox), shown only when /me says `approver: true`,
   // with the number of waiting items when it is known and not zero
   const inboxLink = document.createElement('a');
@@ -84,7 +92,7 @@ export function createSidebar(root, handlers) {
   inboxLink.appendChild(inboxCount);
   const who = document.createElement('span');
   who.className = 'sb-who';
-  foot.append(agentsLink, routinesLink, inboxLink, who);
+  foot.append(agentsLink, routinesLink, memoryLink, inboxLink, who);
 
   root.append(top, newBtn, search, list, foot);
 
@@ -341,7 +349,7 @@ export function createSidebar(root, handlers) {
     current = state;
     const sig = JSON.stringify([
       state.conversations.map((c) => [c.id, c.title, c.updated_at, c.status, c.agent_ref, c.agent_name, c.access]),
-      state.query, state.currentId, state.principal, renaming, state.view, state.routines === true,
+      state.query, state.currentId, state.principal, renaming, state.view, state.routines === true, state.memory === true,
       state.approver === true, state.inboxCount ?? null, state.channelsOn === true, state.currentChannelId ?? null,
       (state.channels || []).map((c) => [c.id, c.name, c.unread, c.status, c.role]),
     ]);
@@ -353,12 +361,13 @@ export function createSidebar(root, handlers) {
     inboxCount.hidden = !waiting;
     inboxLink.setAttribute('aria-label', waiting ? `Inbox, ${waiting} waiting` : 'Inbox');
     who.textContent = state.principal || '';
-    for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines']]) {
+    for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines'], [memoryLink, 'memory']]) {
       const on = state.view === view;
       link.classList.toggle('active', on);
       if (on) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
     }
     routinesLink.hidden = state.routines !== true;
+    memoryLink.hidden = state.memory !== true;
     if (search.value !== state.query) search.value = state.query;
     const groups = groupConversations(filterConversations(state.conversations, state.query));
     list.replaceChildren();

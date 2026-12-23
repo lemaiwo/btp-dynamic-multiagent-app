@@ -84,6 +84,11 @@
                                     tooltip="{i18n>channelSafeTagTooltip}"
                                     state="Information"
                                     visible="{= ${agents>channel_safe} === true }" />
+                                <ObjectStatus
+                                    text="{i18n>chatMemoryOffTag}"
+                                    tooltip="{i18n>chatMemoryOffTagTooltip}"
+                                    state="Information"
+                                    visible="{= ${agents>chat_memory} === false }" />
                             </VBox>
                             <HBox>
                                 <Button

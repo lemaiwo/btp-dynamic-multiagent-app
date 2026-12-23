@@ -1450,6 +1450,8 @@ console.log('\n== themes ==');
 
 // team channels: their own file (tests/webchat_channels_ui.mjs), run here
 await (await import('./webchat_channels_ui.mjs')).runChannelSections({ check, eq, dom });
+// agent memory: its own file (tests/webchat_memory_ui.mjs), run here
+await (await import('./webchat_memory_ui.mjs')).runMemorySections({ check, eq, dom });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
 process.exit(failed ? 1 : 0);

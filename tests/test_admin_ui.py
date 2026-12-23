@@ -4280,6 +4280,22 @@ assert.ok(errText({ detail: [{ loc: ['body', 'mcp_servers', 0], type: 'value_err
                   "It also applies to agents this agent delegates to."),
               repr(channel_hint))
 
+        print("\n== agent chat_memory (Memory in the web chat) ==")
+        check("saveAgent() sends chat_memory",
+              re.search(r"\bchat_memory\s*:", save_agent_body) is not None,
+              "chat_memory: not found as an object key in saveAgent()")
+        mem_box = find(coll, "input", id="agent-chat-memory")
+        check("chat_memory checkbox input#agent-chat-memory, on by default",
+              mem_box is not None and "checked" in html.split('id="agent-chat-memory"')[1].split(">")[0])
+        check("chat_memory label reads Memory in the web chat",
+              "> Memory in the web chat</label>" in html)
+        mem_hint = find(coll, "p", id="agent-chat-memory-hint")
+        check("chat_memory hint explains per-user notes",
+              mem_hint is not None and mem_hint[2] == (
+                  "Lets this agent remember notes per user between web chat conversations. "
+                  "Each user sees and deletes their own notes."),
+              repr(mem_hint))
+
         print("\n== saveAgent() sends peers and model_name (clearing depends on it) ==")
         for field in ("peers", "model_name"):
             check(
@@ -5995,6 +6011,7 @@ const dom = new JSDOM(`<!doctype html><html><body>
     <option value="advanced">Advanced</option></select>
   <input type="checkbox" id="agent-share-tools">
   <input type="checkbox" id="agent-channel-safe">
+  <input type="checkbox" id="agent-chat-memory">
   <input type="checkbox" id="agent-expose-api"><input id="agent-api-slug">
   <input id="agent-run-as"><input id="agent-run-prompt"><input id="agent-run-timeout">
   <table><tbody id="agents-tbody"></tbody></table>
@@ -6044,6 +6061,9 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     assert.strictEqual(JSON.parse(calls[0][2]).share_tools, false);
     // channel_safe likewise: off as loaded (absent).
     assert.strictEqual(JSON.parse(calls[0][2]).channel_safe, false);
+    // chat_memory defaults on: an agent loaded without the key is on.
+    assert.strictEqual(byId('agent-chat-memory').checked, true);
+    assert.strictEqual(JSON.parse(calls[0][2]).chat_memory, true);
     // ... and true once the admin ticks the checkbox.
     byId('agent-share-tools').checked = true;
     byId('agent-channel-safe').checked = true;
@@ -6069,6 +6089,18 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     await editAgent(9);
     assert.strictEqual(byId('agent-share-tools').checked, false);
     assert.strictEqual(byId('agent-channel-safe').checked, false);
+    // An agent stored with chat_memory false loads off and sends false.
+    global.fetch = async (url, opts) => { calls.push([url, opts && opts.method, opts && opts.body]);
+        return { ok: true, status: 200, json: async () => Object.assign({}, AGENT, { chat_memory: false }) }; };
+    await editAgent(9);
+    assert.strictEqual(byId('agent-chat-memory').checked, false);
+    calls = [];
+    await saveAgent();
+    assert.strictEqual(JSON.parse(calls[0][2]).chat_memory, false);
+    global.fetch = async (url, opts) => { calls.push([url, opts && opts.method, opts && opts.body]);
+        return { ok: true, status: 200, json: async () => AGENT }; };
+    await editAgent(9);
+    assert.strictEqual(byId('agent-chat-memory').checked, true);
     // ... and the changed value when the admin picks Basic.
     byId('agent-tier').value = 'basic';
     calls = [];
@@ -6089,6 +6121,7 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     assert.strictEqual(byId('agent-tier').value, 'basic');
     assert.strictEqual(byId('agent-share-tools').checked, false);
     assert.strictEqual(byId('agent-channel-safe').checked, false);
+    assert.strictEqual(byId('agent-chat-memory').checked, true);
     byId('agent-name').value = 'new-one';
     calls = [];
     global.fetch = async (url, opts) => { calls.push([url, opts && opts.method, opts && opts.body]);
@@ -6100,16 +6133,18 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     assert.strictEqual(sent.tier, 'basic');
     assert.strictEqual(sent.share_tools, false);
     assert.strictEqual(sent.channel_safe, false);
+    assert.strictEqual(sent.chat_memory, true);
 
     // 4. The list row shows an "Advanced" tag only for an advanced agent.
     global.fetch = async () => ({ ok: true, json: async () => ([
         AGENT, Object.assign({}, AGENT, { id: 10, name: 'b', tier: 'basic', share_tools: true }),
         Object.assign({}, AGENT, { id: 11, name: 'c', tier: undefined }),
         Object.assign({}, AGENT, { id: 12, name: 'd', channel_safe: true }),
+        Object.assign({}, AGENT, { id: 13, name: 'e', chat_memory: false }),
     ]) });
     await realLoadAgents();
     const rows = byId('agents-tbody').querySelectorAll('tr');
-    assert.strictEqual(rows.length, 4);
+    assert.strictEqual(rows.length, 5);
     assert.strictEqual(rows[0].querySelectorAll('.tier-tag').length, 1);
     assert.strictEqual(rows[0].querySelector('.tier-tag').textContent, 'Advanced');
     assert.strictEqual(rows[1].querySelectorAll('.tier-tag').length, 0);
@@ -6123,6 +6158,9 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     assert.strictEqual(rows[1].querySelectorAll('.channel-safe-tag').length, 0);
     assert.strictEqual(rows[2].querySelectorAll('.channel-safe-tag').length, 0);
     assert.strictEqual(rows[3].querySelector('.channel-safe-tag').textContent, 'Safe for channels');
+    // ... and a "No memory" tag only for an agent with chat_memory false.
+    for (let i = 0; i < 4; i++) assert.strictEqual(rows[i].querySelectorAll('.chat-memory-off-tag').length, 0);
+    assert.strictEqual(rows[4].querySelector('.chat-memory-off-tag').textContent, 'No memory');
     console.log('tier field scenarios passed');
 })().catch(e => { console.error(e && e.stack || e); process.exit(1); });
 """
@@ -6134,7 +6172,7 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
                     ["node", tier_harness_path], capture_output=True, text=True, timeout=30,
                 )
                 check(
-                    "tier + share_tools + channel_safe fields: load, tags, save sends them, new agent sends basic / false",
+                    "tier + share_tools + channel_safe + chat_memory fields: load, tags, save sends them, new agent sends basic / false",
                     result.returncode == 0 and "tier field scenarios passed" in result.stdout,
                     (result.stdout + result.stderr).strip()[:800],
                 )

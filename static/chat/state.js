@@ -181,6 +181,18 @@ export function applyEvent(message, event) {
       });
       return msg;
     }
+    case 'memory': {
+      // agent memory: a note the agent saved or deleted during the turn
+      if (data.action !== 'saved' && data.action !== 'deleted') return message;
+      parts.push({
+        type: 'memory',
+        action: data.action,
+        note_id: data.note_id == null ? null : String(data.note_id),
+        title: typeof data.title === 'string' ? data.title : '',
+        scope: typeof data.scope === 'string' ? data.scope : '',
+      });
+      return msg;
+    }
     case 'error': {
       msg.error = { code: data.code || 'run_failed', message: data.message || '' };
       msg.status = data.code === 'canceled' ? 'canceled' : 'failed';
@@ -376,6 +388,8 @@ const TOOL_GROUPS = [
   // personal agent; each item names the agent ("· from <agent>").
   ['connector', 'Connectors'],
   ['data_catalog', 'Data catalogue'],
+  // the memory tools of the answering agent, when memory is on for this conversation
+  ['memory', 'Memory'],
 ];
 
 const str = (v, fallback = '') => (typeof v === 'string' ? v : fallback);

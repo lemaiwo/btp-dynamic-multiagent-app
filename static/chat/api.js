@@ -125,6 +125,20 @@ export const deleteRoutine = (id) => request(`/my/routines/${encodeURIComponent(
 /** POST /my/routines/{id}/run: 202 {started: true}; 409 while it runs. */
 export const runRoutine = (id) => request(`/my/routines/${encodeURIComponent(id)}/run`, { method: 'POST' });
 
+// ---- agent memory (owner-scoped: another user's note answers 404) ----
+/** GET /my/memory -> {enabled, limits, scopes: [{scope, kind, name, exists, notes}]}. */
+export const getMemory = () => request('/my/memory');
+export const getMemoryNote = (id) => request(`/my/memory/notes/${encodeURIComponent(id)}`);
+/** POST /my/memory/notes {scope, title, content} -> 201 the note; 409 when the scope is full. */
+export const createMemoryNote = (body) => request('/my/memory/notes', { method: 'POST', body });
+export const updateMemoryNote = (id, body) => request(`/my/memory/notes/${encodeURIComponent(id)}`, { method: 'PUT', body });
+export const deleteMemoryNote = (id) => request(`/my/memory/notes/${encodeURIComponent(id)}`, { method: 'DELETE' });
+/** DELETE /my/memory: everything; with a scope, only that scope's notes. */
+export const forgetMemory = (scope = null) =>
+  request(`/my/memory${typeof scope === 'string' && scope ? `?scope=${encodeURIComponent(scope)}` : ''}`, { method: 'DELETE' });
+/** PUT /my/memory/settings {enabled} -> {enabled}. */
+export const setMemoryEnabled = (enabled) => request('/my/memory/settings', { method: 'PUT', body: { enabled: enabled === true } });
+
 // ---- team channels (member-scoped: anything else answers 404) ----
 const ch = (id, rest = '') => `/channels/${encodeURIComponent(id)}${rest}`;
 /** GET /users?q= (3..100 characters) -> [{principal, name, email}], at most 10. */

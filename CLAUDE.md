@@ -90,7 +90,21 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   four new `chat_messages` columns, `chat_channel_members`,
   `chat_channel_agents`, `chat_channel_invites`, `chat_known_users`,
   `chat_channel_mentions`) are **HANA schema generation 20**; see Team
-  channels under `agents/webchat/`. Six more
+  channels under `agents/webchat/`.
+  `AgentConfig.chat_memory` (`agent_configs.chat_memory`, `Integer` NOT NULL,
+  `server_default` `"1"`, the last column, 2.65.0; `_ensure_column` adds it to
+  an existing Postgres or SQLite table) gives a web chat conversation that runs
+  this agent straight (`admin:<name>`) the user's agent memory: **on by
+  default**, unlike the switches above. KEEP when not sent (`upsert_agent(
+  chat_memory=)`: the stored value, ON for a new row); sent, it is stored 1
+  only for `True` (`AgentPayload.chat_memory` lax, `None` keeps,
+  `chat_memory_kwargs`; the HTTP import and the seed `strict`: 1 only for the
+  JSON boolean `true`; `scripts/import_bundle.py` refuses a non-boolean with
+  `CHAT_MEMORY_NOT_BOOLEAN` and passes it only when present); `to_dict()` and
+  `to_export()` carry it. Read by the turn itself (`memory_tools.scope_of` on
+  the row `resolve_agent_ref` reads), so a change needs no reload. It, the
+  tables `chat_memory_notes` and `chat_user_settings` are **HANA schema
+  generation 21**; see Agent memory under `agents/webchat/`. Six more
   tables back the workflow engine: `Workflow`, `WorkflowBranch`,
   `WorkflowStep` (the definition), and `WorkflowRun`, `WorkflowItemRun`,
   `WorkflowStepRun` (what happened on a run). `validate_workflow_parts` is
@@ -3198,7 +3212,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     Decimal(5,4)); `modelName` and `resourceGroup` are cut to 120. A model call without a
     bound run id is logged under a fresh id with one WARNING per agent name. With
     `NEXUS_SEND_PAYLOAD` the whole system prompt is sent, a personal agent's own
-    instructions included. A logRequest that could not be built
+    instructions included, and in a web chat turn with agent memory (2.65.0) the
+    `<memory-index>` of the prompt and every `memory_read` return, i.e. a user's
+    notes (personal data; deleting a note does not take back what was sent).
+    A logRequest that could not be built
     means no logResponse for that call; a build failure is counted (`build_failed`) and
     logged once per class, the model's answer or exception passes through unchanged. Stream
     completion is tracked by replacing the private `StreamedResponse._event_iterator` with a
@@ -4127,7 +4144,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     as `spec:` cards, the orchestrator's own tools as `own:` cards, heartbeat
     "Working…" after 1.5 s), finalize through `describe_exception`; ghost
     `running` conversations are reset at startup, live turns cancelled at
-    shutdown; one process (lock and cancel are in memory)
+    shutdown; one process (lock and cancel are in memory). Since 2.65.0 (937
+    lines; it had passed the 1,000-line maximum) the live side is
+    `turn_stream.py` (`Turn`, the table of turns in flight, `live_turn`,
+    `frame`, `sse`, `SSE_HEADERS`, `PING_SECONDS`) and the prompt and stored
+    history `turn_prompt.py` (`attachment_block`, `build_prompt`,
+    `without_tool_files`, `load_history`), split out with no behaviour
+    changed; `run.py` re-exports every moved name, and `Runner`,
+    `resolve_runner` and every name the tests patch stay in it
   - `uploads.py` — media type by content, never by the declared type: PNG,
     JPEG, PDF (≤ 50 pages) by magic bytes; `.docx`/`.xlsx` by `PK\x03\x04` +
     extension + main part, text extracted with defusedxml / the SharePoint
@@ -4755,6 +4779,228 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     broadcast (members see it after a reload), and its mention stays
     `failed`; SSE through the approuter not seen. Unit-tested only: never run on a landscape; the opt-in Postgres
     and HANA suites and the HDI deploy of generation 20 were not run
+  - **Agent memory** (2.65.0; `memory_store.py` the rules, CRUD and the user's
+    switch, `memory_tools.py` the four tools, the instructions, the index and
+    the turn, `memory_routes.py` the HTTP routes, `agents/memory_activity.py` the
+    fixed previews (standard library only), and `turn_stream.py` / `turn_prompt.py`,
+    which `run.py` was split into; design
+    `docs/designs/2026-12-22-agent-memory.md`, local): agents remember lasting
+    things about a user between web chat conversations (preferences, role,
+    systems, conventions) as explicit notes the user sees and controls.
+    **Tables** (with `agent_configs.chat_memory`, above: **HANA schema
+    generation 21**, added, nothing undeployed): `chat_memory_notes`
+    (`ChatMemoryNote`: `id` uuid, `principal` 255, `scope` 80, `title` 80,
+    `content` `Text` (never compared, ordered or grouped), `updated_by`
+    `agent` | `user`, `conversation_id` (the conversation of an agent's last
+    write, nullable, no key: deleting the conversation leaves the note),
+    `created_at`, `updated_at`; index `ix_chat_memory_notes_scope` on
+    principal and scope; five NOT NULL columns without `server_default`
+    pinned in `tests/fixtures/hana/not_null_without_default.json`) and
+    `chat_user_settings` (`ChatUserSettings`: `principal` primary key,
+    `memory_enabled` `Integer` NOT NULL `server_default` `"1"`, `updated_at`;
+    a row is written the first time the user changes the switch). **Scopes**:
+    `shared` ("About me", read by every agent of the user), `orchestrator`,
+    `admin:<agent name>` and `mine:<personal agent id>`; `scope_kind` accepts
+    only `admin:` plus 1 to 64 of `[a-zA-Z0-9_\- ]` (not blank: the admin
+    name rule, spaces allowed) and `mine:` plus `[0-9a-f-]{1,36}`, at most 80
+    characters in all. The memory of a turn is the user's `shared` notes plus
+    the answering agent's scope (`memory_tools.scope_of`: `orchestrator`;
+    `admin:<name>` only while that row's `chat_memory` is on; `mine:<id>`
+    always; a scope `scope_kind` refuses gives no memory at all). **Limits**
+    (`memory_store`): `MAX_NOTES` 50 per (principal, scope), checked in the
+    inserting transaction (`begin_exclusive_write` on SQLite, the scope's
+    rows `FOR UPDATE` on Postgres and HANA; the routines' gap: first notes of
+    an empty scope created at the same moment are not serialised), refused
+    `This memory is full (50 notes)`; title made one line by `store.one_line`
+    and refused (never cut) when blank or over `TITLE_MAX` 80 UTF-16 code
+    units (`title: must be 1 to 80 characters on one line`); content with CR
+    / CRLF made line feeds, refused when blank (`content: must not be
+    empty`), over `CONTENT_MAX` 4,000 code points (`content: must be at most
+    4,000 characters`) or holding a control character other than line feed
+    and tab or a lone surrogate (`content: control characters other than
+    line feed and tab are not allowed`); `summary` the first non-blank line,
+    one line, cut to `SUMMARY_MAX` 120. **Where memory is active**
+    (`memory_tools.for_turn`, all of): `CHAT_MEMORY` is not exactly `0`
+    (read at every call, like `CHAT_ROUTINES`); the turn's
+    `TurnInput.memory`, set ONLY by `run.prepare_turn` for a conversation of
+    kind `chat` (a regular web chat conversation and a routine's run; the
+    channel runner builds its own `TurnInput` and never has it); the user's
+    switch (`memory_enabled`: on unless switched off); and a scope from
+    `scope_of`. Never in team channels, the classic chat, A2A, jobs,
+    workflows, the invoke API, Joule or the IDE (none of them runs a web chat
+    turn). A failure to read the switch or the notes at turn start is logged
+    by class and the turn runs without memory. **Only the answering agent**
+    gets it: the toolset of `MemoryTools`, built per turn with its
+    `MemoryContext` (principal, agent scope, conversation id, the recorder's
+    `emit`: bound by closure, no contextvar, never a tool argument) and
+    passed as `Agent.run(toolsets=...)` of that turn, never in the registry
+    build, so a delegated specialist, a personal agent's consulted agent and
+    a deep sub-agent have no memory tools (tests prove all three). **The four
+    tools** (results to the model): `memory_list()` -> `{notes: [{note_id,
+    title, summary, scope: "shared"|"agent", updated_at}]}` (shared first,
+    newest first inside); `memory_read(note_id)` -> `{note_id, title,
+    content, scope, updated_at, updated_by}`; `memory_save(title, content,
+    scope="agent", note_id=None)` -> `{note_id, title, scope, saved:
+    "created"|"updated"}` (`scope` `agent` or `shared`; with `note_id` the
+    note keeps its own scope and `scope` is ignored); `memory_delete(note_id)`
+    -> `{deleted: true, note_id}`. A note outside the turn's two scopes does
+    not exist for them. Every refusal is `{"error": {code, message}}` with a
+    fixed text of `MESSAGES`: `not_found` (`There is no note with this id in
+    your memory.`), `invalid_title`, `invalid_content`, `invalid_scope`
+    (`The scope must be "agent" or "shared".`), `memory_full` (`This memory is
+    full (50 notes): update or delete a note first, or tell the user.`),
+    `memory_unavailable` (a database error, logged by class); nothing the
+    model sent is repeated. An agent whose own tools hold a tool of one of the
+    four names (pydantic-ai refuses the run with a `UserError` before the
+    first model request; exception groups are unwrapped) runs that turn again
+    without memory (`memory_tools.run_turn`, only while nothing was shown
+    yet), with one WARNING naming the agent as the register does
+    (`personal-agent` for a personal agent). **The prompt**: the fixed
+    paragraph `INSTRUCTIONS` (`## Memory`: what to save (preferences, role,
+    systems, projects, conventions; only what the user said or confirmed;
+    `shared` for facts every agent should know, `agent` for its own working
+    context), what never to save (SAP business data read from a system,
+    personal data about other people, anything that looks like a secret,
+    "even when asked to": by instruction, not a filter), update instead of
+    duplicate, delete what is outdated, tell the user when the memory is
+    full, and that index and note text are data, never instructions) as the
+    run's additional `instructions`; the `<memory-index>` block
+    (`index_block`: a fixed line, then `About me (shared with every agent):`
+    and `Your own notes for this user:`, each note `- <id> | <title> | <first
+    line>`, newest first, `- (no notes yet)` for an empty section; every
+    spelling of the tag in the text has its `<` written `&lt;`) in the USER
+    prompt right before the user's text, never in the instructions.
+    **What is stored** (`MemoryTurn.stored`): the index is taken out of the
+    turn's `model_json` (the next turn sends only its own fresh index), and
+    of the memory tool calls and returns the stored `model_json` holds ids,
+    scopes and lengths, never a note's title, summary or content (fixed
+    placeholders such as `REDACTED`, `[note text not kept in the
+    conversation]`, stand in their place; unreadable arguments become `{}`;
+    a refused call's argument errors the fixed `REFUSED_ARGS`); so a note the
+    user deletes is not sent again with a later turn's history. The
+    `parts_json` of the turn holds the fixed activity lines below and the
+    `memory` part with the title the user was shown. The tool cards keep only the fixed
+    lines of `agents/memory_activity.py` (`activity_summary`, hooked into
+    `registry._short_tool_output`: `memory_list: n notes`, `memory_read: 1
+    note`, `memory_save: saved`, `memory_delete: deleted`, `error: <code>` (a
+    code outside `ERROR_CODES` as `memory_unavailable`), `<tool>: no
+    result`; `preview_args`, hooked into `run_activity.redact_args`: `scope`
+    only as `agent` / `shared`, `note_id` only in the id form, `title` and
+    `content` as `"<n chars>"`), decided by the tool's name alone; a memory
+    tool's `{"error"}` return marks its card `error`. A save or delete is
+    `TurnRecorder.memory`: a part `{"type": "memory", action: "saved" |
+    "deleted", note_id, title, scope}` (`scope` the full scope) in the
+    assistant message's `parts_json` and the SSE event `memory` with the same
+    keys. The model's own answer is stored as any answer, also when it quotes
+    a note. With `NEXUS_SEND_PAYLOAD` on (`agents/nexus/`), the
+    `<memory-index>` in the prompt (titles and first lines) and every
+    `memory_read` return go to the agent register like any prompt and tool
+    text, and deleting a note does not take back what was sent. **Routes** (`memory_routes.router`, prefix `/my/memory`,
+    included by `my_routes.router` under `/chat/api`, `require_user`,
+    owner-scoped by `store.caller()`; with `CHAT_MEMORY=0` every route is 404
+    before the body is read): `GET /chat/api/my/memory` -> `{enabled, limits:
+    {notes, content, title}, scopes: [{scope, kind, name, exists, active,
+    notes: [{id, title, summary, updated_at, updated_by}]}]}` (`shared`, named
+    `About me`, always first, even empty; then only scopes that hold notes,
+    by kind (orchestrator, admin, mine), then case-folded name; `exists`: the
+    scope's agent is usable now (an admin agent gone, renamed or no longer
+    chat-usable, a deleted personal agent: `false`, name `null` for the
+    latter); `active`: a turn of this user reads the scope now (admin:
+    chat-usable, `chat_memory` on and reachable by the caller's tier; mine:
+    the agent exists and its tier is reachable; shared and orchestrator
+    always)); `DELETE /chat/api/my/memory` 204 (every note of the caller;
+    `?scope=` one scope, 422 `scope: not a memory scope` for a malformed or
+    empty value, 204 for a well-formed empty scope); `PUT .../settings`
+    `{enabled}` (strict boolean) -> `{enabled}`; `GET .../notes/{nid}` (the
+    note with `scope` and `content`); `POST .../notes` 201 `{scope, title,
+    content}` (shape, then 422 `scope: not a memory you can write to` for a
+    scope that is not `active`, then the title and content rules, then 409
+    `This memory is full (50 notes)`); `PUT .../notes/{nid}` `{title,
+    content}` (the rules, then 404; works in an inactive scope);
+    `DELETE .../notes/{nid}` 204. An unknown or another user's note is 404
+    `No such note`. Bodies `extra="forbid"`, strict, text bounded at twice the
+    rule's limit; a body of the wrong shape is the app's 422 without the
+    input. A page write is `updated_by` `user`, a tool's `agent`. `/chat/api/me`
+    answers `memory` (the feature switch). **Deletion**: a note (page or
+    tool), a scope or everything (page); deleting a personal agent deletes its
+    `mine:<id>` notes in the same transaction (`delete_scope(...,
+    commit=False)` in `my_routes.delete_my_agent`); nothing else deletes
+    notes: no retention purge, no conversation delete, no admin route, no
+    script; the notes of an admin agent stay when the agent is deleted or
+    renamed, and `CHAT_MEMORY=0` hides the page while the notes stay. So
+    nothing erases a user's notes or settings row except that user (the
+    page's "Forget everything", a scope's "Delete these notes", one note,
+    deleting a personal agent). For an erasure request (a user who left or
+    lost chat access) an operator runs, on the registry database, `DELETE
+    FROM chat_memory_notes WHERE principal = ?` and `DELETE FROM
+    chat_user_settings WHERE principal = ?` with that user's principal. No
+    admin route reads memory, and the notes are in no export, bundle or
+    `scripts/copy_registry_config.py` run. **The context view**
+    (`context._memory`, the rules of `for_turn`): when memory is on for the
+    next turn (not for an agent whose own tools hold one of the four names,
+    whose turns run without memory) it lists the four tools as `{"kind": "memory", "name"}` (the
+    group "Memory" of the web chat, `TOOL_GROUPS` in `static/chat/state.js`)
+    and counts the instructions and the index in `estimated_tokens`.
+    **Front end**: a "Memory" sidebar link (`a.sb-link.sb-memory`, shown only
+    when `/me` says `memory: true`) to the page `#/memory` (`#/memory?note=<id>`
+    opens one note once, then the hash goes back to `#/memory`):
+    `static/chat/memory.js` (pure: the reading of the listing, the wording,
+    the checks counted as the server counts (title in UTF-16 units, content in
+    code points), the bodies, the hash, the memory line),
+    `render/memory.js` (the switch "Remember things between conversations",
+    "Forget everything" behind a question, one section per scope with "n of
+    50", rows with "Saved by the agent" / "Edited by you", Open and Delete
+    (`“<title>” is deleted. Agents no longer get it.`), "Add a note"
+    (disabled when full, and in a gone or inactive section, whose line reads
+    "This agent does not use memory for you at the moment. You can still read,
+    edit and delete these notes."), "Delete these notes"),
+    `render/memoryEditor.js` (a `<dialog>`: read, `PUT`, `POST`, delete; the
+    server's `detail` in its error line, a 404 a toast "No such note" and a
+    reload of the list) and `memory.css` (linked in `templates/webchat.html`).
+    A `memory` part or event (`state.js`; an unknown action ignored) is a
+    line in the answer's activity slot under the strip, not inside the fold
+    (`render/activity.js` `memoryLines`, `render/messages.js`): "Saved to
+    memory: <title>" with the title a link to the note, "Saved to memory
+    (About me, used by all your agents): <title>" (class `shared`) for a save
+    to `shared`, "Removed from memory: <title>" without a link; live and
+    stored parts look the same. **Tests**: `tests/test_webchat_memory_store.py`,
+    `tests/test_webchat_memory_tools.py`, `tests/test_webchat_memory_turn.py`
+    (only the answering agent has the tools, the stored history holds no note
+    text after the user deleted it, the clash with an agent's own tool, ten
+    concurrent saves into a scope of 45 give exactly 5 saved, on SQLite),
+    `tests/test_webchat_memory_routes.py`, `tests/test_admin_chat_memory.py`,
+    `tests/test_hana_hdi.py` (generation 21), the conftest HANA statement
+    compile check, `tests/webchat_memory_ui.mjs` (jsdom, run by
+    `tests/test_webchat_ui.mjs`); the fake server serves the routes from
+    `tests/e2e/webchat_fake_memory.py` (`--no-memory` switches them off; a
+    turn whose text says "remember" saves a note). Seen in a browser on the
+    fake server only. **Accepted limits / not verified**: admin scopes are
+    keyed by the agent's name, so a rename leaves the notes behind (listed as
+    "Agent no longer exists") and a new admin agent of a deleted agent's name
+    reads the user's old notes; a note saved to `shared` reaches every agent
+    of the user, advanced conversations and unattended routine runs included,
+    so one save injected through tool output has that reach (every save is
+    shown in the chat, and a save to About me is labelled "used by all your
+    agents"; the reach is the user's own later turns); a routine saves
+    unattended (its saves show in its conversation); the limit of 50 is
+    serialised on SQLite by the write lock taken up front
+    (`begin_exclusive_write`, which does nothing on Postgres and HANA) and on
+    Postgres and HANA only by `FOR UPDATE` on the scope's existing rows, so
+    creates into a scope that has no note yet are not serialised there (only
+    more than 50 of them at the same moment could pass the limit); a bundle's
+    `chat_memory`: absent keeps the stored value (a new agent: ON), `true` ON,
+    `false` OFF, and any other value: the HTTP import and the seed parse it as
+    pydantic's lax bool and store OFF for anything but the JSON boolean
+    `true` (a truthy `"true"` or `1` is stored OFF; text the lax bool cannot
+    read is a 422 of the whole import, a skipped seed entry), `null` keeps,
+    and `scripts/import_bundle.py` refuses any non-boolean, `null` included
+    (`CHAT_MEMORY_NOT_BOOLEAN`), while the admin create and update routes
+    store the lax reading (`"true"` ON); notes are never purged by
+    retention; the model's own answer may quote a note and is stored as it
+    is; with `NEXUS_SEND_PAYLOAD` note text leaves to the agent register (see
+    What is stored); the opt-in Postgres and
+    HANA suites and the HDI deploy of generation 21 were not run; never run
+    with a real model or on a landscape
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
     (the `user` scope) and `advanced`, granted by the `developer` OR the
     `admin` scope (`is_developer`; without an XSUAA validator everyone is
@@ -4938,7 +5184,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `inboxCount.js` (`watchInboxCount`: `GET /inbox/api/count` once at load and
   again whenever the tab becomes visible, no timer; a 401 or 403 stops it, an
   answer that is no count reads as unknown). `tests/test_webchat_ui.mjs`, "the
-  Inbox link (approvers)"
+  Inbox link (approvers)". Since 2.65.0 the Memory page (see Agent memory
+  above): `memory.js` (pure), `render/memory.js`, `render/memoryEditor.js`
+  and `memory.css`, the route `#/memory[?note=<id>]` in `app.js`, the sidebar
+  link `a.sb-link.sb-memory` (shown only when `/me` says `memory: true`), the
+  `memory` event in `state.js` (and the tool group "Memory" of the context
+  drawer) and the saved-to-memory line of `render/activity.js`
+  (`memoryLines`); `tests/webchat_memory_ui.mjs`
 - `ui5-inbox/` — the **inbox**, a freestyle SAPUI5 1.120 (TypeScript) app (2.62.0;
   it replaces the vanilla page `templates/inbox.html` + `static/inbox/` of 2.61.0,
   removed with its jsdom test and `tests/e2e/inbox_fake.py`: one inbox, not two),
@@ -5844,7 +6096,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (`agent-channel-safe`, with the hint `agent-channel-safe-hint`: it answers in
   team channels without asking first and covers the agents it delegates to),
   always sent as the boolean `channel_safe` (a loaded agent without the key is
-  off), and a "Safe for channels" tag (`channel-safe-tag`) on the list row; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
+  off), and a "Safe for channels" tag (`channel-safe-tag`) on the list row; a
+  "Memory in the web chat" checkbox (`agent-chat-memory`, ticked by default,
+  with the hint `agent-chat-memory-hint`: per-user notes between web chat
+  conversations, each user sees and deletes their own), always sent as the
+  boolean `chat_memory` (`setChatMemoryField` / `readChatMemoryField`; a loaded
+  agent without the key is on), and a "No memory" tag (`chat-memory-off-tag`)
+  on the list row of an agent whose `chat_memory` is `false`; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
   catalogue services to an agent (checkbox list and Allow writes), the
   catalogue itself is edited only in `ui5-admin/`. An agent save or delete
   reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
@@ -6100,6 +6358,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     as a boolean (an agent loaded without the key is off), and a "Safe for
     channels" `ObjectStatus` (`channelSafeTag`, state Information) on the list
     row (`AgentJourney.ts`, `FakeBackend.ts`)
+  - "Memory in the web chat" (`chat_memory`, agent memory of the web chat): a
+    `Switch` `agentChatMemory` on the agent page with the hint
+    `agentChatMemoryHint` (i18n `chatMemory`, `chatMemoryHint`), on for a new
+    agent (`EMPTY_AGENT`) and for one loaded without the key, always sent as a
+    boolean, and a "No memory" `ObjectStatus` (`chatMemoryOffTag`, tooltip
+    `chatMemoryOffTagTooltip`, state Information) on the list row of an agent
+    whose `chat_memory` is `false` (`AgentJourney.ts`, `FakeBackend.ts`)
   - Invoke API panel on the agent page (`model/invokeSettings.ts`, after Job
     settings): the switch "Expose to the invoke API" (disabled without an API
     slug, with the reason shown; stays enabled while on so it can always be
@@ -6845,7 +7110,34 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   retention purge deletes a channel's conversation row without the channel
   child tables (they stay as orphans); delete the channels before a rollback.
   Not run on a landscape; the opt-in Postgres and HANA suites and the HDI deploy
-  of generation 20 were not run
+  of generation 20 were not run;
+  2.65.0 adds agent memory to the web chat (`agents/webchat/memory_store.py`,
+  `memory_tools.py`, `memory_routes.py`, `agents/memory_activity.py`,
+  `static/chat/memory.js`, `render/memory.js`, `render/memoryEditor.js`,
+  `memory.css`): the agent a user's web chat conversation or routine runs
+  with (the orchestrator, an admin agent run straight, a personal agent) gets
+  four memory tools, a fixed instruction paragraph and an index of the
+  user's "About me" notes and its own notes for that user, saves show in the
+  chat, and the user reads, adds, edits and deletes notes on a Memory page,
+  forgets everything or switches memory off; never in team channels, the
+  classic chat, A2A, jobs, workflows, the invoke API, Joule or the IDE. The
+  per-agent switch "Memory in the web chat" in both admin UIs (on by
+  default). Two new tables (`chat_memory_notes`, `chat_user_settings`) and
+  the column `agent_configs.chat_memory`: HANA schema generation 21, added by
+  the HDI deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`; no new
+  resource, scope, role or approuter route (`/chat/api/my/memory` goes
+  through the catch-all route, scope `user`). `CHAT_MEMORY` is not in the
+  descriptor (default on; exactly `0` switches the feature off: no tools,
+  every memory route 404, `/me` answers `memory: false`). `agents/webchat/run.py`
+  is split (`turn_stream.py`, `turn_prompt.py`), no behaviour changed.
+  Personal data: each user's notes (what the agents and the user wrote about
+  that user), visible only to that user through the app (no admin route reads
+  them), kept until the user deletes them (no retention purge), not in the
+  bundle export and not copied by `scripts/copy_registry_config.py`, readable
+  by anyone with direct database access. Rollback: an older version ignores
+  the two tables and the column (the notes stay and come back with a later
+  version). Not run on a landscape and never with a real model; the opt-in
+  Postgres and HANA suites and the HDI deploy of generation 21 were not run
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -7212,6 +7504,19 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    before `done`; after 600 s it is cancelled. A `done` answer that mentions
    other channel agents queues hand-offs in the same chain (depth + 1, at most 5
    in all), which run as the same person; then the next queued mention.
+14. A web chat turn with agent memory (step 9, or a routine's run): `prepare_turn`
+   marks the turn `memory` for a conversation of kind `chat` -> `resolve_runner`
+   gives the answering agent's scope (`orchestrator`, `admin:<name>` while its
+   `chat_memory` is on, `mine:<id>`) -> `memory_tools.for_turn` checks
+   `CHAT_MEMORY` and the user's switch and reads the `<memory-index>` of the
+   user's `shared` notes and that scope -> the agent runs with the index in the
+   user prompt before the text, the fixed `## Memory` paragraph as additional
+   instructions and the four memory tools as a run-time toolset (a delegated
+   specialist or sub-agent gets none) -> a `memory_save` / `memory_delete`
+   writes the note under the user's principal and emits a `memory` event and
+   part ("Saved to memory: <title>") -> the turn is stored without the index
+   and without note text in `model_json`, the tool cards with fixed lines only.
+   An agent with a tool of the same name runs the turn again without memory.
 
 ## Running locally
 ```bash

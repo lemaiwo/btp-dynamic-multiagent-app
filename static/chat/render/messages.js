@@ -5,7 +5,7 @@
 
 import { renderMarkdown } from './markdown.js';
 import { fileCards } from './files.js';
-import { activityStrip } from './activity.js';
+import { activityStrip, memoryLines } from './activity.js';
 import { usagePart } from '../state.js';
 import { countText, formatElapsed, formatTokens } from '../util.js';
 
@@ -96,6 +96,7 @@ function partSig(p) {
     case 'tool': return [p.id, p.status, !!p.output, p.duration_ms, p.agent_id];
     case 'agent': return [p.id, p.status, !!p.output, p.duration_ms, p.usage?.total_tokens];
     case 'usage': return ['usage', p.total_tokens, p.duration_ms];
+    case 'memory': return ['memory', p.action, p.note_id, p.title];
     default: return [p.type, p.text];
   }
 }
@@ -155,7 +156,8 @@ function updateAssistant(el, message, live, agentName = 'Agents', { onOpenFile =
     const slot = el.querySelector('.activity-slot');
     const prev = slot.querySelector('details');
     const strip = activityStrip(message, { live, previous: prev });
-    slot.replaceChildren(...(strip ? [strip] : []));
+    const memory = memoryLines(message);
+    slot.replaceChildren(...[strip, memory].filter(Boolean));
   }
 
   const text = textOf(message);

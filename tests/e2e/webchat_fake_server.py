@@ -102,6 +102,15 @@ What it serves:
   text, a tool and a hand-off to ``@entitlement-analyst``, whose mention waits
   for the requesting person's confirmation)
 
+- agent memory (``docs/plans/2026-12-22-agent-memory.md``, "API contract"):
+  ``GET /me`` carries ``memory`` (false with ``--no-memory``, which also answers
+  404 on the routes); every ``/my/memory`` route is served by
+  ``webchat_fake_memory.py`` (seeded notes in About me, the orchestrator,
+  ``btp-admin`` and a retired agent's scope, ``exists: false``). A turn whose
+  text holds "remember" saves a note (in About me when the text says "about me",
+  else in the conversation's agent's scope) and streams a ``memory`` event
+  ``{action: "saved", note_id, title, scope}``, stored as a part of the answer
+
 - the inbox badge: ``GET /inbox/api/count`` answers ``{waiting: 2}`` and
   ``GET /chat/api/me`` carries ``approver`` (false with ``--not-approver``,
   which also answers 403 on the count); ``GET /inbox`` is a stand-in page (the
@@ -137,6 +146,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from webchat_fake_channels import ChannelFake  # noqa: E402
+from webchat_fake_memory import MemoryFake  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 TEMPLATE = ROOT / "templates" / "webchat.html"
@@ -835,6 +845,8 @@ class Store:
         else:
             targets = []
         tools += [{"kind": "delegate", "name": f"delegate_to_{t.replace('-', '_')}", "agent": t} for t in targets]
+        if MEMORY_ON and MEMORY.enabled:
+            tools += [{"kind": "memory", "name": n} for n in ("memory_list", "memory_read", "memory_save", "memory_delete")]
         return {
             "agent": agent,
             "access": access,
@@ -1238,7 +1250,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"principal": PRINCIPAL, "models": MODELS, "app_name": APP_NAME,
                                         "developer": DEVELOPER, "access_default": "basic", "tiers": list(TIERS),
                                         "routines": ROUTINES, "max_routines": 5, "approver": APPROVER,
-                                        "channels": CHANNELS_ON,
+                                        "channels": CHANNELS_ON, "memory": MEMORY_ON,
                                         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_files": MAX_FILES,
                                                    "media_types": MEDIA_TYPES}})
         if parts == ["catalog"] and method == "GET":
@@ -1393,6 +1405,10 @@ class Handler(BaseHTTPRequestHandler):
                 "Cache-Control": "private, no-store"})
         if parts == ["import"] and method == "POST":
             return self.import_bundle()
+        if parts[:1] == ["memory"]:
+            if not MEMORY_ON:
+                return self.detail(404, "Not Found")
+            return MEMORY.handle(self, method, parts[1:], query)
         if parts[:1] == ["routines"]:
             if not ROUTINES:
                 return self.detail(404, "Not Found")
@@ -1715,6 +1731,21 @@ class Handler(BaseHTTPRequestHandler):
             nap(0.9)
             if canceled():
                 return
+            if "remember" in text.lower() and MEMORY_ON and MEMORY.enabled:
+                # agent memory: the agent saves a note and the turn shows it
+                scope = "shared" if "about me" in text.lower() else memory_scope_of(conv)
+                title, content = memory_title(text), text[:4000]
+                # the tool card as the backend writes it: scope and lengths only, a fixed output line
+                margs = f"scope={'shared' if scope == 'shared' else 'agent'}, title=<{len(title)} chars>, content=<{len(content)} chars>"
+                tool("tm", "memory_save", "running", agent=None, agent_id=None, args=margs)
+                nap(0.3)
+                saved = MEMORY.save_from_turn(scope, title, content, cid)
+                tool("tm", "memory_save", "done" if saved else "error", agent=None, agent_id=None,
+                     output="memory_save: saved" if saved else "error: full", duration_ms=int(300 * SLOW))
+                if saved:
+                    parts.append({"type": "memory", **saved})
+                    emit("memory", saved)
+                    nap(0.3)
             a1_start = time.monotonic()
             agent("a1", "btp-admin", "running", parent=None,
                   prompt="Which subaccounts of the Example-dev directory have entitlements with spare quota? " + text[:200])
@@ -1836,6 +1867,46 @@ def finish_routine_run(rid: str) -> None:
 
 CHANNELS_ON = True
 CHANNELS: ChannelFake | None = None
+MEMORY_ON = True
+
+
+def memory_scope_of(conv: dict) -> str:
+    """The memory scope of a conversation's agent: orchestrator, admin:<name> or mine:<id>."""
+    ref = conv.get("agent_ref")
+    return ref if isinstance(ref, str) and ref.startswith(("admin:", "mine:")) else "orchestrator"
+
+
+def memory_title(text: str) -> str:
+    """A note title from the user's text: "remember that ..." without the lead, one line, at most 80."""
+    line = text.strip().splitlines()[0]
+    line = re.sub(r"(?i)^\s*(please\s+)?remember\s+(that\s+)?", "", line).strip() or "A note from the chat"
+    line = line[0].upper() + line[1:]
+    return line if len(line) <= 80 else line[:79] + "\u2026"
+
+
+# admin agents whose memory an admin switched off: their notes are kept, not used
+MEMORY_OFF_AGENTS = {"entitlement-analyst"}
+
+
+def memory_resolve(scope: str) -> tuple[str, str | None, bool, bool]:
+    """(kind, name, exists, active) of an agent scope, as the backend names it: an
+    admin agent keeps its name when it is gone, a deleted personal agent's name is
+    None; `active` is false for an agent with memory switched off or one that
+    needs access the user does not have."""
+    if scope == "orchestrator":
+        return "orchestrator", "Orchestrator", True, True
+    if scope.startswith("admin:"):
+        name = scope[6:]
+        exists = any(a["name"] == name for a in ADMIN_AGENTS)
+        active = exists and name not in MEMORY_OFF_AGENTS and (DEVELOPER or name not in ADVANCED_ADMIN)
+        return "admin", name, exists, active
+    if scope.startswith("mine:"):
+        a = STORE.my_agents.get(scope[5:])
+        return "mine", (a["name"] if a else None), a is not None, a is not None
+    return "admin", None, False, False
+
+
+MEMORY = MemoryFake(resolve=memory_resolve)
 
 
 def make_channels() -> ChannelFake:
@@ -1844,7 +1915,7 @@ def make_channels() -> ChannelFake:
 
 
 def main(argv=None) -> int:
-    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER, CHANNELS_ON, CHANNELS
+    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER, CHANNELS_ON, CHANNELS, MEMORY_ON
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=7935)
     ap.add_argument("--host", default="127.0.0.1")
@@ -1855,7 +1926,9 @@ def main(argv=None) -> int:
     ap.add_argument("--no-routines", action="store_true", help="CHAT_ROUTINES=0: /me says routines false, the routes answer 404")
     ap.add_argument("--not-approver", action="store_true", help="no Agent Approver role: /me says approver false, the inbox count answers 403")
     ap.add_argument("--no-channels", action="store_true", help="team channels off: /me says channels false, the routes answer 404")
+    ap.add_argument("--no-memory", action="store_true", help="agent memory off: /me says memory false, the routes answer 404")
     args = ap.parse_args(argv)
+    MEMORY_ON = not args.no_memory
     CHANNELS_ON = not args.no_channels
     APPROVER = not args.not_approver
     ROUTINES = not args.no_routines

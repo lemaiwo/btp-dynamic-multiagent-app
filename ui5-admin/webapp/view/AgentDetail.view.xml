@@ -104,6 +104,15 @@
                                 ariaDescribedBy="agentChannelSafeHint" />
                             <Text id="agentChannelSafeHint" text="{i18n>channelSafeHint}" class="sapUiTinyMarginTop" />
                         </VBox>
+
+                        <Label text="{i18n>chatMemory}" labelFor="agentChatMemory" />
+                        <VBox>
+                            <Switch
+                                id="agentChatMemory"
+                                state="{agent>/data/chat_memory}"
+                                ariaDescribedBy="agentChatMemoryHint" />
+                            <Text id="agentChatMemoryHint" text="{i18n>chatMemoryHint}" class="sapUiTinyMarginTop" />
+                        </VBox>
                     </f:SimpleForm>
                 </Panel>
 

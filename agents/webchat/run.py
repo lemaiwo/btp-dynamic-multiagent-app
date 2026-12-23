@@ -60,6 +60,9 @@ starts with ``tool:``, such as the supplier PDF of ``builtin:ariba``'s
 conversation and not sent again with a later turn's history. The user's own
 uploads (identifier = the ``chat_files`` id) are kept as before.
 
+The live turns and their SSE body are ``turn_stream.py``, the prompt and
+the stored history ``turn_prompt.py``; this module re-exports their names.
+
 Exception text reaches the stream and the row only through
 ``agents.errors.describe_exception``. The turns are per process (one app
 instance, like the other runners); the run lock is the database row.
@@ -68,35 +71,32 @@ instance, like the other runners); the run lock is the database row.
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import os
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
-from xml.sax.saxutils import quoteattr
 
 from pydantic_ai.messages import (
-    BinaryContent,
     FunctionToolCallEvent,
     FunctionToolResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
-    ModelRequest,
     PartDeltaEvent,
     PartStartEvent,
     RetryPromptPart,
     TextPart,
     TextPartDelta,
-    UserPromptPart,
 )
 
 from agents import model_usage
 from agents.access import BASIC, current_access
 from agents.db import SessionLocal
 from agents.errors import describe_exception, mask_text
+from agents.memory_activity import is_error as memory_error
+from agents.memory_activity import is_memory_tool
 from agents.nexus.context import ORCHESTRATOR, PERSONAL_AGENT, calling_agent, nexus_run
 from agents.oauth2 import OAuthAuthorizationRequired
 from agents.progress import ProgressUpdate, current_progress
@@ -109,12 +109,35 @@ from agents.shared import (
     registered_name,
     run_usage_limits,
 )
-from agents.webchat import store, user_agents
+from agents.webchat import memory_tools, store, user_agents
 from agents.webchat.docgen import (
     TOOL_NAMES,
     ChatRunContext,
     current_chat_run,
     docgen_toolset,
+)
+
+# Split out of this module and re-exported, so `run.<name>` keeps working:
+# the live turns and their SSE body, the prompt and the stored history.
+from agents.webchat.turn_prompt import (  # noqa: F401
+    TOOL_FILE_PLACEHOLDER,
+    TOOL_FILE_PREFIX,
+    _tool_file,
+    attachment_block,
+    build_prompt,
+    load_history,
+    without_tool_files,
+)
+from agents.webchat.turn_stream import (  # noqa: F401
+    _END,
+    PING_SECONDS,
+    SSE_HEADERS,
+    Turn,
+    _tasks,
+    _turns,
+    frame,
+    live_turn,
+    sse,
 )
 from agents.webchat.uploads import Upload
 
@@ -124,19 +147,10 @@ DELEGATE_PREFIX = "delegate_"
 ORCHESTRATOR_AGENT = "orchestrator"
 HEARTBEAT_QUIET_SECONDS = float(os.environ.get("CHAT_HEARTBEAT_QUIET_SECONDS", "1.5"))
 HEARTBEAT_POLL_SECONDS = 0.5
-PING_SECONDS = 15.0
 WORKING = "Working…"
 COMPOSING = "Composing the answer…"
 OUTPUT_CHARS = 400
 MODEL_CACHE_SECONDS = 60.0
-
-SSE_HEADERS = {
-    # The approuter gzips text/* and so buffers a whole stream; it skips a
-    # body marked no-transform. X-Accel-Buffering switches off nginx-style
-    # buffering on the way (the same trick as agents/chat_app.py).
-    "Cache-Control": "no-cache, no-transform",
-    "X-Accel-Buffering": "no",
-}
 
 # Fixed texts of the `error` event; only run_failed carries the exception,
 # through describe_exception.
@@ -222,105 +236,6 @@ class ModelCatalog:
 
 
 catalog = ModelCatalog()
-
-
-# ---------------------------------------------------------------------------
-# Turns
-# ---------------------------------------------------------------------------
-_END = object()
-
-
-@dataclass
-class Turn:
-    """The live state of one turn: its event log and who is listening."""
-
-    conversation_id: str
-    assistant_message_id: str
-    principal: str
-    events: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
-    subscribers: set[asyncio.Queue] = field(default_factory=set)
-    task: asyncio.Task | None = None
-    finalized: bool = False
-    closed: bool = False
-    # Given up by whoever started it (``detach_turn``): its store leaves the
-    # conversation's run lock alone.
-    detached: bool = False
-    started: float = field(default_factory=time.monotonic)
-    # The turn's per-model token counts (agents/model_usage.py), bound in
-    # ``_run`` and stored by ``_finalize`` on every outcome.
-    usage_collector: model_usage.UsageCollector = field(
-        default_factory=model_usage.UsageCollector)
-
-    def elapsed_ms(self) -> int:
-        return int((time.monotonic() - self.started) * 1000)
-
-    def publish(self, event: str, data: dict[str, Any]) -> None:
-        if self.closed:
-            return
-        self.events.append((event, data))
-        for queue in self.subscribers:
-            queue.put_nowait((event, data))
-
-    def subscribe(self) -> asyncio.Queue:
-        queue: asyncio.Queue = asyncio.Queue()
-        for item in self.events:
-            queue.put_nowait(item)
-        if self.closed:
-            queue.put_nowait(_END)
-        else:
-            self.subscribers.add(queue)
-        return queue
-
-    def unsubscribe(self, queue: asyncio.Queue) -> None:
-        self.subscribers.discard(queue)
-
-    def close(self) -> None:
-        if self.closed:
-            return
-        self.closed = True
-        for queue in self.subscribers:
-            queue.put_nowait(_END)
-        self.subscribers.clear()
-
-    @property
-    def running(self) -> bool:
-        return not self.closed
-
-
-# conversation id -> its turn in flight. Per process.
-_turns: dict[str, Turn] = {}
-_tasks: set[asyncio.Task] = set()
-
-
-def live_turn(conversation_id: str) -> Turn | None:
-    turn = _turns.get(conversation_id)
-    return turn if turn is not None and turn.running else None
-
-
-def frame(event: str, data: dict[str, Any]) -> bytes:
-    """One SSE frame. JSON never holds a raw line break, so one data line."""
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n".encode()
-
-
-async def sse(turn: Turn, queue: asyncio.Queue) -> AsyncIterator[bytes]:
-    """The SSE body of one subscriber; ``: ping`` every ``PING_SECONDS``.
-
-    Starlette stops this generator when the client goes away; the run task
-    is not touched by that.
-    """
-    try:
-        while True:
-            try:
-                item = await asyncio.wait_for(queue.get(), PING_SECONDS)
-            except TimeoutError:
-                yield b": ping\n\n"
-                continue
-            if item is _END:
-                return
-            event, data = item
-            yield frame(event, data)
-    finally:
-        turn.unsubscribe(queue)
 
 
 # ---------------------------------------------------------------------------
@@ -513,6 +428,12 @@ class TurnRecorder:
         self.turn.publish("note", {"text": text})
         self._noted = True
 
+    def memory(self, data: dict[str, Any]) -> None:
+        """A note the agent saved or deleted (``memory_tools``)."""
+        self.parts.append({"type": "memory", **data})
+        self.turn.publish("memory", data)
+        self._touch()
+
     def message(self, text: str) -> None:
         self.parts.append({"type": "note", "text": text})
         self.turn.publish("message", {"text": text})
@@ -602,6 +523,9 @@ class TurnRecorder:
                     # tools whose results are never stored (SharePoint,
                     # Bitbucket).
                     output = _preview_output(_short_tool_output(result))
+                    # A memory tool's refusal is its return value, not a raise.
+                    failed = failed or (is_memory_tool(result.tool_name)
+                                        and memory_error(content))
                 self.tool_end(f"own:{result.tool_call_id}", not failed, output)
                 if (not failed and result.tool_name in TOOL_NAMES
                         and isinstance(content, dict) and content.get("file_id")):
@@ -616,86 +540,6 @@ class TurnRecorder:
             if time.monotonic() - self.last_activity >= HEARTBEAT_QUIET_SECONDS:
                 self.set_note(self.note or WORKING)
 
-
-# ---------------------------------------------------------------------------
-# Prompt and history
-# ---------------------------------------------------------------------------
-def attachment_block(name: str, media_type: str, text: str, file_id: str | None) -> str:
-    """The delimited text of an extracted upload. The text is data: a
-    closing tag inside it is defused so it cannot end its own block. The
-    ``id`` attribute is the ``chat_files`` id, by which the context view
-    finds the block again (``agents/webchat/context.py``)."""
-    body = text.replace("</attachment", "<\\/attachment")
-    ident = f" id={quoteattr(file_id)}" if file_id else ""
-    return (f"<attachment name={quoteattr(name)} type={quoteattr(media_type)}{ident}>\n"
-            f"{body}\n</attachment>")
-
-
-def build_prompt(text: str, uploads: list[Upload],
-                 file_ids: list[str] | None = None) -> list[Any]:
-    """``[BinaryContent…, "<attachment …>…</attachment>"…, text]``.
-
-    ``file_ids`` are the ``chat_files`` ids of ``uploads``, in the same
-    order: a binary upload carries its id as the ``BinaryContent``
-    identifier (pydantic-ai keeps it in the stored ``model_json``), so the
-    context view can take the bytes out of a stored turn and put them back.
-    """
-    ids: list[str | None] = list(file_ids or [])
-    ids += [None] * (len(uploads) - len(ids))
-    prompt: list[Any] = [BinaryContent(data=u.data, media_type=u.media_type, identifier=fid)
-                         for u, fid in zip(uploads, ids) if u.binary]
-    for u, fid in zip(uploads, ids):
-        if u.binary or u.text is None:
-            continue
-        prompt.append(attachment_block(u.name, u.media_type, u.text, fid))
-    prompt.append(text)
-    return prompt
-
-
-# The identifier prefix of a file a tool handed to the model (never an upload:
-# those carry their `chat_files` id), and what the stored turn says instead.
-TOOL_FILE_PREFIX = "tool:"
-TOOL_FILE_PLACEHOLDER = "[document read by a tool; not kept in the conversation]"
-
-
-def _tool_file(item: Any) -> bool:
-    return isinstance(item, BinaryContent) and str(item.identifier or "").startswith(
-        TOOL_FILE_PREFIX)
-
-
-def without_tool_files(messages: list[ModelMessage]) -> list[ModelMessage]:
-    """``messages`` with every tool-handed file replaced by the placeholder
-    text. A new list of new requests where something was replaced; every other
-    message and part is the original object."""
-    out: list[ModelMessage] = []
-    for message in messages:
-        if not isinstance(message, ModelRequest) or not any(
-            isinstance(p, UserPromptPart) and not isinstance(p.content, str)
-            and any(_tool_file(i) for i in p.content) for p in message.parts
-        ):
-            out.append(message)
-            continue
-        parts = [
-            replace(p, content=[TOOL_FILE_PLACEHOLDER if _tool_file(i) else i
-                                for i in p.content])
-            if isinstance(p, UserPromptPart) and not isinstance(p.content, str) else p
-            for p in message.parts
-        ]
-        out.append(replace(message, parts=parts))
-    return out
-
-
-def load_history(stored: list[str]) -> list[ModelMessage]:
-    """The concatenated ``model_json`` of the earlier turns; a row that does
-    not parse is left out (logged by position only)."""
-    history: list[ModelMessage] = []
-    for index, raw in enumerate(stored):
-        try:
-            history.extend(ModelMessagesTypeAdapter.validate_json(raw))
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("webchat: stored turn %d not usable as history (%s)",
-                           index, type(exc).__name__)
-    return history
 
 
 def _credential_needed(exc: BaseException) -> bool:
@@ -724,6 +568,10 @@ class TurnInput:
     # False for a turn nobody watches (a routine, agents/webchat/routine_runner.py):
     # a tool that needs a sign-in then fails fast instead of waiting for a click.
     interactive: bool = True
+    # Agent memory may be on (memory_tools.for_turn decides): set only by
+    # prepare_turn, for a regular conversation or a routine; a team channel
+    # builds its TurnInput itself and stays without.
+    memory: bool = False
 
 
 class _Unattended:
@@ -763,6 +611,7 @@ async def prepare_turn(db: Any, conv: Any, *, principal: str, text: str,
         access=access,
         title=title,
         interactive=interactive,
+        memory=getattr(conv, "kind", store.CHAT) == store.CHAT,
     )
     return data, {
         "user_message_id": rows.user_message_id,
@@ -787,6 +636,8 @@ class Runner:
     # The name the agent register is told for this run: a personal agent's own
     # name is user text and never leaves, so it logs as ``PERSONAL_AGENT``.
     nexus_agent: str = ORCHESTRATOR
+    # The agent's memory scope (memory_tools.scope_of); None: no memory.
+    memory_scope: str | None = None
 
 
 def _model_id(model: Any) -> str | None:
@@ -825,14 +676,16 @@ async def resolve_runner(data: TurnInput) -> Runner:
         raise AgentUnavailable(target)
     if target.kind == "orchestrator":
         return Runner(registry.orchestrator, ORCHESTRATOR_AGENT, catalog.build(data.model_name),
-                      data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR)
+                      data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR,
+                      memory_scope=memory_tools.scope_of(target))
     build = registry.build
     if target.kind == "admin":
         specialist = build.specialists.get(target.name)
         if specialist is None:
             raise AgentUnavailable(user_agents.AGENT_UNAVAILABLE)
         return Runner(specialist, target.name, None, _model_id(specialist.model),
-                      counter=getattr(build, "in_flight", None), nexus_agent=target.name)
+                      counter=getattr(build, "in_flight", None), nexus_agent=target.name,
+                      memory_scope=memory_tools.scope_of(target))
     model, model_name = await _personal_model(target.user_row.model_name, data.model_name)
     agent, note = await user_agents.build_personal_agent(target.user_row, model=model,
                                                          build=build)
@@ -840,7 +693,8 @@ async def resolve_runner(data: TurnInput) -> Runner:
     # (addendum (g)) use its MCP clients, which a reload must not close
     # mid-turn.
     return Runner(agent, target.name, None, _model_id(model) or model_name, note=note,
-                  counter=getattr(build, "in_flight", None), nexus_agent=PERSONAL_AGENT)
+                  counter=getattr(build, "in_flight", None), nexus_agent=PERSONAL_AGENT,
+                  memory_scope=memory_tools.scope_of(target))
 
 
 async def _save_generated(turn: Turn, name: str, media_type: str, data: bytes) -> dict[str, Any]:
@@ -943,24 +797,35 @@ async def _run(turn: Turn, data: TurnInput) -> None:
             counter = runner.counter
             if counter is not None:
                 counter.value += 1
+            # The answering agent's memory (nothing when it is off).
+            # The build, when there is one (an unloaded registry raises on it).
+            build = getattr(registry, "build", None) if getattr(
+                registry, "loaded", False) else None
+            memory = await memory_tools.for_turn(
+                wanted=data.memory, principal=data.principal, scope=runner.memory_scope,
+                conversation_id=data.conversation_id, emit=rec.memory,
+                agent=runner.agent, build=build)
             # The register's run id: every model call of the turn, delegated
             # agents and sub-agents included, shares it (sync managers, so
             # they bind and reset in this task).
             with nexus_run(f"chat-{data.assistant_message_id}"), \
                     calling_agent(runner.nexus_agent), \
                     model_usage.collecting(turn.usage_collector):
-                result = await runner.agent.run(
-                    data.prompt,
-                    message_history=data.history or None,
-                    model=runner.model,
-                    toolsets=[docgen_toolset()],
-                    usage_limits=run_usage_limits(),
-                    event_stream_handler=rec.handler,
-                )
+                result, memory = await memory_tools.run_turn(
+                    lambda mem: runner.agent.run(
+                        mem.prompt(data.prompt),
+                        message_history=data.history or None,
+                        model=runner.model,
+                        instructions=mem.instructions,
+                        toolsets=[docgen_toolset(), *mem.toolsets],
+                        usage_limits=run_usage_limits(),
+                        event_stream_handler=rec.handler,
+                    ), memory, agent=runner.nexus_agent, build=build,
+                    fresh=lambda: all(p["type"] == "note" for p in rec.parts))
             output = result.output
             content = output if isinstance(output, str) else str(output)
             model_json = ModelMessagesTypeAdapter.dump_json(
-                without_tool_files(result.new_messages())).decode("utf-8")
+                without_tool_files(memory.stored(result.new_messages()))).decode("utf-8")
             status = "done"
             # Whatever is still open is closed first, so the usage part is
             # the last part and its event comes after every agent frame.

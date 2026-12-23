@@ -28,11 +28,11 @@ function button(label, className, onClick) {
 }
 
 /**
- * createAgentsPage(root, {editor, notify, onChat(ref, name, agent), onChanged(data), getModels, isDeveloper})
+ * createAgentsPage(root, {editor, notify, onChat(ref, name, agent), onChanged(data), getModels, isDeveloper, memoryOn})
  * -> {load(), show(), hide(), data()}
  * `isDeveloper()` decides the catalogue's access and what the editor offers.
  */
-export function createAgentsPage(root, { editor, notify, onChat, onChanged, getModels, isDeveloper }) {
+export function createAgentsPage(root, { editor, notify, onChat, onChanged, getModels, isDeveloper, memoryOn }) {
   const data = { catalog: null, agents: [], skills: [], loaded: false, error: null, catalogAccess: 'basic' };
   const developer = () => isDeveloper?.() === true;
   let tab = 'agents';
@@ -364,8 +364,10 @@ export function createAgentsPage(root, { editor, notify, onChat, onChanged, getM
 
   function askDelete(kind, it) {
     cTitle.textContent = kind === 'agent' ? 'Delete this agent?' : 'Delete this skill?';
+    // with memory on, a personal agent's own memory notes are deleted with it (the backend does so)
+    const memoryNotes = memoryOn?.() === true ? ', and its memory notes are deleted too' : '';
     cText.textContent = kind === 'agent'
-      ? `“${it.name}” is removed. Conversations that used it continue with the orchestrator.`
+      ? `“${it.name}” is removed${memoryNotes}. Conversations that used it continue with the orchestrator.`
       : `“${it.name}” is removed from your agents that use it.`;
     pendingDelete = async () => {
       try {
