@@ -388,6 +388,8 @@ const TOOL_GROUPS = [
   // personal agent; each item names the agent ("· from <agent>").
   ['connector', 'Connectors'],
   ['data_catalog', 'Data catalogue'],
+  // the memory tools of the answering agent, when memory is on for this conversation
+  ['memory', 'Memory'],
 ];
 
 const str = (v, fallback = '') => (typeof v === 'string' ? v : fallback);

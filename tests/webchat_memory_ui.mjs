@@ -60,6 +60,12 @@ export async function runMemorySections({ check, eq }) {
     check('scopeView: a gone agent is "gone", not "inactive"; About me is never inactive',
       act({ exists: false, active: false }).gone && !act({ exists: false, active: false }).inactive
       && M.scopeView({ scope: 'shared', kind: 'shared', active: false, notes: [] }).inactive === false);
+    // the context view lists the memory tools as {kind: "memory"}: a group of their own
+    const { contextViewModel } = await import('../static/chat/state.js');
+    const ctx = contextViewModel({ tools: [{ kind: 'document', name: 'create_word_document' }, { kind: 'memory', name: 'memory_list' }, { kind: 'memory', name: 'memory_save' }] });
+    check('context view: the memory tools get a group "Memory", not "Document tools"', eq(ctx.tools.map((g) => [g.kind, g.label, g.items.map((t) => t.name)]), [
+      ['document', 'Document tools', ['create_word_document']], ['memory', 'Memory', ['memory_list', 'memory_save']]]));
+    check('scopeQuery: an admin name with spaces goes out as one encoded value', M.scopeQuery('admin:ABAP Development Agent') === '?scope=admin%3AABAP%20Development%20Agent');
     // M2: the delete question claims only what the backend does
     check('deleteNoteText: the note is deleted and agents no longer get it, nothing more',
       M.deleteNoteText('Role') === '“Role” is deleted. Agents no longer get it.' && !/again|never|everywhere/i.test(M.deleteNoteText('Role')));

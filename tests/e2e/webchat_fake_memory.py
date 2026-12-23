@@ -57,7 +57,8 @@ TITLE_RULE = "title: must be 1 to 80 characters on one line"
 CONTENT_EMPTY = "content: must not be empty"
 CONTENT_TOO_LONG = "content: must be at most 4,000 characters"
 CONTENT_CONTROL = "content: control characters other than line feed and tab are not allowed"
-REF_VALUE = re.compile(r"[^\s\x00-\x1f\x7f]+")
+ADMIN_NAME = re.compile(r"[a-zA-Z0-9_\- ]{1,64}")  # an admin agent's name, spaces allowed
+MINE_ID = re.compile(r"[0-9a-f-]{1,36}")  # a personal agent's id
 KIND_ORDER = {"shared": 0, "orchestrator": 1, "admin": 2, "mine": 3}
 
 # (kind, name, exists, active) of an agent scope
@@ -93,9 +94,11 @@ def scope_kind(scope: object) -> str | None:
         return None
     if scope in ("shared", "orchestrator"):
         return scope
-    for prefix, kind in (("admin:", "admin"), ("mine:", "mine")):
-        if scope.startswith(prefix) and REF_VALUE.fullmatch(scope[len(prefix):]):
-            return kind
+    if scope.startswith("admin:"):
+        name = scope[len("admin:"):]
+        return "admin" if ADMIN_NAME.fullmatch(name) and name.strip() else None
+    if scope.startswith("mine:") and MINE_ID.fullmatch(scope[len("mine:"):]):
+        return "mine"
     return None
 
 

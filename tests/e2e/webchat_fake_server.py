@@ -845,6 +845,8 @@ class Store:
         else:
             targets = []
         tools += [{"kind": "delegate", "name": f"delegate_to_{t.replace('-', '_')}", "agent": t} for t in targets]
+        if MEMORY_ON and MEMORY.enabled:
+            tools += [{"kind": "memory", "name": n} for n in ("memory_list", "memory_read", "memory_save", "memory_delete")]
         return {
             "agent": agent,
             "access": access,
@@ -1729,10 +1731,17 @@ class Handler(BaseHTTPRequestHandler):
             nap(0.9)
             if canceled():
                 return
-            if "remember" in text.lower() and MEMORY_ON:
+            if "remember" in text.lower() and MEMORY_ON and MEMORY.enabled:
                 # agent memory: the agent saves a note and the turn shows it
                 scope = "shared" if "about me" in text.lower() else memory_scope_of(conv)
-                saved = MEMORY.save_from_turn(scope, memory_title(text), text[:4000], cid)
+                title, content = memory_title(text), text[:4000]
+                # the tool card as the backend writes it: scope and lengths only, a fixed output line
+                margs = f"scope={'shared' if scope == 'shared' else 'agent'}, title=<{len(title)} chars>, content=<{len(content)} chars>"
+                tool("tm", "memory_save", "running", agent=None, agent_id=None, args=margs)
+                nap(0.3)
+                saved = MEMORY.save_from_turn(scope, title, content, cid)
+                tool("tm", "memory_save", "done" if saved else "error", agent=None, agent_id=None,
+                     output="memory_save: saved" if saved else "error: full", duration_ms=int(300 * SLOW))
                 if saved:
                     parts.append({"type": "memory", **saved})
                     emit("memory", saved)
