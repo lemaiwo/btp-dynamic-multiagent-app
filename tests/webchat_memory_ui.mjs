@@ -17,7 +17,7 @@ export async function runMemorySections({ check, eq }) {
       scopes: [
         { scope: 'admin:btp-admin', kind: 'admin', name: 'btp-admin', exists: true, notes: [{ id: 'n3', title: 'Dev landscape', summary: 'acme-dev', updated_at: '2026-12-21T09:00:00Z', updated_by: 'agent' }] },
         { scope: 'shared', kind: 'shared', name: 'About me', exists: true, notes: [{ id: 'n1', title: 'Answers in English', summary: 'Tables', updated_at: '2026-12-22T08:00:00Z', updated_by: 'user' }] },
-        { scope: 'mine:9', kind: 'mine', name: '', exists: false, notes: [] },
+        { scope: 'mine:9', kind: 'mine', name: null, exists: false, notes: [] },
         { scope: 'admin:gone', kind: 'admin', name: 'old-agent', exists: false, notes: [{ id: 'n9', title: 'x' }] },
       ],
     };
@@ -189,12 +189,13 @@ export async function runMemorySections({ check, eq }) {
     await tick();
     check('save: a blank title is refused with a fixed text, nothing sent', calls.length === 0 && q('.memory-title-field .field-error').textContent === M.TEXTS.title);
     q('input.memory-title-input').value = 'Dev landscape \u{1F600}';
-    routes['PUT /my/memory/notes/n3'] = { status: 422, body: { detail: [{ loc: ['body', 'content'], msg: 'content: must be 1 to 4,000 characters', type: 'value_error' }] } };
+    // the backend's rule refusals are a string detail (a body of the wrong shape is a detail[] list: see the switch above)
+    routes['PUT /my/memory/notes/n3'] = { status: 422, body: { detail: 'content: must be at most 4,000 characters' } };
     q('form').requestSubmit();
     await tick();
     const put2 = calls.find((c) => c.method === 'PUT');
     check('save: PUT /my/memory/notes/n3 with {title, content} as typed', put2 && put2.path === '/my/memory/notes/n3' && eq(Object.keys(put2.body), ['title', 'content']) && put2.body.title === 'Dev landscape \u{1F600}');
-    check('save refused: the server\'s detail in the error line, the editor stays open', dlg().open && q('.form-error').textContent === 'content: must be 1 to 4,000 characters' && !q('.form-error').hidden);
+    check('save refused: the server\'s detail in the error line, the editor stays open', dlg().open && q('.form-error').textContent === 'content: must be at most 4,000 characters' && !q('.form-error').hidden);
     routes['PUT /my/memory/notes/n3'] = { body: { id: 'n3', scope: 'admin:btp-admin', title: 'Dev landscape', content: 'x', updated_at: '2026-12-22T10:00:00Z', updated_by: 'user' } };
     calls.length = 0;
     q('form').requestSubmit();

@@ -1875,8 +1875,9 @@ def memory_title(text: str) -> str:
     return line if len(line) <= 80 else line[:79] + "\u2026"
 
 
-def memory_resolve(scope: str) -> tuple[str, str, bool]:
-    """(kind, name, exists) of an agent scope, from the fake's admin and personal agents."""
+def memory_resolve(scope: str) -> tuple[str, str | None, bool]:
+    """(kind, name, exists) of an agent scope, as the backend names it: an admin
+    agent keeps its name when it is gone, a deleted personal agent's name is None."""
     if scope == "orchestrator":
         return "orchestrator", "Orchestrator", True
     if scope.startswith("admin:"):
@@ -1884,8 +1885,8 @@ def memory_resolve(scope: str) -> tuple[str, str, bool]:
         return "admin", name, any(a["name"] == name for a in ADMIN_AGENTS)
     if scope.startswith("mine:"):
         a = STORE.my_agents.get(scope[5:])
-        return "mine", (a["name"] if a else ""), a is not None
-    return "admin", "", False
+        return "mine", (a["name"] if a else None), a is not None
+    return "admin", None, False
 
 
 MEMORY = MemoryFake(resolve=memory_resolve)

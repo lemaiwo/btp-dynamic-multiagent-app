@@ -4,15 +4,21 @@ TEST-ONLY, standard library only. Implements the "API contract" of
 ``docs/plans/2026-12-22-agent-memory.md`` with in-memory state:
 
 - ``GET /my/memory`` -> ``{enabled, limits, scopes}`` (the shared scope first,
-  always listed; then every agent scope that holds notes; a scope whose agent
-  is gone has ``exists: false``)
+  always listed; then every agent scope that holds notes, ordered
+  orchestrator, admin agents by name, personal agents by name; notes newest
+  first; a scope whose agent is gone has ``exists: false``, and a deleted
+  personal agent's ``name`` is null)
 - ``GET|PUT|DELETE /my/memory/notes/{id}``, ``POST /my/memory/notes`` (201)
 - ``DELETE /my/memory`` (everything) and ``DELETE /my/memory?scope=<scope>``
+  (a well-formed scope without notes is 204)
 - ``PUT /my/memory/settings`` ``{enabled: bool}`` -> ``{enabled}``
 
-The title is counted in UTF-16 units and the content in code points, as
-``agents/webchat/memory_store.py`` counts. Refusals use the contract's texts: 404 ``No such note``, 409 ``This memory is
-full (50 notes)``, FastAPI-shaped 422s that name the field and never the value.
+The title is made one line and counted in UTF-16 units, the content counted in
+code points, as ``agents/webchat/memory_store.py`` does. Refusals use the
+backend's texts as a string ``detail``: 404 ``No such note``, 409 ``This
+memory is full (50 notes)``, 422 ``scope: not a memory you can write to``,
+``scope: not a memory scope`` (the forget route), ``title: ...`` and
+``content: ...``; a body of the wrong shape is FastAPI's ``detail[]`` list.
 ``save_from_turn`` is what the scripted turn calls when the agent "remembers"
 something: it stores a note written by the agent and answers the ``memory``
 event's data. Every note is invented demo data.
@@ -31,9 +37,16 @@ MAX_TITLE = 80
 MAX_CONTENT = 4000
 NO_NOTE = "No such note"
 FULL = "This memory is full (50 notes)"
-SCOPE_RE = re.compile(r"^(shared|orchestrator|admin:[^\s]{1,128}|mine:[^\s]{1,128})$")
-TITLE_BAD = re.compile(r"[\x00-\x1f\x7f-\x9f\u2028\u2029]")
-CONTENT_BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]")
+NO_SCOPE = "scope: not a memory scope"
+NOT_WRITABLE = "scope: not a memory you can write to"
+TITLE_RULE = "title: must be 1 to 80 characters on one line"
+CONTENT_EMPTY = "content: must not be empty"
+CONTENT_TOO_LONG = "content: must be at most 4,000 characters"
+CONTENT_CONTROL = "content: control characters other than line feed and tab are not allowed"
+SCOPE_RE = re.compile(r"^(shared|orchestrator|admin:[^\s\x00-\x1f\x7f]+|mine:[^\s\x00-\x1f\x7f]+)$")
+TITLE_DROP = re.compile(r"[\x00-\x1f\x7f-\x9f\u200b-\u200f\u2028-\u202e\u2060-\u2064\ufeff]")
+CONTENT_BAD = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\ud800-\udfff]")
+KIND_ORDER = {"orchestrator": 0, "admin": 1, "mine": 2}
 
 
 def iso(dt: datetime) -> str:
@@ -100,10 +113,12 @@ class MemoryFake:
                            "updated_at": iso(n["updated_at"]), "updated_by": n["updated_by"]} for n in notes]}
 
     def overview(self) -> dict:
-        others = sorted({n["scope"] for n in self.notes.values() if n["scope"] != "shared"},
-                        key=lambda s: (s != "orchestrator", s.lower()))
+        # The backend's order: shared first, then orchestrator, admin agents by
+        # name, personal agents by name (a gone one, whose name is null, last).
+        others = [self.scope_out(s) for s in {n["scope"] for n in self.notes.values() if n["scope"] != "shared"}]
+        others.sort(key=lambda o: (KIND_ORDER.get(o["kind"], 3), o["name"] is None, (o["name"] or "").lower(), o["scope"]))
         return {"enabled": self.enabled, "limits": {"notes": MAX_NOTES, "content": MAX_CONTENT, "title": MAX_TITLE},
-                "scopes": [self.scope_out("shared")] + [self.scope_out(s) for s in others]}
+                "scopes": [self.scope_out("shared")] + others}
 
     def save_from_turn(self, scope: str, title: str, content: str, conversation_id: str | None) -> dict | None:
         """The agent saves a note during a scripted turn: the `memory` event's data, or None when off or full."""
@@ -115,14 +130,37 @@ class MemoryFake:
 
     # ---- checks ----
     @staticmethod
-    def check_text(body: dict) -> list[dict]:
-        errs = []
-        title, content = body.get("title"), body.get("content")
-        if not isinstance(title, str) or not title.strip() or len(title.encode("utf-16-le")) // 2 > MAX_TITLE or TITLE_BAD.search(title):
-            errs.append(v_err("title", f"must be one line of 1 to {MAX_TITLE} characters"))
-        if not isinstance(content, str) or not content.strip() or len(content) > MAX_CONTENT or CONTENT_BAD.search(content):
-            errs.append(v_err("content", f"must be 1 to {MAX_CONTENT:,} characters"))
+    def shape_errors(body: object, keys: tuple[str, ...]) -> list[dict]:
+        """FastAPI's 422 `detail[]` for a body of the wrong shape (missing or extra key, not text)."""
+        if not isinstance(body, dict):
+            return [{"loc": ["body"], "msg": "Input should be a valid dictionary", "type": "dict_type"}]
+        errs = [{"loc": ["body", k], "msg": "Field required", "type": "missing"} for k in keys if k not in body]
+        errs += [{"loc": ["body", k], "msg": "Extra inputs are not permitted", "type": "extra_forbidden"} for k in body if k not in keys]
+        errs += [{"loc": ["body", k], "msg": "Input should be a valid string", "type": "string_type"}
+                 for k in keys if k in body and not isinstance(body[k], str)]
         return errs
+
+    @staticmethod
+    def clean_text(title: str, content: str) -> tuple[str, str] | str:
+        """(title, content) as the backend stores them, or the backend's refusal text.
+
+        The title is made one line (control and format characters out, whitespace
+        collapsed) and counted in UTF-16 units; the content keeps line feeds and
+        tabs and is counted in code points."""
+        title = " ".join(TITLE_DROP.sub("", title).split())
+        if not title or len(title.encode("utf-16-le", "surrogatepass")) // 2 > MAX_TITLE:
+            return TITLE_RULE
+        content = content.replace("\r\n", "\n").replace("\r", "\n")
+        if CONTENT_BAD.search(content):
+            return CONTENT_CONTROL
+        if not content.strip():
+            return CONTENT_EMPTY
+        if len(content) > MAX_CONTENT:
+            return CONTENT_TOO_LONG
+        return title, content
+
+    def writable(self, scope: str) -> bool:
+        return scope == "shared" or (bool(SCOPE_RE.match(scope)) and self.resolve(scope)[2])
 
     # ---- routes ----
     @staticmethod
@@ -142,7 +180,7 @@ class MemoryFake:
                 with self.lock:
                     if scope:
                         if not SCOPE_RE.match(scope):
-                            return h.send_json(422, {"detail": [{"loc": ["query", "scope"], "msg": "scope: not a memory scope", "type": "value_error"}]})
+                            return h.detail(422, NO_SCOPE)
                         for nid in [k for k, n in self.notes.items() if n["scope"] == scope]:
                             del self.notes[nid]
                     else:
@@ -158,19 +196,19 @@ class MemoryFake:
                 return h.send_json(200, {"enabled": self.enabled})
         if parts == ["notes"] and method == "POST":
             body = h.json_body()
-            errs = []
-            scope = body.get("scope")
-            if not isinstance(scope, str) or not SCOPE_RE.match(scope):
-                errs.append(v_err("scope", "not a memory scope"))
-            errs += self.check_text(body)
+            errs = self.shape_errors(body, ("scope", "title", "content"))
             if errs:
                 return h.send_json(422, {"detail": errs})
             with self.lock:
-                if scope != "shared" and not self.resolve(scope)[2]:
-                    return h.send_json(422, {"detail": [v_err("scope", "not a memory scope")]})
+                scope = body["scope"]
+                if not self.writable(scope):
+                    return h.detail(422, NOT_WRITABLE)
+                cleaned = self.clean_text(body["title"], body["content"])
+                if isinstance(cleaned, str):
+                    return h.detail(422, cleaned)
                 if self.count(scope) >= MAX_NOTES:
                     return h.detail(409, FULL)
-                n = self.add(scope, body["title"], body["content"], "user")
+                n = self.add(scope, *cleaned, "user")
                 return h.send_json(201, self.note_out(n))
         if len(parts) == 2 and parts[0] == "notes":
             with self.lock:
@@ -181,11 +219,14 @@ class MemoryFake:
                 return h.send_json(200, self.note_out(n))
             if method == "PUT":
                 body = h.json_body()
-                errs = self.check_text(body)
+                errs = self.shape_errors(body, ("title", "content"))
                 if errs:
                     return h.send_json(422, {"detail": errs})
+                cleaned = self.clean_text(body["title"], body["content"])
+                if isinstance(cleaned, str):
+                    return h.detail(422, cleaned)
                 with self.lock:
-                    n.update(title=body["title"], content=body["content"], updated_by="user", updated_at=datetime.now(timezone.utc))
+                    n.update(title=cleaned[0], content=cleaned[1], updated_by="user", updated_at=datetime.now(timezone.utc))
                     return h.send_json(200, self.note_out(n))
             if method == "DELETE":
                 with self.lock:
