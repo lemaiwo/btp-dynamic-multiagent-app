@@ -3212,7 +3212,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     Decimal(5,4)); `modelName` and `resourceGroup` are cut to 120. A model call without a
     bound run id is logged under a fresh id with one WARNING per agent name. With
     `NEXUS_SEND_PAYLOAD` the whole system prompt is sent, a personal agent's own
-    instructions included. A logRequest that could not be built
+    instructions included, and in a web chat turn with agent memory (2.65.0) the
+    `<memory-index>` of the prompt and every `memory_read` return, i.e. a user's
+    notes (personal data; deleting a note does not take back what was sent).
+    A logRequest that could not be built
     means no logResponse for that call; a build failure is counted (`build_failed`) and
     logged once per class, the model's answer or exception passes through unchanged. Stream
     completion is tracked by replacing the private `StreamedResponse._event_iterator` with a
@@ -4869,12 +4872,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     prompt right before the user's text, never in the instructions.
     **What is stored** (`MemoryTurn.stored`): the index is taken out of the
     turn's `model_json` (the next turn sends only its own fresh index), and
-    no note text is kept: the `content` argument of a `memory_save` call
-    (unreadable arguments become `{}`), the `content` of a `memory_read`
-    return and each `summary` of a `memory_list` return become `REDACTED`
-    (`[note text not kept in the conversation]`), and a refused call's
-    argument errors `REFUSED_ARGS`; so a note the user deletes is not sent
-    again with a later turn's history. The tool cards keep only the fixed
+    of the memory tool calls and returns the stored `model_json` holds ids,
+    scopes and lengths, never a note's title, summary or content (fixed
+    placeholders such as `REDACTED`, `[note text not kept in the
+    conversation]`, stand in their place; unreadable arguments become `{}`;
+    a refused call's argument errors the fixed `REFUSED_ARGS`); so a note the
+    user deletes is not sent again with a later turn's history. The
+    `parts_json` of the turn holds the fixed activity lines below and the
+    `memory` part with the title the user was shown. The tool cards keep only the fixed
     lines of `memory_activity.py` (`activity_summary`, hooked into
     `registry._short_tool_output`: `memory_list: n notes`, `memory_read: 1
     note`, `memory_save: saved`, `memory_delete: deleted`, `error: <code>` (a
@@ -4887,7 +4892,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     "deleted", note_id, title, scope}` (`scope` the full scope) in the
     assistant message's `parts_json` and the SSE event `memory` with the same
     keys. The model's own answer is stored as any answer, also when it quotes
-    a note. **Routes** (`memory_routes.router`, prefix `/my/memory`,
+    a note. With `NEXUS_SEND_PAYLOAD` on (`agents/nexus/`), the
+    `<memory-index>` in the prompt (titles and first lines) and every
+    `memory_read` return go to the agent register like any prompt and tool
+    text, and deleting a note does not take back what was sent. **Routes** (`memory_routes.router`, prefix `/my/memory`,
     included by `my_routes.router` under `/chat/api`, `require_user`,
     owner-scoped by `store.caller()`; with `CHAT_MEMORY=0` every route is 404
     before the body is read): `GET /chat/api/my/memory` -> `{enabled, limits:
@@ -4917,12 +4925,20 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     tool), a scope or everything (page); deleting a personal agent deletes its
     `mine:<id>` notes in the same transaction (`delete_scope(...,
     commit=False)` in `my_routes.delete_my_agent`); nothing else deletes
-    notes: no retention purge, no conversation delete, no admin route; the
-    notes of an admin agent stay when the agent is deleted or renamed. No
+    notes: no retention purge, no conversation delete, no admin route, no
+    script; the notes of an admin agent stay when the agent is deleted or
+    renamed, and `CHAT_MEMORY=0` hides the page while the notes stay. So
+    nothing erases a user's notes or settings row except that user (the
+    page's "Forget everything", a scope's "Delete these notes", one note,
+    deleting a personal agent). For an erasure request (a user who left or
+    lost chat access) an operator runs, on the registry database, `DELETE
+    FROM chat_memory_notes WHERE principal = ?` and `DELETE FROM
+    chat_user_settings WHERE principal = ?` with that user's principal. No
     admin route reads memory, and the notes are in no export, bundle or
     `scripts/copy_registry_config.py` run. **The context view**
     (`context._memory`, the rules of `for_turn`): when memory is on for the
-    next turn it lists the four tools as `{"kind": "memory", "name"}` (the
+    next turn (not for an agent whose own tools hold one of the four names,
+    whose turns run without memory) it lists the four tools as `{"kind": "memory", "name"}` (the
     group "Memory" of the web chat, `TOOL_GROUPS` in `static/chat/state.js`)
     and counts the instructions and the index in `estimated_tokens`.
     **Front end**: a "Memory" sidebar link (`a.sb-link.sb-memory`, shown only
@@ -4958,15 +4974,31 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `tests/test_webchat_ui.mjs`); the fake server serves the routes from
     `tests/e2e/webchat_fake_memory.py` (`--no-memory` switches them off; a
     turn whose text says "remember" saves a note). Seen in a browser on the
-    fake server only. **Accepted limits / not verified**: admin notes are
-    keyed by the agent's name, so a rename leaves them behind (listed as
+    fake server only. **Accepted limits / not verified**: admin scopes are
+    keyed by the agent's name, so a rename leaves the notes behind (listed as
     "Agent no longer exists") and a new admin agent of a deleted agent's name
-    reads the old notes; a save to `shared` reaches every agent of the user,
-    so text a tool returned that the model saves there reaches the user's
-    later turns of every agent (saves are visible; the blast radius is the
-    user's own turns); notes are never purged by retention; the model's own
-    answer may quote a note and is stored as it is; a routine saves
-    unattended (its saves show in its conversation); the opt-in Postgres and
+    reads the user's old notes; a note saved to `shared` reaches every agent
+    of the user, advanced conversations and unattended routine runs included,
+    so one save injected through tool output has that reach (every save is
+    shown in the chat, and a save to About me is labelled "used by all your
+    agents"; the reach is the user's own later turns); a routine saves
+    unattended (its saves show in its conversation); the limit of 50 is
+    serialised on SQLite by the write lock taken up front
+    (`begin_exclusive_write`, which does nothing on Postgres and HANA) and on
+    Postgres and HANA only by `FOR UPDATE` on the scope's existing rows, so
+    creates into a scope that has no note yet are not serialised there (only
+    more than 50 of them at the same moment could pass the limit); a bundle's
+    `chat_memory`: absent keeps the stored value (a new agent: ON), `true` ON,
+    `false` OFF, and any other value: the HTTP import and the seed parse it as
+    pydantic's lax bool and store OFF for anything but the JSON boolean
+    `true` (a truthy `"true"` or `1` is stored OFF; text the lax bool cannot
+    read is a 422 of the whole import, a skipped seed entry), `null` keeps,
+    and `scripts/import_bundle.py` refuses any non-boolean, `null` included
+    (`CHAT_MEMORY_NOT_BOOLEAN`), while the admin create and update routes
+    store the lax reading (`"true"` ON); notes are never purged by
+    retention; the model's own answer may quote a note and is stored as it
+    is; with `NEXUS_SEND_PAYLOAD` note text leaves to the agent register (see
+    What is stored); the opt-in Postgres and
     HANA suites and the HDI deploy of generation 21 were not run; never run
     with a real model or on a landscape
   - **Basic and advanced access** (`agents/access.py`). Two tiers: `basic`
