@@ -243,12 +243,19 @@ export async function runMemorySections({ check, eq }) {
     await tick();
     check('OK: DELETE /my/memory/notes/n1, the editor closes', calls.some((c) => c.method === 'DELETE' && c.path === '/my/memory/notes/n1') && !dlg().open && notes.some(([t]) => t === M.TEXTS.deleted));
 
-    // a note that is gone: 404 shows the server text
+    // a note deleted since the list was read: the 404 is the page's message line, not a toast
     routes['GET /my/memory/notes/n2'] = { status: 404, body: { detail: 'No such note' } };
     notes.length = 0;
     rowsOf(0)[1].querySelector('.memory-open').click();
     await tick();
-    check('open a deleted note: 404 "No such note", the editor closes', !dlg().open && notes.some(([t, k]) => t === 'No such note' && k === 'error'));
+    const msg = () => root.querySelector('.memory-message');
+    check('open a deleted note: 404 closes the editor and says "This note no longer exists." on the page, no toast',
+      !dlg().open && !msg().hidden && msg().textContent === 'This note no longer exists.' && msg().textContent === M.TEXTS.note_gone
+      && !notes.some(([t]) => t === 'No such note'));
+    rowsOf(0)[0].querySelector('.memory-open').click();
+    await tick();
+    check('the message line goes once another note is opened', msg().hidden);
+    dlg().close();
 
     // add a note
     sections()[0].querySelector('button.memory-add').click();
@@ -336,11 +343,53 @@ export async function runMemorySections({ check, eq }) {
       && q('input.memory-title-input').value === 'Dev landscape');
     page.hide();
     check('hide: an open editor is closed', !dlg().open);
+    // the link of a "Saved to memory" line whose note was deleted since: no request for it (no 404 in the console)
+    calls.length = 0;
+    notes.length = 0;
+    await page.show('deleted-since');
+    await tick();
+    check('show(id of a note that is gone): the list is read, the note is not requested, the editor stays closed',
+      calls.some((c) => c.path === '/my/memory') && !calls.some((c) => c.path.startsWith('/my/memory/notes/')) && !dlg().open);
+    check('show(id of a note that is gone): "This note no longer exists." in the page\'s message line, no toast',
+      !root.querySelector('.memory-message').hidden && root.querySelector('.memory-message').textContent === 'This note no longer exists.' && notes.length === 0);
+    page.hide();
+    await page.show();
+    check('show() without a note: no message line', root.querySelector('.memory-message').hidden);
+    page.hide();
     routes['GET /my/memory'] = { status: 500, body: { detail: 'boom' } };
     await page.show();
     check('load failure: a fixed text and Try again', root.querySelector('.page-error')?.textContent === M.TEXTS.load_failed);
     page.hide();
     root.remove();
+
+    // O1: deleting a personal agent says its memory notes go too, only when memory is on
+    {
+      const { createAgentsPage } = await import('../static/chat/render/agents.js');
+      const { createAgentEditor } = await import('../static/chat/render/agentEditor.js');
+      globalThis.fetch = async (url) => {
+        const body = String(url).includes('/my/agents') ? [{ id: 'a1', name: 'Quota watcher', description: '', instructions: 'Do', skills: [], consults: [], tools: [], model: null, tier: 'basic' }]
+          : String(url).includes('/catalog') ? { agents: [], skills: [], tool_sources: [] } : [];
+        return { ok: true, status: 200, headers: { get: () => 'application/json' }, json: async () => body };
+      };
+      const editor = createAgentEditor({ notify: () => {}, onSaved: () => {} });
+      const question = async (memoryOn) => {
+        const host = document.createElement('div');
+        document.body.appendChild(host);
+        const p = createAgentsPage(host, { editor, notify: () => {}, onChat: () => {}, onChanged: () => {}, getModels: () => [], isDeveloper: () => false, memoryOn: () => memoryOn });
+        await p.load();
+        [...host.querySelectorAll('.list-section.mine .row button')].find((b) => b.textContent === 'Delete').click();
+        const dlg = [...document.querySelectorAll('dialog.confirm')].find((d) => d.open && d.querySelector('h3')?.textContent === 'Delete this agent?');
+        const text = dlg?.querySelector('p').textContent;
+        dlg?.close();
+        host.remove();
+        return text;
+      };
+      const on = await question(true);
+      const off = await question(false);
+      check('Delete a personal agent, memory on: the question says its memory notes are deleted too',
+        on === '“Quota watcher” is removed, and its memory notes are deleted too. Conversations that used it continue with the orchestrator.');
+      check('Delete a personal agent, memory off: the question is unchanged', off === '“Quota watcher” is removed. Conversations that used it continue with the orchestrator.');
+    }
 
     // the sidebar: the Memory link only when /me says memory
     const { createSidebar } = await import('../static/chat/render/sidebar.js');

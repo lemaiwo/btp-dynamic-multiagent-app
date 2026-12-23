@@ -33,6 +33,7 @@ export const TEXTS = {
   forget_failed: 'The notes could not be deleted.',
   switch_failed: 'The setting could not be changed.',
   no_note: 'No such note',
+  note_gone: 'This note no longer exists.',
   saved: 'Note saved.',
   created: 'Note added.',
   deleted: 'Note deleted.',

@@ -19,6 +19,7 @@
 .memory-gone { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 40%, transparent); }
 .memory-scope.gone .section-head h3 { color: var(--muted); }
 .memory-sub { margin: 0 4px 8px; font-size: 13px; color: var(--muted); }
+.memory-message { margin: 0 0 12px; padding: 8px 12px; border-radius: 8px; font-size: 13.5px; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-2); }
 .memory-scope.inactive .memory-sub { padding: 6px 10px; margin: 0 0 8px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-2); }
 .memory-empty { margin: 0; padding: 14px 4px; font-size: 13.5px; color: var(--faint); border-top: 1px solid var(--line); }
 .row.memory-row { grid-template-columns: minmax(0, 1fr) auto; padding-left: 10px; }

@@ -531,6 +531,7 @@ const agentsPage = createAgentsPage(pageEl, {
   notify,
   getModels: () => store.get().me?.models || [],
   isDeveloper,
+  memoryOn: () => memoryOn(),
   onChanged: (d) => store.set({ catalog: d.catalog, myAgents: d.agents, catalogAccess: d.catalogAccess || 'basic' }),
   onChat: async (ref, name, agent) => {
     // an advanced agent needs an advanced conversation; otherwise the switch's value

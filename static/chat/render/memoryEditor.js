@@ -177,7 +177,8 @@ export function createMemoryEditor({ notify, ask, onChanged, now = () => new Dat
     ui.title.focus();
   }
 
-  async function openNote(id, { scopeTitle = '', limits = LIMITS, titleOf = null } = {}) {
+  /** `onMissing()`, when given, is called for a 404 instead of the "No such note" toast. */
+  async function openNote(id, { scopeTitle = '', limits = LIMITS, titleOf = null, onMissing = null } = {}) {
     const mine = ++seq;
     const ui = build({ heading: 'Edit note', scopeTitle: scopeTitle || '…', limits, note: { id } });
     wire(ui, {
@@ -203,7 +204,8 @@ export function createMemoryEditor({ notify, ask, onChanged, now = () => new Dat
     } catch (err) {
       if (mine !== seq) return;
       dialog.close();
-      if (err?.status !== 401) notify(err?.detail || (err?.status === 404 ? TEXTS.no_note : TEXTS.note_failed), 'error');
+      if (err?.status === 404 && onMissing) onMissing();
+      else if (err?.status !== 401) notify(err?.detail || (err?.status === 404 ? TEXTS.no_note : TEXTS.note_failed), 'error');
       if (err?.status === 404) onChanged?.({});
     }
   }

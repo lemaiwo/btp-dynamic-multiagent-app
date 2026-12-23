@@ -7,7 +7,9 @@
 // it last and when), opens one in the editor, adds one ("Add a note",
 // disabled with a hint at the limit) and deletes all of its notes (asked
 // first). `show(noteId)` opens that note once the list is read (the link of a
-// saved-to-memory line). Everything of the server is inserted as text.
+// saved-to-memory line); a note the list no longer holds is not requested, the
+// page's message line says "This note no longer exists." instead. Everything
+// of the server is inserted as text.
 
 import * as api from '../api.js';
 import { formatWhen, localOffset } from '../routines.js';
@@ -63,8 +65,16 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
   const offHint = el('p', 'memory-off', TEXTS.off_hint);
   offHint.hidden = true;
   offHint.setAttribute('role', 'status');
+  // the page's message line: a note asked for (a saved line's link) that no longer exists
+  const message = el('p', 'memory-message');
+  message.hidden = true;
+  message.setAttribute('role', 'status');
   const panel = el('div', 'memory-list');
-  page.append(head, bar, offHint, panel);
+  page.append(head, bar, offHint, message, panel);
+  function setMessage(text) {
+    message.textContent = text || '';
+    message.hidden = !text;
+  }
   root.appendChild(page);
 
   // ---- one confirm dialog for every "are you sure" ----
@@ -155,7 +165,7 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
     }
     const full = s.notes.length >= lim.notes;
     const foot = el('div', 'memory-scope-actions');
-    const add = button('Add a note', 'btn small memory-add', () => ed.openNew(s, lim));
+    const add = button('Add a note', 'btn small memory-add', () => { setMessage(null); ed.openNew(s, lim); });
     add.disabled = full || s.gone || s.inactive;
     foot.appendChild(add);
     // a section nothing can be added to says why: its own line under the heading
@@ -200,8 +210,10 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
 
   // ---- actions ----
   function openNote(id) {
+    setMessage(null);
     const s = scopeOf(id);
-    ed.openNote(String(id), { scopeTitle: s ? s.title : '', limits: limits(), titleOf });
+    // deleted since the list was read: the editor closes and the page says so (no toast)
+    ed.openNote(String(id), { scopeTitle: s ? s.title : '', limits: limits(), titleOf, onMissing: () => setMessage(TEXTS.note_gone) });
   }
 
   async function toggle(on) {
@@ -261,13 +273,19 @@ export function createMemoryPage(root, { notify, now = () => new Date(), offset 
     async show(noteId = null) {
       shown = true;
       page.hidden = false;
+      setMessage(null);
       render();
       await load();
-      if (shown && noteId != null && noteId !== '') openNote(noteId);
+      if (!shown || noteId == null || noteId === '' || !data.loaded) return;
+      // a note the list does not hold was deleted since its link was made: say so
+      // without asking for it (a 404 would only add a failed request to the console)
+      if (scopeOf(noteId)) openNote(noteId);
+      else setMessage(TEXTS.note_gone);
     },
     hide() {
       shown = false;
       page.hidden = true;
+      setMessage(null);
       // leaving the page closes what it opened
       if (ed.isOpen()) ed.close();
       if (confirm.open) { pending = null; confirm.close(); }
