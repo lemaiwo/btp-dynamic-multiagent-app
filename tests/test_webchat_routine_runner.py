@@ -43,8 +43,10 @@ from agents.db import (  # noqa: E402
     AgentConfig,
     ChatConversation,
     ChatFile,
+    ChatMemoryNote,
     ChatMessage,
     ChatRoutine,
+    ChatUserSettings,
     SessionLocal,
     init_db,
 )
@@ -96,7 +98,8 @@ async def client():
 
 async def wipe() -> None:
     async with SessionLocal() as s:
-        for model in (ChatRoutine, ChatFile, ChatMessage, ChatConversation, AgentConfig):
+        for model in (ChatRoutine, ChatFile, ChatMessage, ChatConversation, AgentConfig,
+                      ChatMemoryNote, ChatUserSettings):
             await s.execute(delete(model))
         await s.commit()
 
@@ -108,6 +111,7 @@ async def _clean(monkeypatch, real_agents_and_mcp):
     saved = (auth._validator, auth._validator_checked)
     auth._validator, auth._validator_checked = None, True
     monkeypatch.delenv("CHAT_ROUTINES", raising=False)
+    monkeypatch.delenv("CHAT_MEMORY", raising=False)
     monkeypatch.setenv("AICORE_AVAILABLE_MODELS", "model-a,model-b")
     monkeypatch.setattr(run, "catalog", run.ModelCatalog())
     monkeypatch.setattr(run.catalog, "default_name", lambda: "default-model")

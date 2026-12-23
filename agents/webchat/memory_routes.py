@@ -17,7 +17,12 @@ the scopes that hold notes: ``orchestrator``, the admin agents by name, the
 caller's personal agents by name. ``exists`` says whether the scope's agent
 is usable now (an admin agent that is gone, renamed or no longer
 chat-usable, a personal agent that was deleted: ``false``); its notes stay
-listed until the user deletes them.
+listed until the user deletes them. ``active`` says whether a turn of this
+user reads the scope now: ``false`` as well for an admin agent whose
+``chat_memory`` is off, and for an agent the caller's tier does not reach
+(``agents/access.py``). A note is added only to an active scope (422
+``scope: not a memory you can write to``); the notes of an inactive one can
+still be edited and deleted.
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ from fastapi import APIRouter, Depends, HTTPException, Response
 from pydantic import BaseModel, ConfigDict, Field
 from sqlalchemy import select
 
+from agents import access
 from agents.db import ChatUserAgent, SessionLocal
 from agents.webchat import memory_store as ms
 from agents.webchat import store
@@ -79,39 +85,45 @@ def _refused(exc: ms.MemoryRefused) -> HTTPException:
     return HTTPException(status_code=422, detail=exc.detail)
 
 
-async def _scope_names(db: Any, principal: str,
-                       scopes: list[str]) -> dict[str, tuple[str | None, bool]]:
-    """``(name, exists)`` of every scope, from the current agents."""
-    out: dict[str, tuple[str | None, bool]] = {
-        ms.SHARED: (SHARED_NAME, True), ms.ORCHESTRATOR: (store.ORCHESTRATOR_NAME, True)}
+async def _scope_states(db: Any, principal: str,
+                        scopes: list[str]) -> dict[str, tuple[str | None, bool, bool]]:
+    """``(name, exists, active)`` of every scope, from the current agents
+    and the caller's tier."""
+    out: dict[str, tuple[str | None, bool, bool]] = {
+        ms.SHARED: (SHARED_NAME, True, True),
+        ms.ORCHESTRATOR: (store.ORCHESTRATOR_NAME, True, True)}
     admin = [s for s in scopes if ms.scope_kind(s) == "admin"]
     mine = [s for s in scopes if ms.scope_kind(s) == "mine"]
-    if admin:
-        usable = await ua.chat_agents(db)
-        for scope in admin:
-            name = scope[len(ms.ADMIN_PREFIX):]
-            out[scope] = (name, name in usable)
+    if not admin and not mine:
+        return out
+    tier = access.ADVANCED if access.caller_is_developer() else access.BASIC
+    usable = await ua.chat_agents(db)
+    for scope in admin:
+        name = scope[len(ms.ADMIN_PREFIX):]
+        row = usable.get(name)
+        out[scope] = (name, row is not None, row is not None and bool(row.chat_memory)
+                      and access.agent_allowed(row, tier))
     if mine:
         ids = [s[len(ms.MINE_PREFIX):] for s in mine]
-        rows = dict((await db.execute(
-            select(ChatUserAgent.id, ChatUserAgent.name).where(
+        rows = {r.id: r for r in (await db.execute(
+            select(ChatUserAgent).where(
                 ChatUserAgent.principal == principal, ChatUserAgent.id.in_(ids))
-        )).all())
+        )).scalars().all()}
+        sources = await ua.tool_sources(db) if any(ua.tool_names(r) for r in rows.values()) \
+            else {}
         for scope, rid in zip(mine, ids):
-            out[scope] = (rows.get(rid), rid in rows)
+            row = rows.get(rid)
+            out[scope] = (row.name if row else None, row is not None, row is not None and
+                          access.agent_allowed(ua.personal_tier(row, usable, sources), tier))
     return out
 
 
 async def _writable(db: Any, principal: str, scope: str) -> bool:
-    """A scope the caller may add a note to from the page: shared, the
-    orchestrator, a chat-usable admin agent, one of their own agents."""
-    kind = ms.scope_kind(scope)
-    if kind in ("shared", "orchestrator"):
-        return True
-    if kind is None:
+    """A scope the caller may add a note to from the page: one a turn of
+    theirs reads now (``active``)."""
+    if ms.scope_kind(scope) is None:
         return False
-    names = await _scope_names(db, principal, [scope])
-    return names[scope][1]
+    return (await _scope_states(db, principal, [scope]))[scope][2]
 
 
 @router.get("")
@@ -123,13 +135,13 @@ async def get_memory() -> dict[str, Any]:
         by_scope: dict[str, list[Any]] = {ms.SHARED: []}
         for row in rows:
             by_scope.setdefault(row.scope, []).append(row)
-        names = await _scope_names(db, principal, list(by_scope))
+        states = await _scope_states(db, principal, list(by_scope))
     scopes = []
     for scope, notes in by_scope.items():
         kind = ms.scope_kind(scope) or "admin"
-        name, exists = names.get(scope, (None, False))
+        name, exists, active = states.get(scope, (None, False, False))
         scopes.append({"scope": scope, "kind": kind, "name": name, "exists": exists,
-                       "notes": [ms.note_brief(r) for r in notes]})
+                       "active": active, "notes": [ms.note_brief(r) for r in notes]})
     scopes.sort(key=lambda x: (_KIND_ORDER.get(x["kind"], 9), (x["name"] or "").casefold(),
                                x["scope"]))
     return {"enabled": enabled,

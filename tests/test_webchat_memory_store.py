@@ -12,6 +12,7 @@ Run:  .venv/bin/python -m pytest tests/test_webchat_memory_store.py -q
 
 from __future__ import annotations
 
+import asyncio
 import os
 import sys
 from pathlib import Path
@@ -42,6 +43,10 @@ async def _clean():
             await s.execute(delete(model))
         await s.commit()
     yield
+    async with SessionLocal() as s:
+        for model in (ChatMemoryNote, ChatUserSettings):
+            await s.execute(delete(model))
+        await s.commit()
 
 
 async def create(principal: str = ALICE, scope: str = ms.SHARED, title: str = "Language",
@@ -91,14 +96,17 @@ def test_the_summary_is_the_first_non_blank_line_cut_to_120():
 
 @pytest.mark.parametrize("scope,kind", [
     ("shared", "shared"), ("orchestrator", "orchestrator"), ("admin:btp-admin", "admin"),
+    # The admin agent name rule allows spaces (agents/admin.py; the seed has one).
+    ("admin:ABAP Development Agent", "admin"), ("admin:" + "a" * 64, "admin"),
     ("mine:0b5c6c51-8d6b-4f6e-a3f2-2a4b8e0e9f10", "mine"),
 ])
 def test_scope_kinds(scope, kind):
     assert ms.scope_kind(scope) == kind
 
 
-@pytest.mark.parametrize("scope", ["", "admin:", "mine:", "other", "Shared", "admin:" + "a" * 80,
-                                   "admin:a\nb", None, 7])
+@pytest.mark.parametrize("scope", ["", "admin:", "mine:", "other", "Shared", "admin:" + "a" * 65,
+                                   "admin:a\nb", "admin:   ", "admin:a/b", "admin:a\tb",
+                                   "mine:Not-An-Id", "mine:" + "a" * 37, None, 7])
 def test_malformed_scopes_have_no_kind(scope):
     assert ms.scope_kind(scope) is None
 
@@ -126,6 +134,24 @@ async def test_create_read_update_delete_owner_scoped():
         gone = await ms.delete_note(s, ALICE, row.id)
         assert (gone.id, gone.title, gone.scope) == (row.id, "Language", "shared")
         assert await ms.get_note(s, ALICE, row.id) is None
+
+
+async def test_the_limit_holds_for_saves_at_the_same_moment():
+    """Ten saves at once into a scope holding 45 notes: exactly five land."""
+    for i in range(ms.MAX_NOTES - 5):
+        await create(title=f"note {i}")
+
+    async def one(i: int) -> str:
+        try:
+            await create(title=f"at once {i}")
+        except ms.MemoryRefused as exc:
+            return exc.field
+        return "saved"
+
+    outcomes = await asyncio.gather(*(one(i) for i in range(10)))
+    assert sorted(outcomes) == ["full"] * 5 + ["saved"] * 5
+    async with SessionLocal() as s:
+        assert len(await ms.list_notes(s, ALICE)) == ms.MAX_NOTES
 
 
 async def test_at_most_fifty_notes_per_principal_and_scope():

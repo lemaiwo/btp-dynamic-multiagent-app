@@ -104,6 +104,10 @@ async def _clean(monkeypatch):
     yield
     await run.cancel_all_chat_runs()
     run._turns.clear()
+    async with SessionLocal() as s:
+        for model in (ChatMemoryNote, ChatUserSettings):
+            await s.execute(delete(model))
+        await s.commit()
     auth._validator, auth._validator_checked = saved
 
 
@@ -290,3 +294,258 @@ async def test_prepare_turn_has_no_memory_for_a_channel(monkeypatch):
     data, _ = await run.prepare_turn(None, conv, principal=ALICE, text="x", uploads=[],
                                      model_name=None, access="basic", title=None)
     assert data.memory is False
+
+
+# ---------------------------------------------------------------------------
+# Fix round 1: spaced names, what is stored, errors, name clashes, identity
+# ---------------------------------------------------------------------------
+SECRET = "S3cr3t-note-text"
+
+
+class Script:
+    """A FunctionModel script: ``step(messages)`` answers a text or a tool
+    call ``(name, args)``; every call's offered tools are recorded."""
+
+    def __init__(self, step) -> None:
+        self.step = step
+        self.tools: list[set[str]] = []
+        self.messages: list[list[Any]] = []
+
+    async def stream(self, messages, info):
+        self.tools.append({t.name for t in info.function_tools})
+        self.messages.append(list(messages))
+        out = self.step(messages)
+        if isinstance(out, tuple):
+            name, args = out
+            yield {0: DeltaToolCall(name=name, json_args=json.dumps(args),
+                                    tool_call_id=f"call-{len(self.tools)}")}
+            return
+        yield out
+
+
+def _returns(messages) -> list[ToolReturnPart]:
+    return [p for m in messages for p in getattr(m, "parts", [])
+            if isinstance(p, ToolReturnPart)]
+
+
+def _agent(script: Script, name: str = "m") -> Agent:
+    return Agent(FunctionModel(stream_function=script.stream, model_name=name))
+
+
+async def test_an_admin_agent_with_a_spaced_name_has_working_memory(
+        client, monkeypatch, real_agents_and_mcp):
+    await _admin_agent("ABAP Development Agent", 1)
+    spec = Seen(save=True)
+    orchestrator(monkeypatch, real_agents_and_mcp, Seen(),
+                 {"ABAP Development Agent": _agent_of(spec)})
+    _, events = await turn(client, agent_ref="admin:ABAP Development Agent")
+    assert MEMORY_TOOLS <= spec.tools[0]
+    assert [d["scope"] for e, d in events if e == "memory"] == [
+        "admin:ABAP Development Agent"]
+    async with SessionLocal() as s:
+        [row] = await ms.list_notes(s, ALICE)
+    assert row.scope == "admin:ABAP Development Agent"
+
+
+def _agent_of(seen: Seen) -> Agent:
+    return Agent(FunctionModel(stream_function=seen.stream, model_name="spec"))
+
+
+def _save_read_then_answer(messages):
+    returns = _returns(messages[-1:])
+    if not returns:
+        return ("memory_save", {"title": "Code word", "content": SECRET})
+    if returns[0].tool_name == "memory_save":
+        return ("memory_read", {"note_id": returns[0].content["note_id"]})
+    return "Noted."
+
+
+async def test_note_text_is_not_kept_in_the_history_or_the_tool_cards(
+        client, monkeypatch, real_agents_and_mcp):
+    """The user may delete a note: no later turn gets its text from the
+    stored history, and no tool card shows it."""
+    script = Script(_save_read_then_answer)
+    monkeypatch.setattr(run, "registry", SimpleNamespace(
+        orchestrator=_agent(script), loaded=True,
+        build=SimpleNamespace(specialists={}, in_flight=None, shared_toolsets={})))
+    cid, events = await turn(client, "Remember the code word")
+    assert any(e == "memory" for e, _ in events)
+    assert SECRET in str(script.messages[-1])  # the model did read it in its turn
+    async with SessionLocal() as s:
+        await ms.delete_scope(s, ALICE, None)
+    first_turn_calls = len(script.messages)
+    script.step = lambda messages: "Hello again."
+    r = await client.post(f"{API}/conversations/{cid}/messages",
+                          files=[("text", (None, "And now?"))])
+    assert r.status_code == 200
+    history = script.messages[first_turn_calls]
+    assert SECRET not in str(history)
+    assert mt.REDACTED in str(history)
+    detail = (await client.get(f"{API}/conversations/{cid}")).json()
+    assert SECRET not in json.dumps(detail)
+    cards = [p for m in detail["messages"] for p in m["parts"] if p["type"] == "tool"]
+    assert [(c["name"], c["output"]) for c in cards] == [
+        ("memory_save", "memory_save: saved"), ("memory_read", "memory_read: 1 note")]
+    async with SessionLocal() as s:
+        stored = (await s.execute(ChatMessage.__table__.select().where(
+            ChatMessage.conversation_id == cid))).mappings().all()
+    assert not any(SECRET in (row["model_json"] or "") + (row["parts_json"] or "")
+                   for row in stored)
+
+
+async def test_a_refused_memory_call_is_an_error_card(client, monkeypatch, real_agents_and_mcp):
+    def step(messages):
+        return "ok" if _returns(messages[-1:]) else ("memory_read", {"note_id": "nope"})
+
+    monkeypatch.setattr(run, "registry", SimpleNamespace(
+        orchestrator=_agent(Script(step)), loaded=True,
+        build=SimpleNamespace(specialists={}, in_flight=None, shared_toolsets={})))
+    cid, _ = await turn(client)
+    detail = (await client.get(f"{API}/conversations/{cid}")).json()
+    [card] = [p for p in detail["messages"][-1]["parts"] if p["type"] == "tool"]
+    assert (card["status"], card["output"]) == ("error", "error: not_found")
+
+
+async def test_an_agent_with_a_tool_of_a_memory_name_runs_without_memory(
+        client, monkeypatch, real_agents_and_mcp, caplog):
+    await _admin_agent("btp-admin", 1)
+    spec = Seen()
+    specialist = _agent_of(spec)
+
+    @specialist.tool_plain
+    def memory_list() -> str:
+        """The agent's own memory tool."""
+        return "own"
+
+    orchestrator(monkeypatch, real_agents_and_mcp, Seen(), {"btp-admin": specialist})
+    with caplog.at_level("WARNING"):
+        cid, events = await turn(client, agent_ref="admin:btp-admin")
+    assert ("done", "done") == (events[-1][0], events[-1][1]["status"])
+    assert len(spec.tools) == 1 and MEMORY_TOOLS & spec.tools[0] == {"memory_list"}
+    assert mt.INSTRUCTIONS not in (spec.instructions[0] or "")
+    assert len(last_prompt(spec)) == 1  # no index either
+    assert "btp-admin" in caplog.text and "without memory" in caplog.text
+
+
+def _delegating(tool: str):
+    def step(messages):
+        if _returns(messages[-1:]):
+            return "Done."
+        return (tool, {"query": "Check it."})
+    return step
+
+
+async def test_a_delegated_specialist_gets_no_memory_tools(
+        client, monkeypatch, real_agents_and_mcp):
+    from agents.db import delegation_tool_name
+    from agents.registry import _attach_delegation_tool
+    top = Script(_delegating(delegation_tool_name("btp-admin")))
+    spec = Seen()
+    orch = _agent(top)
+    _attach_delegation_tool(orch, _agent_of(spec), SimpleNamespace(
+        name="btp-admin", description="Admin.", mcp_servers=[], tier="basic"))
+    monkeypatch.setattr(run, "registry", SimpleNamespace(
+        orchestrator=orch, loaded=True,
+        build=SimpleNamespace(specialists={}, in_flight=None, shared_toolsets={})))
+    await turn(client)
+    assert MEMORY_TOOLS <= top.tools[0]
+    assert spec.tools and not (MEMORY_TOOLS & spec.tools[0])
+
+
+async def _personal(client, **fields) -> str:
+    body = {"name": "Helper", "description": "", "instructions": "Help.", "skills": [],
+            "consults": [], **fields}
+    r = await client.post(f"{API}/my/agents", json=body)
+    assert r.status_code == 201, r.text
+    return r.json()["id"]
+
+
+@pytest.fixture
+async def my_client():
+    from agents.webchat import my_routes
+    inner = FastAPI()
+    inner.include_router(routes.router)
+    inner.include_router(my_routes.router)
+    install_validation_handler(inner)
+
+    async def asgi(scope, receive, send):
+        if scope["type"] != "http":
+            return await inner(scope, receive, send)
+        p = current_principal.set(ALICE)
+        j = current_jwt.set("jwt-of-alice")
+        try:
+            await inner(scope, receive, send)
+        finally:
+            current_principal.reset(p)
+            current_jwt.reset(j)
+
+    async with AsyncClient(transport=ASGITransport(app=asgi), base_url="http://test") as c:
+        yield c
+
+
+async def test_a_personal_agent_has_memory_and_its_consult_has_none(
+        my_client, monkeypatch, real_agents_and_mcp):
+    from agents.db import ChatUserAgent, delegation_tool_name
+    await _admin_agent("btp-admin", 1)
+    mine_script = Script(_delegating(delegation_tool_name("btp-admin")))
+    spec = Seen()
+    monkeypatch.setattr(run, "registry", SimpleNamespace(
+        orchestrator=_agent(mine_script, "default-model"), loaded=True,
+        build=SimpleNamespace(specialists={"btp-admin": _agent_of(spec)}, in_flight=None,
+                              shared_toolsets={})))
+    monkeypatch.setattr(run.catalog, "default_name", lambda: "default-model")
+    mine = await _personal(my_client, consults=["btp-admin"])
+    try:
+        await add_note(f"mine:{mine}", "Likes lists")
+        await turn(my_client, agent_ref=f"mine:{mine}")
+        assert MEMORY_TOOLS <= mine_script.tools[0]
+        assert "Likes lists" in str(mine_script.messages[0][-1])
+        assert spec.tools and not (MEMORY_TOOLS & spec.tools[0])
+    finally:
+        async with SessionLocal() as s:
+            await s.execute(delete(ChatUserAgent))
+            await s.commit()
+
+
+async def test_a_deep_sub_agent_gets_no_memory_tools(
+        my_client, monkeypatch, real_agents_and_mcp):
+    from agents.db import ChatUserAgent
+
+    def step(messages):
+        if "SUBTASK" in str(messages[0]):
+            return "Sub-task done."
+        return "Done." if _returns(messages[-1:]) else ("task", {"description": "SUBTASK x"})
+
+    script = Script(step)
+    monkeypatch.setattr(run, "registry", SimpleNamespace(
+        orchestrator=_agent(script, "default-model"), loaded=True,
+        build=SimpleNamespace(specialists={}, in_flight=None, shared_toolsets={})))
+    monkeypatch.setattr(run.catalog, "default_name", lambda: "default-model")
+    mine = await _personal(my_client, deep=True)
+    try:
+        await turn(my_client, agent_ref=f"mine:{mine}", access="advanced")
+        assert len(script.tools) == 3
+        top, sub = script.tools[0], script.tools[1]
+        assert MEMORY_TOOLS <= top and "task" in top
+        assert not (MEMORY_TOOLS & sub)
+    finally:
+        async with SessionLocal() as s:
+            await s.execute(delete(ChatUserAgent))
+            await s.commit()
+
+
+async def test_the_context_view_lists_memory_and_counts_the_index(client):
+    await add_note("shared", "Works on BTP", "x" * 2000)
+    r = await client.post(f"{API}/conversations", json={})
+    cid = r.json()["id"]
+    on = (await client.get(f"{API}/conversations/{cid}/context")).json()
+    assert [t["name"] for t in on["tools"] if t["kind"] == "memory"] == sorted(
+        MEMORY_TOOLS, key=["memory_list", "memory_read", "memory_save",
+                           "memory_delete"].index)
+    async with SessionLocal() as s:
+        await ms.set_memory_enabled(s, ALICE, False)
+    off = (await client.get(f"{API}/conversations/{cid}/context")).json()
+    assert not [t for t in off["tools"] if t["kind"] == "memory"]
+    index_and_instructions = len(mt.INSTRUCTIONS) + len("Works on BTP")
+    assert on["history"]["estimated_tokens"] - off["history"]["estimated_tokens"] >= \
+        index_and_instructions // 4

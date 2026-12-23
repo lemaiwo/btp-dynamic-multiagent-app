@@ -67,6 +67,7 @@ from agents.shared import (
 )
 from agents.sharepoint_tools import BUILTIN_SHAREPOINT_URL
 from agents.sharepoint_tools import activity_summary as sharepoint_activity_summary
+from agents.webchat.memory_activity import activity_summary as memory_activity_summary
 
 logger = logging.getLogger(__name__)
 
@@ -319,6 +320,13 @@ def _short_tool_output(result) -> str:
         # The Ariba tools return supplier names, event titles, file names and
         # signer names: counts, fixed words and codes only.
         fixed = ariba_activity_summary(
+            getattr(result, "tool_name", None), getattr(result, "content", None)
+        )
+        if fixed is not None:
+            return fixed
+        # The web chat's memory tools return notes the user may delete later:
+        # counts, fixed words and codes only.
+        fixed = memory_activity_summary(
             getattr(result, "tool_name", None), getattr(result, "content", None)
         )
         if fixed is not None:

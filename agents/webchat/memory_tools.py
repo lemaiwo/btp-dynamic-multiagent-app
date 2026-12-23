@@ -29,6 +29,18 @@ Then the agent that answers, and only that one, gets:
   history again (:meth:`MemoryTurn.stored`), so the next turn sends only its
   own fresh index.
 
+What the turn stores keeps no note text (:meth:`MemoryTurn.stored`): the
+``content`` argument of a ``memory_save`` call, the content of a
+``memory_read`` return and the first lines of a ``memory_list`` return become
+:data:`REDACTED`, and a refused call's argument errors a fixed text; the tool
+cards keep the fixed lines of ``memory_activity.py``. So a note the user
+deletes on the Memory page is not sent again with a later turn's history.
+(What the model wrote about a note in its answer is kept, as any answer.)
+
+An agent whose own tools hold a tool named like one of the four (a "memory"
+MCP server) cannot take them: :func:`run_turn` runs that turn again without
+memory, with one WARNING naming the agent, before anything was shown.
+
 A save or a delete is handed to the turn's recorder (``emit``) as
 ``{action, note_id, title, scope}``, the ``memory`` event and part. Every
 refusal is ``{"error": {code, message}}`` with a fixed text from
@@ -37,17 +49,28 @@ refusal is ``{"error": {code, message}}`` with a fixed text from
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
-from pydantic_ai.messages import ModelMessage, ModelRequest, UserPromptPart
+from pydantic_ai.exceptions import UserError
+from pydantic_ai.messages import (
+    ModelMessage,
+    ModelRequest,
+    ModelResponse,
+    RetryPromptPart,
+    ToolCallPart,
+    ToolReturnPart,
+    UserPromptPart,
+)
 from pydantic_ai.toolsets import FunctionToolset
 
 from agents.db import SessionLocal
 from agents.ide.models import iso_utc
 from agents.webchat import memory_store as ms
+from agents.webchat.memory_activity import TOOL_NAMES
 from agents.webchat.store import one_line
 
 logger = logging.getLogger(__name__)
@@ -57,6 +80,12 @@ SHARED = ms.SHARED
 INDEX_OPEN = "<memory-index>"
 INDEX_CLOSE = "</memory-index>"
 _TAG = re.compile(r"<\s*/?\s*memory-index", re.IGNORECASE)
+# What the stored turn says in place of a note's text, and of the argument
+# errors of a refused call (they may quote the arguments).
+REDACTED = "[note text not kept in the conversation]"
+REFUSED_ARGS = "The arguments of this memory tool call were refused."
+_CONFLICT = re.compile(r"conflicts with existing tool.*'(?:%s)'" % "|".join(TOOL_NAMES),
+                       re.DOTALL)
 
 MESSAGES = {
     "not_found": "There is no note with this id in your memory.",
@@ -265,15 +294,18 @@ def scope_of(target: Any) -> str | None:
     ``orchestrator``, ``admin:<name>`` while that agent's ``chat_memory`` is
     on, ``mine:<id>``; ``None`` (no memory) otherwise."""
     kind = getattr(target, "kind", None)
+    scope = None
     if kind == "orchestrator":
-        return ms.ORCHESTRATOR
-    if kind == "admin":
+        scope = ms.ORCHESTRATOR
+    elif kind == "admin":
         row = getattr(target, "admin_row", None)
-        return f"{ms.ADMIN_PREFIX}{target.name}" if row is not None and row.chat_memory \
-            else None
-    if kind == "mine" and getattr(target, "user_row", None) is not None:
-        return f"{ms.MINE_PREFIX}{target.user_row.id}"
-    return None
+        if row is not None and row.chat_memory:
+            scope = f"{ms.ADMIN_PREFIX}{target.name}"
+    elif kind == "mine" and getattr(target, "user_row", None) is not None:
+        scope = f"{ms.MINE_PREFIX}{target.user_row.id}"
+    # A scope the store would refuse gives no memory at all, rather than
+    # tools whose every save fails.
+    return scope if scope is not None and ms.scope_kind(scope) is not None else None
 
 
 @dataclass
@@ -291,21 +323,53 @@ class MemoryTurn:
         return [*prompt[:-1], self.index, prompt[-1]]
 
     def stored(self, messages: list[ModelMessage]) -> list[ModelMessage]:
-        """``messages`` without this turn's index (a new request where it was
-        taken out; every other message is the original object)."""
+        """``messages`` as the conversation keeps them: without this turn's
+        index and without note text (:func:`_redacted`). A new message where
+        something changed; every other message is the original object."""
         if self.index is None:
             return messages
         out: list[ModelMessage] = []
         for message in messages:
-            if isinstance(message, ModelRequest) and any(
-                    isinstance(p, UserPromptPart) and not isinstance(p.content, str)
-                    and self.index in p.content for p in message.parts):
-                message = replace(message, parts=[
-                    replace(p, content=[i for i in p.content if i != self.index])
-                    if isinstance(p, UserPromptPart) and not isinstance(p.content, str)
-                    else p for p in message.parts])
+            if isinstance(message, (ModelRequest, ModelResponse)):
+                parts = [self._kept(p) for p in message.parts]
+                if any(a is not b for a, b in zip(parts, message.parts)):
+                    message = replace(message, parts=parts)
             out.append(message)
         return out
+
+    def _kept(self, part: Any) -> Any:
+        if isinstance(part, UserPromptPart) and not isinstance(part.content, str) \
+                and self.index in part.content:
+            return replace(part, content=[i for i in part.content if i != self.index])
+        return _redacted(part)
+
+
+def _redacted(part: Any) -> Any:
+    """``part`` without note text, or ``part`` itself when it holds none."""
+    name = getattr(part, "tool_name", None)
+    if name not in TOOL_NAMES:
+        return part
+    if isinstance(part, ToolCallPart) and name == "memory_save":
+        args = part.args
+        if isinstance(args, str):
+            try:
+                args = json.loads(args)
+            except ValueError:
+                args = None
+        if not isinstance(args, dict):  # unreadable arguments are not kept
+            return replace(part, args={})
+        return replace(part, args={**args, "content": REDACTED}) if "content" in args else part
+    if isinstance(part, ToolReturnPart) and isinstance(part.content, dict):
+        content = part.content
+        if name == "memory_read" and "content" in content:
+            return replace(part, content={**content, "content": REDACTED})
+        if name == "memory_list" and isinstance(content.get("notes"), list):
+            notes = [{**n, "summary": REDACTED} if isinstance(n, dict) else n
+                     for n in content["notes"]]
+            return replace(part, content={**content, "notes": notes})
+    if isinstance(part, RetryPromptPart) and not isinstance(part.content, str):
+        return replace(part, content=REFUSED_ARGS)
+    return part
 
 
 INACTIVE = MemoryTurn()
@@ -332,3 +396,29 @@ async def for_turn(*, wanted: bool, principal: str, scope: str | None,
                         emit=emit)
     return MemoryTurn(toolsets=[MemoryTools(ctx).toolset()], instructions=INSTRUCTIONS,
                       index=index)
+
+
+def _conflict(exc: BaseException) -> bool:
+    """Whether ``exc`` is pydantic-ai's refusal of a second tool of one of
+    the memory tools' names (an ``ExceptionGroup`` is looked into)."""
+    if isinstance(exc, BaseExceptionGroup):
+        return any(_conflict(e) for e in exc.exceptions)
+    return isinstance(exc, UserError) and _CONFLICT.search(str(exc)) is not None
+
+
+async def run_turn(call: Callable[[MemoryTurn], Awaitable[Any]], memory: MemoryTurn, *,
+                   agent: str, fresh: Callable[[], bool]) -> tuple[Any, MemoryTurn]:
+    """``call(memory)``, the turn's run; when the agent's own tools hold a
+    tool named like a memory tool (pydantic-ai refuses the run before the
+    first model request), the run once more without memory, with one
+    WARNING naming ``agent``. ``fresh`` says whether nothing was shown yet;
+    otherwise the refusal is raised as it is. Answers the result and the
+    memory the run had."""
+    try:
+        return await call(memory), memory
+    except Exception as exc:
+        if memory is INACTIVE or not _conflict(exc) or not fresh():
+            raise
+    logger.warning("webchat: agent '%s' has a tool named like a memory tool; this turn "
+                   "runs without memory", agent)
+    return await call(INACTIVE), INACTIVE

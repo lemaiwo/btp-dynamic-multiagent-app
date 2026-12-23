@@ -45,6 +45,10 @@ async def _clean():
             await s.execute(delete(model))
         await s.commit()
     yield
+    async with SessionLocal() as s:
+        for model in (ChatMemoryNote, ChatUserSettings):
+            await s.execute(delete(model))
+        await s.commit()
 
 
 def tools(principal: str = ALICE, scope: str = "orchestrator") -> tuple[mt.MemoryTools, list]:
@@ -166,3 +170,165 @@ async def test_the_index_of_an_empty_memory_says_so():
     async with SessionLocal() as s:
         block = await mt.index_block(s, ALICE, "orchestrator")
     assert "no notes yet" in block
+
+
+# ---------------------------------------------------------------------------
+# The scope of a turn (finding M1)
+# ---------------------------------------------------------------------------
+def _admin_target(name: str, chat_memory: int = 1) -> Any:
+    from types import SimpleNamespace
+    return SimpleNamespace(kind="admin", name=name,
+                           admin_row=SimpleNamespace(chat_memory=chat_memory))
+
+
+def test_the_scope_of_an_admin_agent_with_a_spaced_name():
+    assert mt.scope_of(_admin_target("ABAP Development Agent")) == \
+        "admin:ABAP Development Agent"
+    assert mt.scope_of(_admin_target("ABAP Development Agent", 0)) is None
+
+
+def test_a_scope_the_store_would_refuse_gives_no_memory():
+    """A name the admin rule would not allow (a hand-written row): no tools
+    whose every save fails, no memory at all."""
+    assert mt.scope_of(_admin_target("a/b")) is None
+    assert mt.scope_of(_admin_target("x" * 65)) is None
+
+
+async def test_a_spaced_admin_scope_saves():
+    t, events = tools(scope="admin:ABAP Development Agent")
+    out = await t.save("Landscape", "The dev one.")
+    assert out["saved"] == "created" and events[0]["scope"] == "admin:ABAP Development Agent"
+
+
+# ---------------------------------------------------------------------------
+# What the stored turn keeps (finding M2)
+# ---------------------------------------------------------------------------
+def _turn_messages() -> list:
+    from pydantic_ai.messages import (
+        ModelRequest,
+        ModelResponse,
+        RetryPromptPart,
+        TextPart,
+        ToolCallPart,
+        ToolReturnPart,
+        UserPromptPart,
+    )
+    return [
+        ModelRequest(parts=[UserPromptPart(content=["<memory-index>x</memory-index>", "Hi"])]),
+        ModelResponse(parts=[
+            ToolCallPart("memory_save", {"title": "Role", "content": SECRET}, "c1"),
+            ToolCallPart("memory_save", '{"title": "Role", "content": "%s"}' % SECRET, "c2"),
+            ToolCallPart("memory_read", {"note_id": "n1"}, "c3"),
+            ToolCallPart("memory_list", {}, "c4"),
+            ToolCallPart("memory_save", "not json " + SECRET, "c6"),
+            ToolCallPart("other_tool", {"content": "kept"}, "c5"),
+        ]),
+        ModelRequest(parts=[
+            ToolReturnPart("memory_save", {"note_id": "n1", "title": "Role", "scope": "agent",
+                                           "saved": "created"}, "c1"),
+            ToolReturnPart("memory_read", {"note_id": "n1", "title": "Role",
+                                           "content": SECRET}, "c3"),
+            ToolReturnPart("memory_list", {"notes": [{"note_id": "n1", "title": "Role",
+                                                      "summary": SECRET}]}, "c4"),
+            RetryPromptPart(content=[{"type": "string_type", "loc": ("content",),
+                                      "msg": "x", "input": SECRET}],
+                            tool_name="memory_save", tool_call_id="c6"),
+            ToolReturnPart("other_tool", {"content": "kept"}, "c5"),
+        ]),
+        ModelResponse(parts=[TextPart("Done.")]),
+    ]
+
+
+def test_the_stored_turn_keeps_no_note_text():
+    from pydantic_ai.messages import ModelMessagesTypeAdapter
+    memory = mt.MemoryTurn(index="<memory-index>x</memory-index>")
+    messages = _turn_messages()
+    stored = memory.stored(messages)
+    dumped = ModelMessagesTypeAdapter.dump_json(stored).decode()
+    assert SECRET not in dumped and "<memory-index>" not in dumped
+    assert dumped.count(mt.REDACTED) == 4  # two save calls, one read, one list summary
+    assert mt.REFUSED_ARGS in dumped
+    assert '"title":"Role"' in dumped and '"kept"' in dumped
+    # A message without note text is the original object.
+    assert stored[-1] is messages[-1] and stored[1] is not messages[1]
+
+
+def test_an_inactive_turn_stores_what_it_got():
+    messages = _turn_messages()
+    assert mt.INACTIVE.stored(messages) is messages
+
+
+# ---------------------------------------------------------------------------
+# What a preview keeps (findings M2, m3)
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("tool,content,line", [
+    ("memory_list", {"notes": [{}, {}]}, "memory_list: 2 notes"),
+    ("memory_list", {"notes": [{}]}, "memory_list: 1 note"),
+    ("memory_read", {"note_id": "n", "content": SECRET}, "memory_read: 1 note"),
+    ("memory_save", {"note_id": "n", "title": SECRET}, "memory_save: saved"),
+    ("memory_delete", {"deleted": True, "note_id": "n"}, "memory_delete: deleted"),
+    ("memory_save", mt._error("memory_full"), "error: memory_full"),
+    ("memory_read", {"error": {"code": SECRET}}, "error: memory_unavailable"),
+    ("memory_read", SECRET, "memory_read: no result"),
+])
+def test_the_activity_lines_are_fixed(tool, content, line):
+    from types import SimpleNamespace
+
+    from agents.registry import _short_tool_output
+    from agents.webchat.memory_activity import activity_summary
+    assert activity_summary(tool, content) == line
+    assert _short_tool_output(SimpleNamespace(tool_name=tool, content=content)) == line
+    assert activity_summary("other_tool", content) is None
+
+
+@pytest.mark.parametrize("args,shown", [
+    ({"title": "Role " + SECRET, "content": SECRET, "scope": "shared"},
+     {"scope": "shared", "title": f"<{len('Role ' + SECRET)} chars>",
+      "content": f"<{len(SECRET)} chars>"}),
+    ({"note_id": "0b5c6c51-8d6b", "scope": SECRET}, {"note_id": "0b5c6c51-8d6b"}),
+    ({"note_id": SECRET}, {}),
+    ('{"content": "%s"}' % SECRET, {"content": f"<{len(SECRET)} chars>"}),
+    ("not json " + SECRET, f"<{len('not json ' + SECRET)} chars>"),
+    ([SECRET], f"<{len(SECRET) + 4} chars>"),  # '["…"]': the JSON's length
+])
+def test_the_argument_preview_keeps_no_note_text(args, shown):
+    from agents.run_activity import _detail_for, redact_args
+    assert redact_args("memory_save", args) == shown
+    assert SECRET not in _detail_for("memory_save", args)
+    assert redact_args("other_tool", args) is args
+
+
+# ---------------------------------------------------------------------------
+# A tool of the same name (finding n1)
+# ---------------------------------------------------------------------------
+async def test_a_name_clash_runs_the_turn_again_without_memory(caplog):
+    from pydantic_ai.exceptions import UserError
+    active = mt.MemoryTurn(toolsets=["x"], instructions="i", index="ix")
+    seen: list[mt.MemoryTurn] = []
+
+    async def call(memory):
+        seen.append(memory)
+        if memory is active:
+            raise UserError("Function toolset defines a tool whose name conflicts with "
+                            "existing tool from MCP server: 'memory_list'. Rename it.")
+        return "ok"
+
+    with caplog.at_level("WARNING"):
+        result, used = await mt.run_turn(call, active, agent="btp-admin", fresh=lambda: True)
+    assert (result, used, seen) == ("ok", mt.INACTIVE, [active, mt.INACTIVE])
+    assert "btp-admin" in caplog.text and "without memory" in caplog.text
+
+
+@pytest.mark.parametrize("message,fresh", [
+    ("conflicts with existing tool from x: 'memory_list'", False),  # something was shown
+    ("conflicts with existing tool from x: 'create_word_document'", True),  # not ours
+])
+async def test_other_refusals_are_raised(message, fresh):
+    from pydantic_ai.exceptions import UserError
+    active = mt.MemoryTurn(toolsets=["x"], instructions="i", index="ix")
+
+    async def call(memory):
+        raise UserError(message)
+
+    with pytest.raises(UserError):
+        await mt.run_turn(call, active, agent="a", fresh=lambda: fresh)

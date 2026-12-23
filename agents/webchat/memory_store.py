@@ -61,9 +61,11 @@ CONTENT_CONTROL = ("content: control characters other than line feed and tab are
 FULL = f"This memory is full ({MAX_NOTES} notes)"
 
 _CONTENT_KEEP = frozenset("\n\t")
-# The name or id after ``admin:`` / ``mine:``: printable, no separator or
-# control character (a stored ref is never longer than the column).
-_REF_VALUE = re.compile(r"[^\s\x00-\x1f\x7f]+")
+# The part after ``admin:``: the admin agent name rule (``AgentPayload.name``
+# in agents/admin.py: spaces allowed, the shipped seed has such a name), not
+# blank. After ``mine:``: a personal agent's id (``agents.db._chat_uuid``).
+_ADMIN_NAME = re.compile(r"[a-zA-Z0-9_\- ]{1,64}")
+_MINE_ID = re.compile(r"[0-9a-f-]{1,36}")
 
 
 def memory_enabled_feature() -> bool:
@@ -131,9 +133,11 @@ def scope_kind(scope: Any) -> str | None:
         return None
     if scope in (SHARED, ORCHESTRATOR):
         return scope
-    for prefix, kind in ((ADMIN_PREFIX, "admin"), (MINE_PREFIX, "mine")):
-        if scope.startswith(prefix) and _REF_VALUE.fullmatch(scope[len(prefix):]):
-            return kind
+    if scope.startswith(ADMIN_PREFIX):
+        name = scope[len(ADMIN_PREFIX):]
+        return "admin" if _ADMIN_NAME.fullmatch(name) and name.strip() else None
+    if scope.startswith(MINE_PREFIX) and _MINE_ID.fullmatch(scope[len(MINE_PREFIX):]):
+        return "mine"
     return None
 
 

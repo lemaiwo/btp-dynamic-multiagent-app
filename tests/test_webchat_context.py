@@ -315,6 +315,9 @@ def test_measured_tokens_reads_the_last_response():
 # GET /context
 # ---------------------------------------------------------------------------
 async def test_the_context_of_a_personal_agent(client, monkeypatch, real_agents_and_mcp):
+    # The exact estimate below is without agent memory (its instructions and
+    # index count in the estimate: tests/test_webchat_memory_turn.py).
+    monkeypatch.setenv("CHAT_MEMORY", "0")
     model = Recorder()
     use_registry(monkeypatch, real_agents_and_mcp, model)
     await admin_skill("abap-review", "ADMIN SKILL BODY")

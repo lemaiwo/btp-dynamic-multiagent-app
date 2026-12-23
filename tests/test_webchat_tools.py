@@ -345,7 +345,9 @@ async def test_the_context_lists_connector_entries(client):
         {"kind": "connector", "name": "builtin:jira", "agent": "jira-tools"},
         {"kind": "connector", "name": "arc1.example.org", "agent": "abap-tools"},
     ]
-    assert out["tools"][-1]["kind"] == "connector"
+    # The connectors come after the other tools (agent memory's own four, when it
+    # is on, come last of all).
+    assert [t for t in out["tools"] if t["kind"] != "memory"][-1]["kind"] == "connector"
 
 
 async def test_an_advanced_tool_source_makes_the_agent_unknown_in_a_basic_conversation(client):

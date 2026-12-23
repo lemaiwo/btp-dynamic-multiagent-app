@@ -28,7 +28,7 @@ use_test_database()
 os.environ.pop("VCAP_SERVICES", None)
 os.environ.pop("VCAP_APPLICATION", None)
 
-from agents import auth  # noqa: E402
+from agents import access, auth  # noqa: E402
 from agents.auth import current_jwt, current_principal  # noqa: E402
 from agents.db import (  # noqa: E402
     AgentConfig,
@@ -99,10 +99,11 @@ async def _clean(monkeypatch):
     auth._validator, auth._validator_checked = saved
 
 
-async def admin_agent(name: str) -> None:
+async def admin_agent(name: str, chat_memory: int = 1, tier: str = "basic") -> None:
     async with SessionLocal() as s:
         s.add(AgentConfig(name=name, description="d", instructions="i",
-                          mcp_url="https://mcp.example/mcp", enabled=1, expose_chat=1))
+                          mcp_url="https://mcp.example/mcp", enabled=1, expose_chat=1,
+                          chat_memory=chat_memory, tier=tier))
         await s.commit()
 
 
@@ -132,7 +133,7 @@ async def test_an_empty_memory(client):
     out = (await client.get(URL)).json()
     assert out == {"enabled": True, "limits": {"notes": 50, "content": 4000, "title": 80},
                    "scopes": [{"scope": "shared", "kind": "shared", "name": "About me",
-                               "exists": True, "notes": []}]}
+                               "exists": True, "active": True, "notes": []}]}
 
 
 async def test_crud_and_the_listing(client):
@@ -149,12 +150,13 @@ async def test_crud_and_the_listing(client):
     async with SessionLocal() as s:
         await ms.create_note(s, ALICE, "admin:gone", "Old", "x", updated_by=ms.BY_AGENT)
     listed = (await client.get(URL)).json()["scopes"]
-    assert [(x["scope"], x["kind"], x["name"], x["exists"]) for x in listed] == [
-        ("shared", "shared", "About me", True),
-        ("orchestrator", "orchestrator", "Orchestrator", True),
-        ("admin:btp-admin", "admin", "btp-admin", True),
-        ("admin:gone", "admin", "gone", False),
-        (f"mine:{mine}", "mine", "Helper", True),
+    assert [(x["scope"], x["kind"], x["name"], x["exists"], x["active"])
+            for x in listed] == [
+        ("shared", "shared", "About me", True, True),
+        ("orchestrator", "orchestrator", "Orchestrator", True, True),
+        ("admin:btp-admin", "admin", "btp-admin", True, True),
+        ("admin:gone", "admin", "gone", False, False),
+        (f"mine:{mine}", "mine", "Helper", True, True),
     ]
     assert set(listed[0]["notes"][0]) == {"id", "title", "summary", "updated_at", "updated_by"}
     got = await client.get(f"{URL}/notes/{note['id']}")
@@ -241,3 +243,56 @@ async def test_deleting_a_personal_agent_deletes_its_notes(client):
     assert (await client.delete(f"{API}/my/agents/{mine}")).status_code == 204
     async with SessionLocal() as s:
         assert [n.scope for n in await ms.list_notes(s, ALICE)] == ["shared"]
+
+
+async def test_an_admin_agent_with_a_spaced_name_is_a_memory_scope(client):
+    """Admin agent names may hold spaces (the admin name rule; the seed has
+    one): add a note, list it, delete the scope."""
+    await admin_agent("ABAP Development Agent")
+    scope = "admin:ABAP Development Agent"
+    r = await post(client, scope=scope)
+    assert r.status_code == 201, r.text
+    listed = (await client.get(URL)).json()["scopes"]
+    assert [(x["scope"], x["name"], x["exists"], x["active"]) for x in listed][1] == (
+        scope, "ABAP Development Agent", True, True)
+    assert (await client.delete(URL, params={"scope": scope})).status_code == 204
+    assert [x["scope"] for x in (await client.get(URL)).json()["scopes"]] == ["shared"]
+
+
+@pytest.mark.parametrize("scope", ["admin:   ", "admin:a/b", "admin:" + "a" * 65,
+                                   "mine:not-an-id!", "mine:ABC"])
+async def test_a_scope_of_another_form_is_refused(client, scope):
+    r = await post(client, scope=scope)
+    assert r.status_code == 422
+    assert r.json() == {"detail": "scope: not a memory you can write to"}
+    r = await client.delete(URL, params={"scope": scope})
+    assert r.status_code == 422 and r.json() == {"detail": "scope: not a memory scope"}
+
+
+async def test_an_agent_with_memory_off_is_kept_but_not_active(client):
+    """Notes stay listed (exists), no turn reads them (active false): no new
+    note, but the existing ones can be edited and deleted."""
+    await admin_agent("quiet", chat_memory=0)
+    async with SessionLocal() as s:
+        nid = (await ms.create_note(s, ALICE, "admin:quiet", "Old", "x",
+                                    updated_by=ms.BY_AGENT)).id
+    [_, quiet] = (await client.get(URL)).json()["scopes"]
+    assert (quiet["exists"], quiet["active"]) == (True, False)
+    r = await post(client, scope="admin:quiet")
+    assert r.status_code == 422 and r.json() == {"detail": "scope: not a memory you can write to"}
+    r = await client.put(f"{URL}/notes/{nid}", json={"title": "Old", "content": "y"})
+    assert r.status_code == 200
+    assert (await client.delete(f"{URL}/notes/{nid}")).status_code == 204
+
+
+async def test_an_agent_above_the_callers_tier_is_not_active(client, monkeypatch):
+    await admin_agent("dev-agent", tier="advanced")
+    async with SessionLocal() as s:
+        await ms.create_note(s, ALICE, "admin:dev-agent", "Old", "x", updated_by=ms.BY_AGENT)
+    assert (await post(client, scope="admin:dev-agent")).status_code == 201
+    monkeypatch.setattr(access, "caller_is_developer", lambda: False)
+    [_, dev] = (await client.get(URL)).json()["scopes"]
+    assert (dev["exists"], dev["active"]) == (True, False)
+    r = await post(client, scope="admin:dev-agent")
+    assert r.status_code == 422 and r.json() == {"detail": "scope: not a memory you can write to"}
+    assert (await post(client, scope="orchestrator")).status_code == 201
