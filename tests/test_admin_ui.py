@@ -4252,17 +4252,19 @@ assert.ok(errText({ detail: [{ loc: ['body', 'mcp_servers', 0], type: 'value_err
               repr(tier_hint))
         check("openAgentModal() resets the invoke fields", "setInvokeForm(null)" in js)
 
-        print("\n== agent share_tools (Tools usable by personal agents) ==")
-        check("saveAgent() sends share_tools",
-              re.search(r"\bshare_tools\s*:", save_agent_body) is not None,
-              "share_tools: not found as an object key in saveAgent()")
-        check("share_tools checkbox input#agent-share-tools",
-              find(coll, "input", id="agent-share-tools") is not None)
-        share_hint = find(coll, "p", id="agent-share-tools-hint")
-        check("share_tools hint names personal agents and approving",
-              share_hint is not None and "personal agent" in share_hint[2]
-              and "approves pull requests" in share_hint[2],
-              repr(share_hint))
+        print("\n== agent offered as connector (2.66.0: no share-tools switch) ==")
+        check("saveAgent() no longer sends share_tools",
+              re.search(r"\bshare_tools\s*:", save_agent_body) is None,
+              "share_tools: still an object key in saveAgent()")
+        check("no share-tools checkbox any more",
+              find(coll, "input", id="agent-share-tools") is None)
+        connectors_note = find(coll, "p", id="agent-connectors-note")
+        check("the fixed note points to Connectors in the UI5 admin",
+              connectors_note is not None
+              and connectors_note[2].strip() == "Chat users get tools through Connectors (UI5 admin).",
+              repr(connectors_note))
+        check("the offered-as line p#agent-offered-as",
+              find(coll, "p", id="agent-offered-as") is not None)
 
         print("\n== agent channel_safe (Safe for channels) ==")
         check("saveAgent() sends channel_safe",
@@ -6009,7 +6011,7 @@ const dom = new JSDOM(`<!doctype html><html><body>
   <input type="checkbox" id="agent-enabled"><input type="checkbox" id="agent-expose-chat">
   <select id="agent-tier"><option value="basic">Basic</option>
     <option value="advanced">Advanced</option></select>
-  <input type="checkbox" id="agent-share-tools">
+  <p id="agent-offered-as"></p>
   <input type="checkbox" id="agent-channel-safe">
   <input type="checkbox" id="agent-chat-memory">
   <input type="checkbox" id="agent-expose-api"><input id="agent-api-slug">
@@ -6057,37 +6059,42 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     assert.strictEqual(calls.length, 1, 'one request');
     assert.deepStrictEqual(calls[0].slice(0, 2), ['/admin/api/agents/9', 'PUT']);
     assert.strictEqual(JSON.parse(calls[0][2]).tier, 'advanced');
-    // share_tools is always sent as a boolean: off as loaded (absent)...
-    assert.strictEqual(JSON.parse(calls[0][2]).share_tools, false);
+    // share_tools is never sent (2.66.0: the server derives it) ...
+    assert.ok(!('share_tools' in JSON.parse(calls[0][2])));
+    assert.ok(!('offered_as' in JSON.parse(calls[0][2])));
+    // ... and an agent loaded without offered_as shows none.
+    assert.strictEqual(byId('agent-offered-as').textContent, 'Offered as connector: none');
     // channel_safe likewise: off as loaded (absent).
     assert.strictEqual(JSON.parse(calls[0][2]).channel_safe, false);
     // chat_memory defaults on: an agent loaded without the key is on.
     assert.strictEqual(byId('agent-chat-memory').checked, true);
     assert.strictEqual(JSON.parse(calls[0][2]).chat_memory, true);
-    // ... and true once the admin ticks the checkbox.
-    byId('agent-share-tools').checked = true;
+    // ... and channel_safe true once the admin ticks the checkbox.
     byId('agent-channel-safe').checked = true;
     calls = [];
     await saveAgent();
-    assert.strictEqual(JSON.parse(calls[0][2]).share_tools, true);
+    assert.ok(!('share_tools' in JSON.parse(calls[0][2])));
     assert.strictEqual(JSON.parse(calls[0][2]).channel_safe, true);
-    // A sharing agent loads with the box ticked.
+    // An agent offered as connectors shows their slugs, as text.
     global.fetch = async (url, opts) => { calls.push([url, opts && opts.method, opts && opts.body]);
         return { ok: true, status: 200, json: async () => Object.assign({}, AGENT,
-            { share_tools: true, channel_safe: true }) }; };
-    byId('agent-share-tools').checked = false;
+            { share_tools: true, offered_as: ['helpdesk_tools', '<b>x</b>'], channel_safe: true }) }; };
     byId('agent-channel-safe').checked = false;
     await editAgent(9);
-    assert.strictEqual(byId('agent-share-tools').checked, true);
+    assert.strictEqual(byId('agent-offered-as').textContent,
+        'Offered as connector: helpdesk_tools, <b>x</b>');
+    assert.strictEqual(byId('agent-offered-as').querySelector('b'), null, 'a slug is text, never markup');
     assert.strictEqual(byId('agent-channel-safe').checked, true);
-    // An untouched save sends it back.
+    // An untouched save sends channel_safe back, and neither share_tools nor offered_as.
     calls = [];
     await saveAgent();
     assert.strictEqual(JSON.parse(calls[0][2]).channel_safe, true);
+    assert.ok(!('share_tools' in JSON.parse(calls[0][2])));
+    assert.ok(!('offered_as' in JSON.parse(calls[0][2])));
     global.fetch = async (url, opts) => { calls.push([url, opts && opts.method, opts && opts.body]);
         return { ok: true, status: 200, json: async () => AGENT }; };
     await editAgent(9);
-    assert.strictEqual(byId('agent-share-tools').checked, false);
+    assert.strictEqual(byId('agent-offered-as').textContent, 'Offered as connector: none');
     assert.strictEqual(byId('agent-channel-safe').checked, false);
     // An agent stored with chat_memory false loads off and sends false.
     global.fetch = async (url, opts) => { calls.push([url, opts && opts.method, opts && opts.body]);
@@ -6115,11 +6122,11 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
 
     // 3. New agent: the select is reset and the POST sends basic.
     byId('agent-tier').value = 'advanced';
-    byId('agent-share-tools').checked = true;
+    byId('agent-offered-as').textContent = 'Offered as connector: stale';
     byId('agent-channel-safe').checked = true;
     await openAgentModal();
     assert.strictEqual(byId('agent-tier').value, 'basic');
-    assert.strictEqual(byId('agent-share-tools').checked, false);
+    assert.strictEqual(byId('agent-offered-as').textContent, 'Offered as connector: none');
     assert.strictEqual(byId('agent-channel-safe').checked, false);
     assert.strictEqual(byId('agent-chat-memory').checked, true);
     byId('agent-name').value = 'new-one';
@@ -6131,7 +6138,7 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     const sent = JSON.parse(calls[0][2]);
     assert.ok('tier' in sent);
     assert.strictEqual(sent.tier, 'basic');
-    assert.strictEqual(sent.share_tools, false);
+    assert.ok(!('share_tools' in sent));
     assert.strictEqual(sent.channel_safe, false);
     assert.strictEqual(sent.chat_memory, true);
 
@@ -6149,9 +6156,9 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
     assert.strictEqual(rows[0].querySelector('.tier-tag').textContent, 'Advanced');
     assert.strictEqual(rows[1].querySelectorAll('.tier-tag').length, 0);
     assert.strictEqual(rows[2].querySelectorAll('.tier-tag').length, 0);
-    // ... and a "Shared tools" tag only for an agent with share_tools true.
+    // ... and a "Connector" tag only for an agent a connector offers (share_tools, derived).
     assert.strictEqual(rows[0].querySelectorAll('.share-tools-tag').length, 0);
-    assert.strictEqual(rows[1].querySelector('.share-tools-tag').textContent, 'Shared tools');
+    assert.strictEqual(rows[1].querySelector('.share-tools-tag').textContent, 'Connector');
     assert.strictEqual(rows[2].querySelectorAll('.share-tools-tag').length, 0);
     // ... and a "Channels" tag only for an agent with channel_safe true.
     assert.strictEqual(rows[0].querySelectorAll('.channel-safe-tag').length, 0);
@@ -6172,7 +6179,7 @@ const AGENT = { id: 9, name: 'abap-dev', description: 'x', instructions: 'y',
                     ["node", tier_harness_path], capture_output=True, text=True, timeout=30,
                 )
                 check(
-                    "tier + share_tools + channel_safe + chat_memory fields: load, tags, save sends them, new agent sends basic / false",
+                    "tier + offered_as + channel_safe + chat_memory fields: load, tags, save sends them (never share_tools), new agent sends basic / false",
                     result.returncode == 0 and "tier field scenarios passed" in result.stdout,
                     (result.stdout + result.stderr).strip()[:800],
                 )
