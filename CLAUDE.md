@@ -5243,7 +5243,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     attendees' free/busy) and `Calendars.ReadWrite` in place of `Calendars.Read`
     only while `allow_write` is true; `gmail`: `gmail.readonly` and
     `gmail.compose`. A token whose stored scope lacks one of them is
-    `needs_consent` (sign in again). An executor whose stored sign-in lacks
+    `needs_consent` (sign in again); for a `connector:microsoft:` key only, a
+    granted `<X>.ReadWrite` serves a wanted `<X>.Read` and `<X>.ReadWrite.Shared`
+    a wanted `<X>.Read.Shared` (`signin.lacks_consent(..., server_key=)`, passed by
+    `status_for`), so switching an entry's writes off asks no new sign-in; every
+    other key is compared literally. An executor whose stored sign-in lacks
     `Calendars.ReadWrite` (calendar) or `Mail.Send` (mail) answers
     `sign_in_required` before anything is sent (`graph_http.lacks_write_consent`,
     judged only when a scope is recorded; the sign-in was made before the entry
