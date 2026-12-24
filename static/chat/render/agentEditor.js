@@ -4,10 +4,11 @@
 // skills (Mine, Admin · read-only), the admin agents it may consult and the
 // model; for a developer (addendum d) the "Deep agent tools" toggle and the
 // advanced agents in "May consult", each with the Developer badge, which a
-// non-developer never sees. Addendum (g): "Tools from admin agents", the
-// catalogue's tool sources (at most 5), each with its connector labels and
-// an "Advanced" tag; an advanced one is disabled with a hint for a
-// non-developer. Client checks mirror the limits with fixed
+// non-developer never sees. Connectors (when the page offers them): "All my
+// connectors" (the stored null) or "Only these", a pick of at most 10 of the
+// user's connectors; it replaced "Tools from admin agents" (an agent that
+// still carries the old `tools` key loads; the key is no longer sent).
+// Client checks mirror the limits with fixed
 // texts; a server 422 marks the field, a 409 marks the name. Names and
 // descriptions of the catalogue are inserted as text nodes only. Above the
 // fields of an agent, "Describe your agent" and Draft (POST /my/agents/draft)
@@ -16,7 +17,8 @@
 
 import * as api from '../api.js';
 import { LIMITS, TEXTS, validateAgent, validateSkill, takenNames, fieldErrors, isAdvanced, advancedAgentNames,
-  toolSources, toolSourceLabel, advancedToolNames, validateDraft } from '../myagents.js';
+  validateDraft } from '../myagents.js';
+import { TEXTS as CTEXTS, LIMITS as CLIMITS, typeLabel, validateAgentConnectors } from '../connectors.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -94,63 +96,83 @@ export function advancedTag() {
   return b;
 }
 
+let groupSeq = 0;
+
 /**
- * The tool sources of the catalogue as checkboxes (addendum g): the label
- * is "name · connector, connector", the description below it, an advanced
- * source carries the "Advanced" tag and, for a non-developer, is disabled
- * with the fixed hint. A 6th tick is undone with the fixed limit text.
- * A stored name the catalogue no longer lists is said in one note and
- * dropped on save (the server would refuse it).
+ * The Connectors of a personal agent: "All my connectors" (null: every
+ * connector the user enabled, now and later) or "Only these" (the ticked ids,
+ * at most 10). `items` are the user's connectors (GET /my/connectors,
+ * normalized); one not enabled on the page is marked so. A stored id the list
+ * no longer holds is said in one note and dropped on save.
  */
-function toolGroup(sources, picked, developer) {
-  const fs = el('fieldset', 'check-group tools-group');
-  const lg = el('legend', null, 'Tools from admin agents');
-  lg.appendChild(lock());
-  fs.appendChild(lg);
-  if (!sources.length) fs.appendChild(el('p', 'check-empty', 'The admin shares no tools right now.'));
+function connectorGroup(items, value) {
+  const gid = `conn-${++groupSeq}`;
+  const fs = el('fieldset', 'check-group connectors-group');
+  fs.appendChild(el('legend', null, CTEXTS.agent_field));
+  const picked = new Set(Array.isArray(value) ? value.map(String) : []);
+  const modes = el('div', 'connector-modes');
+  const radio = (val, label, checked) => {
+    const row = el('label', 'check radio');
+    const r = document.createElement('input');
+    r.type = 'radio';
+    r.name = gid;
+    r.value = val;
+    r.checked = checked;
+    row.append(r, el('span', 'check-name', label));
+    modes.appendChild(row);
+    return r;
+  };
+  const all = radio('all', CTEXTS.agent_all, !Array.isArray(value));
+  const some = radio('some', CTEXTS.agent_some, Array.isArray(value));
+  fs.appendChild(modes);
+  const list = el('div', 'connector-picks');
+  if (!items.length) list.appendChild(el('p', 'check-empty', CTEXTS.agent_none_offered));
   const boxes = [];
   const err = el('p', 'field-error');
   err.hidden = true;
   const setError = (text) => { err.textContent = text || ''; err.hidden = !text; fs.classList.toggle('invalid', !!text); };
-  for (const src of sources) {
-    const advanced = src.tier === 'advanced';
-    const locked = advanced && !developer;
-    const row = el('label', locked ? 'check disabled' : 'check');
+  for (const it of items) {
+    const row = el('label', 'check');
     const box = document.createElement('input');
     box.type = 'checkbox';
-    box.value = src.name;
-    box.checked = picked.has(src.name) && !locked;
-    box.disabled = locked;
+    box.value = it.id;
+    box.checked = picked.has(it.id);
     const text = el('span', 'check-text');
-    const nm = el('span', 'check-name', toolSourceLabel(src));
-    if (advanced) { nm.appendChild(document.createTextNode(' ')); nm.appendChild(advancedTag()); }
+    const nm = el('span', 'check-name', `${it.name} \u00b7 ${typeLabel(it.type)}`);
+    if (it.audience === 'advanced') { nm.appendChild(document.createTextNode(' ')); nm.appendChild(advancedTag()); }
     text.appendChild(nm);
-    if (src.description) text.appendChild(el('span', 'check-desc', src.description));
-    if (locked) {
-      const hint = el('span', 'check-hint', TEXTS.tools_advanced);
-      hint.id = `tool-hint-${++fieldSeq}`;
-      box.setAttribute('aria-describedby', hint.id);
-      text.appendChild(hint);
-    }
+    if (it.description) text.appendChild(el('span', 'check-desc', it.description));
+    if (!it.enabled) text.appendChild(el('span', 'check-hint', CTEXTS.agent_not_enabled));
     box.addEventListener('change', () => {
-      if (box.checked && boxes.filter((b) => b.checked).length > LIMITS.tools) {
+      if (box.checked && boxes.filter((b) => b.checked).length > CLIMITS.agent) {
         box.checked = false;
-        setError(TEXTS.tools);
+        setError(CTEXTS.agent_limit);
         return;
       }
       setError('');
     });
     row.append(box, text);
-    fs.appendChild(row);
+    list.appendChild(row);
     boxes.push(box);
   }
-  const listed = new Set(sources.map((s) => s.name));
-  const gone = [...picked].filter((n) => !listed.has(n)).length;
-  if (gone) fs.appendChild(el('p', 'check-note', `${gone} tool ${gone === 1 ? 'source is' : 'sources are'} no longer shared and will be removed when you save.`));
+  fs.appendChild(list);
+  const sync = () => {
+    const on = some.checked;
+    for (const b of boxes) b.disabled = !on;
+    list.classList.toggle('disabled', !on);
+    setError('');
+  };
+  all.addEventListener('change', sync);
+  some.addEventListener('change', sync);
+  sync();
+  const listed = new Set(items.map((i) => i.id));
+  const gone = [...picked].filter((id) => !listed.has(id)).length;
+  if (gone) fs.appendChild(el('p', 'check-note', `${gone} ${gone === 1 ? 'connector is' : 'connectors are'} no longer offered and will be removed when you save.`));
   fs.appendChild(err);
   return {
     wrap: fs,
-    values: () => boxes.filter((b) => b.checked && !b.disabled).map((b) => b.value),
+    control: all,
+    values: () => (all.checked ? null : boxes.filter((b) => b.checked).map((b) => b.value)),
     setError,
   };
 }
@@ -317,7 +339,7 @@ export function createAgentEditor({ notify, onSaved }) {
     formError.hidden = false;
   }
 
-  function openAgent({ agent = null, duplicate = false, catalog, mine, models = [], developer = false }) {
+  function openAgent({ agent = null, duplicate = false, catalog, mine, models = [], developer = false, connectors = null }) {
     const editing = agent && !duplicate ? agent : null;
     const src = agent || {};
     const { body, formError } = frame(editing ? 'Edit agent' : 'New agent', submit, editing ? 'Save changes' : 'Create agent');
@@ -356,8 +378,8 @@ export function createAgentEditor({ notify, onSaved }) {
     const gConsult = checkGroup('May consult · admin agents', consultable.map((a) => ({ value: a.name, name: a.name, description: a.description, badge: isAdvanced(a) })), pickedConsults,
       { emptyText: 'No admin agent is open to chat right now.', lockBadge: true });
 
-    const sources = toolSources(catalog);
-    const gTools = toolGroup(sources, new Set(Array.isArray(src.tools) ? src.tools : []), developer);
+    // Connectors: only when the page offers them (`connectors` is the user's list)
+    const gConn = Array.isArray(connectors) ? connectorGroup(connectors, Array.isArray(src.connectors) ? src.connectors : null) : null;
 
     // Deep agent tools (developers only): plan, scratchpad, sub-agents
     let deepBox = null;
@@ -413,15 +435,19 @@ export function createAgentEditor({ notify, onSaved }) {
     consultBox.appendChild(el('h3', null, 'May consult'));
     consultBox.appendChild(el('p', 'section-sub', `Admin agents this agent can hand a question to. At most ${LIMITS.consults}.`));
     consultBox.appendChild(gConsult.wrap);
-    const toolsBox = el('div', 'panel-section');
-    toolsBox.appendChild(el('h3', null, 'Tools'));
-    toolsBox.appendChild(el('p', 'section-sub', `MCP servers and built-ins the admin shares; the agent calls them itself, with the admin's connections. At most ${LIMITS.tools}.`));
-    toolsBox.appendChild(gTools.wrap);
-    body.append(draftSection, grid, skillsBox, consultBox, toolsBox);
+    body.append(draftSection, grid, skillsBox, consultBox);
+    if (gConn) {
+      const connBox = el('div', 'panel-section');
+      connBox.appendChild(el('h3', null, CTEXTS.agent_field));
+      connBox.appendChild(el('p', 'section-sub', CTEXTS.agent_sub));
+      connBox.appendChild(gConn.wrap);
+      body.appendChild(connBox);
+    }
     if (deepSection) body.appendChild(deepSection);
     body.appendChild(fModel.wrap);
 
-    const fields = { name: fName, description: fDesc, instructions: fInstr, skills: skillsErr, consults: gConsult, tools: gTools, model: fModel };
+    const fields = { name: fName, description: fDesc, instructions: fInstr, skills: skillsErr, consults: gConsult, model: fModel };
+    if (gConn) fields.connectors = gConn;
     if (developer) fields.deep = deepField;
     const read = () => ({
       name: name.value,
@@ -429,7 +455,8 @@ export function createAgentEditor({ notify, onSaved }) {
       instructions: instr.value,
       skills: [...gMine.values(), ...gAdmin.values()].map((v) => { const i = v.indexOf(':'); return { scope: v.slice(0, i), name: v.slice(i + 1) }; }),
       consults: gConsult.values(),
-      tools: gTools.values(),
+      // `connectors` only when the page offers them; the old `tools` is no longer sent
+      ...(gConn ? { connectors: gConn.values() } : {}),
       model: model.value || null,
       // `deep` is sent by a developer only; the server's default is false
       ...(developer ? { deep: deepBox.checked === true } : {}),
@@ -438,7 +465,8 @@ export function createAgentEditor({ notify, onSaved }) {
     async function submit() {
       const form = read();
       const errs = validateAgent({ ...form, models: models.map((m) => m.id) },
-        { taken: takenNames(mine.agents, editing?.id), developer, advancedNames: advancedAgentNames(catalog), advancedTools: advancedToolNames(catalog) });
+        { taken: takenNames(mine.agents, editing?.id), developer, advancedNames: advancedAgentNames(catalog) });
+      if (gConn) { const c = validateAgentConnectors(form.connectors); if (c) errs.connectors = c; }
       let first = null;
       for (const [k, f] of Object.entries(fields)) { f.setError(errs[k] || ''); if (errs[k] && !first) first = f; }
       if (first) { (first.control || gMine.wrap.querySelector('input') || name).focus(); return; }

@@ -655,59 +655,12 @@ console.log('\n== tool sources (addendum g) ==');
   const D = dom.window.HTMLDialogElement.prototype;
   if (!D.showModal) { D.showModal = function () { this.open = true; }; D.close = function () { this.open = false; this.dispatchEvent(new dom.window.Event('close')); }; }
   const { createAgentEditor } = await import('../static/chat/render/agentEditor.js');
-  const notes = [];
-  const saved = [];
-  const editor = createAgentEditor({ notify: (t) => notes.push(t), onSaved: (k, row) => saved.push(row) });
-  const dlg = () => document.querySelector('dialog.panel');
-  const toolBoxes = () => [...dlg().querySelectorAll('.tools-group input[type=checkbox]')];
-  const mine = { agents: [], skills: [] };
-
-  editor.openAgent({ agent: null, catalog, mine, models: [], developer: false });
-  let boxes = toolBoxes();
-  const labels = [...dlg().querySelectorAll('.tools-group .check-name')].map((n) => n.firstChild.textContent);
-  check('editor: the multi-select is built from tool_sources with the connector labels', boxes.length === 3 && labels[1] === 'platform-tickets · builtin:jira, builtin:confluence', JSON.stringify(labels));
-  check('editor: the group is titled "Tools from admin agents"', dlg().querySelector('.tools-group legend').textContent.startsWith('Tools from admin agents'));
-  const advRow = boxes[2].closest('label');
-  check('editor, basic user: the advanced option carries the Advanced tag, is disabled and says why', boxes[2].disabled && advRow.querySelector('.badge.dev').textContent === 'Advanced' && advRow.querySelector('.check-hint').textContent === 'Advanced tools need the developer role' && boxes[2].getAttribute('aria-describedby') === advRow.querySelector('.check-hint').id);
-  check('editor, basic user: the basic options are enabled', !boxes[0].disabled && !boxes[1].disabled);
-  editor.close();
-
-  editor.openAgent({ agent: { id: 'a1', name: 'Quota watcher', description: '', instructions: 'Do', skills: [], consults: [], tools: ['btp-admin', 'abap-developer-deep'], model: null }, catalog, mine, models: [], developer: true });
-  boxes = toolBoxes();
-  check('editor, developer: the advanced option is enabled, no hint', !boxes[2].disabled && !boxes[2].closest('label').querySelector('.check-hint'));
-  check('editor: stored tools are loaded ticked on edit', boxes[0].checked && !boxes[1].checked && boxes[2].checked);
-  // save sends tools
-  let sent = null;
-  let answer = { status: 200, body: {} };
-  globalThis.fetch = async (url, init) => {
-    sent = { url, init };
-    const status = answer.status;
-    return { ok: status < 300, status, headers: { get: () => 'application/json' }, json: async () => answer.body, text: async () => JSON.stringify(answer.body) };
-  };
-  answer = { status: 200, body: { id: 'a1', name: 'Quota watcher', tools: ['btp-admin', 'abap-developer-deep'] } };
-  dlg().querySelector('form').dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
-  await new Promise((r) => setTimeout(r, 20));
-  check('editor: save sends tools', sent && sent.init.method === 'PUT' && eq(JSON.parse(sent.init.body).tools, ['btp-admin', 'abap-developer-deep']), sent && sent.init.body);
-
-  // the 6th tick is refused in the editor
-  const six = { ...catalog, tool_sources: Array.from({ length: 6 }, (_, i) => ({ name: `src-${i}`, description: '', tier: 'basic', connectors: [`builtin:x${i}`] })) };
-  editor.openAgent({ agent: null, catalog: six, mine, models: [], developer: true });
-  boxes = toolBoxes();
-  for (const b of boxes) { b.checked = true; b.dispatchEvent(new dom.window.Event('change')); }
-  const err = dlg().querySelector('.tools-group .field-error');
-  check('editor: a 6th tool source is refused with the fixed text', boxes.filter((b) => b.checked).length === 5 && !boxes[5].checked && !err.hidden && err.textContent === my.TEXTS.tools);
-  editor.close();
-
-  // a server 422 at tools is shown at the field
-  editor.openAgent({ agent: null, catalog, mine, models: [], developer: true });
-  dlg().querySelector('input[type=text]').value = 'Ticket bot';
-  dlg().querySelector('textarea.instructions').value = 'Answer tickets.';
-  toolBoxes()[1].checked = true;
-  answer = { status: 422, body: { detail: [{ loc: ['body', 'tools', 0], msg: 'tools: not a tool source you can use', type: 'value_error' }] } };
-  dlg().querySelector('form').dispatchEvent(new dom.window.Event('submit', { cancelable: true }));
-  await new Promise((r) => setTimeout(r, 20));
-  const terr = dlg().querySelector('.tools-group .field-error');
-  check('editor: a server 422 at tools is shown at that field', sent.init.method === 'POST' && eq(JSON.parse(sent.init.body).tools, ['platform-tickets']) && !terr.hidden && terr.textContent === my.SERVER_TEXTS.tools && dlg().querySelector('.tools-group').classList.contains('invalid'));
+  // The editor's "Tools from admin agents" field was replaced by Connectors
+  // (tests/webchat_connectors_ui.mjs); an older server's `tools` still loads.
+  const editor = createAgentEditor({ notify: () => {}, onSaved: () => {} });
+  editor.openAgent({ agent: { id: 'a1', name: 'Quota watcher', description: '', instructions: 'Do', skills: [], consults: [], tools: ['btp-admin'], model: null }, catalog, mine: { agents: [], skills: [] }, models: [], developer: false });
+  const panel = [...document.querySelectorAll('dialog.panel')].at(-1);
+  check('editor: an agent with the old tools key opens; no "Tools from admin agents" field any more', panel.open && !panel.querySelector('.tools-group') && panel.querySelector('input[type=text]').value === 'Quota watcher');
   editor.close();
 
   // the lists: "n tools" badge on Mine, "Shares tools" on the admin list
@@ -1452,6 +1405,8 @@ console.log('\n== themes ==');
 await (await import('./webchat_channels_ui.mjs')).runChannelSections({ check, eq, dom });
 // agent memory: its own file (tests/webchat_memory_ui.mjs), run here
 await (await import('./webchat_memory_ui.mjs')).runMemorySections({ check, eq, dom });
+// connectors: their own file (tests/webchat_connectors_ui.mjs), run here
+await (await import('./webchat_connectors_ui.mjs')).runConnectorSections({ check, eq, dom });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
 process.exit(failed ? 1 : 0);

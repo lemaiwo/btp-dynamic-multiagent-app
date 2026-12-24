@@ -1,4 +1,4 @@
-// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines, #/memory[?note=<id>], #/ch/<id>, #/join/<token>), store wiring, streaming
+// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines, #/memory[?note=<id>], #/connectors, #/ch/<id>, #/join/<token>), store wiring, streaming
 // turns; the Basic | Advanced access switch of addendum (d) (developers only:
 // it PATCHes the open conversation, is the default of the next one and is
 // remembered per principal), the catalogue per access and the picker.
@@ -13,6 +13,8 @@ import { createAgentEditor } from './render/agentEditor.js';
 import { createRoutinesPage } from './render/routines.js';
 import { createMemoryPage } from './render/memory.js';
 import { parseMemoryHash, memoryHash } from './memory.js';
+import { createConnectorsPage } from './render/connectors.js';
+import { isConnectorsHash } from './connectors.js';
 import { createChannelView } from './render/channelView.js';
 import { parseChannelHash, channelHash } from './channels.js';
 import { createIdleWatch, createIdlePoll } from './idle.js';
@@ -149,6 +151,7 @@ const sidebar = createSidebar(sidebarEl, {
   onAgents: () => setSidebar(false),
   onRoutines: () => setSidebar(false),
   onMemory: () => setSidebar(false),
+  onConnectors: () => setSidebar(false),
   onNewChannel: () => {
     setSidebar(false);
     channelView.newChannel((ch) => {
@@ -532,6 +535,7 @@ const agentsPage = createAgentsPage(pageEl, {
   getModels: () => store.get().me?.models || [],
   isDeveloper,
   memoryOn: () => memoryOn(),
+  connectorsOn: () => connectorsOn(),
   onChanged: (d) => store.set({ catalog: d.catalog, myAgents: d.agents, catalogAccess: d.catalogAccess || 'basic' }),
   onChat: async (ref, name, agent) => {
     // an advanced agent needs an advanced conversation; otherwise the switch's value
@@ -555,9 +559,12 @@ function routinesOn() { return store.get().me?.routines === true; }
 // ---------- Memory page (shown only when /me says `memory: true`) ----------
 const memoryPage = createMemoryPage(pageEl, { notify });
 function memoryOn() { return store.get().me?.memory === true; }
+// ---------- Connectors page (shown only when /me says `connectors: true`) ----------
+const connectorsPage = createConnectorsPage(pageEl, { notify });
+function connectorsOn() { return store.get().me?.connectors === true; }
 
-const PAGE_LABELS = { routines: 'Routines', memory: 'Memory' };
-/** 'chat' | 'agents' | 'routines' | 'memory' | 'channel': any other view hides the log, the composer and the pickers. */
+const PAGE_LABELS = { routines: 'Routines', memory: 'Memory', connectors: 'Connectors' };
+/** 'chat' | 'agents' | 'routines' | 'memory' | 'connectors' | 'channel': any other view hides the log, the composer and the pickers. */
 function showView(view, { note = null } = {}) {
   const page = view !== 'chat';
   store.set({ view });
@@ -575,6 +582,7 @@ function showView(view, { note = null } = {}) {
   if (view === 'agents') agentsPage.show(); else agentsPage.hide();
   if (view === 'routines') routinesPage.show(); else routinesPage.hide();
   if (view === 'memory') memoryPage.show(note); else memoryPage.hide();
+  if (view === 'connectors') connectorsPage.show(); else connectorsPage.hide();
 }
 
 // ---------- router ----------
@@ -638,6 +646,13 @@ async function route() {
     routeSeq++;
     store.set({ currentId: null, conversation: null, context: null, contextError: false });
     showView('routines');
+    return;
+  }
+  if (isConnectorsHash(location.hash)) {
+    if (!connectorsOn()) { goTo(null); return; }
+    routeSeq++;
+    store.set({ currentId: null, conversation: null, context: null, contextError: false });
+    showView('connectors');
     return;
   }
   const mem = parseMemoryHash(location.hash);
@@ -834,7 +849,7 @@ function renderMessages() {
 store.subscribe((s) => {
   sidebar.render({
     conversations: s.conversations, query: s.query, currentId: s.currentId,
-    principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true, memory: s.me?.memory === true,
+    principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true, memory: s.me?.memory === true, connectors: s.me?.connectors === true,
     approver: s.me?.approver === true, inboxCount: s.inboxCount ?? null,
     channelsOn: s.me?.channels === true, channels: s.channels, currentChannelId: s.currentChannelId,
   });

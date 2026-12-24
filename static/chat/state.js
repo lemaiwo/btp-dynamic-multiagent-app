@@ -3,6 +3,7 @@
 // (the jsdom tests import it as is).
 
 import { fillLevel, formatPct, formatSize, formatTokens } from './util.js';
+import { cardOfPart, connectorPart, statusText } from './connectors.js';
 
 /** A tiny observable store. `set` takes a patch object or an updater fn. */
 export function createStore(initial) {
@@ -191,6 +192,24 @@ export function applyEvent(message, event) {
         title: typeof data.title === 'string' ? data.title : '',
         scope: typeof data.scope === 'string' ? data.scope : '',
       });
+      return msg;
+    }
+    case 'confirm': {
+      // a confirmation card (connectors): the event is the Card; one part per card id
+      const card = cardOfPart(data);
+      if (!card) return message;
+      const i = parts.findIndex((p) => p.type === 'confirm' && p.id === card.id);
+      if (i >= 0) parts[i] = { type: 'confirm', id: card.id, card };
+      else parts.push({ type: 'confirm', id: card.id, card });
+      return msg;
+    }
+    case 'connector': {
+      // a connector that needs a sign-in: one part per connector, the latest status wins
+      const part = connectorPart(data);
+      if (!part) return message;
+      const i = parts.findIndex((p) => p.type === 'connector' && p.connector_id === part.connector_id);
+      if (i >= 0) parts[i] = part;
+      else parts.push(part);
       return msg;
     }
     case 'error': {
@@ -483,7 +502,13 @@ export function contextViewModel(ctx) {
     const k = byKind.has(t.kind) ? t.kind : 'document';
     const name = str(t.name) || 'tool';
     const target = str(t.agent);
-    byKind.get(k).push({ kind: k, name, agent: target || null, label: k === 'delegate' && target ? `${name} → ${target}` : name });
+    const item = { kind: k, name, agent: target || null, label: k === 'delegate' && target ? `${name} → ${target}` : name };
+    // a connector of the catalogue: {name: <slug>, connector: <its name>, status}
+    if (k === 'connector' && str(t.connector)) {
+      item.connector = str(t.connector);
+      item.status = str(t.status) ? statusText({ status: t.status }).text : '';
+    }
+    byKind.get(k).push(item);
   }
   const tools = TOOL_GROUPS.map(([kind, label]) => ({ kind, label, items: byKind.get(kind) })).filter((g) => g.items.length);
   const total = int(usage.total_tokens);

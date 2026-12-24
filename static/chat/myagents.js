@@ -181,6 +181,7 @@ export function takenNames(items, exceptId = null) {
 /** What a server 422 at a field says, where the client text (a limit) would not fit. */
 export const SERVER_TEXTS = {
   tools: 'A picked tool source is not available to you. Pick again.',
+  connectors: 'A picked connector is not available to you. Pick again.',
 };
 
 /**
