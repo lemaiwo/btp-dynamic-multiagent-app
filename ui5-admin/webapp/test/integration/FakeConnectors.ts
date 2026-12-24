@@ -14,6 +14,11 @@ export const BODY_KEYS = "body: holds a key a connector does not have";
 export const PROBLEM_SECRET = "no client secret is stored";
 export const AGENT_TIER = "audience: must be advanced: the agent is of tier advanced";
 export const REDIRECT_URI = "https://agents.example.com/oauth/callback";
+export const SECRET_NOT_STORED = "the secret could not be stored";
+export const PROBLEM_AGENT_TIER = "the agent it offers is of tier advanced; set the audience to advanced";
+/** `config.agent_tools_problem` for the entries the journeys reach. */
+const NEVER_URLS = ["builtin:hana", "builtin:ariba", "builtin:reconcile"];
+const SENDING_URLS = ["builtin:outlook", "builtin:gmail", "builtin:teams", "builtin:slack", "builtin:smtp"];
 
 const SLUG_RE = /^[a-z][a-z0-9_]{0,23}$/;
 const GUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
@@ -68,8 +73,38 @@ interface Entry {
     updated_at: string;
 }
 
-/** The agents the fake knows: name -> tier and enabled. */
-export type AgentLookup = (name: string) => { tier: string; enabled: boolean } | undefined;
+/** The agents the fake knows: name -> tier, enabled and MCP servers. */
+export type AgentLookup = (name: string) => {
+    tier: string; enabled: boolean; servers: { url: string; oauth?: Record<string, unknown> | null }[];
+} | undefined;
+
+/** A switch that holds anything but `false` / nothing (`_switch_on`). */
+function switchOn(oauth: Record<string, unknown> | null | undefined, key: string): boolean {
+    return !!oauth && oauth[key] !== undefined && oauth[key] !== null && oauth[key] !== false;
+}
+
+/** `agent_tools_problem` of config.py, without the further write switches
+ *  of `WRITE_SWITCHES` (git, Jira, SharePoint), which no journey reaches. */
+export function agentToolsProblem(servers: { url: string; oauth?: Record<string, unknown> | null }[]): string | null {
+    for (const server of servers) {
+        const url = String(server.url).trim().replace(/\/+$/, "").toLowerCase();
+        const oauth = server.oauth;
+        let rule: string | null = null;
+        if (NEVER_URLS.indexOf(url) !== -1) {
+            rule = `a ${url} entry`;
+        } else if (url === "builtin:bitbucket" && switchOn(oauth, "allow_approve")) {
+            rule = `a ${url} entry that approves`;
+        } else if (url === "builtin:odata" && switchOn(oauth, "allow_write")) {
+            rule = `a ${url} entry with allow_write`;
+        } else if (SENDING_URLS.indexOf(url) !== -1 && switchOn(oauth, "allow_send")) {
+            rule = `a ${url} entry with allow_send`;
+        }
+        if (rule) {
+            return `an agent offered as a connector may not hold ${rule}`;
+        }
+    }
+    return null;
+}
 
 function needsSecret(type: string, config: Body): boolean {
     if (type === "outlook_mail" || type === "outlook_calendar" || type === "gmail") {
@@ -110,10 +145,14 @@ export default class FakeConnectors {
     public entries: Entry[] = [];
     /** What the last POST or PUT stored as the secret, by id (never answered). */
     public secrets: Record<string, string | null> = {};
+    /** Scripted: the next save that carries a secret answers 503, as the
+     *  route does when the secret store fails. */
+    public failSecretStore = false;
     private stamp = 0;
     private nextId = 1;
 
     public reset(): void {
+        this.failSecretStore = false;
         this.stamp = Date.parse("2026-12-01T08:00:00Z");
         this.nextId = 1;
         this.entries = [];
@@ -158,8 +197,17 @@ export default class FakeConnectors {
             const agent = agents(String(entry.config.agent));
             if (!agent) {
                 problems.push("the agent it offers no longer exists");
-            } else if (!agent.enabled) {
-                problems.push("the agent it offers is disabled");
+            } else {
+                if (!agent.enabled) {
+                    problems.push("the agent it offers is disabled");
+                }
+                const holds = agentToolsProblem(agent.servers);
+                if (holds) {
+                    problems.push(holds);
+                }
+                if (agent.tier === "advanced" && entry.audience === "everyone") {
+                    problems.push(PROBLEM_AGENT_TIER);
+                }
             }
         }
         return problems;
@@ -246,13 +294,19 @@ export default class FakeConnectors {
         return null;
     }
 
-    private agentProblem(type: string, config: Body, audience: string, agents: AgentLookup): string | null {
+    /** `_check_agent_tools` of store.py. */
+    private agentProblem(type: string, config: Body, audience: string, enabled: boolean,
+        agents: AgentLookup): string | null {
         if (type !== "agent_tools") {
             return null;
         }
         const agent = agents(String(config.agent));
         if (!agent) {
             return "config.agent: no admin agent of this name";
+        }
+        const holds = enabled ? agentToolsProblem(agent.servers) : null;
+        if (holds) {
+            return `config.agent: ${holds}`;
         }
         return audience === "everyone" && agent.tier === "advanced" ? AGENT_TIER : null;
     }
@@ -285,12 +339,16 @@ export default class FakeConnectors {
             if (data.enabled === true && needsSecret(type, config) && !data.secret) {
                 return json({ detail: SECRET_REQUIRED }, 422);
             }
-            const agent = this.agentProblem(type, config, String(data.audience), agents);
+            const agent = this.agentProblem(type, config, String(data.audience), data.enabled === true, agents);
             if (agent) {
                 return json({ detail: agent }, 422);
             }
             if (this.bySlug(String(data.slug))) {
                 return json({ detail: SLUG_TAKEN }, 409);
+            }
+            if (data.secret && this.failSecretStore) {
+                this.failSecretStore = false;
+                return json({ detail: SECRET_NOT_STORED }, 503);
             }
             const entry = this.add({
                 slug: String(data.slug), type, name: String(data.name), description: String(data.description),
@@ -347,9 +405,13 @@ export default class FakeConnectors {
             if (data.enabled === true && keeps && !sent && !entry.secret) {
                 return json({ detail: SECRET_REQUIRED }, 422);
             }
-            const agent = this.agentProblem(entry.type, config, String(data.audience), agents);
+            const agent = this.agentProblem(entry.type, config, String(data.audience), data.enabled === true, agents);
             if (agent) {
                 return json({ detail: agent }, 422);
+            }
+            if (sent && this.failSecretStore) {
+                this.failSecretStore = false;
+                return json({ detail: SECRET_NOT_STORED }, 503);
             }
             Object.assign(entry, {
                 name: data.name, description: data.description, enabled: data.enabled, audience: data.audience, config,

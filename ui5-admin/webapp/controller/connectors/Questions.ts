@@ -14,9 +14,9 @@ export interface QuestionsHost {
 }
 
 /**
- * The two questions of the connector page: before an entry is switched on
- * (what the users of its audience can then do), and before it is deleted.
- * Cancel is the default of both.
+ * The questions of the connector page: before an entry is switched on (what
+ * the users of its audience can then do), before a save widens an entry that
+ * is on (what is new), and before it is deleted. Cancel is the default of all.
  */
 export default class Questions {
 
@@ -24,14 +24,24 @@ export default class Questions {
 
     /** Resolves true when the admin switches the entry on. */
     public askEnable(texts: ConnectorText[]): Promise<boolean> {
+        return this.ask(texts, "conEnableTitle", "conEnableConfirm");
+    }
+
+    /** Resolves true when the admin saves a change that widens an entry that
+     *  is on; `texts` name only what is new. */
+    public askWiden(texts: ConnectorText[]): Promise<boolean> {
+        return this.ask(texts, "conWidenTitle", "conWidenConfirm");
+    }
+
+    private ask(texts: ConnectorText[], titleKey: string, confirmKey: string): Promise<boolean> {
         const host = this.host;
-        const enable = host.text("conEnableConfirm");
+        const confirm = host.text(confirmKey);
         return new Promise<boolean>((resolve) => {
             MessageBox.warning(texts.map((part) => host.text(part.key, part.args)).join("\n\n"), {
-                title: host.text("conEnableTitle"),
-                actions: [enable, MessageBox.Action.CANCEL],
+                title: host.text(titleKey),
+                actions: [confirm, MessageBox.Action.CANCEL],
                 initialFocus: MessageBox.Action.CANCEL,
-                onClose: (action: string | null) => resolve(action === enable)
+                onClose: (action: string | null) => resolve(action === confirm)
             });
         });
     }

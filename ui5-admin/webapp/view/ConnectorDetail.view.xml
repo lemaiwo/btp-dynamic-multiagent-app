@@ -193,8 +193,8 @@
                                 <SegmentedButtonItem key="advanced" text="{i18n>conAudienceAdvanced}" />
                             </items>
                         </SegmentedButton>
-                        <Text id="conAudienceError" text="{con>/errors/audience}" visible="{= !!${con>/errors/audience} }"
-                            class="conFieldError" />
+                        <MessageStrip id="conAudienceError" type="Error" showIcon="true"
+                            text="{con>/errors/audience}" visible="{= !!${con>/errors/audience} }" />
                     </VBox>
 
                     <Label text="{i18n>conUsersEnabled}" labelFor="conUsersEnabled" visible="{con>/exists}" />

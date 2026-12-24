@@ -1,6 +1,6 @@
 import ResourceBundle from "sap/base/i18n/ResourceBundle";
 import connectors, {
-    emptyForm, enableTexts, fieldOfRefusal, formOf, identityChanged, kindOf, listItems, needsSecret, rowsOf,
+    emptyForm, enableTexts, fieldOfRefusal, wideningTexts, formOf, identityChanged, kindOf, listItems, needsSecret, rowsOf,
     toConfig, toCreate, toUpdate, validate
 } from "com/agent/admin/model/connectors";
 import type { ConnectorForm, ConnectorErrors } from "com/agent/admin/model/connectors";
@@ -120,6 +120,27 @@ QUnit.test("a new tenant, client id or URL needs a new secret; the scope does no
     assert.notOk(fixed.secret, "with a new secret it passes");
 });
 
+QUnit.test("per type: the Gmail client id, the calendar's tenant and client id, an MCP destination and auth mode", function (assert) {
+    const gmailStored = { client_id: "app.example", allow_send: false };
+    const gmail = formOf(detail({ type: "gmail", config: gmailStored }));
+    assert.notOk(identityChanged(gmailStored, gmail));
+    assert.ok(identityChanged(gmailStored, { ...gmail, client_id: "other.example" }), "a Gmail client id");
+    assert.notOk(identityChanged(gmailStored, { ...gmail, allow_send: true, recipient_domains: "a.example" }),
+        "Gmail switches and domains are no new sign-in");
+    const calStored = { tenant: TENANT, client_id: CLIENT, allow_write: false, max_window_days: 31 };
+    const cal = formOf(detail({ type: "outlook_calendar", config: calStored }));
+    assert.notOk(identityChanged(calStored, cal));
+    assert.ok(identityChanged(calStored, { ...cal, tenant: "contoso.example" }), "a calendar tenant");
+    assert.ok(identityChanged(calStored, { ...cal, client_id: "99999999-2222-3333-4444-555555555555" }), "a calendar client id");
+    assert.notOk(identityChanged(calStored, { ...cal, allow_write: true, max_window_days: "62" }), "calendar switches");
+    const destStored = { url: "https://t.example.com", auth_mode: "destination", destination: "TOOLS", user_context: false };
+    const dest = formOf(detail({ type: "mcp", config: destStored }));
+    assert.notOk(identityChanged(destStored, dest));
+    assert.ok(identityChanged(destStored, { ...dest, destination: "OTHER" }), "an MCP destination");
+    assert.ok(identityChanged(destStored, { ...dest, auth_mode: "jwt" }), "an MCP auth mode");
+    assert.notOk(identityChanged(destStored, { ...dest, direct_tools: "search" }), "the tool lists are no sign-in");
+});
+
 QUnit.test("switching on without a secret, or Replace with nothing typed, is refused", function (assert) {
     assert.strictEqual(errorsOf(mail({ secret: "", enabled: true })).secret?.key, "conErrSecretRequired");
     assert.notOk(errorsOf(mail({ secret: "", enabled: false })).secret, "a switched-off entry may wait for its secret");
@@ -209,6 +230,43 @@ QUnit.test("the question names who, what they can do and what waits for a confir
     assert.strictEqual(enableTexts({ ...mcp, direct_tools: "search" }, "MCP")[2].key, "conEnableMcpDirect");
 });
 
+QUnit.test("a save that widens an entry names only what is new", function (assert) {
+    const keys = (before: ConnectorForm, after: ConnectorForm) => wideningTexts(before, after).map((t: { key: string }) => t.key);
+    const stored = mail({ allow_send: false, recipient_domains: "a.example", audience: "advanced", secret: "" });
+    assert.deepEqual(keys(stored, { ...stored }), [], "nothing changed");
+    assert.deepEqual(keys(stored, { ...stored, name: "Mail", description: "x" }), [], "texts widen nothing");
+    assert.deepEqual(keys(stored, { ...stored, allow_send: true }), ["conEnableMailSend"], "sending allowed");
+    assert.deepEqual(keys({ ...stored, allow_send: true }, stored), [], "sending switched off narrows");
+    assert.deepEqual(wideningTexts(stored, { ...stored, audience: "everyone" })[0],
+        { key: "conWidenAudience", args: ["Work mail"] }, "advanced -> everyone");
+    assert.deepEqual(keys({ ...stored, audience: "everyone" }, stored), [], "everyone -> advanced narrows");
+    assert.deepEqual(wideningTexts(stored, { ...stored, recipient_domains: "a.example, b.example" })[0],
+        { key: "conWidenDomainsAdded", args: ["b.example"] }, "a domain added");
+    assert.deepEqual(keys(stored, { ...stored, recipient_domains: "" }), ["conWidenDomainsAny"], "emptied = any domain");
+    assert.deepEqual(keys({ ...stored, recipient_domains: "" }, { ...stored, recipient_domains: "a.example" }), [],
+        "a list where there was none narrows");
+    assert.deepEqual(keys({ ...stored, recipient_domains: "a.example, b.example" }, stored), [], "a domain removed narrows");
+    const cal = { ...emptyForm("outlook_calendar"), name: "Cal", tenant: TENANT, client_id: CLIENT, attendee_domains: "a.example" };
+    assert.deepEqual(keys(cal, { ...cal, allow_write: true }), ["conEnableCalendarWrite"]);
+    assert.deepEqual(keys(cal, { ...cal, attendee_domains: "" }), ["conWidenDomainsAny"]);
+    assert.deepEqual(wideningTexts(cal, { ...cal, max_window_days: "62" })[0],
+        { key: "conWidenWindow", args: ["62"] }, "a longer window");
+    assert.deepEqual(keys(cal, { ...cal, max_window_days: "7" }), [], "a shorter window narrows");
+    const mcp = { ...emptyForm("mcp"), name: "Tools", url: "https://t.example.com", auth_mode: "jwt",
+        direct_tools: "search", hidden_tools: "drop, purge" };
+    assert.deepEqual(wideningTexts(mcp, { ...mcp, direct_tools: "search, write" })[0],
+        { key: "conWidenDirectAdded", args: ["write"] }, "a direct tool added");
+    assert.deepEqual(keys(mcp, { ...mcp, direct_tools: "" }), [], "direct tools removed narrows");
+    assert.deepEqual(wideningTexts(mcp, { ...mcp, hidden_tools: "drop" })[0],
+        { key: "conWidenHiddenRemoved", args: ["purge"] }, "a hidden tool shown");
+    assert.deepEqual(keys(mcp, { ...mcp, url: "https://u.example.com" }), ["conWidenMcpUrl"], "another server");
+    assert.deepEqual(keys(mcp, { ...mcp, auth_mode: "destination", destination: "T" }), ["conEnableMcpKind_shared"],
+        "another identity");
+    const tools = { ...emptyForm("agent_tools"), name: "T", agent: "a" };
+    assert.deepEqual(wideningTexts(tools, { ...tools, agent: "b" })[0], { key: "conEnableAgentTools", args: ["b"] },
+        "another agent's tools");
+});
+
 QUnit.test("every text the model names is in the bundle", async function (assert) {
     const bundle = await ResourceBundle.create({
         url: sap.ui.require.toUrl("com/agent/admin/i18n/i18n.properties"), async: true
@@ -236,6 +294,8 @@ QUnit.test("every text the model names is in the bundle", async function (assert
         });
     });
     enableTexts({ ...emptyForm("mcp"), auth_mode: "destination" }, "mcp").forEach((t) => keys.add(t.key));
+    ["conWidenAudience", "conWidenDomainsAdded", "conWidenDomainsAny", "conWidenWindow", "conWidenDirectAdded",
+        "conWidenHiddenRemoved", "conWidenMcpUrl", "conWidenTitle", "conWidenLead", "conWidenConfirm"].forEach((key) => keys.add(key));
     keys.forEach((key) => assert.ok(bundle.hasText(key), `${key} is in the bundle`));
     assert.ok(keys.size > 30, `${keys.size} keys checked`);
     assert.ok(connectors.sameForm(mail(), mail()) && !connectors.sameForm(mail(), mail({ secret: "" })));

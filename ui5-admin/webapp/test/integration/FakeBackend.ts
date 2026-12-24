@@ -1982,7 +1982,8 @@ export default class FakeBackend {
         }
         const connectors = this.connectors.handle(path, method, body, (b, s, h) => this.json(b, s, h), (name) => {
             const agent = this.agents.find((a) => a.name === name);
-            return agent ? { tier: agent.tier ?? "basic", enabled: agent.enabled } : undefined;
+            return agent ? { tier: agent.tier ?? "basic", enabled: agent.enabled, servers: agent.mcp_servers ?? [] }
+                : undefined;
         }, this.saveReloadKeys());
         if (connectors) {
             return connectors;

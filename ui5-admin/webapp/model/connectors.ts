@@ -589,6 +589,84 @@ export function enableTexts(form: ConnectorForm, typeName: string): ConnectorTex
     return texts;
 }
 
+function windowDays(value: string): number {
+    const days = Number(value);
+    return Number.isInteger(days) && value.trim() !== "" ? days : WINDOW_DAYS_DEFAULT;
+}
+
+/** What `after` lets users of a switched-on entry do that `before` did not:
+ *  a wider audience, sending or calendar writes allowed, a domain list that
+ *  gains a domain or is emptied (an empty list restricts nothing), a longer
+ *  calendar window, another MCP server or identity, a tool that runs without
+ *  a confirmation or is no longer hidden, another agent's tools. Empty when
+ *  the save only narrows or changes texts. */
+export function wideningTexts(before: ConnectorForm, after: ConnectorForm): ConnectorText[] {
+    const texts: ConnectorText[] = [];
+    if (before.audience === "advanced" && after.audience === "everyone") {
+        texts.push({ key: "conWidenAudience", args: [after.name || after.slug] });
+    }
+    const added = (was: string, now: string) => {
+        const old = new Set(listItems(was));
+        return listItems(now).filter((item) => !old.has(item));
+    };
+    const domains = (was: string, now: string) => {
+        if (!listItems(was).length) {
+            return;
+        }
+        if (!listItems(now).length) {
+            texts.push({ key: "conWidenDomainsAny" });
+            return;
+        }
+        const more = added(was, now);
+        if (more.length) {
+            texts.push({ key: "conWidenDomainsAdded", args: [more.join(", ")] });
+        }
+    };
+    switch (after.type) {
+        case "outlook_mail":
+        case "gmail":
+            if (!before.allow_send && after.allow_send) {
+                texts.push({ key: "conEnableMailSend" });
+            }
+            domains(before.recipient_domains, after.recipient_domains);
+            break;
+        case "outlook_calendar":
+            if (!before.allow_write && after.allow_write) {
+                texts.push({ key: "conEnableCalendarWrite" });
+            }
+            domains(before.attendee_domains, after.attendee_domains);
+            if (windowDays(after.max_window_days) > windowDays(before.max_window_days)) {
+                texts.push({ key: "conWidenWindow", args: [String(windowDays(after.max_window_days))] });
+            }
+            break;
+        case "agent_tools":
+            if (before.agent !== after.agent) {
+                texts.push({ key: "conEnableAgentTools", args: [after.agent] });
+            }
+            break;
+        case "mcp": {
+            if (before.url.trim() !== after.url.trim()) {
+                texts.push({ key: "conWidenMcpUrl", args: [after.url.trim()] });
+            }
+            if (kindOf(before) !== kindOf(after)) {
+                texts.push({ key: `conEnableMcpKind_${kindOf(after)}` });
+            }
+            const direct = added(before.direct_tools, after.direct_tools);
+            if (direct.length) {
+                texts.push({ key: "conWidenDirectAdded", args: [direct.join(", ")] });
+            }
+            const shown = added(after.hidden_tools, before.hidden_tools);
+            if (shown.length) {
+                texts.push({ key: "conWidenHiddenRemoved", args: [shown.join(", ")] });
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return texts;
+}
+
 /** Whether two forms hold the same values, field by field (the secret
  *  typed counts: it is unsaved input). */
 export function sameForm(a: ConnectorForm, b: ConnectorForm): boolean {
@@ -597,5 +675,5 @@ export function sameForm(a: ConnectorForm, b: ConnectorForm): boolean {
 
 export default {
     rowsOf, typeLabel, fieldsOf, emptyForm, formOf, toConfig, needsSecret, identityChanged, secretOf, toCreate,
-    toUpdate, validate, fieldOfRefusal, kindOf, enableTexts, sameForm, listItems
+    toUpdate, validate, fieldOfRefusal, kindOf, enableTexts, wideningTexts, sameForm, listItems
 };

@@ -21,7 +21,10 @@ import type Text from "sap/m/Text";
 import type UI5Element from "sap/ui/core/Element";
 import Common, { backend } from "./pages/Common";
 import { iPressInDialog, iSeeADialog } from "./pages/Dialogs";
-import { REDIRECT_URI, SECRET_FOR_NEW_SIGN_IN, SLUG_TAKEN } from "./FakeConnectors";
+import PropertyStrictEquals from "sap/ui/test/matchers/PropertyStrictEquals";
+import { PROBLEM_AGENT_TIER, REDIRECT_URI, SECRET_FOR_NEW_SIGN_IN, SECRET_NOT_STORED, SLUG_TAKEN } from "./FakeConnectors";
+
+const PROBLEM_HOLDS = "an agent offered as a connector may not hold a builtin:bitbucket entry that approves";
 
 Opa5.extendConfig({ viewNamespace: "com.agent.admin.view.", autoWait: true });
 
@@ -363,6 +366,190 @@ opaTest("delete asks, with Cancel the default, then removes the connector", func
             Opa5.assert.deepEqual(slugsIn(table), ["helpdesk_tools", "team_tools"], "work_mail is gone");
             Opa5.assert.strictEqual(backend.countRequests("DELETE connectors/c-1"), 1, "one DELETE");
         }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("a save that widens an entry that is on asks what is new; Cancel sends nothing, Save sends it", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors/work_mail");
+
+    iSeeTheConnector(Then, "Work mail");
+    iFlip(When, "conAllowSend", true);
+    iPress(When, "conSaveButton");
+    iSeeADialog(Then, function (dialog: UI5Element) {
+        const box = dialog as Dialog;
+        Opa5.assert.strictEqual(box.getTitle(), "Widen what the connector allows?", "the question");
+        const text = textsIn(box);
+        Opa5.assert.ok(text.indexOf("Work mail is switched on.") !== -1, "names the entry");
+        Opa5.assert.ok(text.indexOf("each mail is sent only after the user confirms it on a card") !== -1, "names sending");
+        Opa5.assert.ok(text.indexOf("Each user signs in with their own mailbox") === -1, "only what is new");
+        const focus = Element.getElementById(String(box.getInitialFocus())) as Button | undefined;
+        Opa5.assert.strictEqual(focus?.getText(), "Cancel", "Cancel has the focus");
+    }, "the widening question");
+    iPressInDialog(When, "Cancel");
+    Then.waitFor({
+        id: "conAllowSend",
+        viewName: DETAIL,
+        success: function (toggle: UI5Element) {
+            Opa5.assert.strictEqual(backend.countRequests("PUT connectors/c-1"), 0, "Cancel sends nothing");
+            Opa5.assert.ok((toggle as Switch).getState(), "the input stays");
+        }
+    });
+    iPress(When, "conSaveButton");
+    iPressInDialog(When, "Save");
+    Then.waitFor({
+        id: "connectorDetailPage",
+        viewName: DETAIL,
+        check: function () { return backend.countRequests("PUT connectors/c-1") === 1; },
+        success: function () {
+            const config = (backend.bodies["PUT connectors/c-1"] ?? {}).config as Record<string, unknown>;
+            Opa5.assert.strictEqual(config.allow_send, true, "Save in the question sends the PUT");
+        }
+    });
+    // Saved, the stored entry is what was agreed: saving it again asks nothing.
+    iType(When, "conName", "Work mailbox");
+    iPress(When, "conSaveButton");
+    iSeeTheConnector(Then, "Work mailbox");
+
+    Then.iStopTheApp();
+});
+
+opaTest("leaving with unsaved changes asks; Cancel stays with the input, Discard goes", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors/work_mail");
+
+    iSeeTheConnector(Then, "Work mail");
+    iType(When, "conName", "Changed");
+    When.waitFor({ id: "connectorDetailPage-navButton", viewName: DETAIL, actions: new Press() });
+    iSeeADialog(Then, function (dialog: UI5Element) {
+        Opa5.assert.ok(textsIn(dialog).indexOf("This connector has changes that are not saved. Discard them?") !== -1,
+            "the question");
+    }, "the leave question");
+    iPressInDialog(When, "Cancel");
+    Then.waitFor({
+        id: "conName",
+        viewName: DETAIL,
+        success: function (field: UI5Element) {
+            Opa5.assert.strictEqual((field as Input).getValue(), "Changed", "Cancel keeps the input");
+            Opa5.assert.strictEqual(hash(), "connectors/work_mail", "and the page");
+        }
+    });
+    When.waitFor({ id: "connectorDetailPage-navButton", viewName: DETAIL, actions: new Press() });
+    iPressInDialog(When, "Discard");
+    Then.waitFor({
+        id: "connectorsTable",
+        viewName: LIST,
+        check: function () { return hash() === "connectors"; },
+        success: function () {
+            Opa5.assert.strictEqual(backend.countRequests("PUT connectors/c-1"), 0, "nothing was saved");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("a secret the server could not store is said above the form; the input stays", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors/work_mail");
+
+    iSeeTheConnector(Then, "Work mail");
+    When.waitFor({
+        id: "connectorDetailPage",
+        viewName: DETAIL,
+        success: function () { backend.connectors.failSecretStore = true; }
+    });
+    iPress(When, "conSecretReplace");
+    iType(When, "conSecret", "another-secret");
+    iPress(When, "conSaveButton");
+    Then.waitFor({
+        id: "conSaveError",
+        viewName: DETAIL,
+        check: function (strip: UI5Element) { return (strip as MessageStrip).getVisible(); },
+        success: function (strip: UI5Element) {
+            Opa5.assert.strictEqual((strip as MessageStrip).getText(), `Not saved: ${SECRET_NOT_STORED}`, "the server's text");
+            Opa5.assert.strictEqual(backend.connectors.secrets["c-1"], "stored-secret", "the stored secret is unchanged");
+        },
+        errorMessage: "The 503 was not shown"
+    });
+    Then.waitFor({
+        id: "conSecret",
+        viewName: DETAIL,
+        success: function (field: UI5Element) {
+            Opa5.assert.strictEqual((field as Input).getValue(), "another-secret", "the typed secret stays for a retry");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("a refusal of the agent goes to the agent field; the list shows the first problem with a link to the rest", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors");
+
+    // btp-agent, which helpdesk_tools offers, gets an approving Bitbucket
+    // entry and the tier advanced: two problems on the list.
+    When.waitFor({
+        id: "connectorsTable",
+        viewName: LIST,
+        success: function () {
+            const agent = backend.agents.find((a) => a.name === "btp-agent")!;
+            agent.mcp_servers = agent.mcp_servers.concat([{ url: "builtin:bitbucket", auth_mode: "destination",
+                oauth: { destination: "bitbucket", workspace: "team", allow_comment: true, allow_approve: true } }]);
+            agent.tier = "advanced";
+        }
+    });
+    When.waitFor({
+        id: "connectorsPage",
+        viewName: LIST,
+        success: function () { HashChanger.getInstance().setHash("connectors/work_mail"); }
+    });
+    iSeeTheConnector(Then, "Work mail");
+    When.waitFor({ id: "connectorDetailPage-navButton", viewName: DETAIL, actions: new Press() });
+    Then.waitFor({
+        id: "connectorsTable",
+        viewName: LIST,
+        check: function (table: UI5Element) { return slugsIn(table).length === 3; },
+        success: function (table: UI5Element) {
+            const row = ((table as Table).getItems() as ColumnListItem[])[0];
+            const cell = row.getCells()[5];
+            Opa5.assert.ok(textsIn(cell).indexOf(PROBLEM_HOLDS) !== -1, "the first problem's text is in the cell");
+            Opa5.assert.ok(textsIn(cell).indexOf("+1 more") !== -1, "and how many more");
+        }
+    });
+    When.waitFor({
+        controlType: "sap.m.Link",
+        viewName: LIST,
+        matchers: new PropertyStrictEquals({ name: "text", value: "+1 more" }),
+        actions: new Press()
+    });
+    iSeeTheConnector(Then, "Helpdesk tools");
+    Then.waitFor({
+        id: "conProblems",
+        viewName: DETAIL,
+        success: function (strip: UI5Element) {
+            const text = (strip as MessageStrip).getText();
+            Opa5.assert.ok(text.indexOf(PROBLEM_HOLDS) !== -1 && text.indexOf(PROBLEM_AGENT_TIER) !== -1,
+                "the detail page lists every problem");
+        }
+    });
+    When.waitFor({
+        id: "conAudience",
+        viewName: DETAIL,
+        actions: function (element: UI5Element | null) {
+            const buttons = element as SegmentedButton;
+            buttons.setSelectedKey("advanced");
+            buttons.fireSelectionChange({ item: buttons.getItems().filter((item) => item.getKey() === "advanced")[0] });
+        }
+    });
+    iPress(When, "conSaveButton");
+    Then.waitFor({
+        id: "conAgent",
+        viewName: DETAIL,
+        check: function (select: UI5Element) { return (select as Select).getValueState() === "Error"; },
+        success: function (select: UI5Element) {
+            Opa5.assert.strictEqual((select as Select).getValueStateText(), `config.agent: ${PROBLEM_HOLDS}`,
+                "the server's text at the agent field");
+            Opa5.assert.strictEqual(backend.countRequests("PUT connectors/c-2"), 1, "it was the server's refusal");
+        },
+        errorMessage: "The agent field does not show the refusal"
     });
 
     Then.iStopTheApp();

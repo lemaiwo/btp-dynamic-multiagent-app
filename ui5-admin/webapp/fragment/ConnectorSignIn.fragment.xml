@@ -46,7 +46,7 @@
                     class="odataHint" />
             </VBox>
 
-            <Label text="{i18n>conClientSecret}" required="true" labelFor="conSecret" />
+            <Label text="{i18n>conClientSecret}" required="{con>/secretRequired}" labelFor="conSecret" />
             <VBox>
                 <HBox id="conSecretStoredBox" alignItems="Center"
                     visible="{= ${con>/hasSecret} &amp;&amp; !${con>/data/replaceSecret} }">

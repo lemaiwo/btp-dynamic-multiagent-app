@@ -6,6 +6,7 @@ import ErrorHandler from "../service/ErrorHandler";
 import connectors, { NEW_SLUG, type ConnectorRow } from "../model/connectors";
 import type Event from "sap/ui/base/Event";
 import type ColumnListItem from "sap/m/ColumnListItem";
+import type Control from "sap/ui/core/Control";
 import type SearchField from "sap/m/SearchField";
 import type Table from "sap/m/Table";
 import type ListBinding from "sap/ui/model/ListBinding";
@@ -58,16 +59,15 @@ export default class Connectors extends BaseController {
     }
 
     /** "None", or the number of problems; the texts are the tooltip. */
-    public formatProblems(problems: string[] | undefined): string {
-        const count = problems?.length ?? 0;
-        if (count === 0) {
-            return this.text("conProblemsNone");
-        }
-        return count === 1 ? this.text("conProblemsOne") : this.text("conProblemsMany", [count]);
+    /** The first problem's text (all are on the detail page), or "None". */
+    public formatFirstProblem(problems: string[] | undefined): string {
+        return problems?.length ? problems[0] : this.text("conProblemsNone");
     }
 
-    public formatProblemTexts(problems: string[] | undefined): string {
-        return (problems ?? []).join("\n");
+    /** "+n more" under the first problem, a link to the detail page. */
+    public formatMoreProblems(problems: string[] | undefined): string {
+        const more = (problems?.length ?? 0) - 1;
+        return more > 0 ? this.text("conProblemsMore", [more]) : "";
     }
 
     public formatNoData(loadFailed: boolean | undefined, query: string | undefined): string {
@@ -92,6 +92,12 @@ export default class Connectors extends BaseController {
 
     public onOpen(event: Event): void {
         const row = (event.getSource() as ColumnListItem).getBindingContext("con")?.getObject() as ConnectorRow;
+        this.getRouter().navTo("connectorDetail", { slug: row.slug });
+    }
+
+    /** The "+n more" link of a row opens that connector. */
+    public onOpenProblems(event: Event): void {
+        const row = (event.getSource() as Control).getBindingContext("con")?.getObject() as ConnectorRow;
         this.getRouter().navTo("connectorDetail", { slug: row.slug });
     }
 

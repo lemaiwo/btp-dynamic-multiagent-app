@@ -40,7 +40,8 @@ function blank(): Record<string, unknown> {
         data: connectors.emptyForm(), stored: connectors.emptyForm(), storedConfig: null, hasSecret: false,
         updated_at: null, usersEnabled: 0, problems: [], redirectUri: "", typeLabel: "", typeOptions: [],
         agents: [], errors: {}, fields: {}, scopes: [], needsSecret: false, manualOAuth: false, kindText: "",
-        identityNotice: false
+        identityNotice: false,
+        secretRequired: false
     };
 }
 
@@ -64,6 +65,10 @@ export default class ConnectorDetail extends BaseController {
     private types: ConnectorTypeInfo[] = [];
     private leaveGuard!: LeaveGuard;
     private questions!: Questions;
+    /** The form the admin last agreed to as switched on: the stored entry
+     *  when it is on, or the form when the switch was turned on. A save of an
+     *  entry that is on asks again for what it adds beyond this. */
+    private agreed: ConnectorForm | null = null;
 
     public onInit(): void {
         this.setModel(new JSONModel(blank()), "con");
@@ -79,6 +84,7 @@ export default class ConnectorDetail extends BaseController {
             left: () => {
                 this.loadCount++;
                 this.slug = undefined;
+                this.agreed = null;
                 this.con().setData(blank());
             }
         });
@@ -182,6 +188,7 @@ export default class ConnectorDetail extends BaseController {
         const first = this.types.some((type) => type.type === "outlook_mail") ? "outlook_mail"
             : (this.types[0]?.type ?? "mcp");
         const form = connectors.emptyForm(first);
+        this.agreed = null;
         this.con().setData({
             ...blank(), loaded: true, creating: true, title: this.text("conNewTitle"),
             data: form, stored: { ...form }, typeOptions: this.typeOptions(),
@@ -193,6 +200,7 @@ export default class ConnectorDetail extends BaseController {
     /** Puts `detail` on the page as it is stored. */
     private show(detail: Detail, agents?: readonly Agent[]): void {
         const form = connectors.formOf(detail);
+        this.agreed = detail.enabled === true ? { ...form } : null;
         const shownAgents = agents ? this.agentOptions(agents, form.agent)
             : this.con().getProperty("/agents") as unknown[];
         this.con().setData({
@@ -219,8 +227,14 @@ export default class ConnectorDetail extends BaseController {
         model.setProperty("/needsSecret", needsSecret);
         model.setProperty("/manualOAuth", form.type === "mcp" && form.auth_mode === "oauth2" && form.oauth_mode === "manual");
         model.setProperty("/kindText", form.type === "mcp" ? this.text(`conKind_${connectors.kindOf(form)}`) : "");
-        model.setProperty("/identityNotice", needsSecret && model.getProperty("/hasSecret") === true
-            && !form.replaceSecret && !!storedConfig && connectors.identityChanged(storedConfig, form));
+        const identityNotice = needsSecret && model.getProperty("/hasSecret") === true
+            && !!storedConfig && connectors.identityChanged(storedConfig, form);
+        model.setProperty("/identityNotice", identityNotice && !form.replaceSecret);
+        // What the server requires (store.py): a secret to switch on a type
+        // that signs in with one when none is stored, and a new one when the
+        // sign-in settings change.
+        model.setProperty("/secretRequired", needsSecret
+            && ((form.enabled && model.getProperty("/hasSecret") !== true) || identityNotice));
         if (!model.getProperty("/creating")) {
             model.setProperty("/typeLabel", connectors.typeLabel(this.types, form.type));
         }
@@ -319,6 +333,7 @@ export default class ConnectorDetail extends BaseController {
     public async onEnabledChange(event: Event): Promise<void> {
         const model = this.con();
         if (!(event.getSource() as Switch).getState()) {
+            this.agreed = null;
             this.onEdited();
             return;
         }
@@ -329,6 +344,8 @@ export default class ConnectorDetail extends BaseController {
         model.setProperty("/asking", false);
         if (!yes) {
             model.setProperty("/data/enabled", false);
+        } else {
+            this.agreed = { ...this.data() };
         }
         this.onEdited();
     }
@@ -397,6 +414,9 @@ export default class ConnectorDetail extends BaseController {
         if (this.applyErrors(errors)) {
             return;
         }
+        if (!await this.agreesToWidening(form)) {
+            return;
+        }
         let saved: ConnectorSaved;
         try {
             if (creating) {
@@ -420,6 +440,23 @@ export default class ConnectorDetail extends BaseController {
         if (creating) {
             this.getRouter().navTo(ROUTE, { slug: saved.slug }, true);
         }
+    }
+
+    /** An entry that is on and that this save widens asks first, naming
+     *  only what is new; Cancel (the default) saves nothing. */
+    private async agreesToWidening(form: ConnectorForm): Promise<boolean> {
+        if (!form.enabled || !this.agreed) {
+            return true;
+        }
+        const added = connectors.wideningTexts(this.agreed, form);
+        if (!added.length) {
+            return true;
+        }
+        const model = this.con();
+        model.setProperty("/asking", true);
+        const yes = await this.questions.askWiden([{ key: "conWidenLead", args: [form.name || form.slug] }, ...added]);
+        model.setProperty("/asking", false);
+        return yes;
     }
 
     /** The stamp the save is checked against, when the entry is still the

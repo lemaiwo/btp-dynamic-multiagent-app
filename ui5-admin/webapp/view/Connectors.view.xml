@@ -64,10 +64,18 @@
                             <ObjectStatus
                                 text="{= ${con>enabled} ? ${i18n>conEnabledYes} : ${i18n>conEnabledNo} }"
                                 icon="{= ${con>enabled} ? 'sap-icon://accept' : '' }" />
-                            <ObjectStatus
-                                text="{ path: 'con>problems', formatter: '.formatProblems' }"
-                                tooltip="{ path: 'con>problems', formatter: '.formatProblemTexts' }"
-                                state="{= ${con>problems}.length ? 'Warning' : 'None' }" />
+                            <!-- The first problem's text in the cell, so keyboard and touch
+                                 read it too; the rest is one link away on the detail page. -->
+                            <VBox>
+                                <ObjectStatus
+                                    text="{ path: 'con>problems', formatter: '.formatFirstProblem' }"
+                                    state="{= ${con>problems}.length ? 'Warning' : 'None' }"
+                                    icon="{= ${con>problems}.length ? 'sap-icon://alert' : '' }" />
+                                <Link
+                                    text="{ path: 'con>problems', formatter: '.formatMoreProblems' }"
+                                    visible="{= ${con>problems}.length &gt; 1 }"
+                                    press=".onOpenProblems" />
+                            </VBox>
                         </cells>
                     </ColumnListItem>
                 </items>
