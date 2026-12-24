@@ -26,13 +26,26 @@ of such a name gets them too: the safe direction, as for the memory tools.
 
 The stored history (``turn.ConnectorTurn.stored``) uses the same declarations
 through the turn's own map of the tools it attached.
+
+**Declared for one turn** (:class:`TurnActivities`): a type whose tool names
+are known only per entry and turn (an MCP server's) does not register them for
+the process. It declares them through its ``TurnContext.declare`` by their full
+(prefixed) name into the turn's own table, which ``turn.ConnectorTurn.run``
+binds for the run with :func:`scoped` (a context variable, set and reset in the
+run's task; the tasks the run starts copy it). The two hooks consult that table
+first, then the fixed names; a name another turn declared, or one declared
+after its turn ended, is no connector tool here, so an admin agent's tool of
+such a name keeps its own preview. The stored history does not read these
+declarations.
 """
 
 from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -65,6 +78,8 @@ AWAITING = "awaiting_confirmation"
 LINE_MAX = 200
 ID_RE = re.compile(r"[A-Za-z0-9._~=+/:@-]{1,512}")
 MAX_IDS = 200
+MAX_TURN_NAMES = 1000
+_TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")
 
 
 def _no_ids(_content: Any) -> list[str]:
@@ -84,7 +99,52 @@ class ToolActivity:
     error_codes: frozenset[str] = field(default_factory=frozenset)
 
 
+class _EveryArg(tuple):
+    """``dropped_args`` that holds every argument name."""
+
+    def __contains__(self, _key: object) -> bool:
+        return True
+
+
+# ``dropped_args`` for a tool whose arguments are all shown as their length.
+EVERY_ARG: tuple[str, ...] = _EveryArg()
+
 _REGISTRY: dict[str, ToolActivity] = {}
+
+
+class TurnActivities:
+    """One turn's own declarations, by full (prefixed) tool name; at most
+    :data:`MAX_TURN_NAMES`, the first declaration of a name kept."""
+
+    def __init__(self) -> None:
+        self._by_name: dict[str, ToolActivity] = {}
+
+    def declare(self, tool_name: str, activity: ToolActivity) -> None:
+        if (tool_name in self._by_name or len(self._by_name) >= MAX_TURN_NAMES
+                or not isinstance(tool_name, str) or not _TOOL_NAME_RE.fullmatch(tool_name)):
+            return
+        self._by_name[tool_name] = activity
+
+    def get(self, tool_name: str) -> ToolActivity | None:
+        return self._by_name.get(tool_name)
+
+    def __len__(self) -> int:
+        return len(self._by_name)
+
+
+_TURN: ContextVar[TurnActivities | None] = ContextVar("connector_turn_activities",
+                                                     default=None)
+
+
+@contextmanager
+def scoped(declarations: TurnActivities) -> Iterator[TurnActivities]:
+    """Bind a turn's declarations for the code (and the tasks it starts)
+    inside the block; reset in the same task."""
+    token = _TURN.set(declarations)
+    try:
+        yield declarations
+    finally:
+        _TURN.reset(token)
 
 
 def register(*activities: ToolActivity) -> None:
@@ -98,6 +158,9 @@ def register(*activities: ToolActivity) -> None:
 def _lookup(tool_name: Any) -> ToolActivity | None:
     if not isinstance(tool_name, str):
         return None
+    turn = _TURN.get()
+    if turn is not None and (declared := turn.get(tool_name)) is not None:
+        return declared
     for index, char in enumerate(tool_name):
         if char != "_" or index == 0:
             continue
@@ -195,7 +258,8 @@ def preview_args(tool_name: Any, args: Any) -> Any:
 
 
 __all__ = [
-    "AWAITING", "DROPPED_ARGS", "ERROR_CODES", "ERROR_MESSAGES", "GENERIC_ERROR_MESSAGE",
-    "ToolActivity", "activity_summary", "error_code", "ids_of", "is_connector_tool", "is_error",
-    "kept_args", "preview_args", "register", "stored_error", "summary_line",
+    "AWAITING", "DROPPED_ARGS", "ERROR_CODES", "ERROR_MESSAGES", "EVERY_ARG",
+    "GENERIC_ERROR_MESSAGE", "MAX_TURN_NAMES", "ToolActivity", "TurnActivities",
+    "activity_summary", "error_code", "ids_of", "is_connector_tool", "is_error", "kept_args",
+    "preview_args", "register", "scoped", "stored_error", "summary_line",
 ]

@@ -1000,3 +1000,37 @@ async def test_a_consulted_agent_gets_no_connector_tools(client, monkeypatch, ki
     assert events[-1][1]["status"] == "done"
     assert TOOLS <= script.tools[0]
     assert seen and not (TOOLS & seen[0])
+
+
+@dataclass
+class DeclaringType(ToolType):
+    """A type whose tool names are known only per entry and turn (as an MCP
+    server's): it declares them through its ``TurnContext``."""
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def build_toolset(self, ctx: ct.TurnContext) -> FunctionToolset:
+        ctx.declare(ca.ToolActivity("lookup", summary=lambda c: f"lookup: {c['n']} found",
+                                    keep_return=True, dropped_args=ca.EVERY_ARG))
+
+        def lookup(q: str) -> dict[str, Any]:
+            """Look something up."""
+            return {"n": 2, "text": "SERVER-TEXT"}
+
+        return FunctionToolset([lookup])
+
+
+async def test_a_types_turn_declarations_give_the_cards_their_line_for_that_turn_only(
+        client, monkeypatch):
+    monkeypatch.setitem(h.ctypes.TYPES, "outlook_mail", DeclaringType())
+    await connect(ALICE, await h.make_connector())
+    script = Script(("work_mail_lookup", {"q": "secret"}))
+    orchestrator(monkeypatch, script)
+    before = dict(ca._REGISTRY)
+    _, events = await turn(client)
+    cards = [d for e, d in events if e == "tool" and d.get("output")]
+    assert cards and cards[0]["output"] == "lookup: 2 found"
+    assert all("secret" not in d.get("args", "") for e, d in events if e == "tool")
+    assert ca._REGISTRY == before
+    assert ca.activity_summary("work_mail_lookup", {"n": 2}) is None

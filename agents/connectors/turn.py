@@ -187,9 +187,18 @@ class TurnContext:
     propose: cf.ProposeContext
     build: Any = None
     closers: list[Callable[[], Any]] = field(default_factory=list)
+    activities: ca.TurnActivities = field(default_factory=ca.TurnActivities)
 
     def on_close(self, closer: Callable[[], Any]) -> None:
         self.closers.append(closer)
+
+    def declare(self, *activities: ca.ToolActivity) -> None:
+        """Previews for this entry's tools in THIS turn only (a type whose
+        tool names come from a server, at listing time): each by its raw name,
+        prefixed here with the entry's slug. A name already declared keeps its
+        first declaration; see ``activity.TurnActivities``."""
+        for activity in activities:
+            self.activities.declare(f"{self.slug}_{activity.tool}", activity)
 
     async def secret(self) -> dict[str, Any] | None:
         """The entry's stored secret (``store.secret_of``): for the type's
@@ -456,6 +465,8 @@ class ConnectorTurn:
     # agent's sub-agents, and the admin agents they lend.
     sub_toolsets: list[Any] = field(default_factory=list)
     lent: frozenset[str] = frozenset()
+    # Previews the types declared for this turn (bound by run()).
+    activities: ca.TurnActivities = field(default_factory=ca.TurnActivities)
 
     def prompt(self, prompt: list[Any]) -> list[Any]:
         """``prompt`` with the outcomes block right before the user's text."""
@@ -471,7 +482,8 @@ class ConnectorTurn:
         request), once more without connectors, with one WARNING naming
         ``agent``. Any other refusal is raised as it is."""
         try:
-            return await call(self)
+            with ca.scoped(self.activities):
+                return await call(self)
         except Exception as exc:
             if not self.toolsets or not self._clash(exc) or not fresh():
                 raise
@@ -660,7 +672,7 @@ async def _attach(turn: ConnectorTurn, entries: list[Entry], *, principal: str,
             type=entry.row.type, kind=entry.kind, status=entry.status, config=entry.config,
             principal=principal, owner=owner, sign_in_key=cs.sign_in_key_of(entry.row),
             conversation_id=conversation_id, access=access, propose=propose, build=build,
-            closers=turn.closers)
+            closers=turn.closers, activities=turn.activities)
         try:
             inner = await _toolset_of(entry, ctx)
         except NotImplementedError:
