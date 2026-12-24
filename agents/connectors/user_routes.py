@@ -31,7 +31,7 @@ from pydantic import BaseModel, ConfigDict, StrictBool
 
 from agents.access import caller_is_developer
 from agents.auth import current_base_url, current_claims
-from agents.connectors import signin
+from agents.connectors import confirm_outcomes, signin
 from agents.connectors import store as cs
 from agents.db import SessionLocal
 from agents.oauth_routes import _page
@@ -82,11 +82,19 @@ async def set_enabled(connector_id: str, body: EnabledIn) -> dict[str, Any]:
     async with SessionLocal() as db:
         try:
             await cs.set_user_enabled(db, principal, connector_id, body.enabled,
-                                      advanced=advanced)
+                                      advanced=advanced, commit=False)
         except cs.ConnectorNotFound:
             raise _not_found() from None
         except cs.EnableLimit:
             raise HTTPException(status_code=409, detail=cs.ENABLE_LIMIT_TEXT) from None
+        if not body.enabled:
+            # Switched off (or an unavailable one removed): the caller's cards of
+            # this entry can no longer be confirmed. Same transaction as the
+            # removal; the sign-in itself stays (that is Disconnect).
+            await confirm_outcomes.expire_pending(
+                db, connector_ids=[connector_id], principal=principal,
+                outcome=signin.DISCONNECTED_OUTCOME, commit=False)
+        await db.commit()
     async with SessionLocal() as db:
         try:
             return await signin.user_item(db, principal, connector_id, advanced=advanced,

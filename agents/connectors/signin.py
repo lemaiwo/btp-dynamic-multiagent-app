@@ -44,17 +44,16 @@ import json
 import logging
 import os
 import unicodedata
-from datetime import datetime, timezone
 from typing import Any
 
 import httpx
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agents.connectors import confirm_outcomes
 from agents.connectors import store as cs
 from agents.connectors.types import get_type
 from agents.db import (
-    ChatConfirmation,
     Connector,
     McpOAuthToken,
     SessionLocal,
@@ -358,14 +357,10 @@ async def disconnect(session: AsyncSession, principal: str, connector_id: str, *
     await session.execute(delete(McpOAuthToken).where(
         McpOAuthToken.user_id == principal, McpOAuthToken.server_key == key))
     ids = [r.id for r in every]
-    now = datetime.now(timezone.utc)
-    for start in range(0, len(ids), 500):
-        await session.execute(
-            update(ChatConfirmation)
-            .where(ChatConfirmation.principal == principal,
-                   ChatConfirmation.connector_id.in_(ids[start:start + 500]),
-                   ChatConfirmation.status == "pending")
-            .values(status="expired", outcome_code=DISCONNECTED_OUTCOME, decided_at=now))
+    # In the token delete's transaction: a sign-in that is gone leaves no card
+    # that could still be confirmed, and a failed expiry keeps the sign-in.
+    await confirm_outcomes.expire_pending(session, connector_ids=ids, principal=principal,
+                                          outcome=DISCONNECTED_OUTCOME, commit=False)
     await session.commit()
     visible = {r.id for r in await _visible(session, advanced)}
     return [i for i in ids if i in visible]

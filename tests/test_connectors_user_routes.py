@@ -433,6 +433,100 @@ async def test_an_enablement_no_longer_offered_is_listed_unavailable_and_removab
     assert r.status_code == 404
 
 
+async def statuses() -> dict[str, tuple[str, str | None]]:
+    async with SessionLocal() as s:
+        return {row.id: (row.status, row.outcome_code)
+                for row in (await s.execute(select(ChatConfirmation))).scalars()}
+
+
+EXPIRED = ("expired", "disconnected")
+PENDING = ("pending", None)
+
+
+async def test_switching_off_expires_the_callers_pending_cards_of_that_connector(
+        client: AsyncClient) -> None:
+    m = await create(mail())
+    c = await create(calendar())  # shares the sign-in of m
+    for user in (ALICE, BOB):
+        await enable(user, m)
+    await enable(ALICE, c)
+    await token(ALICE, cs.sign_in_key_of(m))
+    mine, mine_cal, bobs = await pending(ALICE, m), await pending(ALICE, c), await pending(BOB, m)
+    # Enabling again expires nothing.
+    assert (await client.put(f"{API}/{m.id}", json={"enabled": True})).status_code == 200
+    assert (await statuses())[mine] == PENDING
+    r = await client.put(f"{API}/{m.id}", json={"enabled": False})
+    assert r.status_code == 200
+    rows = await statuses()
+    assert rows[mine] == EXPIRED
+    assert rows[mine_cal] == PENDING and rows[bobs] == PENDING
+    async with SessionLocal() as s:  # switching off is no disconnect: the sign-in stays
+        assert await get_user_token(s, ALICE, cs.sign_in_key_of(m)) is not None
+
+
+async def test_a_refused_switch_off_expires_nothing(client: AsyncClient,
+                                                   validator: None) -> None:
+    adv = await create(calendar(audience="advanced"))
+    held = await pending(BOB, adv)
+    r = await client.put(f"{API}/{adv.id}", json={"enabled": False}, headers=as_(BOB))
+    assert r.status_code == 404
+    assert (await statuses())[held] == PENDING
+
+
+async def test_removing_an_unavailable_connector_expires_its_pending_cards(
+        client: AsyncClient) -> None:
+    m = await create(mail())
+    await enable(BOB, m)
+    held = await pending(BOB, m)
+    await admin_off(m)
+    r = await client.put(f"{API}/{m.id}", json={"enabled": False}, headers=as_(BOB))
+    assert r.status_code == 200 and r.json()["status"] == "unavailable"
+    assert (await statuses())[held] == EXPIRED
+
+
+async def test_switch_off_and_disconnect_use_expire_pending_in_their_transaction(
+        client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agents.connectors import confirm_outcomes
+
+    m = await create(mail())
+    c = await create(calendar())
+    await enable(ALICE, m)
+    await token(ALICE, cs.sign_in_key_of(m))
+    calls: list[dict[str, Any]] = []
+    real = confirm_outcomes.expire_pending
+
+    async def spy(db: Any, **kwargs: Any) -> int:
+        calls.append(kwargs)
+        return await real(db, **kwargs)
+
+    monkeypatch.setattr(confirm_outcomes, "expire_pending", spy)
+    assert (await client.delete(f"{API}/{m.id}/sign-in")).status_code == 200
+    assert (await client.put(f"{API}/{m.id}", json={"enabled": False})).status_code == 200
+    assert [(sorted(k["connector_ids"]), k["principal"], k["outcome"], k["commit"])
+            for k in calls] == [
+        (sorted([m.id, c.id]), ALICE, "disconnected", False),
+        ([m.id], ALICE, "disconnected", False)]
+
+
+async def test_a_disconnect_whose_expiry_fails_keeps_the_sign_in(
+        client: AsyncClient, monkeypatch: pytest.MonkeyPatch) -> None:
+    from agents.connectors import confirm_outcomes
+
+    m = await create(mail())
+    await token(ALICE, cs.sign_in_key_of(m))
+    held = await pending(ALICE, m)
+
+    async def boom(db: Any, **kwargs: Any) -> int:
+        raise RuntimeError("database gone")
+
+    monkeypatch.setattr(confirm_outcomes, "expire_pending", boom)
+    with pytest.raises(RuntimeError):
+        await client.delete(f"{API}/{m.id}/sign-in")
+    async with SessionLocal() as s:
+        assert await get_user_token(s, ALICE, cs.sign_in_key_of(m)) is not None
+    assert (await statuses())[held] == PENDING
+
+
 async def test_unavailable_enablements_count_against_the_limit(client: AsyncClient) -> None:
     rows = [await create(mail(f"mail_{i}", client_id=f"{i:08d}-2222-3333-4444-555555555555"))
             for i in range(11)]
