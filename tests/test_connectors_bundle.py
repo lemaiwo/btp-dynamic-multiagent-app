@@ -188,6 +188,28 @@ async def test_a_refused_entry_writes_nothing_of_the_bundle(client):
     assert await entries() == {} and await shares("Fresh") is None
 
 
+async def test_a_secret_the_store_cannot_write_is_an_import_error_and_writes_nothing(
+        client, monkeypatch):
+    await client.post("/admin/api/connectors", json=mail())
+
+    async def refuse(*_args: Any, **_kwargs: Any) -> None:
+        raise cs.ConnectorStoreError(cs.SECRET_NOT_STORED)
+
+    monkeypatch.setattr(cs, "_write_secret", refuse)
+    monkeypatch.setattr(cs, "create_connector", refuse)
+    changed = {**mail(), "name": "Renamed mail", "secret": {"client_secret": "Other~value9"}}
+    r = await importing(client, {"agents": [agent_body("Fresh")],
+                                 "connectors": [changed, mail("new_one")]})
+    assert r.status_code == 422, r.text
+    detail = r.json()["detail"]
+    assert "Connector 'work_mail': the secret could not be stored" in detail
+    assert "Connector 'new_one': the secret could not be stored" in detail
+    assert SECRET not in detail and "Other~value9" not in detail
+    rows = await entries()
+    assert set(rows) == {"work_mail"} and rows["work_mail"].name == "Work mail"
+    assert await shares("Fresh") is None
+
+
 async def test_the_section_rules(client):
     await client.post("/admin/api/connectors", json=mail())
     r = await importing(client, {"connectors": [

@@ -28,7 +28,6 @@ all of ``/chat/api``. Request handling only; the rules are
 from __future__ import annotations
 
 import json
-import os
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -36,6 +35,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from agents.access import caller_is_developer
 from agents.auth import require_user
 from agents.connectors import confirmations as cf
+from agents.connectors.signin import connectors_enabled
 from agents.db import SessionLocal
 from agents.webchat.channels_store import signed_in
 from agents.webchat.store import caller
@@ -50,17 +50,12 @@ _KEYS = frozenset({"decision", "digest"})
 router = APIRouter(prefix="/chat/api", tags=["webchat"], dependencies=[Depends(require_user)])
 
 
-def connectors_on() -> bool:
-    """The connector library is on unless ``CHAT_CONNECTORS`` is exactly ``0``."""
-    return os.environ.get("CHAT_CONNECTORS") != "0"
-
-
 def _refused(refused: cf.ConfirmationRefused) -> HTTPException:
     return HTTPException(status_code=refused.status, detail=refused.detail)
 
 
 def _guard() -> None:
-    if not connectors_on():
+    if not connectors_enabled():
         raise HTTPException(status_code=404, detail=cf.NOT_FOUND)
 
 

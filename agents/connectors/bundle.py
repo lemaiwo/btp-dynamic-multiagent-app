@@ -160,6 +160,10 @@ async def import_connectors(
         except (cc.ConnectorConfigError, cs.ConnectorConflict) as exc:
             errors.append(f"{label}: {exc}")
             continue
+        except cs.ConnectorStoreError:
+            # The store's fixed text only: the database error never leaves it.
+            errors.append(f"{label}: {cs.SECRET_NOT_STORED}")
+            continue
         if entry.get("type") == "agent_tools":
             result.agent_tools_changed = True
     if replace:

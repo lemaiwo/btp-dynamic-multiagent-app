@@ -38,7 +38,7 @@ from agents.connectors import config as cc
 from agents.connectors import store as cs
 from agents.connectors.types import TYPES, get_type
 from agents.db import ChatUserConnector, SessionLocal, StaleRow, list_agents
-from agents.odata.admin_routes import _bounded_body
+from agents.odata.admin_routes import bounded_body
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +59,7 @@ _NOT_RELOADED = {"reloaded": False, "reload_failed": False}
 
 
 async def _body(request: Request) -> dict[str, Any]:
-    raw = await _bounded_body(request, BODY_BYTES)
+    raw = await bounded_body(request, BODY_BYTES)
     try:
         data = json.loads(raw)
     except (ValueError, RecursionError):
