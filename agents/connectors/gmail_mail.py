@@ -33,10 +33,11 @@ mail_create_reply_draft   ``GET users/me/messages/{id}?format=metadata``, gmail.
 mail_send (proposes)      no Gmail call at the turn                       (none)
 mail_send_reply (prop.)   ``GET users/me/messages/{id}?format=metadata``, gmail.readonly
                           ``GET users/me/profile``
-mail_send_draft (prop.)   ``GET users/me/drafts/{id}?format=full``        gmail.readonly
+mail_send_draft (prop.)   ``GET users/me/drafts/{id}?format=full`` and    gmail.readonly
+                          ``?format=raw``
 execute mail_send,        ``POST users/me/messages/send`` (``raw``;       gmail.compose
 mail_send_reply           a reply with ``threadId``)
-execute mail_send_draft   ``GET users/me/drafts/{id}?format=full`` then   gmail.readonly,
+execute mail_send_draft   ``GET users/me/drafts/{id}?format=raw`` then    gmail.readonly,
                           ``POST users/me/drafts/send``                   gmail.compose
 ========================  ==============================================  ==================
 
@@ -45,9 +46,13 @@ execute mail_send_draft   ``GET users/me/drafts/{id}?format=full`` then   gmail.
 recipients from the message, the draft's content), check it and propose a
 confirmation (``confirmations.propose``). The executor (:func:`execute`)
 sends the STORED arguments once, after the click: a reply's recipients are
-those the card showed; a draft is read again and compared with the card
-(recipients, subject, body digest and the draft's message id, which Gmail
-renews at every change): ``draft_changed``. ``recipient_domains`` is checked
+those the card showed; a draft is read again and must be the version the
+card was made from: its message id (Gmail renews it at every change) and the
+SHA-256 of its raw RFC 822 form (``raw_digest``: every part, HTML and hidden
+content included; the card shows text only and says so for a draft with an
+HTML part, ``mail_contract.FORMATTED_KEY``), else ``draft_changed``. A
+To / Cc / Bcc header the address parser cannot fully account for is refused
+(:func:`_addresses`), never read as fewer recipients. ``recipient_domains`` is checked
 at the proposal, at the click (``mail_contract.recheck``) and right before
 the call. A 5xx, a timeout, a lost connection or an odd answer once the
 request may have left is ``outcome_unknown``: never repeated, never a
@@ -64,24 +69,27 @@ or body in a log line, an error, a preview or an activity line (the type's
 activity declaration, ``mail_contract.ACTIVITY``, keeps of a return only a
 fixed line and the ids, and drops ``body``, ``query``, ``to``, ``cc``,
 ``subject`` from stored arguments). Every refusal is ``{"error": {code,
-message}}`` with a fixed text (``mail_contract.error``); the body of an
-error status is never read; answers are streamed up to 4 MB; one 30 s
+message}}`` with a fixed text (``mail_contract.error``); the HTTP layer is
+``agents/connectors/gmail_http.py`` (the body of an error status is never
+read, but for a 403's rate-limit reason); answers are streamed up to 4 MB; one 30 s
 deadline per call; no redirect followed; ids are checked against
 :data:`ID_RE` and sent as one percent-encoded path segment; httpx's request
 line (it carries the search text) is kept out of the log by the request-line
 filter of ``agents/bitbucket_tools.py``. Mail text reaches the model as data,
 with control and format characters removed; the tool descriptions say so.
+Turning a body into that text (HTML converted up to :data:`HTML_MAX_CHARS`)
+runs in a worker thread.
 """
 
 from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import html
-import json
 import logging
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import getaddresses
@@ -89,29 +97,24 @@ from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote
 
-import httpx
 from pydantic_ai.toolsets import FunctionToolset
 
 from agents import bitbucket_tools as bb
 from agents.connectors import confirmations as cf
+from agents.connectors import gmail_http as gh
 from agents.connectors import mail_contract as mc
 from agents.connectors import signin
+from agents.connectors.gmail_http import ME, READ_RETRIES, GmailError, GmailHttp
 from agents.db import SessionLocal, get_user_token
-from agents.gmail_tools import GMAIL_API, _decode, _headers
-from agents.http_retry import retry_after_seconds
-from agents.oauth2 import OAuthAuthorizationRequired, PerUserOAuth2Auth, find_oauth_spec
+from agents.gmail_tools import _decode, _headers
+from agents.oauth2 import OAuthAuthorizationRequired, find_oauth_spec
 from agents.tool_results import result_chars
 
 logger = logging.getLogger(__name__)
 
-ME = "/gmail/v1/users/me"
-TIMEOUT_SECONDS = 30.0
 # The executor's draft re-read: short, so read plus send stay inside the
 # confirmation's own 60 s deadline.
 RECHECK_TIMEOUT_SECONDS = 15.0
-MAX_RESPONSE_BYTES = 4 * 1024 * 1024
-READ_RETRIES = 3
-RETRY_WAIT_MAX = 10.0
 RESULT_MAX = 60_000
 START_MAX = 10_000_000
 MAX_PART_DEPTH = 20
@@ -136,9 +139,6 @@ FOLDER_QUERY = {
     "archive": "-in:inbox -in:sent -in:drafts -in:chats",
 }
 
-# Failures of a request that say it never left: no connection was made.
-_NEVER_LEFT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
-               httpx.UnsupportedProtocol)
 # A failed read or a refused write maps to these execution outcomes
 # (``confirmations.FAILURE_OUTCOMES``); anything else is provider_error.
 _OUTCOME_OF = {"forbidden": "forbidden", "not_found": "not_found", "throttled": "throttled",
@@ -148,115 +148,13 @@ _OUTCOME_OF = {"forbidden": "forbidden", "not_found": "not_found", "throttled": 
 ATTACHMENT_RULE = "a draft with attachments is sent from the mail app"
 NO_ADDRESS_RULE = "a recipient of this message has no usable address"
 NOBODY_RULE = "this message has nobody to reply to"
+DRAFT_ADDRESS_RULE = "a recipient of this draft has no usable address"
+DRAFT_MOVED_RULE = "the draft changed while it was read; try again"
 
-# Tests set an httpx transport here; None is the network.
-HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
-# The wait before a read is repeated after a 429 (tests replace it).
-_sleep: Callable[[float], Awaitable[None]] = asyncio.sleep
-
-
-# ---------------------------------------------------------------------------
-# The HTTP layer
-# ---------------------------------------------------------------------------
-class GmailError(Exception):
-    """A failed call: a code of ``mail_contract.ERROR_MESSAGES`` and whether
-    the request may have reached Gmail (``left``)."""
-
-    def __init__(self, code: str, *, left: bool = False) -> None:
-        super().__init__(code)
-        self.code = code
-        self.left = left
-
-
-def _status_code(status: int) -> str:
-    if status == 401:
-        return "sign_in_required"
-    if status == 403:
-        return "forbidden"
-    if status == 404:
-        return "not_found"
-    if status == 429:
-        return "throttled"
-    return "provider_error"
-
-
-def make_client(sign_in_key: str, spec: dict[str, Any]) -> httpx.AsyncClient:
-    """The user's Gmail client: their token on ``sign_in_key``, no redirect."""
-    return httpx.AsyncClient(
-        base_url=GMAIL_API, auth=PerUserOAuth2Auth(sign_in_key, spec),
-        timeout=httpx.Timeout(TIMEOUT_SECONDS), follow_redirects=False,
-        transport=HTTP_TRANSPORT)
-
-
-class GmailHttp:
-    """One call at a time over the user's client (see the module)."""
-
-    def __init__(self, http: httpx.AsyncClient) -> None:
-        self._http = http
-
-    async def call(self, method: str, path: str, *, params: dict[str, Any] | None = None,
-                   payload: dict[str, Any] | None = None, retries: int = 0,
-                   timeout: float | None = None) -> dict[str, Any]:
-        """The JSON object Gmail answered; ``GmailError`` otherwise. A 429 is
-        repeated ``retries`` times (reads only). One deadline per attempt
-        (:data:`TIMEOUT_SECONDS` unless ``timeout``)."""
-        timeout = TIMEOUT_SECONDS if timeout is None else timeout
-        attempt = 0
-        while True:
-            status, wait, data = await self._once(method, path, params, payload, timeout)
-            if 200 <= status < 300:
-                if not isinstance(data, dict):
-                    raise GmailError("provider_error", left=True)
-                return data
-            if status == 429 and attempt < retries:
-                attempt += 1
-                await _sleep(wait)
-                continue
-            # A redirect or a 5xx: the request reached Gmail, what it did is
-            # not known. A 4xx was refused.
-            raise GmailError(_status_code(status), left=status >= 500 or 300 <= status < 400)
-
-    async def _once(self, method: str, path: str, params: dict[str, Any] | None,
-                    payload: dict[str, Any] | None,
-                    timeout: float) -> tuple[int, float, Any]:
-        bb.install_request_log_filter()
-        quiet = bb.request_log_quiet.set(True)
-        scope = asyncio.timeout(timeout)
-        try:
-            async with scope:
-                async with self._http.stream(method, path, params=params,
-                                             json=payload) as response:
-                    status = response.status_code
-                    if not 200 <= status < 300:
-                        # The body of an error status is never read.
-                        wait = min(retry_after_seconds(response, 1.0), RETRY_WAIT_MAX)
-                        return status, wait, None
-                    raw = await _read_capped(response)
-        except TimeoutError:
-            if scope.expired():
-                raise GmailError("unreachable", left=True) from None
-            raise
-        except _NEVER_LEFT:
-            raise GmailError("unreachable", left=False) from None
-        except httpx.HTTPError:
-            raise GmailError("unreachable", left=True) from None
-        finally:
-            bb.request_log_quiet.reset(quiet)
-        try:
-            return status, 0.0, json.loads(raw)
-        except ValueError:
-            return status, 0.0, None
-
-
-async def _read_capped(response: httpx.Response) -> bytes:
-    chunks: list[bytes] = []
-    size = 0
-    async for chunk in response.aiter_bytes():
-        size += len(chunk)
-        if size > MAX_RESPONSE_BYTES:
-            raise GmailError("result_too_large", left=True)
-        chunks.append(chunk)
-    return b"".join(chunks)
+# HTML of a body is converted to text up to this many characters; the rest is
+# named by a fixed line (the conversion is CPU work, run in a worker thread).
+HTML_MAX_CHARS = 1_000_000
+HTML_CUT_NOTE = "[The rest of this formatted message was not converted to text.]"
 
 
 def _segment(value: str) -> str:
@@ -311,17 +209,26 @@ def _person(header: str) -> dict[str, str]:
     return found[0] if found else {"name": "", "address": ""}
 
 
-def _addresses(header: str, argument: str) -> list[str]:
+def _addresses(header: str, argument: str, rule: str = NO_ADDRESS_RULE) -> list[str]:
     """The plain addresses of a header, each checked as an address the
-    server may send to (a refusal names ``argument`` and a fixed rule)."""
+    server may send to. Fails closed: a non-empty header that the parser
+    reads as nothing, as an empty entry (``a@x; b@y``, an empty group, a
+    malformed entry), or as fewer addresses than it holds ``@`` signs (a
+    quoted ``@`` in a display name included) is refused (``argument`` and the
+    fixed ``rule``), never read as fewer recipients than Gmail sends to."""
+    text = (header or "").strip()
+    if not text:
+        return []
+    pairs = getaddresses([text])
+    if not pairs or any(not address for _name, address in pairs) \
+            or text.count("@") != len(pairs):
+        raise mc.ArgumentError(argument, rule)
     out: list[str] = []
-    for _name, address in getaddresses([header or ""]):
-        if not address:
-            continue
+    for _name, address in pairs:
         try:
             out.append(mc.check_address(address, argument))
         except mc.ArgumentError:
-            raise mc.ArgumentError(argument, NO_ADDRESS_RULE) from None
+            raise mc.ArgumentError(argument, rule) from None
     return out
 
 
@@ -366,14 +273,19 @@ class _Text(HTMLParser):
 
 
 def html_text(markup: str) -> str:
+    """At most :data:`HTML_MAX_CHARS` of ``markup`` as text, then
+    :data:`HTML_CUT_NOTE` when there was more. CPU work: call it in a worker
+    thread (:func:`readable_body`, :meth:`GmailMailbox.draft_view`)."""
+    cut = len(markup) > HTML_MAX_CHARS
     parser = _Text()
     try:
-        parser.feed(markup)
+        parser.feed(markup[:HTML_MAX_CHARS])
         parser.close()
     except Exception:  # noqa: BLE001 - a malformed body is read as far as it goes
         logger.warning("gmail connector: an HTML body could not be read to its end")
     lines = (_SPACE_RUN.sub(" ", line).strip() for line in "".join(parser.out).split("\n"))
-    return _BLANK_RUN.sub("\n\n", "\n".join(lines)).strip()
+    text = _BLANK_RUN.sub("\n\n", "\n".join(lines)).strip()
+    return f"{text}\n\n{HTML_CUT_NOTE}" if cut else text
 
 
 def _find_part(payload: dict[str, Any], mime: str, depth: int = 0) -> dict[str, Any] | None:
@@ -399,6 +311,32 @@ def body_text(payload: dict[str, Any]) -> str:
         part = _find_part(payload, "text/html")
         text = html_text(_decode((part.get("body") or {}).get("data"))) if part else ""
     return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def readable_body(payload: dict[str, Any]) -> str:
+    """The body as the model reads it (:func:`body_text`, then control and
+    format characters removed): CPU work on up to 4 MB, run in a worker
+    thread."""
+    whole = body_text(payload)
+    return _shown(whole, len(whole) + 1, lines=True)
+
+
+def has_html(payload: dict[str, Any]) -> bool:
+    """Whether the message has an HTML body part (sent as it is, while a card
+    shows text only)."""
+    return _find_part(payload, "text/html") is not None
+
+
+def raw_digest(raw: Any) -> str:
+    """SHA-256 hex of a message's raw RFC 822 bytes (Gmail's base64url
+    ``raw``); ``""`` when there is none."""
+    if not isinstance(raw, str) or not raw:
+        return ""
+    try:
+        data = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
+    except (ValueError, TypeError):
+        return ""
+    return hashlib.sha256(data).hexdigest()
 
 
 def _attachments(payload: dict[str, Any], depth: int = 0,
@@ -557,8 +495,7 @@ class GmailMailbox:
         message, item_id = await self.message(message_id, "full")
         payload = message.get("payload") or {}
         head = _headers(payload)
-        whole = body_text(payload)
-        text = _shown(whole, len(whole) + 1, lines=True)
+        text = await asyncio.to_thread(readable_body, payload)
         if start and start >= len(text):
             raise mc.ArgumentError("start", "must be below body_chars")
         part = text[start:start + mc.READ_PART]
@@ -588,13 +525,16 @@ class GmailMailbox:
         own = await self.own_address()
         sender = _addresses(head.get("from", ""), "message_id")
         reply_to = _addresses(head.get("reply-to", ""), "message_id")
-        original_to = _addresses(head.get("to", ""), "message_id")
         # As outlook_mail: to the Reply-To, else the sender; reply_all adds the
         # original To (and its Cc as Cc); the account's own address left out.
         # A message of the user's own (sent by them) goes to its recipients,
         # as Gmail's own Reply does.
         mine = (bool(sender) and sender[0].lower() == own) or (
             "SENT" in (message.get("labelIds") or []))
+        # The original To only where the reply uses it (a plain reply to a
+        # mail sent to an undisclosed group still works).
+        original_to = (_addresses(head.get("to", ""), "message_id")
+                       if mine or reply_all else [])
         first = original_to if mine else (reply_to or sender)
         to = _dedupe([*first, *original_to] if reply_all else first, minus={own})
         if not to:
@@ -612,44 +552,71 @@ class GmailMailbox:
                 and ID_RE.fullmatch(thread_id) else "",
                 "in_reply_to": in_reply_to, "references": references}
 
-    async def draft_view(self, draft_id: str, *,
-                         timeout: float | None = None, retries: int = READ_RETRIES,
-                         ) -> dict[str, Any]:
-        """A draft as the card shows it (``ArgumentError`` when it cannot be
-        sent from here)."""
+    async def draft_state(self, draft_id: str, *, timeout: float | None = None,
+                          retries: int = READ_RETRIES) -> dict[str, str]:
+        """What identifies the version of a draft that ``drafts.send`` would
+        send: its message id (Gmail renews it at every change) and the
+        SHA-256 of its raw RFC 822 form (every part, HTML and hidden content
+        included)."""
         draft = await self.http.call("GET", f"{ME}/drafts/{_segment(draft_id)}",
-                                     params={"format": "full"}, retries=retries,
+                                     params={"format": "raw"}, retries=retries,
                                      timeout=timeout)
+        message = draft.get("message")
+        if not isinstance(message, dict):
+            raise GmailError("provider_error")
+        message_id = message.get("id")
+        digest = await asyncio.to_thread(raw_digest, message.get("raw"))
+        if not isinstance(message_id, str) or not ID_RE.fullmatch(message_id) or not digest:
+            raise GmailError("provider_error")
+        return {"draft_message_id": message_id, "raw_digest": digest}
+
+    async def draft_view(self, draft_id: str) -> dict[str, Any]:
+        """A draft as the card shows it, plus :meth:`draft_state` of the same
+        version (``ArgumentError`` when it cannot be sent from here)."""
+        draft = await self.http.call("GET", f"{ME}/drafts/{_segment(draft_id)}",
+                                     params={"format": "full"}, retries=READ_RETRIES)
         message = draft.get("message")
         if not isinstance(message, dict):
             raise GmailError("provider_error")
         payload = message.get("payload") or {}
         head = _headers(payload)
-        to = _addresses(head.get("to", ""), "draft_id")
-        cc = _addresses(head.get("cc", ""), "draft_id")
-        bcc = _addresses(head.get("bcc", ""), "draft_id")
+        to = _addresses(head.get("to", ""), "draft_id", DRAFT_ADDRESS_RULE)
+        cc = _addresses(head.get("cc", ""), "draft_id", DRAFT_ADDRESS_RULE)
+        bcc = _addresses(head.get("bcc", ""), "draft_id", DRAFT_ADDRESS_RULE)
         if not to and not cc and not bcc:
             raise mc.ArgumentError("draft_id", "the draft has no recipient")
         mc.check_recipient_count(to, cc, bcc)
+        if _attachments(payload):
+            raise mc.ArgumentError("draft_id", ATTACHMENT_RULE)
         subject = head.get("subject", "")
         if mc.has_control(subject) or len(subject) > mc.SUBJECT_MAX:
             raise mc.ArgumentError("draft_id", "the draft's subject cannot be shown on a card")
-        body = body_text(payload)
+        body = await asyncio.to_thread(body_text, payload)
         if len(body) > mc.BODY_MAX or mc.has_control(body, lines=True):
             raise mc.ArgumentError("draft_id", "the draft's body cannot be shown on a card")
-        message_id = message.get("id")
-        return {"to": to, "cc": cc, "bcc": bcc, "subject": subject, "body": body,
-                "body_digest": mc.body_digest(body),
-                "draft_message_id": message_id if isinstance(message_id, str) else "",
-                "has_attachments": bool(_attachments(payload))}
+        state = await self.draft_state(draft_id)
+        if state["draft_message_id"] != message.get("id"):
+            raise mc.ArgumentError("draft_id", DRAFT_MOVED_RULE)
+        view: dict[str, Any] = {"to": to, "cc": cc, "bcc": bcc, "subject": subject,
+                                "body": body, "body_digest": mc.body_digest(body), **state}
+        if has_html(payload):
+            view[mc.FORMATTED_KEY] = True
+        return view
 
 
-async def account_label(owner: str | None, sign_in_key: str | None) -> str:
-    """The "Connected as" of the user's sign-in, "" when unknown."""
-    if not owner or not sign_in_key:
+async def account_label(sign_in_key: str | None, owner: str | None) -> str:
+    """The "Connected as" label of the owner's token of ``sign_in_key``; ""
+    when there is none or it cannot be read (the argument order of
+    ``graph_mail.account_label``)."""
+    if not sign_in_key or not owner:
         return ""
-    async with SessionLocal() as db:
-        row = await get_user_token(db, owner, sign_in_key)
+    try:
+        async with SessionLocal() as db:
+            row = await get_user_token(db, owner, sign_in_key)
+    except Exception as exc:  # noqa: BLE001 - the card then names no account
+        logger.warning("gmail connector: the account label could not be read (%s)",
+                       type(exc).__name__)
+        return ""
     label = getattr(row, "account_label", None)
     return label if isinstance(label, str) else ""
 
@@ -706,7 +673,7 @@ async def _build(ctx: Any) -> FunctionToolset:
     spec = await find_oauth_spec(key) if key else None
     if spec is None:
         raise RuntimeError("no sign-in configuration for this connector")
-    client = make_client(key, spec)
+    client = gh.make_client(key, spec)
     ctx.on_close(client.aclose)
     box = GmailMailbox(GmailHttp(client))
     config = ctx.config
@@ -757,16 +724,21 @@ async def _build(ctx: Any) -> FunctionToolset:
     async def mail_create_reply_draft(message_id: str, body: str,
                                       reply_all: bool = False) -> dict[str, Any]:
         try:
+            text = mc.check_body(body)
             plan = await box.reply_plan(_check_id(message_id, "message_id"),
                                         mc.check_bool(reply_all, "reply_all"))
             raw = build_raw(to=plan["to"], cc=plan["cc"], subject=reply_subject(plan["subject"]),
-                            body=mc.check_body(body), in_reply_to=plan["in_reply_to"],
+                            body=text, in_reply_to=plan["in_reply_to"],
                             references=plan["references"])
-            message: dict[str, Any] = {"raw": raw}
-            if plan["thread_id"]:
-                message["threadId"] = plan["thread_id"]
-            created = await box.http.call("POST", f"{ME}/drafts", payload={"message": message})
         except (mc.ArgumentError, GmailError) as exc:
+            # Only read so far: nothing was written.
+            return _refusal(exc)
+        message: dict[str, Any] = {"raw": raw}
+        if plan["thread_id"]:
+            message["threadId"] = plan["thread_id"]
+        try:
+            created = await box.http.call("POST", f"{ME}/drafts", payload={"message": message})
+        except GmailError as exc:
             return _refusal(exc, wrote=True)
         return _draft_answer(created)
 
@@ -776,7 +748,7 @@ async def _build(ctx: Any) -> FunctionToolset:
             to_ = mc.check_addresses(to, "to", required=True)
             cc_ = mc.check_addresses(cc, "cc", required=False)
             mc.check_recipient_count(to_, cc_)
-            args = {"account": await account_label(ctx.owner, key), "to": to_, "cc": cc_,
+            args = {"account": await account_label(key, ctx.owner), "to": to_, "cc": cc_,
                     "subject": mc.check_subject(subject), "body": mc.check_body(body)}
         except mc.ArgumentError as exc:
             return exc.as_error()
@@ -790,17 +762,15 @@ async def _build(ctx: Any) -> FunctionToolset:
                                         mc.check_bool(reply_all, "reply_all"))
         except (mc.ArgumentError, GmailError) as exc:
             return _refusal(exc)
-        args = {"account": await account_label(ctx.owner, key), **plan, "body": text}
+        args = {"account": await account_label(key, ctx.owner), **plan, "body": text}
         return await _propose(mc.SEND_REPLY, args)
 
     async def mail_send_draft(draft_id: str) -> dict[str, Any]:
         try:
             view = await box.draft_view(_check_id(draft_id, "draft_id"))
-            if view.pop("has_attachments"):
-                raise mc.ArgumentError("draft_id", ATTACHMENT_RULE)
         except (mc.ArgumentError, GmailError) as exc:
             return _refusal(exc)
-        args = {"account": await account_label(ctx.owner, key), "draft_id": draft_id, **view}
+        args = {"account": await account_label(key, ctx.owner), "draft_id": draft_id, **view}
         return await _propose(mc.SEND_DRAFT, args)
 
     toolset = FunctionToolset()
@@ -830,19 +800,14 @@ def _outcome(code: str) -> dict[str, Any]:
     return {"outcome": code}
 
 
-def _same(stored: Any, read: list[str]) -> bool:
-    return (isinstance(stored, list)
-            and sorted(a.lower() for a in stored if isinstance(a, str))
-            == sorted(a.lower() for a in read))
-
-
-def _draft_changed(args: dict[str, Any], view: dict[str, Any]) -> bool:
+def _draft_changed(args: dict[str, Any], state: dict[str, str]) -> bool:
+    """The draft read now is not the version the card showed: its message id
+    or its raw digest differ (the raw form covers recipients, subject, every
+    body part and attachments, so the card's fields need no compare of their
+    own)."""
     return not (
-        view["draft_message_id"] and view["draft_message_id"] == args.get("draft_message_id")
-        and _same(args.get("to"), view["to"]) and _same(args.get("cc"), view["cc"])
-        and _same(args.get("bcc"), view["bcc"]) and view["subject"] == args.get("subject")
-        and view["body_digest"] == args.get("body_digest")
-        and not view["has_attachments"])
+        state["draft_message_id"] == args.get("draft_message_id")
+        and state["raw_digest"] == args.get("raw_digest"))
 
 
 async def execute(action: str, args: dict[str, Any], ctx: Any, *,
@@ -854,6 +819,10 @@ async def execute(action: str, args: dict[str, Any], ctx: Any, *,
     none)."""
     if getattr(ctx, "owner", None) is None or signin.token_owner() != ctx.owner:
         return _outcome("sign_in_required")
+    # The mechanism checks the entry's actions; checked here once more, so a
+    # send never rests on one check.
+    if ctx.config.get("allow_send") is not True or action not in mc.SEND_TOOLS:
+        return _outcome("not_allowed")
     sign_in_key = getattr(ctx, "sign_in_key", None) or sign_in_key
     code = mc.recheck(action, args, ctx.config)
     if code is not None:
@@ -870,22 +839,18 @@ async def execute(action: str, args: dict[str, Any], ctx: Any, *,
         path, payload = _send_request(action, args)
     except (ValueError, mc.ArgumentError):
         return _outcome("not_allowed")
-    async with make_client(sign_in_key, spec) as client:
+    async with gh.make_client(sign_in_key, spec) as client:
         http = GmailHttp(client)
         if action == mc.SEND_DRAFT:
             try:
-                view = await GmailMailbox(http).draft_view(
+                state = await GmailMailbox(http).draft_state(
                     args["draft_id"], timeout=RECHECK_TIMEOUT_SECONDS, retries=0)
             except OAuthAuthorizationRequired:
                 return _outcome("sign_in_required")
-            except mc.ArgumentError:
-                return _outcome("draft_changed")
             except GmailError as exc:
                 return _outcome(_OUTCOME_OF.get(exc.code, "provider_error"))
-            if _draft_changed(args, view):
+            if _draft_changed(args, state):
                 return _outcome("draft_changed")
-            if mc.recheck(action, {**args, **view}, ctx.config) is not None:
-                return _outcome("recipient_not_allowed")
         try:
             sent = await http.call("POST", path, payload=payload)
         except OAuthAuthorizationRequired:
@@ -925,6 +890,6 @@ def _send_request(action: str, args: dict[str, Any]) -> tuple[str, dict[str, Any
 
 
 __all__ = [
-    "GmailError", "GmailHttp", "GmailMailbox", "HTTP_TRANSPORT", "ID_RE", "body_text",
-    "build_raw", "build_toolset", "execute", "html_text", "make_client", "reply_subject",
+    "GmailMailbox", "ID_RE", "body_text", "build_raw", "build_toolset", "execute",
+    "html_text", "reply_subject",
 ]
