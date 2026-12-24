@@ -206,9 +206,11 @@ async def listed_and_called(ctx: ct.TurnContext, calls: list[tuple[str, dict]]) 
     return tools, answers
 
 
-def exec_ctx(config: dict[str, Any], cid: str = "conf-1") -> cf.ExecuteContext:
+def exec_ctx(config: dict[str, Any], cid: str = "conf-1",
+             owner: str | None = ALICE) -> cf.ExecuteContext:
     return cf.ExecuteContext(principal=ALICE, conversation_id="conv-1", confirmation_id=cid,
-                             connector_id="c-1", slug="tools", type="mcp", config=config)
+                             connector_id="c-1", slug="tools", type="mcp", config=config,
+                             owner=owner, sign_in_key=TYPES["mcp"].sign_in_key(config))
 
 
 def stored(tool: str, **arguments: Any) -> dict[str, Any]:
@@ -375,7 +377,7 @@ async def test_a_server_error_text_never_reaches_the_model_or_the_log(server, ca
     finally:
         current_jwt.reset(token)
     assert answers == [mt.TOOL_FAILED]
-    assert executed == {"outcome": "provider_error"}
+    assert executed == {"outcome": "tool_error"}
     ours = "\n".join(r.getMessage() for r in caplog.records
                      if r.name.startswith("agents."))
     assert "SECRET-ERR" not in json.dumps(answers) + json.dumps(executed) + ours
@@ -563,6 +565,47 @@ async def test_a_call_that_may_have_left_is_unknown_and_never_repeated(server, m
         current_jwt.reset(token)
     assert answer == {"outcome": "outcome_unknown"}
     assert sent == ["echo"] and server.calls == [("echo", {"text": "once"})]
+
+
+async def test_a_json_rpc_refusal_is_provider_error_not_tool_error(server, monkeypatch):
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData
+    from pydantic_ai.exceptions import ModelRetry
+
+    async def refused(self, name, args, metadata=None):
+        try:
+            raise McpError(ErrorData(code=-32602, message=SECRET_TEXT))
+        except McpError as e:
+            raise ModelRetry(e.error.message) from None
+
+    monkeypatch.setattr(mt.PerRunMCPServer, "direct_call_tool", refused)
+    token = current_jwt.set("jwt-of-alice")
+    try:
+        answer = await mt.execute("run_tool", stored("echo", text="t"),
+                                  exec_ctx(jwt_config(server.base)))
+    finally:
+        current_jwt.reset(token)
+    assert answer == {"outcome": "provider_error"}
+
+
+async def test_the_executor_reads_the_token_owner_from_its_context(server, monkeypatch):
+    async def spec(_key):
+        return {"authorize_url": "https://idp.example/a", "token_url": "https://idp.example/t",
+                "client_id": "c", "client_secret": "s"}
+
+    monkeypatch.setattr(mt, "find_oauth_spec", spec)
+    config = {"url": server.base, "auth_mode": "oauth2",
+              "oauth": {"authorize_url": "https://idp.example/a",
+                        "token_url": "https://idp.example/t", "client_id": "c"}}
+    async with SessionLocal() as s:
+        await upsert_user_token(s, user_id=ALICE, server_key=normalize_mcp_url(server.base),
+                                access_token="token-of-alice", refresh_token=None)
+    # A deciding request without a token owner never reaches the server.
+    answer = await mt.execute("run_tool", stored("echo", text="t"), exec_ctx(config, owner=None))
+    assert answer == {"outcome": "sign_in_required"}
+    assert server.calls == []
+    done = await mt.execute("run_tool", stored("echo", text="t"), exec_ctx(config))
+    assert done == {"outcome": "done", "result": "t"}
 
 
 # ---------------------------------------------------------------------------

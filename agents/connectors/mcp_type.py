@@ -46,9 +46,9 @@ fit are refused before anything is stored (``invalid_argument``).
 session as the deciding user: the tool must be listed by the server now (else
 ``not_found``) and not be hidden (``recheck``: ``not_allowed``); then one
 ``tools/call``. Nothing reached the server (no sign-in, unreachable, the
-listing failed) or the server refused (a tool error, a JSON-RPC error, a 401):
-a failure code. Anything else after the call was sent (a timeout, a lost
-connection): ``outcome_unknown``, never repeated.
+listing failed) or the server refused (a JSON-RPC error, a 401): a failure
+code; the tool ran and reported an error (isError): ``tool_error``. Anything
+else after the call was sent (a timeout, a lost connection): ``outcome_unknown``, never repeated.
 
 **Previews** (the tool card and the run activity): a connector's tool names
 are the server's, so they are registered with
@@ -70,6 +70,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 import httpx
+from mcp.shared.exceptions import McpError
 from pydantic_ai.exceptions import ModelRetry
 from pydantic_ai.messages import BinaryContent
 from pydantic_ai.toolsets import WrapperToolset
@@ -464,8 +465,16 @@ async def execute(action: str, args: dict[str, Any], context: Any) -> dict[str, 
     except ValueError:
         return {"outcome": "not_allowed"}
     try:
-        server = await _server(config, sign_in_key=TYPES["mcp"].sign_in_key(config),
-                               owner=signin.token_owner(), jwt=current_jwt.get())
+        # The deciding request's token key and the entry's sign-in key, as the
+        # mechanism read them; PerUserOAuth2Auth reads the token for
+        # current_principal, so the two must name the same user.
+        owner = context.owner
+        if owner is not None and owner != signin.token_owner():
+            owner = None
+        server = await _server(config,
+                               sign_in_key=context.sign_in_key
+                               or TYPES["mcp"].sign_in_key(config),
+                               owner=owner, jwt=current_jwt.get())
     except Exception as exc:  # noqa: BLE001 - nothing was sent
         if _needs_user(exc):
             return {"outcome": "sign_in_required"}
@@ -488,9 +497,13 @@ async def execute(action: str, args: dict[str, Any], context: Any) -> dict[str, 
             result = await server.direct_call_tool(tool, arguments)
         except asyncio.CancelledError:
             raise
-        except ModelRetry:
-            # The server answered: the tool reported an error, or refused the call.
-            return {"outcome": "provider_error"}
+        except ModelRetry as exc:
+            # The server answered. pydantic-ai raises ModelRetry for a JSON-RPC
+            # error (inside its ``except McpError``: the call was refused, the
+            # tool did not run) and for a result with isError (the tool ran).
+            if isinstance(exc.__context__, McpError):
+                return {"outcome": "provider_error"}
+            return {"outcome": "tool_error"}
         except Exception as exc:  # noqa: BLE001
             if _needs_user(exc):
                 return {"outcome": "sign_in_required"}  # refused (401), not run
