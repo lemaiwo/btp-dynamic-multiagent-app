@@ -23,7 +23,13 @@ def _clean(monkeypatch):
 
 
 async def _next(gen):
-    return await asyncio.wait_for(gen.__anext__(), 2)
+    # ``asyncio.timeout``, not ``asyncio.wait_for``: on Python 3.11
+    # ``wait_for`` runs the awaitable in a task of its own, which starts one
+    # loop step later, so after the tests' single ``sleep(0)`` the stream had
+    # not subscribed yet and the broadcast reached nobody (3.12 rewrote
+    # ``wait_for`` on top of ``timeout`` and awaits in the caller's task).
+    async with asyncio.timeout(2):
+        return await gen.__anext__()
 
 
 async def test_frames_and_pings(monkeypatch) -> None:

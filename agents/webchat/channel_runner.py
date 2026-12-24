@@ -801,12 +801,17 @@ def start() -> None:
 
 async def stop() -> None:
     """Cancel the sweep and every worker (each cancels its turn, which
-    stores itself) and forget what was held in memory."""
+    stores itself) and forget what was held in memory.
+
+    Only the unfinished tasks of the running loop are cancelled and awaited;
+    any other task (done, or of a loop that is gone, as ``start`` allows) is
+    just forgotten. On Python 3.11 ``asyncio.gather`` of a done task schedules
+    a callback on that task's loop, which raises once the loop is closed."""
     global _sweeper
-    tasks = [t for t in _workers.values() if not t.done()]
-    if _sweeper is not None:
-        tasks.append(_sweeper)
-        _sweeper = None
+    loop = asyncio.get_running_loop()
+    held = [*_workers.values(), *([_sweeper] if _sweeper is not None else [])]
+    _sweeper = None
+    tasks = [t for t in held if not t.done() and t.get_loop() is loop]
     for task in tasks:
         task.cancel()
     await asyncio.gather(*tasks, return_exceptions=True)

@@ -17,6 +17,7 @@ process (one app instance, like the runner).
 from __future__ import annotations
 
 import asyncio
+import itertools
 import logging
 import time
 from collections import deque
@@ -40,6 +41,7 @@ MAX_STREAM_SECONDS = 1800.0
 MAX_STREAMS_PER_PERSON = 5
 REPLAYED = MAX_QUEUED // 2
 _END = object()
+_opened = itertools.count()
 
 
 @dataclass(eq=False)
@@ -48,6 +50,10 @@ class Subscriber:
     queue: asyncio.Queue = field(default_factory=lambda: asyncio.Queue(maxsize=MAX_QUEUED))
     closed: bool = False
     opened: float = field(default_factory=time.monotonic)
+    # The order of opening, for "close the oldest": ``time.monotonic`` ticks
+    # every 15.6 ms on Windows before Python 3.13, so streams opened together
+    # would tie and an arbitrary one would be closed.
+    seq: int = field(default_factory=lambda: next(_opened))
 
     def close(self) -> None:
         """End the stream: it sends nothing more, at once."""
@@ -106,7 +112,7 @@ def subscribe(cid: str, principal: str) -> Subscriber:
         sub.queue.put_nowait(item)
     mine = _subscribers.setdefault(cid, {}).setdefault(principal, set())
     while len(mine) >= MAX_STREAMS_PER_PERSON:
-        oldest = min(mine, key=lambda s: s.opened)
+        oldest = min(mine, key=lambda s: s.seq)
         oldest.close()
         mine.discard(oldest)
     mine.add(sub)
