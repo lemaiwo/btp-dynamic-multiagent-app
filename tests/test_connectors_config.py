@@ -491,13 +491,14 @@ def test_kinds_and_actions() -> None:
 def test_later_tasks_fill_the_toolset_card_and_executor() -> None:
     import asyncio
 
-    mail = ct.get_type("outlook_mail")
+    # agent_tools: the turn lends the agent's own servers; the type has none.
+    kind = ct.get_type("agent_tools")
     with pytest.raises(NotImplementedError):
-        mail.build_toolset(None)
+        kind.build_toolset(None)
     with pytest.raises(NotImplementedError):
-        mail.card("mail_send", {})
+        kind.card("mail_send", {})
     with pytest.raises(NotImplementedError):
-        asyncio.run(mail.execute("mail_send", {}, None))
+        asyncio.run(kind.execute("mail_send", {}, None))
 
 
 def test_no_heavy_imports_at_module_level() -> None:

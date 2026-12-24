@@ -31,6 +31,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from agents.connectors import activity as ca
 from agents.connectors import config as cc
+from agents.connectors import mail_contract
 
 KINDS = ("personal", "single_sign_on", "shared", "agent_tools")
 
@@ -201,6 +202,27 @@ class OutlookMailType(_MicrosoftType):
 
     def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
         return MAIL_SEND_ACTIONS if config.get("allow_send") is True else ()
+
+    # The mail contract (agents/connectors/mail_contract.py, shared with gmail);
+    # the Graph side (agents/connectors/graph_mail.py) is loaded when used.
+    activity = mail_contract.ACTIVITY
+
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        return mail_contract.card(action, args)
+
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None:
+        return mail_contract.recheck(action, args, config)
+
+    def build_toolset(self, context: Any) -> Any:
+        from agents.connectors import graph_mail
+
+        return graph_mail.build_toolset(context)
+
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
+        from agents.connectors import graph_mail
+
+        return await graph_mail.execute(action, args, context)
 
 
 class OutlookCalendarType(_MicrosoftType):
