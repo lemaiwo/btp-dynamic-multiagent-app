@@ -50,7 +50,10 @@ TENANT_DOMAIN_MAX = 64
 DOMAIN_MAX = 253
 MAX_DOMAINS = 20
 # A multi-tenant authority signs in any account; one tenant per entry.
-RESERVED_TENANTS = ("common", "consumers", "organizations")
+# The multi-tenant aliases, and the consumers tenant by its id (Microsoft's
+# personal accounts), compared lower-cased.
+RESERVED_TENANTS = ("common", "consumers", "organizations",
+                    "9188040d-6c67-4c5b-b112-36a304b66dad")
 WINDOW_DAYS_DEFAULT = 31
 WINDOW_DAYS_MAX = 62
 URL_MAX = 2000
@@ -66,6 +69,15 @@ WRITING_URL = "builtin:odata"
 SENDING_URLS = frozenset({
     "builtin:outlook", "builtin:gmail", "builtin:teams", "builtin:slack", "builtin:smtp",
 })
+# Every other built-in write switch (the team lead's rule, in the safe
+# direction: nothing leaves without a confirmation card, and the
+# ``agent_tools`` type has none). Checked in this order, per entry.
+WRITE_SWITCHES: dict[str, tuple[str, ...]] = {
+    "builtin:git": ("allow_push", "allow_pull_request"),
+    "builtin:jira": ("allow_comment",),
+    "builtin:bitbucket": ("allow_comment",),
+    "builtin:sharepoint": ("allow_upload",),
+}
 
 _UNKNOWN_KEY = "config: holds a key this type does not know"
 _NO_SECRET = "secret: this connector takes no secret"
@@ -177,9 +189,8 @@ def check_config(type_: str, config: Any) -> dict[str, Any]:
 
 
 def _tenant(value: Any) -> str:
-    ok = isinstance(value, str) and (
-        GUID_RE.fullmatch(value) is not None
-        or (_is_domain(value, TENANT_DOMAIN_MAX) and value not in RESERVED_TENANTS)
+    ok = isinstance(value, str) and value.lower() not in RESERVED_TENANTS and (
+        GUID_RE.fullmatch(value) is not None or _is_domain(value, TENANT_DOMAIN_MAX)
     )
     if not ok:
         raise _refuse(
@@ -463,9 +474,11 @@ def agent_tools_problem(servers: Any) -> str | None:
     a fixed rule text, or None. The never-connectors of decision 4 (an entry
     of ``builtin:hana``, an approving ``builtin:bitbucket``, ``builtin:ariba``,
     ``builtin:odata`` with ``allow_write``, ``builtin:reconcile``) and an
-    entry that sends (``allow_send`` on outlook, gmail, teams, slack, smtp):
-    the ``agent_tools`` type has no confirmation card. Any spelling of a URL;
-    a switch counts unless it is ``false`` or absent."""
+    entry that sends (``allow_send`` on outlook, gmail, teams, slack, smtp)
+    or holds any other write switch (`WRITE_SWITCHES`: git push and pull
+    requests, Jira and Bitbucket comments, SharePoint uploads): the
+    ``agent_tools`` type has no confirmation card. Any spelling of a URL; a
+    switch counts unless it is ``false`` or absent."""
     for server in servers if isinstance(servers, list) else []:
         if not isinstance(server, dict):
             continue
@@ -480,6 +493,11 @@ def agent_tools_problem(servers: Any) -> str | None:
             rule = f"a {url} entry with allow_write"
         elif url in SENDING_URLS and _switch_on(oauth, "allow_send"):
             rule = f"a {url} entry with allow_send"
+        else:
+            switch = next((key for key in WRITE_SWITCHES.get(url, ())
+                           if _switch_on(oauth, key)), None)
+            if switch is not None:
+                rule = f"a {url} entry with {switch}"
         if rule is not None:
             return f"an agent offered as a connector may not hold {rule}"
     return None

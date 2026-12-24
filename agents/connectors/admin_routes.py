@@ -168,6 +168,8 @@ async def api_create_connector(request: Request) -> dict[str, Any]:
             row = await cs.create_connector(session, data, principal=_principal())
         except (cc.ConnectorConfigError, cs.ConnectorConflict) as exc:
             raise _refused(exc) from None
+        except cs.ConnectorStoreError:
+            raise HTTPException(status_code=503, detail=cs.SECRET_NOT_STORED) from None
         answer = await _detail(session, row)
     logger.info("connector %s (%s) created by %s", row.slug, row.type, _principal())
     answer.update(await _reload_if_offering(row.type))
@@ -197,6 +199,8 @@ async def api_update_connector(connector_id: str, request: Request) -> dict[str,
                                             expected_updated_at=expected)
         except (cc.ConnectorConfigError, cs.ConnectorConflict, StaleRow) as exc:
             raise _refused(exc) from None
+        except cs.ConnectorStoreError:
+            raise HTTPException(status_code=503, detail=cs.SECRET_NOT_STORED) from None
         if row is None:
             raise HTTPException(status_code=404, detail=cs.NOT_FOUND)
         answer = await _detail(session, row)

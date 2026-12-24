@@ -30,7 +30,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from sqlalchemy import delete, func, select, update
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.connectors import config as cc
@@ -60,6 +60,8 @@ FIXED_FIELDS = "The slug and type of a connector cannot change"
 STALE_TEXT = "The connector was changed meanwhile: reload it"
 NOT_FOUND = "No such connector"
 ENABLE_LIMIT_TEXT = f"You can enable at most {MAX_ENABLED} connectors"
+SECRET_FOR_NEW_SIGN_IN = "secret: required when the sign-in settings change"
+SECRET_NOT_STORED = "the secret could not be stored"
 # The outcome of a pending confirmation whose connector was deleted.
 REMOVED_OUTCOME = "connector_removed"
 
@@ -79,6 +81,33 @@ class ConnectorNotFound(LookupError):
 
 class EnableLimit(ValueError):
     """The user has :data:`MAX_ENABLED` connectors enabled already (409)."""
+
+
+class ConnectorStoreError(RuntimeError):
+    """A database error on a statement that binds the secret, with the fixed
+    :data:`SECRET_NOT_STORED` and no cause (a route answers 503)."""
+
+
+# What makes a sign-in: the fields a stored secret belongs to, per type.
+_IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
+    "mcp": ("url", "auth_mode", "oauth", "destination"),
+    "outlook_mail": ("tenant", "client_id"),
+    "outlook_calendar": ("tenant", "client_id"),
+    "gmail": ("client_id",),
+}
+
+
+def sign_in_identity(type_: str, config: Mapping[str, Any]) -> dict[str, Any]:
+    """The part of a configuration its stored secret belongs to (``mcp``: the
+    URL, the auth mode, the OAuth block with its token and authorize URLs and
+    client id, the destination; Microsoft: tenant and client id; Google: the
+    client id). A change of it needs a new secret in the same write; the
+    OAuth ``scope`` is not part of it (it does not move the secret)."""
+    identity = {key: config.get(key) for key in _IDENTITY_FIELDS.get(type_, ())}
+    if isinstance(identity.get("oauth"), Mapping):
+        identity["oauth"] = {key: value for key, value in identity["oauth"].items()
+                             if key != "scope"}
+    return identity
 
 
 # ---------------------------------------------------------------------------
@@ -281,6 +310,9 @@ async def create_connector(
     except IntegrityError:
         # `from None`: the IntegrityError carries the statement and its values.
         raise ConnectorConflict(SLUG_TAKEN) from None
+    except SQLAlchemyError:
+        # The insert binds the secret: never its text, never its cause.
+        raise ConnectorStoreError(SECRET_NOT_STORED) from None
     await sync_share_tools(session, _named_agent(fields["type"], fields["config"]))
     return await _finish(session, row, commit)
 
@@ -325,12 +357,19 @@ async def update_connector(
         return None
     if stamp_moved(row.updated_at, expected):
         raise StaleRow()
-    before = _named_agent(row.type, config_of(row))
+    stored = config_of(row)
+    before = _named_agent(row.type, stored)
+    old_key = sign_in_key_of(row)
     fields = _clean(data, row.type, keys=_UPDATE_KEYS)
     kind = get_type(row.type)
     keeps_secret = kind.needs_secret(fields["config"])
     # Read before the flush below: it expires the expression attribute.
     had_secret = bool(row.has_secret)
+    if keeps_secret and had_secret and fields["secret"] is None \
+            and sign_in_identity(row.type, stored) != sign_in_identity(row.type, fields["config"]):
+        # The stored secret belongs to the sign-in it was entered for: an
+        # admin who cannot read it must not be able to point it elsewhere.
+        raise cc.ConnectorConfigError(SECRET_FOR_NEW_SIGN_IN)
     _secret_required(fields, fields["secret"] is not None or (keeps_secret and had_secret))
     await _check_agent_tools(session, fields)
     row.name = fields["name"]
@@ -342,13 +381,26 @@ async def update_connector(
     row.updated_at = next_stamp(row.updated_at)
     await session.flush()
     if fields["secret"] is not None:
-        await session.execute(update(Connector).where(Connector.id == row.id)
-                              .values(secret_json=json.dumps(fields["secret"])))
+        await _write_secret(session, row.id, json.dumps(fields["secret"]))
     elif not keeps_secret and had_secret:
-        await session.execute(update(Connector).where(Connector.id == row.id)
-                              .values(secret_json=None))
+        await _write_secret(session, row.id, None)
+    new_key = sign_in_key_of(row)
+    if old_key and old_key != new_key and not await _sign_in_key_in_use(session, old_key):
+        # Every user's tokens of the old sign-in: nothing signs in with them now.
+        await session.execute(delete(McpOAuthToken).where(McpOAuthToken.server_key == old_key))
     await sync_share_tools(session, before | _named_agent(row.type, fields["config"]))
     return await _finish(session, row, commit)
+
+
+async def _write_secret(session: AsyncSession, connector_id: str, value: str | None) -> None:
+    """The one UPDATE of a stored secret. A database error carries the bound
+    values in its text, so it leaves as :class:`ConnectorStoreError` with a
+    fixed text and without its cause."""
+    try:
+        await session.execute(update(Connector).where(Connector.id == connector_id)
+                              .values(secret_json=value))
+    except SQLAlchemyError:
+        raise ConnectorStoreError(SECRET_NOT_STORED) from None
 
 
 async def _sign_in_key_in_use(session: AsyncSession, key: str) -> bool:

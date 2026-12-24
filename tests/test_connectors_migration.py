@@ -285,6 +285,40 @@ async def test_the_dry_run_lists_each_agent_with_counts_and_no_user():
         assert (await s.execute(select(ChatUserConnector))).scalars().all() == []
 
 
+WRITERS = {
+    "Pusher": ({"url": "builtin:git", "auth_mode": "destination",
+                "oauth": {"destination": "GIT", "provider": "github",
+                          "repositories": ["acme/app"], "allow_push": True}},
+               "a builtin:git entry with allow_push"),
+    "Commenter": ({"url": "builtin:jira", "auth_mode": "destination",
+                   "oauth": {"destination": "JIRA", "project": "ACME", "allow_comment": True}},
+                  "a builtin:jira entry with allow_comment"),
+    "Reviewer": ({"url": "builtin:bitbucket", "auth_mode": "destination",
+                  "oauth": {"destination": "BB", "workspace": "acme", "allow_comment": True}},
+                 "a builtin:bitbucket entry with allow_comment"),
+    "Uploader": ({"url": "builtin:sharepoint", "auth_mode": "destination",
+                  "oauth": {"destination": "SP", "site": "example.sharepoint.com:/sites/acme",
+                            "library": "Documents", "upload_folder": "Reports",
+                            "allow_upload": True}},
+                 "a builtin:sharepoint entry with allow_upload"),
+}
+
+
+async def test_every_write_switch_leaves_the_entry_disabled_and_the_dry_run_says_why():
+    for name, (server, _rule) in WRITERS.items():
+        await add_agent(name, [server])
+    lines = await dry_run.report()
+    for name, (_server, rule) in WRITERS.items():
+        assert (f'agent "{name}": becomes connector "{name.lower()}", audience everyone, '
+                f"LEFT DISABLED (an agent offered as a connector may not hold {rule}); "
+                "named by no personal agent") in lines
+    assert lines[-1] == "summary: 0 enabled, 4 left disabled, 0 already offered, 0 not offered"
+    counts = await migration.migrate_once()
+    assert (counts["enabled"], counts["disabled"]) == (0, 4)
+    assert all(row.enabled == 0 for row in (await entries()).values())
+    assert [await shares(name) for name in WRITERS] == [0, 0, 0, 0]
+
+
 async def test_the_dry_run_after_the_migration_says_nothing_changes():
     await the_landscape()
     await migration.migrate_once()

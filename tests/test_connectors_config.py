@@ -113,7 +113,9 @@ def test_outlook_tenant_rules() -> None:
     rule = ("config.tenant: must be a tenant id (GUID) or a verified domain; common, "
             "consumers and organizations are refused")
     for bad in ("common", "consumers", "organizations", "Contoso.example", f"{LEAK}.example",
-                "x" * 65, "", ".example", "example.", "a..b", 7, None):
+                "x" * 65, "", ".example", "example.", "a..b", 7, None,
+                # The consumers tenant by its id, in either case.
+                "9188040d-6c67-4c5b-b112-36a304b66dad", "9188040D-6C67-4C5B-B112-36A304B66DAD"):
         cfg = {"tenant": bad, "client_id": CLIENT}
         assert refusal(cc.check_config, "outlook_mail", cfg) == rule
     assert refusal(cc.check_config, "outlook_mail", {"client_id": CLIENT}) == rule
@@ -212,6 +214,20 @@ def test_agent_tools_config() -> None:
      "a builtin:slack entry with allow_send"),
     ([{"url": "builtin:smtp", "auth_mode": "destination", "oauth": {"allow_send": True}}],
      "a builtin:smtp entry with allow_send"),
+    # Every other write switch: nothing leaves without a confirmation card.
+    ([{"url": "builtin:git", "auth_mode": "destination", "oauth": {"allow_push": True}}],
+     "a builtin:git entry with allow_push"),
+    ([{"url": "builtin:git", "auth_mode": "destination",
+       "oauth": {"allow_pull_request": True}}], "a builtin:git entry with allow_pull_request"),
+    ([{"url": "builtin:jira", "auth_mode": "destination", "oauth": {"allow_comment": True}}],
+     "a builtin:jira entry with allow_comment"),
+    ([{"url": "builtin:bitbucket", "auth_mode": "destination",
+       "oauth": {"allow_comment": True, "allow_approve": False}}],
+     "a builtin:bitbucket entry with allow_comment"),
+    ([{"url": "builtin:sharepoint", "auth_mode": "destination",
+       "oauth": {"allow_upload": "true"}}], "a builtin:sharepoint entry with allow_upload"),
+    ([{"url": "Builtin:Git/", "auth_mode": "destination", "oauth": {"allow_push": 1}}],
+     "a builtin:git entry with allow_push"),
 ])
 def test_agent_tools_problem_refuses_never_connectors(servers: list, rule: str) -> None:
     ok = {"url": "builtin:sapnotes", "auth_mode": "none"}
@@ -223,9 +239,13 @@ def test_agent_tools_problem_allows_the_rest() -> None:
     assert cc.agent_tools_problem([
         {"url": "builtin:sapnotes", "auth_mode": "none"},
         {"url": "builtin:bitbucket", "auth_mode": "destination",
-         "oauth": {"allow_comment": True, "allow_approve": False}},
+         "oauth": {"allow_comment": False, "allow_approve": False}},
         {"url": "builtin:odata", "auth_mode": "destination", "oauth": {"services": ["s"]}},
         {"url": "builtin:outlook", "auth_mode": "oauth2", "oauth": {"allow_send": False}},
+        {"url": "builtin:git", "auth_mode": "destination", "oauth": {"repositories": ["a/b"]}},
+        {"url": "builtin:jira", "auth_mode": "destination", "oauth": {"allow_comment": False}},
+        {"url": "builtin:sharepoint", "auth_mode": "destination",
+         "oauth": {"upload_folder": "Reports"}},
         {"url": "https://mcp.example.com/mcp", "auth_mode": "jwt"},
     ]) is None
     assert cc.agent_tools_problem([]) is None
@@ -237,11 +257,14 @@ def test_builtin_url_spellings_match_their_modules() -> None:
     toolsets); they must be the modules' own constants."""
     from agents.ariba_tools import BUILTIN_ARIBA_URL
     from agents.bitbucket_config import BUILTIN_BITBUCKET_URL
+    from agents.git_config import BUILTIN_GIT_URL
     from agents.gmail_tools import BUILTIN_GMAIL_URL
     from agents.hana import BUILTIN_HANA_URL
+    from agents.jira_tools import BUILTIN_JIRA_URL
     from agents.odata import BUILTIN_ODATA_URL
     from agents.outlook_tools import BUILTIN_OUTLOOK_URL
     from agents.reconcile import BUILTIN_RECONCILE_URL
+    from agents.sharepoint_tools import BUILTIN_SHAREPOINT_URL
     from agents.slack_tools import BUILTIN_SLACK_URL
     from agents.smtp_tools import BUILTIN_SMTP_URL
     from agents.teams_tools import BUILTIN_TEAMS_URL
@@ -251,6 +274,8 @@ def test_builtin_url_spellings_match_their_modules() -> None:
     assert cc.WRITING_URL == BUILTIN_ODATA_URL
     assert cc.SENDING_URLS == {BUILTIN_OUTLOOK_URL, BUILTIN_GMAIL_URL, BUILTIN_TEAMS_URL,
                                BUILTIN_SLACK_URL, BUILTIN_SMTP_URL}
+    assert set(cc.WRITE_SWITCHES) == {BUILTIN_GIT_URL, BUILTIN_JIRA_URL,
+                                      BUILTIN_BITBUCKET_URL, BUILTIN_SHAREPOINT_URL}
 
 
 # ---------------------------------------------------------------------------
