@@ -404,11 +404,11 @@ async def resolve_runner(data: TurnInput, connectors: ConnectorsFor | None = Non
     extra: dict[str, Any] = {}
     if connectors is not None:
         conn = await connectors(target)
-        extra = {"lent": conn.lent, "sub_toolsets": conn.sub_toolsets}
+        extra = {"sub_toolsets": conn.sub_toolsets}
     agent, note = await user_agents.build_personal_agent(target.user_row, model=model,
                                                          build=build, **extra)
-    # Held like a specialist run straight: the shared tool sets of the build
-    # (addendum (g)) use its MCP clients, which a reload must not close
+    # Held like a specialist run straight: an agent_tools connector lends the
+    # build's shared tool sets, whose MCP clients a reload must not close
     # mid-turn.
     return Runner(agent, target.name, None, _model_id(model) or model_name, note=note,
                   counter=getattr(build, "in_flight", None), nexus_agent=PERSONAL_AGENT,

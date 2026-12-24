@@ -4,9 +4,8 @@ Owner-scoped throughout: every read and write takes the caller's principal
 (``store.caller()``), and a row of another principal is simply not found.
 Statements run on SQLite, Postgres and SAP HANA alike: the ``Text`` columns
 (``instructions``, ``content``, ``skills_json``, ``consults_json``,
-``tools_json``) are never
-compared, ordered or grouped; a cascade that edits ``skills_json`` reads the
-caller's rows and rewrites them in Python.
+``tools_json``) are never compared, ordered or grouped; a cascade that
+edits ``skills_json`` reads the caller's rows and rewrites them in Python.
 
 Cascades (the addendum's rules):
 
@@ -19,6 +18,11 @@ The import (:func:`import_bundle`) is per item, not all-or-nothing: an item
 with an error is not written, the rest is. References to admin agents or
 skills that do not exist here are dropped and reported; a ``mine`` skill
 reference follows a skill of the same bundle through a rename.
+
+The old ``tools`` of addendum (g) are replaced by connectors: create, update
+and import accept the key and store nothing (``tools_json`` is written NULL,
+which also clears an old row's value at its next save); an import reports the
+names under ``dropped``; every answer and the export say ``tools: []``.
 """
 
 from __future__ import annotations
@@ -49,11 +53,10 @@ class NameTaken(Exception):
 # ---------------------------------------------------------------------------
 # Answers
 # ---------------------------------------------------------------------------
-def agent_out(row: ChatUserAgent, usable: dict[str, Any] | None = None,
-              sources: dict[str, Any] | None = None) -> dict[str, Any]:
-    """``usable`` are the chat-usable admin agents (``ua.chat_agents``) and
-    ``sources`` the admin agents that share their tools (``ua.tool_sources``),
-    for the agent's ``tier``; without them only ``deep`` decides it."""
+def agent_out(row: ChatUserAgent, usable: dict[str, Any] | None = None) -> dict[str, Any]:
+    """``usable`` are the chat-usable admin agents (``ua.chat_agents``), for
+    the agent's ``tier``; without them only ``deep`` decides it. ``tools`` is
+    always empty (kept for old clients)."""
     return {
         "id": row.id,
         "ref": f"{ua.MINE_PREFIX}{row.id}",
@@ -62,11 +65,11 @@ def agent_out(row: ChatUserAgent, usable: dict[str, Any] | None = None,
         "instructions": row.instructions,
         "skills": ua.skill_refs(row),
         "consults": ua.consult_names(row),
-        "tools": ua.tool_names(row),
+        "tools": [],
         "connectors": ua.connector_ids(row),
         "model": row.model_name,
         "deep": bool(row.deep),
-        "tier": ua.personal_tier(row, usable or {}, sources),
+        "tier": ua.personal_tier(row, usable or {}),
         "created_at": iso_utc(row.created_at),
         "updated_at": iso_utc(row.updated_at),
         "source": "mine",
@@ -146,7 +149,6 @@ class Refs:
 
     skills: list[dict[str, str]] = field(default_factory=list)
     consults: list[str] = field(default_factory=list)
-    tools: list[str] = field(default_factory=list)
     # None: every connector the user enabled (connectors_json NULL).
     connectors: list[str] | None = None
     deep: bool = False
@@ -160,9 +162,8 @@ async def resolve_refs(db: AsyncSession, principal: str, data: m.AgentIn,
     now: admin skills by exact name, own skills by name (case-insensitive,
     stored in the skill's own spelling; ``own_names`` maps key -> name when
     the caller already knows them), consults among the chat-usable admin
-    agents, tools among the admin agents that share them
-    (``ua.tool_sources``). ``deep``, an advanced consult and an advanced tool
-    source only for a ``developer``."""
+    agents, the connectors among those offered to the caller. ``deep`` and an
+    advanced consult only for a ``developer``. ``tools`` is not read."""
     out = Refs()
     if data.deep:
         if developer:
@@ -187,13 +188,6 @@ async def resolve_refs(db: AsyncSession, principal: str, data: m.AgentIn,
             out.consults.append(name)
         else:
             out.problems.append((("consults", index), "consults"))
-    sources = await ua.tool_sources(db) if data.tools else {}
-    for index, name in enumerate(data.tools):
-        problem = tool_problem(sources, name, developer)
-        if problem is None:
-            out.tools.append(name)
-        else:
-            out.problems.append((("tools", index), problem))
     if data.connectors is not None:
         offered = await offered_connectors(db, developer)
         out.connectors = []
@@ -218,25 +212,8 @@ async def offered_connectors(db: AsyncSession, developer: bool) -> set[str]:
     return set((await db.execute(query)).scalars().all())
 
 
-TOOLS_NOT_SOURCE = "tools: not a tool source you can use"
-TOOLS_ADVANCED = "tools: advanced tools need the developer role"
-# The problem kinds of a tool source; the routes' messages and the import's
-# dropped rules are the texts above.
-PROBLEM_TOOLS = "tools"
-PROBLEM_TOOLS_ADVANCED = "tools_advanced"
-TOOL_RULES = {PROBLEM_TOOLS: TOOLS_NOT_SOURCE, PROBLEM_TOOLS_ADVANCED: TOOLS_ADVANCED}
-
-
-def tool_problem(sources: dict[str, Any], name: str, developer: bool) -> str | None:
-    """Why ``name`` may not be stored as a tool source of this caller's
-    agent (a problem kind), or ``None``: it must share its tools now, and an
-    advanced one needs a ``developer``."""
-    source = sources.get(name)
-    if source is None:
-        return PROBLEM_TOOLS
-    if not developer and not agent_allowed(source, BASIC):
-        return PROBLEM_TOOLS_ADVANCED
-    return None
+# The import's dropped rule for an old tool source (addendum (g)).
+TOOLS_REPLACED = "tools: replaced by connectors; enable a connector instead"
 
 
 # ---------------------------------------------------------------------------
@@ -249,7 +226,8 @@ def _apply_agent(row: ChatUserAgent, data: m.AgentIn, refs: Refs) -> None:
     row.instructions = data.instructions
     row.skills_json = _dump(refs.skills)
     row.consults_json = _dump(refs.consults)
-    row.tools_json = _dump(refs.tools)
+    # The old tool sources are never stored (connectors replace them).
+    row.tools_json = None
     # Written even when empty: [] is "no connector", NULL "every enabled one".
     row.connectors_json = None if refs.connectors is None else json.dumps(refs.connectors)
     row.model_name = data.model
@@ -401,7 +379,7 @@ async def export_bundle(db: AsyncSession, principal: str, *, agent_ids: list[str
         "agents": [
             {"name": a.name, "description": a.description or "",
              "instructions": a.instructions, "skills": ua.skill_refs(a),
-             "consults": ua.consult_names(a), "tools": ua.tool_names(a),
+             "consults": ua.consult_names(a), "tools": [],
              "model": a.model_name, "deep": bool(a.deep)}
             for a in agents
         ],
@@ -484,9 +462,9 @@ async def import_bundle(db: AsyncSession, principal: str, bundle: dict[str, Any]
     ``bundle`` has been checked for its format and caps by the route;
     ``models`` are the model ids offered here (another one is dropped to the
     default and reported). For a caller who is not a ``developer``, ``deep``
-    and consults of advanced admin agents are dropped and reported; a tool
-    source that does not share here, or an advanced one for such a caller,
-    is dropped with its rule text. One commit at the end.
+    and consults of advanced admin agents are dropped and reported. Every old
+    tool source is dropped with :data:`TOOLS_REPLACED` (a value that is no
+    name, once per agent without it). One commit at the end.
     """
     state = _Import(principal, on_conflict)
     now = utcnow()
@@ -526,7 +504,6 @@ async def import_bundle(db: AsyncSession, principal: str, bundle: dict[str, Any]
 
     admin_skills = await ua.admin_skill_names(db)
     usable = await ua.chat_agents(db)
-    sources = await ua.tool_sources(db)
     offered = await offered_connectors(db, developer)
     seen = set()
     count = len(agents)
@@ -555,12 +532,11 @@ async def import_bundle(db: AsyncSession, principal: str, bundle: dict[str, Any]
                 refs.consults.append(name)
             else:
                 state.drop(label, "consults", name)
-        for name in data.tools:
-            problem = tool_problem(sources, name, developer)
-            if problem is None:
-                refs.tools.append(name)
-            else:
-                state.drop(label, "tools", name, TOOL_RULES[problem])
+        named, other = m.legacy_tool_names(data.tools)
+        for name in named:
+            state.drop(label, "tools", name, TOOLS_REPLACED)
+        if other:
+            state.drop(label, "tools", None, TOOLS_REPLACED)
         if data.connectors is not None:
             # Connector ids are this instance's own: one another instance
             # names is dropped (the agent keeps the rest, or none).

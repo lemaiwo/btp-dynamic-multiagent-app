@@ -68,11 +68,10 @@ opened so far before it goes on.
 **A personal agent** (``user_agents.build_personal_agent``, built after this
 turn's connectors): its deep sub-agents get the entries of type
 ``agent_tools``, and only those (:attr:`ConnectorTurn.sub_toolsets`: the same
-prefixed and guarded toolsets), as they get the old ``tools`` sources;
-an entry that acts as the person (mail, calendar, a personal or single-sign-on
-mcp) or a shared mcp stays with the answering agent. An old ``tools`` source
-whose agent an attached ``agent_tools`` entry lends (:attr:`ConnectorTurn.lent`)
-is not attached a second time.
+prefixed and guarded toolsets); an entry that acts as the person (mail,
+calendar, a personal or single-sign-on mcp) or a shared mcp stays with the
+answering agent. The connectors are a personal agent's only tools: its old
+``tools`` key (addendum (g)) is never read.
 
 A tool name of a connector that clashes with one of the agent's own tools
 (pydantic-ai refuses the run before the first model request): the turn runs
@@ -465,10 +464,9 @@ class ConnectorTurn:
     guards: list[_Guard] = field(default_factory=list)
     closers: list[Callable[[], Any]] = field(default_factory=list)
     attached: list[str] = field(default_factory=list)  # slugs
-    # The attached agent_tools entries: their toolsets for a deep personal
-    # agent's sub-agents, and the admin agents they lend.
+    # The attached agent_tools entries' toolsets, for a deep personal agent's
+    # sub-agents.
     sub_toolsets: list[Any] = field(default_factory=list)
-    lent: frozenset[str] = frozenset()
     # Previews the types declared for this turn (bound by run()).
     activities: ca.TurnActivities = field(default_factory=ca.TurnActivities)
 
@@ -493,8 +491,9 @@ class ConnectorTurn:
                 raise
         logger.warning("connectors: agent '%s' has a tool named like a connector tool; this "
                        "turn runs without connectors", agent)
-        return await call(replace(INACTIVE, outcomes=self.outcomes,
-                                  outcomes_stored=self.outcomes_stored))
+        # A turn of its own (not a copy of INACTIVE, whose lists it would share).
+        return await call(ConnectorTurn(outcomes=self.outcomes,
+                                        outcomes_stored=self.outcomes_stored))
 
     def _clash(self, exc: BaseException) -> bool:
         if isinstance(exc, BaseExceptionGroup):
@@ -670,7 +669,6 @@ async def _attach(turn: ConnectorTurn, entries: list[Entry], *, principal: str,
     missing: list[Entry] = []
     guarded: list[_Guarded] = []
     lending: list[_Guarded] = []
-    lent: set[str] = set()
     for entry in entries:
         part = signin.connector_part(entry.row, entry.status)
         if not entry.usable or len(attached) >= MAX_CONNECTORS:
@@ -708,13 +706,11 @@ async def _attach(turn: ConnectorTurn, entries: list[Entry], *, principal: str,
         attached.append(entry)
         if entry.row.type == "agent_tools":
             lending.append(toolset)
-            lent.add(entry.config.get("agent"))
     if missing:
         emit_note(note_text(missing))
     turn.attached = [e.row.slug for e in attached]
     turn.toolsets = [_Connectors(guarded)] if guarded else []
     turn.sub_toolsets = [_Connectors(lending)] if lending else []
-    turn.lent = frozenset(lent)
     turn.instructions = instructions_block(attached, missing)
 
 

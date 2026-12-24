@@ -1,11 +1,13 @@
-"""Tools and connectors for personal agents (web chat addendum (g)).
+"""The old ``tools`` of personal agents (web chat addendum (g)), replaced by the
+connector library: a personal agent's tools come only from the turn's
+connectors (``agents/connectors/turn.py``).
 
-An admin marks an admin agent ``share_tools``; a personal agent names such
-agents in ``tools`` and gets, per turn, the guarded server list the current
-build keeps for each (``BuildResult.shared_toolsets``). Checked here: the
-save-time rules (POST, PUT, import), the run (attached, skipped with the
-note), the catalogue's ``tool_sources`` and connector labels, the context
-view's ``connector`` entries, and the build itself.
+Checked here: create, update and import accept ``tools`` and store nothing
+(an import reports the named sources under ``dropped``); the export, the
+agent answers and the catalogue's ``tool_sources`` answer none; the context
+view lists none; a stored ``tools_json`` of an old row is never attached; and
+the build still keeps the shared tool sets (the ``agent_tools`` connectors
+lend them).
 
 Run:  .venv/bin/python -m pytest tests/test_webchat_tools.py -q
 """
@@ -52,12 +54,10 @@ from agents.db import (  # noqa: E402
 )
 from agents.registry import RunCounter  # noqa: E402
 from agents.validation_errors import install_validation_handler  # noqa: E402
-from agents.webchat import my_routes, routes, run, user_agents  # noqa: E402
+from agents.webchat import my_routes, my_store, routes, run, user_agents  # noqa: E402
 
 ALICE = "alice@example.com"
 API = "/chat/api"
-NOT_SOURCE = "Value error, tools: not a tool source you can use"
-ADVANCED_TOOLS = "Value error, tools: advanced tools need the developer role"
 SECRET = "Zq7SecretMarker"
 
 
@@ -172,76 +172,51 @@ APPROVING = [{"url": "builtin:bitbucket", "auth_mode": "destination", "oauth": {
 
 
 # ---------------------------------------------------------------------------
-# Save-time rules: POST and PUT
+# Save time: ``tools`` is accepted and ignored (POST, PUT)
 # ---------------------------------------------------------------------------
-async def test_post_with_a_valid_source_stores_it(client):
+async def stored_tools(aid: str) -> str | None:
+    async with SessionLocal() as s:
+        return (await s.get(ChatUserAgent, aid)).tools_json
+
+
+@pytest.mark.parametrize("tools", [["jira-tools"], ["unknown"], [f"src-{i}" for i in range(6)],
+                                   ["abap-tools"], [3], "jira-tools", None])
+async def test_post_accepts_tools_and_stores_nothing(client, tools):
     await admin_agent("jira-tools")
-    r = await client.post(f"{API}/my/agents", json=body(tools=["jira-tools", "jira-tools"]))
+    await admin_agent("abap-tools", tier="advanced")
+    r = await client.post(f"{API}/my/agents", json=body(tools=tools), **as_role("user"))
     assert r.status_code == 201, r.text
     made = r.json()
-    assert (made["tools"], made["tier"]) == (["jira-tools"], "basic")
+    assert (made["tools"], made["tier"]) == ([], "basic")
+    assert await stored_tools(made["id"]) is None
+    listed = (await client.get(f"{API}/my/agents")).json()
+    assert listed[0]["tools"] == []
+    assert (await client.get(f"{API}/my/agents/{made['id']}")).json()["tools"] == []
+
+
+async def test_put_accepts_tools_and_clears_what_an_old_row_held(client):
+    await admin_agent("src")
+    made = (await client.post(f"{API}/my/agents", json=body())).json()
     async with SessionLocal() as s:
         row = await s.get(ChatUserAgent, made["id"])
-        assert json.loads(row.tools_json) == ["jira-tools"]
-    listed = (await client.get(f"{API}/my/agents")).json()
-    assert listed[0]["tools"] == ["jira-tools"]
-    assert (await client.get(f"{API}/my/agents/{made['id']}")).json()["tools"] == ["jira-tools"]
-
-
-@pytest.mark.parametrize("setup", ["unknown", "not_sharing", "disabled", "approving"])
-async def test_a_name_that_is_no_tool_source_is_refused(client, setup):
-    if setup == "not_sharing":
-        await admin_agent("src", share=False, chat=True)
-    elif setup == "disabled":
-        await admin_agent("src", enabled=False)
-    elif setup == "approving":
-        await admin_agent("src")
-        await set_admin("src", mcp_url="builtin:bitbucket", auth_mode="destination",
-                        oauth_json=json.dumps(APPROVING[0]["oauth"]))
-    r = await client.post(f"{API}/my/agents", json=body(tools=["src"]))
-    assert refusal(r) == [(["body", "tools", 0], NOT_SOURCE)]
-    assert "src" not in json.dumps(r.json())
-    async with SessionLocal() as s:
-        assert (await s.execute(select(ChatUserAgent))).first() is None
-
-
-async def test_an_advanced_source_needs_the_developer_role(client):
-    await admin_agent("abap-tools", tier="advanced")
-    r = await client.post(f"{API}/my/agents", json=body(tools=["abap-tools"]),
-                          **as_role("user"))
-    assert refusal(r) == [(["body", "tools", 0], ADVANCED_TOOLS)]
-    r = await client.post(f"{API}/my/agents", json=body(tools=["abap-tools"]),
-                          **as_role("developer"))
-    assert r.status_code == 201, r.text
-    assert (r.json()["tools"], r.json()["tier"]) == (["abap-tools"], "advanced")
-    # The list answers the computed tier as well.
-    listed = (await client.get(f"{API}/my/agents", **as_role("user"))).json()
-    assert listed[0]["tier"] == "advanced"
-
-
-async def test_five_sources_at_most(client):
-    for i in range(6):
-        await admin_agent(f"src-{i}")
-    r = await client.post(f"{API}/my/agents", json=body(tools=[f"src-{i}" for i in range(6)]))
-    assert r.status_code == 422
-    assert [d["loc"] for d in r.json()["detail"]] == [["body", "tools"]]
-    r = await client.post(f"{API}/my/agents", json=body(tools=[f"src-{i}" for i in range(5)]))
-    assert r.status_code == 201, r.text
-    assert len(r.json()["tools"]) == 5
-
-
-async def test_put_checks_the_same_rules(client):
-    await admin_agent("src")
-    await admin_agent("other", share=False)
-    made = (await client.post(f"{API}/my/agents", json=body())).json()
-    assert made["tools"] == []
-    r = await client.put(f"{API}/my/agents/{made['id']}", json=body(tools=["src"]))
-    assert r.status_code == 200 and r.json()["tools"] == ["src"]
+        row.tools_json = json.dumps(["src"])
+        await s.commit()
+    assert (await client.get(f"{API}/my/agents/{made['id']}")).json()["tools"] == []
     r = await client.put(f"{API}/my/agents/{made['id']}", json=body(tools=["src", "other"]))
-    assert refusal(r) == [(["body", "tools", 1], NOT_SOURCE)]
-    assert (await client.get(f"{API}/my/agents/{made['id']}")).json()["tools"] == ["src"]
-    r = await client.put(f"{API}/my/agents/{made['id']}", json=body(tools=[3]))
-    assert r.status_code == 422
+    assert r.status_code == 200, r.text
+    assert r.json()["tools"] == [] and await stored_tools(made["id"]) is None
+
+
+async def test_an_old_advanced_source_no_longer_makes_the_agent_advanced(client):
+    await admin_agent("abap-tools", tier="advanced")
+    made = (await client.post(f"{API}/my/agents", json=body())).json()
+    async with SessionLocal() as s:
+        row = await s.get(ChatUserAgent, made["id"])
+        row.tools_json = json.dumps(["abap-tools"])
+        await s.commit()
+    assert (await client.get(f"{API}/my/agents/{made['id']}")).json()["tier"] == "basic"
+    r = await client.post(f"{API}/conversations", json={"agent_ref": made["ref"]})
+    assert r.status_code == 201, r.text
 
 
 # ---------------------------------------------------------------------------
@@ -251,112 +226,80 @@ def bundle(*agents: dict[str, Any]) -> dict[str, Any]:
     return {"format": "webchat-bundle/1", "agents": list(agents), "skills": []}
 
 
-async def test_import_drops_what_is_no_tool_source_and_writes_the_agent(client):
+async def test_import_reports_every_named_source_under_dropped(client):
     await admin_agent("src")
     await admin_agent("abap-tools", tier="advanced")
-    await admin_agent("quiet", share=False)
     r = await client.post(f"{API}/my/import", json=bundle(
-        body("A", tools=["src", "gone", "quiet", "abap-tools"])), **as_role("user"))
+        body("A", tools=["src", "gone", "src", "abap-tools"]), body("B"),
+        body("C", tools=[f"x{i}" for i in range(6)])), **as_role("developer"))
     assert r.status_code == 200, r.text
     report = r.json()
-    assert report["agents"]["created"] == 1 and report["errors"] == []
-    rule = NOT_SOURCE.removeprefix("Value error, ")
+    assert report["agents"]["created"] == 3 and report["errors"] == []
+    rule = my_store.TOOLS_REPLACED
     assert report["dropped"] == [
-        {"item": "agent:A", "field": "tools", "name": "gone", "rule": rule},
-        {"item": "agent:A", "field": "tools", "name": "quiet", "rule": rule},
-        {"item": "agent:A", "field": "tools", "name": "abap-tools",
-         "rule": ADVANCED_TOOLS.removeprefix("Value error, ")},
-    ]
-    agents = (await client.get(f"{API}/my/agents")).json()
-    assert [(a["name"], a["tools"]) for a in agents] == [("A", ["src"])]
+        {"item": "agent:A", "field": "tools", "name": n, "rule": rule}
+        for n in ("src", "gone", "abap-tools")
+    ] + [{"item": "agent:C", "field": "tools", "name": f"x{i}", "rule": rule}
+         for i in range(6)]
+    agents = (await client.get(f"{API}/my/agents", **as_role("developer"))).json()
+    assert [(a["name"], a["tools"], a["tier"]) for a in agents] == [
+        ("A", [], "basic"), ("B", [], "basic"), ("C", [], "basic")]
+    for agent in agents:
+        assert await stored_tools(agent["id"]) is None
 
-    # A developer keeps the advanced source; a bundle without tools is fine.
+
+async def test_import_reports_no_value_that_is_no_name(client):
+    secret = f"<script>{SECRET}"
     r = await client.post(f"{API}/my/import", json=bundle(
-        body("B", tools=["abap-tools"]), body("C")), **as_role("developer"))
-    assert r.status_code == 200 and r.json()["dropped"] == []
-    by_name = {a["name"]: a for a in (await client.get(f"{API}/my/agents")).json()}
-    assert by_name["B"]["tools"] == ["abap-tools"] and by_name["B"]["tier"] == "advanced"
-    assert by_name["C"]["tools"] == []
-
-    # Six names: an item error (too many), the agent is not written.
-    r = await client.post(f"{API}/my/import", json=bundle(
-        body("D", tools=[f"x{i}" for i in range(6)])))
-    assert r.json()["errors"] == [{"item": "agent:D", "field": "tools",
-                                   "rule": "too many entries"}]
+        body("A", tools=[secret, 7, {"x": SECRET}]), body("B", tools=SECRET)))
+    assert r.status_code == 200, r.text
+    assert r.json()["agents"]["created"] == 2 and SECRET not in r.text
+    assert r.json()["dropped"] == [
+        {"item": "agent:A", "field": "tools", "name": None, "rule": my_store.TOOLS_REPLACED},
+        {"item": "agent:B", "field": "tools", "name": None, "rule": my_store.TOOLS_REPLACED}]
 
 
-async def test_export_carries_tools(client):
+async def test_export_carries_no_tools(client):
     await admin_agent("src")
-    await client.post(f"{API}/my/agents", json=body(tools=["src"]))
+    made = (await client.post(f"{API}/my/agents", json=body())).json()
+    async with SessionLocal() as s:
+        row = await s.get(ChatUserAgent, made["id"])
+        row.tools_json = json.dumps(["src"])
+        await s.commit()
     r = await client.get(f"{API}/my/export")
-    assert json.loads(r.content)["agents"][0]["tools"] == ["src"]
+    assert json.loads(r.content)["agents"][0]["tools"] == []
 
 
 # ---------------------------------------------------------------------------
 # Catalogue and context
 # ---------------------------------------------------------------------------
-async def test_the_catalogue_lists_tool_sources_by_tier_with_connector_labels(client):
-    await admin_agent("jira-tools", mcp_url=f"https://user:{SECRET}@mcp.example.com/sse?t={SECRET}",
-                      extra=[{"url": "builtin:jira", "auth_mode": "destination",
-                              "oauth": {"destination": f"JIRA_{SECRET}", "project": "P"}},
-                             {"url": "https://mcp.example.com/other", "auth_mode": "jwt"}])
+async def test_the_catalogue_answers_no_tool_sources(client):
+    await admin_agent("jira-tools", mcp_url=f"https://user:{SECRET}@mcp.example.com/sse?t={SECRET}")
     await admin_agent("abap-tools", tier="advanced", mcp_url="https://arc1.example.org/mcp")
     await admin_agent("quiet", share=False, chat=True)
-    await admin_agent("off", enabled=False)
-
-    async def listed(role: str, query: str = "") -> list[dict[str, Any]]:
+    for role, query in (("user", ""), ("developer", "?access=advanced")):
         r = await client.get(f"{API}/catalog{query}", **as_role(role))
-        assert r.status_code == 200
-        assert SECRET not in r.text
-        return r.json()["tool_sources"]
-
-    jira = {"name": "jira-tools", "description": "The jira-tools agent.", "tier": "basic",
-            "connectors": ["mcp.example.com", "builtin:jira"]}
-    abap = {"name": "abap-tools", "description": "The abap-tools agent.", "tier": "advanced",
-            "connectors": ["arc1.example.org"]}
-    assert await listed("user") == [jira]
-    assert await listed("user", "?access=advanced") == [jira]
-    assert await listed("developer") == [jira]
-    assert await listed("developer", "?access=advanced") == [abap, jira]
-    # A tool source need not be a chat specialist.
+        assert r.status_code == 200 and SECRET not in r.text
+        assert r.json()["tool_sources"] == []
     agents = (await client.get(f"{API}/catalog", **as_role("user"))).json()["agents"]
     assert [a["name"] for a in agents] == ["quiet"]
 
 
-async def test_the_context_lists_connector_entries(client):
+async def test_the_context_lists_no_old_tool_sources(client):
     await admin_agent("jira-tools", extra=[{"url": "builtin:jira", "auth_mode": "destination",
                                             "oauth": {"destination": "J", "project": "P"}}])
-    await admin_agent("abap-tools", tier="advanced", mcp_url="https://arc1.example.org/mcp")
-    await admin_agent("later")
-    r = await client.post(f"{API}/my/agents",
-                          json=body(tools=["jira-tools", "abap-tools", "later"]),
-                          **as_role("developer"))
-    assert r.status_code == 201, r.text
-    await set_admin("later", share_tools=0)
-    r = await client.post(f"{API}/conversations",
-                          json={"agent_ref": r.json()["ref"], "access": "advanced"},
+    made = (await client.post(f"{API}/my/agents", json=body(), **as_role("developer"))).json()
+    async with SessionLocal() as s:
+        row = await s.get(ChatUserAgent, made["id"])
+        row.tools_json = json.dumps(["jira-tools"])
+        await s.commit()
+    r = await client.post(f"{API}/conversations", json={"agent_ref": made["ref"]},
                           **as_role("developer"))
     assert r.status_code == 201, r.text
     out = (await client.get(f"{API}/conversations/{r.json()['id']}/context",
                             **as_role("developer"))).json()
-    assert out["agent"]["tier"] == "advanced"
-    assert [t for t in out["tools"] if t["kind"] == "connector"] == [
-        {"kind": "connector", "name": "mcp.example.com", "agent": "jira-tools"},
-        {"kind": "connector", "name": "builtin:jira", "agent": "jira-tools"},
-        {"kind": "connector", "name": "arc1.example.org", "agent": "abap-tools"},
-    ]
-    # The connectors come after the other tools (agent memory's own four, when it
-    # is on, come last of all).
-    assert [t for t in out["tools"] if t["kind"] != "memory"][-1]["kind"] == "connector"
-
-
-async def test_an_advanced_tool_source_makes_the_agent_unknown_in_a_basic_conversation(client):
-    await admin_agent("abap-tools", tier="advanced")
-    made = (await client.post(f"{API}/my/agents", json=body(tools=["abap-tools"]),
-                              **as_role("developer"))).json()
-    r = await client.post(f"{API}/conversations", json={"agent_ref": made["ref"]},
-                          **as_role("developer"))
-    assert (r.status_code, r.json()) == (422, {"detail": "Unknown agent"})
+    assert out["agent"]["tier"] == "basic"
+    assert not [t for t in out["tools"] if t.get("agent") == "jira-tools"]
 
 
 # ---------------------------------------------------------------------------
@@ -400,8 +343,7 @@ async def turn(client, cid: str) -> list[tuple[str, dict]]:
     return frames(r.text)
 
 
-async def test_shared_tools_are_attached_and_a_source_that_stops_sharing_is_noted(
-        client, monkeypatch, real_agents_and_mcp):
+async def test_stored_old_tools_are_never_attached(client, monkeypatch, real_agents_and_mcp):
     model = Recorder()
     orchestrator = Agent(FunctionModel(stream_function=model.stream,
                                        model_name="orchestrator-model"))
@@ -412,59 +354,26 @@ async def test_shared_tools_are_attached_and_a_source_that_stops_sharing_is_note
     monkeypatch.setattr(run, "registry",
                         SimpleNamespace(orchestrator=orchestrator, loaded=True, build=build))
     await admin_agent("jira-tools")
-    await admin_agent("notes")
-    made = (await client.post(f"{API}/my/agents",
-                              json=body(tools=["jira-tools", "notes"]))).json()
+    await admin_agent("notes", share=False)
+    made = (await client.post(f"{API}/my/agents", json=body())).json()
+    async with SessionLocal() as s:
+        row = await s.get(ChatUserAgent, made["id"])
+        row.tools_json = json.dumps(["jira-tools", "notes"])
+        await s.commit()
     cid = (await client.post(f"{API}/conversations", json={"agent_ref": made["ref"]})).json()["id"]
-
     events = await turn(client, cid)
-    # Two sources: each prefixed with its agent's name.
-    assert {"jira_tools_jira_search", "notes_notes_list"} <= set(model.tools[-1])
+    assert not any("jira_search" in t or "notes_list" in t for t in model.tools[-1])
+    # No note about sources either: they are not read at all.
     assert not [d for e, d in events if e == "message"]
     assert build.in_flight.value == 0
 
-    await set_admin("notes", share_tools=0)
-    events = await turn(client, cid)
-    assert "jira_search" in model.tools[-1]
-    assert not any("notes_list" in t for t in model.tools[-1])
-    assert [d for e, d in events if e == "message"] == [
-        {"text": "Skipped: 0 consult(s) / 0 skill(s) / 1 tool source(s) no longer available"}]
 
-
-async def test_the_old_tools_are_read_only_while_connectors_json_was_never_written(
-        client, monkeypatch, real_agents_and_mcp):
-    model = Recorder()
-    orchestrator = Agent(FunctionModel(stream_function=model.stream,
-                                       model_name="orchestrator-model"))
-    build = SimpleNamespace(specialists={}, in_flight=RunCounter(),
-                            shared_toolsets={"jira-tools": [shared_toolset("jira_search")]})
-    monkeypatch.setattr(run, "registry",
-                        SimpleNamespace(orchestrator=orchestrator, loaded=True, build=build))
-    await admin_agent("jira-tools")
-    made = (await client.post(f"{API}/my/agents", json=body(tools=["jira-tools"]))).json()
-    cid = (await client.post(f"{API}/conversations", json={"agent_ref": made["ref"]})).json()["id"]
-    await turn(client, cid)
-    assert "jira_search" in model.tools[-1]
-    # The connector library's migration (or a save in the new editor) wrote
-    # connectors_json: the old tools are no longer read.
-    async with SessionLocal() as s:
-        row = await s.get(ChatUserAgent, made["id"])
-        row.connectors_json = "[]"
-        await s.commit()
-    await turn(client, cid)
-    assert "jira_search" not in model.tools[-1]
-    got = (await client.get(f"{API}/my/agents/{made['id']}")).json()
-    assert (got["tools"], got["connectors"]) == ([], [])
-
-
-def test_skipped_note_keeps_the_old_text_without_tools():
+def test_skipped_note_names_consults_and_skills():
     assert user_agents.skipped_note(1, 2) == (
         "Skipped: 1 consult(s) / 2 skill(s) no longer available")
-    assert user_agents.skipped_note(0, 1, 2) == (
-        "Skipped: 0 consult(s) / 1 skill(s) / 2 tool source(s) no longer available")
 
 
-async def test_a_deep_personal_agent_hands_the_shared_tools_to_its_sub_agents(
+async def test_a_deep_personal_agent_hands_no_old_tools_to_its_sub_agents(
         monkeypatch, real_agents_and_mcp):
     seen: dict[str, Any] = {}
     real = user_agents.deep_toolset
@@ -483,32 +392,8 @@ async def test_a_deep_personal_agent_hands_the_shared_tools_to_its_sub_agents(
     agent, note = await user_agents.build_personal_agent(
         row, model=FunctionModel(stream_function=Recorder().stream), build=build)
     assert note is None
-    assert shared in seen["parents"] and len(seen["parents"]) == 2
-    assert shared in agent._user_toolsets
-
-
-async def test_an_advanced_source_is_not_attached_in_a_basic_turn(real_agents_and_mcp):
-    from agents.access import current_access
-
-    await admin_agent("abap-tools", tier="advanced")
-    shared = shared_toolset("arc1")
-    build = SimpleNamespace(specialists={}, in_flight=RunCounter(),
-                            shared_toolsets={"abap-tools": [shared]})
-    row = ChatUserAgent(principal=ALICE, name="A", name_key="a", instructions="x", deep=0,
-                        tools_json=json.dumps(["abap-tools"]))
-    model = FunctionModel(stream_function=Recorder().stream)
-    token = current_access.set("basic")
-    try:
-        agent, note = await user_agents.build_personal_agent(row, model=model, build=build)
-    finally:
-        current_access.reset(token)
-    assert shared not in agent._user_toolsets and "1 tool source(s)" in (note or "")
-    token = current_access.set("advanced")
-    try:
-        agent, note = await user_agents.build_personal_agent(row, model=model, build=build)
-    finally:
-        current_access.reset(token)
-    assert shared in agent._user_toolsets and note is None
+    assert shared not in seen["parents"] and len(seen["parents"]) == 1
+    assert shared not in agent._user_toolsets
 
 
 # ---------------------------------------------------------------------------

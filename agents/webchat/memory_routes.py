@@ -109,12 +109,10 @@ async def _scope_states(db: Any, principal: str,
             select(ChatUserAgent).where(
                 ChatUserAgent.principal == principal, ChatUserAgent.id.in_(ids))
         )).scalars().all()}
-        sources = await ua.tool_sources(db) if any(ua.tool_names(r) for r in rows.values()) \
-            else {}
         for scope, rid in zip(mine, ids):
             row = rows.get(rid)
             out[scope] = (row.name if row else None, row is not None, row is not None and
-                          access.agent_allowed(ua.personal_tier(row, usable, sources), tier))
+                          access.agent_allowed(ua.personal_tier(row, usable), tier))
     return out
 
 
