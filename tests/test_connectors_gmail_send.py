@@ -35,6 +35,7 @@ from agents.connectors import activity as ca  # noqa: E402
 from agents.connectors import confirmations as cf  # noqa: E402
 from agents.connectors import gmail_http as gh  # noqa: E402
 from agents.connectors import gmail_mail as gm  # noqa: E402
+from agents.connectors import graph_http as gr  # noqa: E402
 from agents.connectors import mail_contract as mc  # noqa: E402
 from agents.connectors import types as ctypes  # noqa: E402
 from agents.db import McpOAuthToken, SessionLocal  # noqa: E402
@@ -437,7 +438,11 @@ async def test_an_unreadable_account_label_is_harmless(env: Env, monkeypatch) ->
     def broken() -> Any:
         raise RuntimeError("database down")
 
-    monkeypatch.setattr(gm, "SessionLocal", broken)
+    import agents.db
+
+    monkeypatch.setattr(agents.db, "SessionLocal", broken)
+    # The one shared lookup (graph_http), not a copy of it.
+    assert gm.account_label is gr.account_label
     assert await gm.account_label(env.key, ALICE) == ""
     assert await gm.account_label(None, ALICE) == ""
 

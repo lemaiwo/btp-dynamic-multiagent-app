@@ -105,7 +105,7 @@ from agents.connectors import gmail_http as gh
 from agents.connectors import mail_contract as mc
 from agents.connectors import signin
 from agents.connectors.gmail_http import ME, READ_RETRIES, GmailError, GmailHttp
-from agents.db import SessionLocal, get_user_token
+from agents.connectors.graph_http import account_label
 from agents.gmail_tools import _decode, _headers
 from agents.oauth2 import OAuthAuthorizationRequired, find_oauth_spec
 from agents.tool_results import result_chars
@@ -602,23 +602,6 @@ class GmailMailbox:
         if has_html(payload):
             view[mc.FORMATTED_KEY] = True
         return view
-
-
-async def account_label(sign_in_key: str | None, owner: str | None) -> str:
-    """The "Connected as" label of the owner's token of ``sign_in_key``; ""
-    when there is none or it cannot be read (the argument order of
-    ``graph_mail.account_label``)."""
-    if not sign_in_key or not owner:
-        return ""
-    try:
-        async with SessionLocal() as db:
-            row = await get_user_token(db, owner, sign_in_key)
-    except Exception as exc:  # noqa: BLE001 - the card then names no account
-        logger.warning("gmail connector: the account label could not be read (%s)",
-                       type(exc).__name__)
-        return ""
-    label = getattr(row, "account_label", None)
-    return label if isinstance(label, str) else ""
 
 
 def _refusal(exc: BaseException, *, wrote: bool = False) -> dict[str, Any]:
