@@ -69,6 +69,14 @@ OUTCOME_MESSAGES: dict[str, str] = {
     "tool_error": "The tool ran and reported an error.",
     UNKNOWN_OUTCOME: "The outcome is unknown: check before you try again.",
 }
+# A declined request in the words of its action ("declined" above is the
+# text of a mail and of an action its type does not declare).
+DECLINED_MESSAGES: dict[str, str] = {
+    "calendar_create_event": "Not created: you chose not to create the meeting.",
+    "calendar_update_event": "Not changed: you chose not to change the meeting.",
+    "calendar_cancel_event": "Not cancelled: you kept the meeting.",
+    MCP_RUN_ACTION: "Not run: you chose not to run it.",
+}
 
 # The card title by action (a type may give its own; this is the fallback).
 TITLES = {
@@ -256,7 +264,9 @@ def card(row: ChatConfirmation, connector: Connector | None, *,
     if status == PENDING and as_utc(row.expires_at) <= (now or _now()):
         status, code = EXPIRED, "expired"
     outcome = None
-    if code:
+    if code == "declined" and action in DECLINED_MESSAGES:
+        outcome = {"code": code, "message": DECLINED_MESSAGES[action]}
+    elif code:
         outcome = {"code": code, "message": OUTCOME_MESSAGES.get(
             code, OUTCOME_MESSAGES[UNKNOWN_OUTCOME])}
     return {
@@ -283,7 +293,8 @@ def card(row: ChatConfirmation, connector: Connector | None, *,
 
 
 __all__ = [
-    "CARD_ACTIONS", "DECIDED_STATUSES", "DECISIONS", "DECLINED", "DONE", "EXPIRED", "FAILED",
+    "CARD_ACTIONS", "DECIDED_STATUSES", "DECISIONS", "DECLINED", "DECLINED_MESSAGES", "DONE",
+    "EXPIRED", "FAILED",
     "FAILURE_OUTCOMES", "NO_ACCOUNT_KINDS", "OUTCOME_MESSAGES", "PENDING",
     "REMOVED_CONNECTOR_NAME", "SENDING", "STATUSES", "SUCCESS_OUTCOMES", "TITLES", "UNKNOWN",
     "UNKNOWN_ACTION", "UNKNOWN_OUTCOME", "card", "default_title",

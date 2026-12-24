@@ -65,6 +65,22 @@ CODE_LINES = {
                    "error. It may have done part of the work: tell the user to check "
                    "before trying again."),
 }
+# An ``expired`` request that was ended before anybody decided, by its code:
+# the status line ("not confirmed in time") would blame a timeout.
+ENDED_LINES = {
+    "disconnected": ("It was ended before the user decided: the user switched the connector "
+                     "off or disconnected its sign-in. Nothing was sent or changed."),
+    "connector_removed": ("It was ended before the user decided: an administrator removed "
+                          "the connector. Nothing was sent or changed."),
+}
+# A declined request by its (declared) action; a mail, or an action its type
+# does not declare, keeps the status line.
+DECLINED_LINES = {
+    "calendar_create_event": "The user declined it. The meeting was not created.",
+    "calendar_update_event": "The user declined it. The meeting was not changed.",
+    "calendar_cancel_event": "The user declined it. The meeting was not cancelled.",
+    "run_tool": "The user declined it. The tool was not run.",
+}
 BLOCK_HEADING = "## Confirmation outcomes"
 BLOCK_INTRO = (
     "Since your last answer the user decided on requests you made in this conversation. "
@@ -155,11 +171,24 @@ def neutralise(text: str) -> str:
 RESULT_NOT_KEPT = "  Result: shown once, not kept in the conversation."
 
 
+def _status_line(row: ChatConfirmation, action: str) -> str:
+    """The fixed sentence of a decided request: by outcome code where the
+    status alone would say too much or the wrong thing, else by status."""
+    code = row.outcome_code or ""
+    if code in CODE_LINES:
+        return CODE_LINES[code]
+    if row.status == EXPIRED and code in ENDED_LINES:
+        return ENDED_LINES[code]
+    if row.status == DECLINED and action in DECLINED_LINES:
+        return DECLINED_LINES[action]
+    return OUTCOME_LINES[row.status]
+
+
 def _line(row: ChatConfirmation, connector: Connector | None, *, result: bool = True) -> str:
     shown = card(row, connector)
     name = connector.name if connector is not None else REMOVED_CONNECTOR_NAME
     line = (f'- request {row.id}: {shown["title"]} on connector "{name}". '
-            f'{CODE_LINES.get(row.outcome_code or "", OUTCOME_LINES[row.status])}')
+            f'{_status_line(row, shown["action"])}')
     if shown["outcome"]:
         line += f' Outcome: {shown["outcome"]["message"]}'
     if row.result_text and result:
@@ -202,6 +231,7 @@ async def mark_reported(db: AsyncSession, ids: Iterable[str]) -> None:
 
 
 __all__ = [
-    "BLOCK_HEADING", "OUTCOME_LINES", "OutcomesBlock", "expire_due", "expire_pending",
+    "BLOCK_HEADING", "CODE_LINES", "DECLINED_LINES", "ENDED_LINES", "OUTCOME_LINES",
+    "OutcomesBlock", "expire_due", "expire_pending",
     "mark_reported", "neutralise", "outcomes_block", "sweep_at_startup",
 ]

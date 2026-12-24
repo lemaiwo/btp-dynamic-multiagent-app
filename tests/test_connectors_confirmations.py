@@ -750,6 +750,78 @@ async def test_outcomes_block_names_expired_and_unknown(setup: Setup, fake: Any)
     assert co.OUTCOME_LINES["unknown"] in block.text
 
 
+def _decided_row(type_name: str, action: str, status: str, code: str) -> ChatConfirmation:
+    """A decided request as stored, without a database (card and line are pure)."""
+    now = datetime.now(timezone.utc)
+    envelope = {"action": action, "args": {}, "connector_id": "c-1", "type": type_name}
+    return ChatConfirmation(
+        id="00000000-0000-0000-0000-000000000001", principal=ALICE, conversation_id="conv",
+        message_id="msg", connector_id="c-1", action=action, args_json=json.dumps(envelope),
+        digest="0" * 64, status=status, outcome_code=code, created_at=now,
+        expires_at=now + timedelta(minutes=30), decided_at=now, reported=0)
+
+
+@pytest.mark.parametrize("type_name,action,message,line", [
+    ("outlook_mail", "mail_send", "Not sent: you chose not to send it.",
+     "The user declined it. Nothing was sent or changed."),
+    ("gmail", "mail_send_reply", "Not sent: you chose not to send it.",
+     "The user declined it. Nothing was sent or changed."),
+    ("outlook_calendar", "calendar_create_event",
+     "Not created: you chose not to create the meeting.",
+     "The user declined it. The meeting was not created."),
+    ("outlook_calendar", "calendar_update_event",
+     "Not changed: you chose not to change the meeting.",
+     "The user declined it. The meeting was not changed."),
+    ("outlook_calendar", "calendar_cancel_event", "Not cancelled: you kept the meeting.",
+     "The user declined it. The meeting was not cancelled."),
+    ("mcp", "run_tool", "Not run: you chose not to run it.",
+     "The user declined it. The tool was not run."),
+])
+def test_a_declined_request_is_worded_for_its_action(type_name: str, action: str,
+                                                     message: str, line: str) -> None:
+    row = _decided_row(type_name, action, "declined", "declined")
+    assert cf.card(row, None)["outcome"] == {"code": "declined", "message": message}
+    text = co._line(row, None)
+    assert line in text and f"Outcome: {message}" in text
+    if not action.startswith("mail_"):
+        assert "Not sent" not in text
+
+
+def test_a_declined_request_of_an_undeclared_action_keeps_the_generic_text() -> None:
+    row = _decided_row("outlook_calendar", "mail_send", "declined", "declined")
+    assert cf.card(row, None)["outcome"]["message"] == cf.OUTCOME_MESSAGES["declined"]
+    assert co.OUTCOME_LINES["declined"] in co._line(row, None)
+
+
+@pytest.mark.parametrize("code,line", [
+    ("disconnected", "It was ended before the user decided: the user switched the connector "
+                     "off or disconnected its sign-in. Nothing was sent or changed."),
+    ("connector_removed", "It was ended before the user decided: an administrator removed "
+                          "the connector. Nothing was sent or changed."),
+])
+def test_an_ended_request_is_not_reported_as_a_timeout(code: str, line: str) -> None:
+    text = co._line(_decided_row("outlook_mail", "mail_send", "expired", code), None)
+    assert line in text
+    assert co.OUTCOME_LINES["expired"] not in text  # "not confirmed in time"
+    assert f"Outcome: {cf.OUTCOME_MESSAGES[code]}" in text
+
+
+def test_an_expired_request_still_says_not_confirmed_in_time() -> None:
+    text = co._line(_decided_row("outlook_mail", "mail_send", "expired", "expired"), None)
+    assert co.OUTCOME_LINES["expired"] in text
+
+
+async def test_a_disconnect_reaches_the_model_as_ended(setup: Setup) -> None:
+    cid = (await propose(setup))["confirmation_id"]
+    async with SessionLocal() as db:
+        await co.expire_pending(db, connector_ids=[setup.connector_id], principal=ALICE,
+                                outcome="disconnected")
+        block = await co.outcomes_block(db, setup.conversation_id, ALICE)
+    assert block.ids == [cid]
+    assert co.ENDED_LINES["disconnected"] in block.text
+    assert co.OUTCOME_LINES["expired"] not in block.text
+
+
 # ---------------------------------------------------------------------------
 # The conversation detail answers each confirm part as its card
 # ---------------------------------------------------------------------------
