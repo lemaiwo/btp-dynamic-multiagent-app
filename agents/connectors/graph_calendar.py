@@ -18,8 +18,11 @@ cancel a fresh read whose etag must still be the stored one
 (``event_changed``), then ``POST /me/events/{id}/cancel`` (202:
 ``cancelled``). The attendee domains are checked again right before the call.
 
-**Graph permissions** (delegated): ``Calendars.ReadWrite`` (every read and
-write of the user's own calendar), ``Calendars.Read.Shared`` (the
+**Graph permissions** (delegated; ``OutlookCalendarType.scopes``):
+``Calendars.Read`` (list and get, the body included) while ``allow_write`` is
+off, ``Calendars.ReadWrite`` (the same reads plus create, PATCH and cancel)
+while it is on; a write whose stored sign-in lacks ``Calendars.ReadWrite`` is
+``sign_in_required`` before anything is sent; ``Calendars.Read.Shared`` (the
 attendees' free/busy of ``findMeetingTimes``), ``User.Read``.
 
 Calendar text is data: it reaches the model only through
@@ -44,6 +47,7 @@ from agents.connectors.graph_http import (
     GraphError,
     account_label,
     is_id,
+    lacks_write_consent,
     outcome_of,
     segment,
 )
@@ -573,7 +577,10 @@ async def execute(action: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]
     except ValueError:
         return {"outcome": "not_allowed"}
     key = getattr(ctx, "sign_in_key", None) or TYPES[TYPE_NAME].sign_in_key(ctx.config)
-    client = GraphClient.for_user(key, getattr(ctx, "owner", None))
+    owner = getattr(ctx, "owner", None)
+    if await lacks_write_consent(key, owner, ("Calendars.ReadWrite",)):
+        return {"outcome": "sign_in_required"}
+    client = GraphClient.for_user(key, owner)
     try:
         return await _run(client, action, sent)
     except OAuthAuthorizationRequired:

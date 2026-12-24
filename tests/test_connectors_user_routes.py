@@ -287,7 +287,7 @@ async def test_sign_in_redirects_with_a_state_bound_to_the_caller(client: AsyncC
     query = parse_qs(url.query)
     assert query["client_id"] == [CLIENT]
     assert query["redirect_uri"] == ["https://app.example.com/oauth/callback"]
-    assert "Calendars.ReadWrite" in query["scope"][0].split()
+    assert "Calendars.Read" in query["scope"][0].split()
     assert query["code_challenge_method"] == ["S256"]
     assert SECRET not in r.headers["location"]
     async with SessionLocal() as s:

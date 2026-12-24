@@ -430,7 +430,11 @@ def test_scopes() -> None:
     base = ("offline_access", "openid", "profile", "User.Read", "Mail.ReadWrite")
     assert mail.scopes({"allow_send": False}) == base
     assert mail.scopes({"allow_send": True}) == (*base, "Mail.Send")
-    assert ct.get_type("outlook_calendar").scopes({}) == (
+    calendar = ct.get_type("outlook_calendar")
+    assert calendar.scopes({}) == (
+        "offline_access", "openid", "profile", "User.Read", "Calendars.Read",
+        "Calendars.Read.Shared")
+    assert calendar.scopes({"allow_write": True}) == (
         "offline_access", "openid", "profile", "User.Read", "Calendars.ReadWrite",
         "Calendars.Read.Shared")
     assert ct.get_type("gmail").scopes({}) == (

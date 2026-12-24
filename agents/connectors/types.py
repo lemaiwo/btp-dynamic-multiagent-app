@@ -158,7 +158,8 @@ class BaseType:
     def describe(self) -> dict[str, Any]:
         """The item of ``GET /admin/api/connectors/types``: the fields and the
         scopes a sign-in asks for at the least (``allow_send`` adds
-        ``Mail.Send``)."""
+        ``Mail.Send``, ``allow_write`` turns ``Calendars.Read`` into
+        ``Calendars.ReadWrite``)."""
         return {
             "type": self.name,
             "label": self.label,
@@ -239,8 +240,12 @@ class OutlookCalendarType(_MicrosoftType):
     )
 
     def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
-        # Calendars.Read.Shared: findMeetingTimes reads the attendees' free/busy.
-        return (*MICROSOFT_BASE_SCOPES, "Calendars.ReadWrite", "Calendars.Read.Shared")
+        # Least privilege, as outlook_mail's Mail.Send: Calendars.ReadWrite only
+        # while allow_write is true, else Calendars.Read (list, get with the
+        # body). Calendars.Read.Shared always: findMeetingTimes reads the
+        # attendees' free/busy.
+        own = "Calendars.ReadWrite" if config.get("allow_write") is True else "Calendars.Read"
+        return (*MICROSOFT_BASE_SCOPES, own, "Calendars.Read.Shared")
 
     def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
         return CALENDAR_WRITE_ACTIONS if config.get("allow_write") is True else ()

@@ -34,12 +34,14 @@ from agents.connectors import confirmations as cf  # noqa: E402
 from agents.connectors import graph_calendar as gc  # noqa: E402
 from agents.connectors import graph_http as gh  # noqa: E402
 from agents.connectors import mail_contract as mc  # noqa: E402
+from agents.connectors import signin  # noqa: E402
 from agents.connectors import turn as ct  # noqa: E402
 from agents.connectors import types as ctypes  # noqa: E402
 from agents.db import (  # noqa: E402
     ChatConfirmation,
     McpOAuthToken,
     SessionLocal,
+    get_user_token,
     upsert_user_token,
 )
 from tests import connectors_confirm_helpers as h  # noqa: E402
@@ -740,3 +742,105 @@ def test_card_rejects_another_shape():
     with pytest.raises(ValueError):
         KIND.card("mail_send", CREATE_ARGS)
     assert KIND.recheck(cc.UPDATE, {"after": "x"}, {}) == "not_allowed"
+
+
+# ---------------------------------------------------------------------------
+# Least privilege: what a sign-in asks for, and a token that lacks the write
+# ---------------------------------------------------------------------------
+READ_SCOPES = ("offline_access", "openid", "profile", "User.Read", "Calendars.Read",
+               "Calendars.Read.Shared")
+WRITE_SCOPES = ("offline_access", "openid", "profile", "User.Read", "Calendars.ReadWrite",
+                "Calendars.Read.Shared")
+
+
+def test_scopes_follow_allow_write():
+    assert KIND.scopes({}) == READ_SCOPES
+    assert KIND.scopes({"allow_write": False}) == READ_SCOPES
+    assert KIND.scopes({"allow_write": "true"}) == READ_SCOPES
+    assert KIND.scopes({"allow_write": True}) == WRITE_SCOPES
+    assert KIND.describe()["scopes"] == list(READ_SCOPES)
+
+
+async def _grant(env: dict[str, Any], scope: str) -> None:
+    async with SessionLocal() as s:
+        await s.execute(update(McpOAuthToken).where(McpOAuthToken.server_key == env["key"])
+                        .values(scope=scope))
+        await s.commit()
+
+
+async def test_one_consent_covers_mail_and_calendar_on_one_client():
+    # A mail entry and two calendar entries (one read-only, one writing) on
+    # one app registration: one key, each scope asked once.
+    cal = await h.make_connector(calendar_entry("cal_read", allow_write=False))
+    await h.make_connector(h.mail_entry("work_mail", allow_send=True))
+    key = KIND.sign_in_key(json.loads(cal.config_json))
+    spec = await signin.spec_for_key(key)
+    assert spec["scope"].split() == [*READ_SCOPES, "Mail.ReadWrite", "Mail.Send"]
+    await h.make_connector(calendar_entry("cal_write", allow_write=True))
+    spec = await signin.spec_for_key(key)
+    assert spec["scope"].split() == [*READ_SCOPES, "Calendars.ReadWrite", "Mail.ReadWrite",
+                                     "Mail.Send"]
+
+
+async def test_switching_write_on_asks_a_read_only_sign_in_again(graph):
+    # A user signed in while the entry was read-only; the admin then allows
+    # writing: the entry needs a new sign-in (the Connectors page offers it)
+    # and the turn does not attach it, so no write can be proposed.
+    env = await setup(allow_write=False)
+    await _grant(env, " ".join(READ_SCOPES))
+    async with SessionLocal() as s:
+        token = await get_user_token(s, ALICE, env["key"])
+    _kind, status, _account = signin.status_for(env["row"], enabled=True, token=token)
+    assert status == "connected"
+    on = await h.make_connector(calendar_entry("cal_on", allow_write=True))
+    _kind, status, _account = signin.status_for(on, enabled=True, token=token)
+    assert status == "needs_consent"
+    await _grant(env, " ".join(WRITE_SCOPES))
+    async with SessionLocal() as s:
+        token = await get_user_token(s, ALICE, env["key"])
+    assert signin.status_for(on, enabled=True, token=token)[1] == "connected"
+
+
+@pytest.mark.parametrize("action", [cc.CREATE, cc.UPDATE, cc.CANCEL])
+async def test_execute_with_a_read_only_sign_in_is_sign_in_required(graph, action):
+    # The last line: a write whose stored sign-in lacks Calendars.ReadWrite
+    # is "sign in again", decided before anything is sent (never Graph's 403).
+    env = await setup()
+    tools = tools_for(env)
+    if action == cc.CREATE:
+        args = CREATE_ARGS
+    elif action == cc.UPDATE:
+        args = await _update_args(graph, tools)
+    else:
+        args = await _cancel_args(graph, tools)
+    await _grant(env, " ".join(READ_SCOPES))
+    graph.requests.clear()
+    assert await gc.execute(action, args, execute_context(env)) == {
+        "outcome": "sign_in_required"}
+    assert graph.requests == []
+    await _grant(env, "https://graph.microsoft.com/Calendars.ReadWrite User.Read")
+    graph.on("POST", "/me/events", (201, {"id": "AAMk-new"}))
+    graph.on("PATCH", "/me/events/AAMk-ev1=", (200, {"id": "AAMk-ev1="}))
+    graph.on("GET", "/me/events/AAMk-ev1=", (200, event()))
+    graph.on("POST", "/me/events/AAMk-ev1=/cancel", 202)
+    assert (await gc.execute(action, args, execute_context(env)))["outcome"] in (
+        "created", "updated", "cancelled")
+
+
+async def test_a_403_on_a_write_is_the_fixed_forbidden_outcome(graph):
+    env = await setup()
+    graph.on("POST", "/me/events", httpx.Response(403, text="graph-detail-ErrorAccessDenied"))
+    assert await gc.execute(cc.CREATE, CREATE_ARGS, execute_context(env)) == {
+        "outcome": "forbidden"}
+
+
+@pytest.mark.xfail(strict=True, reason=(
+    "signin.lacks_consent does not count Calendars.ReadWrite as covering "
+    "Calendars.Read: a writing sign-in reads as needs_consent once allow_write "
+    "is switched off (signin.py, not this module)"))
+async def test_a_writing_sign_in_still_serves_a_read_only_entry(graph):
+    env = await setup(allow_write=False)
+    await _grant(env, " ".join(WRITE_SCOPES))
+    async with SessionLocal() as s:
+        token = await get_user_token(s, ALICE, env["key"])
+    assert signin.status_for(env["row"], enabled=True, token=token)[1] == "connected"

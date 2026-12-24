@@ -319,6 +319,29 @@ async def account_label(sign_in_key: str | None, owner: str | None) -> str:
     return label if isinstance(label, str) else ""
 
 
+async def lacks_write_consent(sign_in_key: str | None, owner: str | None,
+                              needed: tuple[str, ...]) -> bool:
+    """True when the owner's stored token of ``sign_in_key`` records a scope
+    that lacks one of ``needed`` (``signin.lacks_consent``): the sign-in was
+    made before the entry allowed this write, so the executor answers "sign
+    in again" before anything is sent instead of Graph's 403. A token whose
+    scope is not recorded, or a read that fails, is not judged here (the call
+    decides; a 403 is the fixed ``forbidden``)."""
+    if not sign_in_key or not owner:
+        return False
+    try:
+        from agents.connectors.signin import lacks_consent
+        from agents.db import SessionLocal, get_user_tokens
+
+        async with SessionLocal() as db:
+            tokens = await get_user_tokens(db, owner, [sign_in_key])
+    except Exception as exc:  # noqa: BLE001 - the call then decides
+        logger.warning("graph: the token's scope could not be read (%s)", type(exc).__name__)
+        return False
+    scope = getattr(tokens.get(sign_in_key), "scope", None)
+    return lacks_consent(scope if isinstance(scope, str) else None, needed)
+
+
 async def _read_capped(response: httpx.Response, status: int) -> Any:
     """The JSON of a 2xx answer, read up to :data:`MAX_BYTES`; an empty body
     is None (202, 204)."""
@@ -340,6 +363,6 @@ async def _read_capped(response: httpx.Response, status: int) -> Any:
 
 __all__ = [
     "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "PRE_SEND_TIMEOUT_SECONDS",
-    "READ_RETRIES", "SignedInAuth", "TIMEOUT_SECONDS", "account_label", "is_id", "outcome_of",
-    "segment", "status_code",
+    "READ_RETRIES", "SignedInAuth", "TIMEOUT_SECONDS", "account_label", "is_id",
+    "lacks_write_consent", "outcome_of", "segment", "status_code",
 ]

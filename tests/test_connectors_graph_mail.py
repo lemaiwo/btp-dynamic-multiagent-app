@@ -866,6 +866,21 @@ def test_domain_allowed_is_exact(value, allowed):
     assert mc.domain_allowed("bob@xn--exmple-cua.com", ["exämple.com"]) is False
 
 
+@pytest.mark.parametrize("action,args", [
+    ("mail_send", SEND_ARGS), ("mail_send_reply", REPLY_ARGS)])
+async def test_execute_without_mail_send_consent_is_sign_in_required(graph, action, args):
+    # The stored sign-in lacks Mail.Send (granted before "Allow send" was
+    # switched on): "sign in again", decided before anything is sent.
+    env = await setup()
+    async with SessionLocal() as s:
+        await s.execute(update(McpOAuthToken).where(McpOAuthToken.server_key == env["key"])
+                        .values(scope="User.Read Mail.ReadWrite offline_access"))
+        await s.commit()
+    assert await gm.execute(action, args, execute_context(env)) == {
+        "outcome": "sign_in_required"}
+    assert graph.requests == []
+
+
 async def test_click_through_confirmations_sends_once(graph):
     env = await setup()
     tools, _ctx = await tools_for(env)

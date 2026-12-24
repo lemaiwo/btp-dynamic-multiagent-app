@@ -49,6 +49,7 @@ from agents.connectors.graph_http import (
     GraphError,
     account_label,
     is_id,
+    lacks_write_consent,
     outcome_of,
     segment,
 )
@@ -538,7 +539,12 @@ async def execute(action: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]
     # The deciding user's token key and the entry's sign-in key, as the
     # mechanism read them (ExecuteContext); no owner means no token.
     key = getattr(ctx, "sign_in_key", None) or TYPES[TYPE_NAME].sign_in_key(ctx.config)
-    client = GraphClient.for_user(key, getattr(ctx, "owner", None))
+    owner = getattr(ctx, "owner", None)
+    # sendMail, reply and a draft's send all need Mail.Send, which a sign-in
+    # made before "Allow send" was switched on does not hold.
+    if await lacks_write_consent(key, owner, ("Mail.Send",)):
+        return {"outcome": "sign_in_required"}
+    client = GraphClient.for_user(key, owner)
     try:
         return await _send(client, action, args)
     except OAuthAuthorizationRequired:

@@ -144,7 +144,7 @@ async def test_mail_and_calendar_share_one_key_with_the_union_of_scopes() -> Non
     assert spec["client_id"] == CLIENT and spec["client_secret"] == SECRET
     # In the entries' slug order, each scope once.
     assert spec["scope"].split() == [
-        "offline_access", "openid", "profile", "User.Read", "Calendars.ReadWrite",
+        "offline_access", "openid", "profile", "User.Read", "Calendars.Read",
         "Calendars.Read.Shared", "Mail.ReadWrite", "Mail.Send"]
     # The hook of agents/oauth2: a connector key asks the connector module.
     assert await oauth2.find_oauth_spec(key) == spec
@@ -157,6 +157,7 @@ async def test_a_disabled_entry_adds_no_scope_and_no_enabled_entry_is_no_spec() 
     await create(calendar(enabled=False))
     key = cs.sign_in_key_of(m)
     spec = await signin.spec_for_key(key)
+    assert "Calendars.Read" not in spec["scope"].split()
     assert "Calendars.ReadWrite" not in spec["scope"].split()
     assert "Mail.Send" not in spec["scope"].split()
     async with SessionLocal() as s:
