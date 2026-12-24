@@ -44,7 +44,14 @@ from pydantic_ai.toolsets import FunctionToolset
 from agents.bitbucket_tools import _shown_text
 from agents.connectors import confirmations as cf
 from agents.connectors import mail_contract as mc
-from agents.connectors.graph_http import GraphClient, GraphError, is_id, segment
+from agents.connectors.graph_http import (
+    GraphClient,
+    GraphError,
+    account_label,
+    is_id,
+    outcome_of,
+    segment,
+)
 from agents.oauth2 import OAuthAuthorizationRequired
 from agents.outlook_tools import _text_to_html
 from agents.tool_results import result_chars
@@ -60,7 +67,8 @@ TEXT_BODY = {"Prefer": 'outlook.body-content-type="text"'}
 LIST_FIELDS = "id,subject,from,receivedDateTime,bodyPreview,isRead,hasAttachments"
 READ_FIELDS = "id,subject,from,toRecipients,ccRecipients,receivedDateTime,body,hasAttachments"
 REPLY_FIELDS = "id,subject,from,replyTo,toRecipients,ccRecipients"
-DRAFT_FIELDS = "id,isDraft,subject,toRecipients,ccRecipients,bccRecipients,body,hasAttachments"
+DRAFT_FIELDS = ("id,isDraft,subject,toRecipients,ccRecipients,bccRecipients,body,"
+                "hasAttachments,changeKey")
 WEB_LINK_HOSTS = ("outlook.office.com", "outlook.office365.com")
 _ISO = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,7})?Z")
 _BIG = 10_000_000
@@ -132,28 +140,6 @@ def _too_large(result: dict[str, Any]) -> bool:
 
 def _fold(values: list[str]) -> list[str]:
     return sorted(v.lower() for v in values)
-
-
-# ---------------------------------------------------------------------------
-# The account label (the card's "account")
-# ---------------------------------------------------------------------------
-async def account_label(sign_in_key: str | None, owner: str | None) -> str:
-    """The "Connected as" label of the owner's token of ``sign_in_key``; ""
-    when there is none or it cannot be read."""
-    if not sign_in_key or not owner:
-        return ""
-    try:
-        from agents.db import SessionLocal, get_user_tokens
-
-        async with SessionLocal() as db:
-            tokens = await get_user_tokens(db, owner, [sign_in_key])
-    except Exception as exc:  # noqa: BLE001 - the card then names no account
-        logger.warning("outlook_mail: the account label could not be read (%s)",
-                       type(exc).__name__)
-        return ""
-    token = tokens.get(sign_in_key)
-    label = getattr(token, "account_label", None)
-    return label if isinstance(label, str) else ""
 
 
 # ---------------------------------------------------------------------------
@@ -338,7 +324,8 @@ class MailTools:
         except GraphError as exc:
             return mc.error(exc.code)
         account = await self._account()
-        to, cc = reply_recipients(message, reply_all=reply_all, own=account)
+        to, cc = reply_recipients(message, reply_all=reply_all,
+                                  own=await self.client.own_addresses())
         if to is None or cc is None:
             return mc.error("invalid_argument", argument="message_id",
                             rule="a recipient of this message has no usable address")
@@ -367,16 +354,27 @@ class MailTools:
         read = read_draft(draft)
         if isinstance(read, mc.ArgumentError):
             return read.as_error()
+        try:
+            # The draft's own form: an HTML draft is sent as HTML, which the
+            # card (its text) does not show in full; the card says so.
+            kind = await self.client.read(path, params={"$select": "body"})
+        except GraphError as exc:
+            return mc.error(exc.code)
+        body_node = kind.get("body")
+        content_type = body_node.get("contentType") if isinstance(body_node, dict) else None
+        if not isinstance(content_type, str) or content_type.lower() != "text":
+            read[mc.FORMATTED_KEY] = True
         return await self._propose(mc.SEND_DRAFT, {
             "account": await self._account(), "draft_id": draft_id, **read})
 
 
-def reply_recipients(message: dict[str, Any], *, reply_all: bool,
-                     own: str) -> tuple[list[str] | None, list[str] | None]:
+def reply_recipients(message: dict[str, Any], *, reply_all: bool, own: tuple[str, ...] | list[str],
+                     ) -> tuple[list[str] | None, list[str] | None]:
     """Who a reply goes to, from the message as read: its Reply-To, else its
-    sender; with ``reply_all`` also its To (and its Cc as Cc); the account's
-    own address left out, repeats dropped. ``(None, None)`` when an address
-    cannot be used."""
+    sender; with ``reply_all`` also its To (and its Cc as Cc); the mailbox's
+    own addresses ``own`` (``GraphClient.own_addresses``: mail and user
+    principal name as Graph names them, never the sign-in label) left out,
+    repeats dropped. ``(None, None)`` when an address cannot be used."""
     reply_to = _raw_addresses(message.get("replyTo"))
     sender = _raw_addresses([message.get("from")] if message.get("from") else [])
     if reply_to is None or sender is None:
@@ -390,14 +388,14 @@ def reply_recipients(message: dict[str, Any], *, reply_all: bool,
             return None, None
         to += more_to
         cc = more_cc
-    own_folded = own.lower()
+    own_folded = {a.lower() for a in own if a}
     seen: set[str] = set()
 
     def kept(values: list[str]) -> list[str]:
         out = []
         for value in values:
             folded = value.lower()
-            if folded == own_folded or folded in seen:
+            if folded in own_folded or folded in seen:
                 continue
             seen.add(folded)
             out.append(value)
@@ -430,9 +428,12 @@ def read_draft(draft: dict[str, Any]) -> dict[str, Any] | mc.ArgumentError:
     raw = _body_text(draft)
     if len(raw) > mc.BODY_MAX:
         return mc.ArgumentError("draft_id", f"the draft's text is over {mc.BODY_MAX} characters")
+    change_key = draft.get("changeKey")
+    if not is_id(change_key):
+        return mc.ArgumentError("draft_id", "this draft cannot be shown on a card")
     return {"to": to, "cc": cc, "bcc": bcc, "subject": subject,
             "body": _shown_text(raw.replace("\r\n", "\n"), _BIG, lines=True),
-            "body_digest": mc.body_digest(raw)}
+            "body_digest": mc.body_digest(raw), "change_key": change_key}
 
 
 # ---------------------------------------------------------------------------
@@ -484,19 +485,13 @@ def build_toolset(ctx: Any) -> FunctionToolset:
 # ---------------------------------------------------------------------------
 # The executor (one confirmed request, sent once)
 # ---------------------------------------------------------------------------
-def outcome_of(exc: GraphError) -> str:
-    """The outcome code of a failed call (``confirmations.FAILURE_OUTCOMES``
-    or ``outcome_unknown``)."""
-    if exc.sent or exc.code == "outcome_unknown":
-        return "outcome_unknown"
-    if exc.code in ("forbidden", "not_found", "throttled"):
-        return exc.code
-    return "provider_error"
-
-
 async def _send_draft(client: GraphClient, args: dict[str, Any]) -> dict[str, Any]:
     path = f"/me/messages/{segment(args['draft_id'], 'draft_id')}"
-    draft = await client.read(path, params={"$select": DRAFT_FIELDS}, headers=TEXT_BODY)
+    # Read again right before the send (own short budget, no retry: a slow
+    # Graph is "not sent", never unknown): any change of the draft, its HTML
+    # included (changeKey), is draft_changed.
+    draft = await client.read_before_send(path, params={"$select": DRAFT_FIELDS},
+                                          headers=TEXT_BODY)
     now = read_draft(draft)
     if isinstance(now, mc.ArgumentError) or not same_draft(now, args):
         return {"outcome": "draft_changed"}
@@ -507,7 +502,8 @@ async def _send_draft(client: GraphClient, args: dict[str, Any]) -> dict[str, An
 def same_draft(now: dict[str, Any], stored: dict[str, Any]) -> bool:
     return (all(_fold(now[k]) == _fold(list(stored.get(k) or [])) for k in ("to", "cc", "bcc"))
             and now["subject"] == stored.get("subject")
-            and now["body_digest"] == stored.get("body_digest"))
+            and now["body_digest"] == stored.get("body_digest")
+            and now["change_key"] == stored.get("change_key"))
 
 
 async def _send(client: GraphClient, action: str, args: dict[str, Any]) -> dict[str, Any]:

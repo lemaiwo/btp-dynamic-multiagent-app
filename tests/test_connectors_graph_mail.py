@@ -41,6 +41,7 @@ from agents.db import (  # noqa: E402
     SessionLocal,
     upsert_user_token,
 )
+from agents.oauth2 import PerUserOAuth2Auth  # noqa: E402
 from tests import connectors_confirm_helpers as h  # noqa: E402
 
 ALICE = h.ALICE
@@ -49,6 +50,7 @@ KIND = ctypes.TYPES["outlook_mail"]
 GRAPH_TEXT = "graph-internal-detail-73kq"
 SUBJECT = "Quarter plans marker-subj-5521"
 BODY = "Hello Bob,\nthe plans. marker-body-8830"
+ME = {"mail": "alice@example.com", "userPrincipalName": "alice@example.com"}
 
 
 # ---------------------------------------------------------------------------
@@ -84,7 +86,7 @@ def draft(**extra: Any) -> dict[str, Any]:
         "toRecipients": [{"emailAddress": {"address": "bob@example.com"}}],
         "ccRecipients": [], "bccRecipients": [{"emailAddress": {"address": "eve@example.org"}}],
         "body": {"contentType": "text", "content": "Line one\r\nLine two"},
-        "hasAttachments": False,
+        "hasAttachments": False, "changeKey": "CQAAABYAAAA1",
     }
     data.update(extra)
     return data
@@ -495,10 +497,12 @@ async def test_reply_card_names_the_recipients_the_server_read(graph):
     cards: list[dict[str, Any]] = []
     tools, _ctx = await tools_for(env, cards)
     graph.on("GET", "/me/messages/AAMk-msg1=", (200, message()))
+    graph.on("GET", "/me", (200, ME))
     answer = await tools.mail_send_reply("AAMk-msg1=", "Thanks", reply_all=True)
     assert answer["status"] == "awaiting_confirmation"
     args = json.loads((await stored_rows())[0].args_json)["args"]
-    # Bob (sender) and Carol (To); Alice herself left out; Dan as Cc.
+    # Bob (sender) and Carol (To); Alice herself (her mailbox as /me names
+    # it) left out; Dan as Cc.
     assert args["to"] == ["bob@example.com", "carol@example.com"]
     assert args["cc"] == ["dan@example.org"]
     assert args["subject"] == SUBJECT and args["reply_all"] is True
@@ -506,7 +510,45 @@ async def test_reply_card_names_the_recipients_the_server_read(graph):
         {"label": "To", "value": ["bob@example.com", "carol@example.com"]},
         {"label": "Cc", "value": ["dan@example.org"]},
         {"label": "In reply to", "value": SUBJECT}]
-    assert [r.method for r in graph.requests] == ["GET"]
+    assert [r.method for r in graph.requests] == ["GET", "GET"]
+
+
+async def test_reply_leaves_out_the_mailbox_graph_names_not_the_label(graph):
+    # The sign-in label is a display name here: the own address comes from
+    # /me (mail and userPrincipalName), read once per turn.
+    env = await setup()
+    async with SessionLocal() as s:
+        await s.execute(update(McpOAuthToken).where(McpOAuthToken.server_key == env["key"])
+                        .values(account_label="Alice Example"))
+        await s.commit()
+    tools, _ctx = await tools_for(env)
+    graph.on("GET", "/me/messages/AAMk-msg1=", (200, message(toRecipients=[
+        {"emailAddress": {"address": "ALICE@example.com"}},
+        {"emailAddress": {"address": "a.example@example.com"}},
+        {"emailAddress": {"address": "carol@example.com"}}])))
+    graph.on("GET", "/me", (200, {"mail": "alice@example.com",
+                                  "userPrincipalName": "a.example@example.com"}))
+    await tools.mail_send_reply("AAMk-msg1=", "Thanks", reply_all=True)
+    await tools.mail_send_reply("AAMk-msg1=", "Again", reply_all=True)
+    rows = await stored_rows()
+    for row in rows:
+        assert json.loads(row.args_json)["args"]["to"] == ["bob@example.com",
+                                                           "carol@example.com"]
+    assert len(graph.sent("GET", "/me")) == 1
+
+
+@pytest.mark.parametrize("me", [404, 500, (200, {"mail": None, "userPrincipalName": "x"})])
+async def test_reply_without_own_address_removes_nobody(graph, me):
+    # /me unreadable or without an address: nobody is left out, so a real
+    # recipient is never removed (the user sees herself on the card).
+    env = await setup()
+    tools, _ctx = await tools_for(env)
+    graph.on("GET", "/me/messages/AAMk-msg1=", (200, message()))
+    graph.on("GET", "/me", me)
+    answer = await tools.mail_send_reply("AAMk-msg1=", "Thanks", reply_all=True)
+    assert answer["status"] == "awaiting_confirmation"
+    args = json.loads((await stored_rows())[0].args_json)["args"]
+    assert args["to"] == ["bob@example.com", "alice@example.com", "carol@example.com"]
 
 
 async def test_reply_goes_to_reply_to_and_respects_domains(graph):
@@ -533,14 +575,35 @@ async def test_send_draft_reads_the_draft(graph):
     assert args["to"] == ["bob@example.com"] and args["bcc"] == ["eve@example.org"]
     assert args["body"] == "Line one\nLine two"
     assert args["body_digest"] == mc.body_digest("Line one\r\nLine two")
+    assert args["change_key"] == "CQAAABYAAAA1" and "formatted" not in args
     assert cards[0]["fields"] == [{"label": "To", "value": ["bob@example.com"]},
                                   {"label": "Bcc", "value": ["eve@example.org"]},
                                   {"label": "Subject", "value": "Agenda"}]
 
 
+async def test_send_draft_with_formatting_says_so_on_the_card(graph):
+    # The first read is the text rendering (Prefer text), the second the
+    # draft's own form: HTML, so the card says it shows the text only.
+    env = await setup()
+    cards: list[dict[str, Any]] = []
+    tools, _ctx = await tools_for(env, cards)
+    graph.on("GET", "/me/messages/AAMk-draft1=", (200, draft()), (200, draft(body={
+        "contentType": "html", "content": "<p>Line one</p><a href='https://example.org'>x</a>"})))
+    answer = await tools.mail_send_draft("AAMk-draft1=")
+    assert answer["status"] == "awaiting_confirmation"
+    args = json.loads((await stored_rows())[0].args_json)["args"]
+    assert args[mc.FORMATTED_KEY] is True
+    assert cards[0]["fields"][-1] == {
+        "label": "Formatting", "value": "This draft has formatting. The card shows its text only."}
+    reads = graph.sent("GET", "/me/messages/AAMk-draft1=")
+    assert reads[0].headers.get("prefer") == 'outlook.body-content-type="text"'
+    assert "prefer" not in reads[1].headers
+
+
 @pytest.mark.parametrize("extra", [{"isDraft": False}, {"hasAttachments": True},
                                    {"toRecipients": [], "bccRecipients": []},
-                                   {"subject": "a\x07b"}])
+                                   {"subject": "a\x07b"}, {"changeKey": None},
+                                   {"changeKey": "a b"}])
 async def test_send_draft_refusals(graph, extra):
     env = await setup()
     tools, _ctx = await tools_for(env)
@@ -643,6 +706,9 @@ async def test_execute_draft_unchanged_is_sent(graph):
     {"body": {"content": "Line one\r\nLine 2"}}, {"subject": "Agenda!"},
     {"bccRecipients": []}, {"hasAttachments": True}, {"isDraft": False},
     {"ccRecipients": [{"emailAddress": {"address": "x@example.com"}}]},
+    # Only the HTML changed: the text and its digest are the same, the
+    # changeKey is not.
+    {"changeKey": "CQAAABYAAAA2"}, {"changeKey": None},
 ])
 async def test_execute_changed_draft_is_not_sent(graph, extra):
     env = await setup()
@@ -658,6 +724,146 @@ async def test_execute_draft_gone_is_not_found(graph):
     graph.on("GET", "/me/messages/AAMk-draft1=", 404)
     assert await gm.execute("mail_send_draft", await _draft_args(),
                             execute_context(env)) == {"outcome": "not_found"}
+
+
+# Every write of an executor: the same failure table (sent once, never
+# repeated; may have left = outcome_unknown; refused or never left = a failure).
+FAILURES = [
+    (500, "outcome_unknown"), (503, "outcome_unknown"), (302, "outcome_unknown"),
+    (200, "outcome_unknown"), (201, "outcome_unknown"),
+    (httpx.Response(202, content=b"not json"), "outcome_unknown"),
+    (httpx.ReadTimeout("x"), "outcome_unknown"), (httpx.WriteTimeout("x"), "outcome_unknown"),
+    (httpx.RemoteProtocolError("x"), "outcome_unknown"),
+    (httpx.ConnectError("x"), "provider_error"), (httpx.ConnectTimeout("x"), "provider_error"),
+    (429, "throttled"), (403, "forbidden"), (404, "not_found"), (400, "provider_error"),
+]
+REPLY_ARGS = {"account": "alice@example.com", "message_id": "AAMk-msg1=", "reply_all": False,
+              "to": ["bob@example.com"], "cc": [], "subject": SUBJECT, "body": "Thanks"}
+
+
+@pytest.mark.parametrize("reply_all", [False, True])
+@pytest.mark.parametrize("answer,outcome", FAILURES)
+async def test_execute_reply_outcomes_never_repeat(graph, answer, outcome, reply_all):
+    env = await setup()
+    graph.on("POST", "/me/messages/AAMk-msg1=/reply", answer)
+    args = {**REPLY_ARGS, "reply_all": reply_all,
+            "cc": ["dan@example.org"] if reply_all else []}
+    assert await gm.execute("mail_send_reply", args, execute_context(env)) == {
+        "outcome": outcome}
+    assert len(graph.requests) == 1
+
+
+@pytest.mark.parametrize("answer,outcome", FAILURES)
+async def test_execute_draft_send_outcomes_never_repeat(graph, answer, outcome):
+    env = await setup()
+    graph.on("GET", "/me/messages/AAMk-draft1=", (200, draft()))
+    graph.on("POST", "/me/messages/AAMk-draft1=/send", answer)
+    assert await gm.execute("mail_send_draft", await _draft_args(),
+                            execute_context(env)) == {"outcome": outcome}
+    assert len(graph.sent("POST", "/me/messages/AAMk-draft1=/send")) == 1
+    assert len(graph.sent("GET", "/me/messages/AAMk-draft1=")) == 1
+
+
+@pytest.mark.parametrize("answer,outcome", [
+    (httpx.ReadTimeout("x"), "provider_error"), (httpx.ConnectError("x"), "provider_error"),
+    (500, "provider_error"), (429, "throttled"), (403, "forbidden"),
+])
+async def test_execute_draft_reread_failure_is_not_sent(graph, answer, outcome):
+    # The re-read before the send is a read: when it fails nothing left, so
+    # the card says "not sent" (never unknown), and a 429 is not retried.
+    env = await setup()
+    graph.on("GET", "/me/messages/AAMk-draft1=", answer)
+    graph.on("POST", "/me/messages/AAMk-draft1=/send", 202)
+    assert await gm.execute("mail_send_draft", await _draft_args(),
+                            execute_context(env)) == {"outcome": outcome}
+    assert len(graph.sent("GET", "/me/messages/AAMk-draft1=")) == 1
+    assert graph.sent("POST", "/me/messages/AAMk-draft1=/send") == []
+    assert graph.waits == []  # type: ignore[attr-defined]
+
+
+async def test_execute_draft_reread_has_its_own_short_budget(graph, monkeypatch):
+    env = await setup()
+    deadlines: list[float] = []
+    real = gh.GraphClient._exchange
+
+    async def spy(self, method, path, **kwargs):
+        deadlines.append((method, kwargs.get("deadline", gh.TIMEOUT_SECONDS)))
+        return await real(self, method, path, **kwargs)
+
+    monkeypatch.setattr(gh.GraphClient, "_exchange", spy)
+    graph.on("GET", "/me/messages/AAMk-draft1=", (200, draft()))
+    graph.on("POST", "/me/messages/AAMk-draft1=/send", 202)
+    assert await gm.execute("mail_send_draft", await _draft_args(),
+                            execute_context(env)) == {"outcome": "sent"}
+    assert deadlines == [("GET", gh.PRE_SEND_TIMEOUT_SECONDS), ("POST", gh.TIMEOUT_SECONDS)]
+    assert gh.PRE_SEND_TIMEOUT_SECONDS == 15
+
+
+async def test_execute_401_on_a_write(graph, monkeypatch):
+    # Graph refuses the token: the auth refreshes once and re-sends the
+    # refused request (not processed); its answer is the outcome. A second
+    # 401 is sign_in_required; without a refresh the token is dropped.
+    env = await setup()
+    refreshed: list[str] = []
+
+    async def force_refresh(self, user_id, config):
+        refreshed.append(user_id)
+        return "token-alice", "Bearer"
+
+    monkeypatch.setattr(PerUserOAuth2Auth, "_force_refresh", force_refresh)
+    # httpx drains the 401's body itself before the auth's re-send (inside
+    # its auth loop; nothing of it reaches our code): a plain 401 here.
+    graph.on("POST", "/me/sendMail", httpx.Response(401), 202)
+    assert await gm.execute("mail_send", SEND_ARGS, execute_context(env)) == {"outcome": "sent"}
+    assert len(graph.sent("POST", "/me/sendMail")) == 2 and refreshed == [ALICE]
+    graph.requests.clear()
+    graph.on("POST", "/me/sendMail", httpx.Response(401), 503)
+    assert await gm.execute("mail_send", SEND_ARGS, execute_context(env)) == {
+        "outcome": "outcome_unknown"}
+    graph.requests.clear()
+    graph.on("POST", "/me/sendMail", httpx.Response(401))
+    assert await gm.execute("mail_send", SEND_ARGS, execute_context(env)) == {
+        "outcome": "sign_in_required"}
+    assert len(graph.sent("POST", "/me/sendMail")) == 2
+
+
+async def test_execute_401_without_refresh_drops_the_token(graph):
+    env = await setup()
+    graph.on("POST", "/me/sendMail", 401)
+    assert await gm.execute("mail_send", SEND_ARGS, execute_context(env)) == {
+        "outcome": "sign_in_required"}
+    assert len(graph.sent("POST", "/me/sendMail")) == 1
+    async with SessionLocal() as s:
+        left = (await s.execute(select(McpOAuthToken))).scalars().all()
+    assert left == []
+
+
+@pytest.mark.parametrize("value", [
+    "bob@example.com.", '"bob"@example.com', "Bob <bob@example.com>", "<bob@example.com>",
+    "bob@example.com (x@evil.example)", "bob@example.com@evil.example", "bob@@example.com",
+    "bob@exämple.com", "böb@example.com", "bob@example.com\r\nBcc: x@evil.example",
+    "bob\u200b@example.com", "bob@-example.com", "bob@example", "bob@[192.0.2.1]",
+    "bob@exa_mple.com", "bob@example..com", "@example.com", "bob@", "", " bob@example.com",
+    "bob@example.com,eve@evil.example", "bob@example.com;eve@evil.example",
+])
+def test_hostile_address_forms_are_refused(value):
+    with pytest.raises(mc.ArgumentError):
+        mc.check_address(value)
+    for config in ({"recipient_domains": ["example.com"]}, {}):
+        assert mc.recheck("mail_send", {**SEND_ARGS, "to": [value], "cc": []},
+                          config) == "not_allowed"
+
+
+@pytest.mark.parametrize("value,allowed", [
+    ("bob@example.com", True), ("bob@EXAMPLE.com", True), ("Bob@Example.COM", True),
+    ("bob@sub.example.com", False), ("bob@example.com.evil.example", False),
+    ("bob@evilexample.com", False), ("bob@xn--exmple-cua.com", False),
+    ("bob@example.org", False),
+])
+def test_domain_allowed_is_exact(value, allowed):
+    assert mc.domain_allowed(mc.check_address(value), ["example.com"]) is allowed
+    # A Unicode domain in the configuration never matches a punycode address.
+    assert mc.domain_allowed("bob@xn--exmple-cua.com", ["exämple.com"]) is False
 
 
 async def test_click_through_confirmations_sends_once(graph):

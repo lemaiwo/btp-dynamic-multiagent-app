@@ -59,6 +59,10 @@ GRAPH_BASE = "https://graph.microsoft.com/v1.0"
 TIMEOUT_SECONDS = 30.0
 MAX_BYTES = 4 * 1024 * 1024
 READ_RETRIES = 3
+# A read right before a send (a draft, an event's etag): its own short
+# deadline and no retry, inside the confirmation's 60 s, so a slow Graph is a
+# refusal before anything left, never an unknown outcome.
+PRE_SEND_TIMEOUT_SECONDS = 15.0
 RETRY_AFTER_MAX = 10
 RETRY_AFTER_DEFAULT = 2
 ID_RE = re.compile(r"[A-Za-z0-9_=+/-]{1,512}")
@@ -163,6 +167,7 @@ class GraphClient:
 
     def __init__(self, auth: httpx.Auth, *, sign_in_key: str = "") -> None:
         self.sign_in_key = sign_in_key
+        self._own: tuple[str, ...] | None = None
         self._http = httpx.AsyncClient(
             base_url=GRAPH_BASE, auth=auth, follow_redirects=False, trust_env=False,
             timeout=httpx.Timeout(TIMEOUT_SECONDS), transport=HTTP_TRANSPORT)
@@ -177,6 +182,7 @@ class GraphClient:
     # -- one exchange -----------------------------------------------------
     async def _exchange(self, method: str, path: str, *, params: dict[str, Any] | None,
                         headers: dict[str, str] | None, body: Any,
+                        deadline: float = TIMEOUT_SECONDS,
                         ) -> tuple[int, Any, int | None]:
         """``(status, parsed JSON of a 2xx answer or None, Retry-After)``.
         Raises httpx's transport errors, ``TimeoutError`` (ours: the
@@ -186,7 +192,7 @@ class GraphClient:
         install_request_log_filter()
         quiet = request_log_quiet.set(True)
         try:
-            async with asyncio.timeout(TIMEOUT_SECONDS):
+            async with asyncio.timeout(deadline):
                 async with self._http.stream(method, path, params=params, headers=headers,
                                              json=body) as response:
                     status = response.status_code
@@ -203,14 +209,17 @@ class GraphClient:
     # -- reads ------------------------------------------------------------
     async def read(self, path: str, *, params: dict[str, Any] | None = None,
                    headers: dict[str, str] | None = None, method: str = "GET",
-                   body: Any = None) -> dict[str, Any]:
-        """A read whose answer is a JSON object; a 429 is repeated (see the
-        module). A GET, or a POST that changes nothing (``findMeetingTimes``).
-        :class:`GraphError` for every failure."""
-        for attempt in range(READ_RETRIES + 1):
+                   body: Any = None, retries: int = READ_RETRIES,
+                   deadline: float = TIMEOUT_SECONDS) -> dict[str, Any]:
+        """A read whose answer is a JSON object; a 429 is repeated up to
+        ``retries`` times (see the module). A GET, or a POST that changes
+        nothing (``findMeetingTimes``). :class:`GraphError` for every failure.
+        Before a send: ``retries=0`` and :data:`PRE_SEND_TIMEOUT_SECONDS`."""
+        for attempt in range(retries + 1):
             try:
                 status, data, retry_after = await self._exchange(
-                    method, path, params=params, headers=headers, body=body)
+                    method, path, params=params, headers=headers, body=body,
+                    deadline=deadline)
             except (OAuthAuthorizationRequired, GraphError):
                 raise
             except (httpx.TransportError, TimeoutError) as exc:
@@ -220,13 +229,34 @@ class GraphClient:
                 if not isinstance(data, dict):
                     raise GraphError("provider_error", status=status)
                 return data
-            if (status == 429 and attempt < READ_RETRIES and retry_after is not None
+            if (status == 429 and attempt < retries and retry_after is not None
                     and retry_after <= RETRY_AFTER_MAX):
                 await sleep(retry_after)
                 continue
             logger.info("graph: a read was refused (status %s)", status)
             raise GraphError(status_code(status), status=status)
         raise GraphError("throttled", status=429)  # pragma: no cover - loop returns
+
+    async def read_before_send(self, path: str, *, params: dict[str, Any] | None = None,
+                               headers: dict[str, str] | None = None) -> dict[str, Any]:
+        """The read an executor makes right before its one write."""
+        return await self.read(path, params=params, headers=headers, retries=0,
+                               deadline=PRE_SEND_TIMEOUT_SECONDS)
+
+    async def own_addresses(self) -> tuple[str, ...]:
+        """The signed-in mailbox's own addresses (``GET /me``: ``mail`` and
+        ``userPrincipalName``, lower-case), read once per client (one turn).
+        Nothing when they cannot be read: a caller that removes the user from
+        a recipient list then removes nobody, never a real recipient."""
+        if self._own is None:
+            try:
+                me = await self.read("/me", params={"$select": "mail,userPrincipalName"})
+            except GraphError:
+                return ()
+            found = [me.get(k) for k in ("mail", "userPrincipalName")]
+            self._own = tuple(sorted({v.lower() for v in found
+                                      if isinstance(v, str) and "@" in v}))
+        return self._own
 
     # -- writes -----------------------------------------------------------
     async def write(self, method: str, path: str, *, body: Any = None,
@@ -260,6 +290,35 @@ class GraphClient:
         raise GraphError("outcome_unknown", status=status, sent=True)
 
 
+def outcome_of(exc: GraphError) -> str:
+    """The outcome code of a failed call of an executor
+    (``confirmations.FAILURE_OUTCOMES`` or ``outcome_unknown``): a write that
+    may have reached Graph is unknown; everything else was not sent."""
+    if exc.sent or exc.code == "outcome_unknown":
+        return "outcome_unknown"
+    if exc.code in ("forbidden", "not_found", "throttled"):
+        return exc.code
+    return "provider_error"
+
+
+async def account_label(sign_in_key: str | None, owner: str | None) -> str:
+    """The "Connected as" label of the owner's token of ``sign_in_key`` (the
+    card's account); "" when there is none or it cannot be read."""
+    if not sign_in_key or not owner:
+        return ""
+    try:
+        from agents.db import SessionLocal, get_user_tokens
+
+        async with SessionLocal() as db:
+            tokens = await get_user_tokens(db, owner, [sign_in_key])
+    except Exception as exc:  # noqa: BLE001 - the card then names no account
+        logger.warning("graph: the account label could not be read (%s)",
+                       type(exc).__name__)
+        return ""
+    label = getattr(tokens.get(sign_in_key), "account_label", None)
+    return label if isinstance(label, str) else ""
+
+
 async def _read_capped(response: httpx.Response, status: int) -> Any:
     """The JSON of a 2xx answer, read up to :data:`MAX_BYTES`; an empty body
     is None (202, 204)."""
@@ -280,6 +339,7 @@ async def _read_capped(response: httpx.Response, status: int) -> Any:
 
 
 __all__ = [
-    "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "READ_RETRIES",
-    "SignedInAuth", "TIMEOUT_SECONDS", "is_id", "segment", "status_code",
+    "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "PRE_SEND_TIMEOUT_SECONDS",
+    "READ_RETRIES", "SignedInAuth", "TIMEOUT_SECONDS", "account_label", "is_id", "outcome_of",
+    "segment", "status_code",
 ]

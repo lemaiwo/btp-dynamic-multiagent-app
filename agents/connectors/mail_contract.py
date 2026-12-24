@@ -35,7 +35,10 @@ name an id):
 * ``mail_send_draft``: ``{account, draft_id, to, cc, bcc, subject, body,
   body_digest}``: everything as read from the draft; ``body_digest`` is
   :func:`body_digest` of the body read, compared again right before sending
-  (``draft_changed``).
+  (``draft_changed``). Optional: ``formatted`` (true: the draft's body is
+  formatted, the card adds the field :data:`FORMATTED_LABEL` /
+  :data:`FORMATTED_NOTE`) and the provider's own change marker (Graph
+  ``change_key``, Gmail ``draft_message_id``), compared before sending too.
 
 ``account`` is the account label of the sign-in ("Connected as"), "" when
 unknown. Addresses are kept as read or given (:func:`check_address`).
@@ -258,15 +261,19 @@ def domain_allowed(address: str, domains: list[str] | None) -> bool:
 
 
 def recipients_of(args: dict[str, Any]) -> list[str]:
+    """The stored recipients (to, cc, bcc); ``ValueError`` for another shape
+    or an address :func:`check_address` refuses (checked again at the click
+    and before the call, not only at the proposal)."""
     out: list[str] = []
     for key in ("to", "cc", "bcc"):
         value = args.get(key) or []
         if not isinstance(value, list):
             raise ValueError(key)
         for address in value:
-            if not isinstance(address, str):
-                raise ValueError(key)
-            out.append(address)
+            try:
+                out.append(check_address(address))
+            except ArgumentError:
+                raise ValueError(key) from None
     return out
 
 
@@ -292,6 +299,12 @@ def recheck(action: str, args: dict[str, Any], config: dict[str, Any]) -> str | 
 # The card
 # ---------------------------------------------------------------------------
 TITLES = {SEND: "Send mail", SEND_REPLY: "Send reply", SEND_DRAFT: "Send draft"}
+# Optional stored key of mail_send_draft: true when the draft has an HTML (or
+# otherwise formatted) body, which is sent as it is while the card shows its
+# text; the card then ends with this fixed field.
+FORMATTED_KEY = "formatted"
+FORMATTED_LABEL = "Formatting"
+FORMATTED_NOTE = "This draft has formatting. The card shows its text only."
 
 
 def _strings(args: dict[str, Any], key: str) -> list[str]:
@@ -320,6 +333,8 @@ def card(action: str, args: dict[str, Any]) -> dict[str, Any]:
             fields.append({"label": label, "value": values})
     subject_label = "In reply to" if action == SEND_REPLY else "Subject"
     fields.append({"label": subject_label, "value": _text(args, "subject")})
+    if args.get(FORMATTED_KEY) is True:
+        fields.append({"label": FORMATTED_LABEL, "value": FORMATTED_NOTE})
     return {"title": TITLES[action], "account": _text(args, "account"), "fields": fields,
             "body": _text(args, "body")}
 
@@ -380,7 +395,8 @@ SEND_NOTE = ("Nothing is sent by this tool: it shows the user a confirmation car
 
 __all__ = [
     "ACTIVITY", "ArgumentError", "BODY_MAX", "DATA_NOTE", "DROPPED_ARGS", "ERROR_MESSAGES",
-    "EXTRA_ERROR_CODES", "FOLDERS", "MAX_RECIPIENTS", "READ_PART", "SEND_NOTE", "SEND_TOOLS",
+    "EXTRA_ERROR_CODES", "FOLDERS", "FORMATTED_KEY", "FORMATTED_LABEL", "FORMATTED_NOTE",
+    "MAX_RECIPIENTS", "READ_PART", "SEND_NOTE", "SEND_TOOLS",
     "SUBJECT_MAX", "TITLES", "body_digest", "card", "check_address", "check_addresses",
     "check_body", "check_bool", "check_folder", "check_int", "check_query",
     "check_recipient_count", "check_subject", "domain_allowed", "error", "recheck",
