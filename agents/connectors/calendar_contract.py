@@ -196,6 +196,34 @@ def _str(value: Any) -> str:
     return value
 
 
+_WEEKDAYS = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+_MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec")
+
+
+def card_time(value: str) -> str:
+    """A stored UTC time as the card shows it, ``Tue 5 Jan 2027, 09:00 UTC``
+    (seconds only when there are any). The server does not know the user's
+    time zone, so the card says UTC; names are fixed English, never a locale
+    call. A value of any other form is shown as stored. Only the card's text:
+    the stored arguments, their digest and what Graph receives keep the
+    stored form."""
+    if not is_utc_text(value):
+        return value
+    try:
+        moment = datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return value
+    clock = f"{moment.hour:02d}:{moment.minute:02d}"
+    if moment.second:
+        clock += f":{moment.second:02d}"
+    return (f"{_WEEKDAYS[moment.weekday()]} {moment.day} {_MONTHS[moment.month - 1]} "
+            f"{moment.year}, {clock} UTC")
+
+
+def _time(value: Any) -> str:
+    return card_time(_str(value))
+
+
 def _strs(value: Any) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
         raise ValueError("list")
@@ -230,8 +258,8 @@ def _card(action: str, args: dict[str, Any]) -> dict[str, Any]:
     body = ""
     if action == CREATE:
         fields = [{"label": "Subject", "value": _str(args["subject"])},
-                  {"label": "Start", "value": _str(args["start"])},
-                  {"label": "End", "value": _str(args["end"])},
+                  {"label": "Start", "value": _time(args["start"])},
+                  {"label": "End", "value": _time(args["end"])},
                   {"label": "Attendees", "value": _strs(args["attendees"])}]
         if _str(args.get("location", "")):
             fields.append({"label": "Location", "value": args["location"]})
@@ -249,8 +277,9 @@ def _card(action: str, args: dict[str, Any]) -> dict[str, Any]:
         changed = changes(args)
         for key in ("subject", "start", "end", "location"):
             if key in changed:
-                fields.append({"label": f"{LABELS[key]} before", "value": before[key]})
-                fields.append({"label": f"{LABELS[key]} after", "value": after[key]})
+                shown = card_time if key in ("start", "end") else _str
+                fields.append({"label": f"{LABELS[key]} before", "value": shown(before[key])})
+                fields.append({"label": f"{LABELS[key]} after", "value": shown(after[key])})
         if "attendees" in changed:
             old = {a.lower() for a in before["attendees"]}
             new = {a.lower() for a in after["attendees"]}
@@ -267,8 +296,8 @@ def _card(action: str, args: dict[str, Any]) -> dict[str, Any]:
             body = _str(args["body"])
     else:
         fields = [{"label": "Meeting", "value": _str(args["subject"])},
-                  {"label": "Start", "value": _str(args["start"])},
-                  {"label": "End", "value": _str(args["end"])},
+                  {"label": "Start", "value": _time(args["start"])},
+                  {"label": "End", "value": _time(args["end"])},
                   {"label": "Attendees notified", "value": _strs(args["attendees"])}]
         body = _str(args.get("comment", ""))
     return {"title": TITLES[action], "account": _str(args.get("account", "")),
@@ -306,6 +335,6 @@ TIME_NOTE = "Times are ISO 8601 with an offset (for example 2026-12-24T09:00:00+
 __all__ = [
     "ACTIVITY", "CANCEL", "CREATE", "DATA_NOTE", "DROPPED_ARGS", "FIND", "GET", "LIST",
     "READ_TOOLS", "TIME_NOTE", "UPDATE", "WRITE_NOTE", "WRITE_TOOLS", "WindowTooLong",
-    "attendee_types", "card", "changes", "check_text", "is_utc_text", "parse_time", "recheck",
-    "reached", "utc_text", "window",
+    "attendee_types", "card", "card_time", "changes", "check_text", "is_utc_text",
+    "parse_time", "recheck", "reached", "utc_text", "window",
 ]

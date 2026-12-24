@@ -300,8 +300,9 @@ async def test_create_proposes_in_utc(graph):
                     "body": DESCRIPTION, "online_meeting": True}
     assert cards[0]["title"] == "Create meeting"
     assert cards[0]["fields"] == [
-        {"label": "Subject", "value": SUBJECT}, {"label": "Start", "value": "2026-12-28T09:00:00Z"},
-        {"label": "End", "value": "2026-12-28T10:00:00Z"},
+        {"label": "Subject", "value": SUBJECT},
+        {"label": "Start", "value": "Mon 28 Dec 2026, 09:00 UTC"},
+        {"label": "End", "value": "Mon 28 Dec 2026, 10:00 UTC"},
         {"label": "Attendees", "value": ["bob@example.com"]},
         {"label": "Location", "value": "Room 4"}, {"label": "Online meeting", "value": True}]
     assert cards[0]["body"] == DESCRIPTION
@@ -350,10 +351,10 @@ async def test_update_card_shows_before_and_after(graph):
     assert cards[0]["title"] == "Change meeting"
     assert cards[0]["fields"] == [
         {"label": "Meeting", "value": SUBJECT},
-        {"label": "Start before", "value": "2026-12-28T09:00:00Z"},
-        {"label": "Start after", "value": "2026-12-28T10:00:00Z"},
-        {"label": "End before", "value": "2026-12-28T10:00:00Z"},
-        {"label": "End after", "value": "2026-12-28T11:00:00Z"},
+        {"label": "Start before", "value": "Mon 28 Dec 2026, 09:00 UTC"},
+        {"label": "Start after", "value": "Mon 28 Dec 2026, 10:00 UTC"},
+        {"label": "End before", "value": "Mon 28 Dec 2026, 10:00 UTC"},
+        {"label": "End after", "value": "Mon 28 Dec 2026, 11:00 UTC"},
         {"label": "Attendees added", "value": ["carol@example.com"]},
         {"label": "Attendees removed", "value": ["dan@example.org"]},
         {"label": "Attendees after", "value": ["bob@example.com", "carol@example.com"]}]
@@ -452,10 +453,51 @@ async def test_cancel_card(graph):
     assert cards[0]["title"] == "Cancel meeting"
     assert cards[0]["fields"] == [
         {"label": "Meeting", "value": SUBJECT},
-        {"label": "Start", "value": "2026-12-28T09:00:00Z"},
-        {"label": "End", "value": "2026-12-28T10:00:00Z"},
+        {"label": "Start", "value": "Mon 28 Dec 2026, 09:00 UTC"},
+        {"label": "End", "value": "Mon 28 Dec 2026, 10:00 UTC"},
         {"label": "Attendees notified", "value": ["bob@example.com", "dan@example.org"]}]
     assert cards[0]["body"] == "Sorry, moved."
+
+
+@pytest.mark.parametrize("stored,shown", [
+    ("2027-01-05T09:00:00Z", "Tue 5 Jan 2027, 09:00 UTC"),
+    ("2026-12-28T23:59:00Z", "Mon 28 Dec 2026, 23:59 UTC"),
+    ("2024-02-29T00:00:00Z", "Thu 29 Feb 2024, 00:00 UTC"),
+    # Seconds are shown only when there are any, so two times never read alike.
+    ("2027-01-05T09:00:30Z", "Tue 5 Jan 2027, 09:00:30 UTC"),
+    # Anything not of the stored UTC form is shown as it is.
+    ("2027-01-05", "2027-01-05"),
+    ("2027-01-05T09:00:00+01:00", "2027-01-05T09:00:00+01:00"),
+    ("2027-02-30T09:00:00Z", "2027-02-30T09:00:00Z"),
+    ("", ""),
+])
+def test_card_time_text(stored, shown):
+    assert cc.card_time(stored) == shown
+
+
+def test_card_times_leave_the_stored_arguments_alone():
+    # Only the card's text changes: the arguments (and so the digest and
+    # what Graph receives) keep the stored UTC form.
+    args = {**CREATE_ARGS, "start": "2027-01-05T09:00:00Z", "end": "2027-01-05T09:30:00Z"}
+    before = json.dumps(args, sort_keys=True)
+    shown = cc.card(cc.CREATE, args)
+    assert json.dumps(args, sort_keys=True) == before
+    values = {f["label"]: f["value"] for f in shown["fields"]}
+    assert values["Start"] == "Tue 5 Jan 2027, 09:00 UTC"
+    assert values["End"] == "Tue 5 Jan 2027, 09:30 UTC"
+    cancel = cc.card(cc.CANCEL, {"account": "", "subject": "s", "start": "2027-01-05",
+                                 "end": "2027-01-06", "attendees": [], "comment": ""})
+    assert [f["value"] for f in cancel["fields"][1:3]] == ["2027-01-05", "2027-01-06"]
+
+
+def test_an_update_that_moves_by_seconds_shows_two_different_times():
+    side = {"subject": "a", "start": "2027-01-05T09:00:00Z", "end": "2027-01-05T10:00:00Z",
+            "location": "", "attendees": [], "types": []}
+    args = {"account": "", "event_id": "AAMk-ev1=", "etag": "e",
+            "before": side, "after": {**side, "start": "2027-01-05T09:00:30Z"}, "body": None}
+    values = {f["label"]: f["value"] for f in cc.card(cc.UPDATE, args)["fields"]}
+    assert values["Start before"] == "Tue 5 Jan 2027, 09:00 UTC"
+    assert values["Start after"] == "Tue 5 Jan 2027, 09:00:30 UTC"
 
 
 # ---------------------------------------------------------------------------
