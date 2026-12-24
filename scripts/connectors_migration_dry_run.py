@@ -1,0 +1,108 @@
+"""What the one-time connector migration of 2.66.0 would do to this registry.
+
+Run it against a landscape's registry BEFORE deploying 2.66.0 there, and show
+the list to the owner: the migration turns every admin agent that shares its
+tools with personal agents (``share_tools``) into an ``agent_tools`` connector,
+and an agent that holds a sending built-in, Ariba, OData writes, HANA,
+reconcile or an approving Bitbucket entry is LEFT DISABLED, so the users of
+its tools lose them (owner's decision of 2026-12-23).
+
+As a Cloud Foundry task of the app (the registry binding and its environment)::
+
+    python scripts/connectors_migration_dry_run.py
+
+Locally it reads ``DATABASE_URL`` like the app. Per sharing agent one line:
+the connector it becomes (slug, audience), enabled or left disabled and the
+fixed rule why, and how many personal agents of how many users name it.
+Agent and connector names are admin data; a user id or the name of a
+personal agent is never printed, only counts. Nothing is written: the plan is
+read in a transaction that is rolled back (``agents.connectors.migration.
+plan_migration`` sends no writing statement). The same text is what the
+migration logs as one WARNING per disabled entry when it runs.
+
+A failure prints its class, never the driver's text. Exit code 0, or 1 on a
+failure.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from pathlib import Path
+from typing import Any
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+
+def _counts(entry: Any) -> str:
+    if not entry.personal_agents:
+        return "named by no personal agent"
+    return (f"named by {entry.personal_agents} personal agent(s) of {entry.users} "
+            "user(s)")
+
+
+def lines_of(plan: Any) -> list[str]:
+    """The report of a ``MigrationPlan``."""
+    out = ["connectors migration dry run (nothing is written)"]
+    if plan.migrated_at is not None:
+        out.append(f"the migration ran on this database at {plan.migrated_at.isoformat()}: "
+                   "it will not run again, nothing would change")
+        return out
+    if not plan.entries:
+        out.append("no admin agent shares its tools: the migration makes no connector")
+    tally = {"enabled": 0, "disabled": 0, "kept": 0, "refused": 0}
+    for entry in plan.entries:
+        head = f'agent "{entry.agent}": '
+        if entry.existing is not None:
+            tally["kept"] += 1
+            out.append(f'{head}already offered as connector "{entry.existing}"; nothing is made')
+            continue
+        if entry.refused is not None:
+            tally["refused"] += 1
+            out.append(f"{head}NOT OFFERED ({entry.refused}); {_counts(entry)}, "
+                       "who lose these tools")
+            continue
+        made = f'{head}becomes connector "{entry.slug}", audience {entry.audience}, '
+        if entry.problem is None:
+            tally["enabled"] += 1
+            out.append(f"{made}enabled; {_counts(entry)}")
+        else:
+            tally["disabled"] += 1
+            lose = ", who lose these tools" if entry.personal_agents else ""
+            out.append(f"{made}LEFT DISABLED ({entry.problem}); {_counts(entry)}{lose}")
+    out.append(f"summary: {tally['enabled']} enabled, {tally['disabled']} left disabled, "
+               f"{tally['kept']} already offered, {tally['refused']} not offered")
+    if plan.stale_personal_agents:
+        out.append(f"{plan.stale_personal_agents} personal agent(s) of {plan.stale_users} "
+                   "user(s) also name an agent that no longer shares its tools: that name "
+                   "is dropped")
+    return out
+
+
+async def report(session_factory: Any = None) -> list[str]:
+    """The report on the app's database (``session_factory``: tests)."""
+    from agents.connectors.migration import plan_migration
+    from agents.db import SessionLocal
+
+    async with (session_factory or SessionLocal)() as session:
+        try:
+            plan = await plan_migration(session)
+        finally:
+            await session.rollback()
+    return lines_of(plan)
+
+
+def main() -> int:
+    try:
+        lines = asyncio.run(report())
+    except Exception as exc:  # noqa: BLE001 - the class only, never the text
+        print(f"the dry run failed ({type(exc).__name__}); nothing was written")
+        return 1
+    for line in lines:
+        print(line)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

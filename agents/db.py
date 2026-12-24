@@ -2746,6 +2746,12 @@ async def init_db() -> None:
             )
             await session.commit()
 
+    # The one-time move of `share_tools` into the connector catalogue
+    # (2.66.0; guarded by `connectors_migrated_at`, never raises).
+    from agents.connectors.migration import migrate_once
+
+    await migrate_once()
+
 
 async def _deploy_hana_schema() -> None:
     """The schema step of :func:`init_db` on SAP HANA.
@@ -4205,6 +4211,19 @@ async def upsert_agent(
         (list(existing.peers) if existing is not None else [])
         if isinstance(peers, _Keep) else cleaned_peers
     )
+    # First for an agent the connector catalogue offers (agents/connectors),
+    # so the refusal names the connector rather than share_tools, its mirror.
+    from agents.connectors.store import check_connector_reach
+
+    await check_connector_reach(
+        session,
+        name=name,
+        servers=prepared,
+        tier=(
+            ((existing.tier or "basic") if existing is not None else "basic")
+            if isinstance(tier, _Keep) else tier
+        ),
+    )
     await check_bitbucket_approver_reach(
         session,
         name=name,
@@ -4233,18 +4252,6 @@ async def upsert_agent(
         share_tools=share_on,
         peers=peers_after,
         ignore_names=ignore_peer_lists_of,
-    )
-    # And for an agent the connector catalogue offers (agents/connectors).
-    from agents.connectors.store import check_connector_reach
-
-    await check_connector_reach(
-        session,
-        name=name,
-        servers=prepared,
-        tier=(
-            ((existing.tier or "basic") if existing is not None else "basic")
-            if isinstance(tier, _Keep) else tier
-        ),
     )
 
     slug = validate_api_slug(api_slug)

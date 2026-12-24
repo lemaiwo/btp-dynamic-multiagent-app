@@ -29,6 +29,12 @@ refused query is ``FAIL   ina query <name>: <rule>`` (by its position when
 the entry has no usable name), and an entry must say ``enabled``, as for the
 HTTP import. Nothing is removed: this script has no ``replace``.
 
+Since 2.66.0 ``share_tools`` is derived from the connector catalogue: an
+agent the bundle carries with ``share_tools: true`` that no ``agent_tools``
+entry names yet gets one by the migration's rules
+(``agents.connectors.bundle.offer_old_sharers``, a ``note`` line says which);
+``false`` changes nothing.
+
 The script writes the database from outside the app, so a running app does
 not see the rows until its agents are rebuilt: press Reload in the admin (or
 ``POST /admin/api/reload``), or restart the app. The HTTP import reloads by
@@ -173,9 +179,6 @@ async def import_bundle(bundle: dict) -> list[str]:
                     # a new agent is "basic"; `upsert_agent` refuses any
                     # value but "basic" / "advanced".
                     **({"tier": agent["tier"]} if agent.get("tier") is not None else {}),
-                    # Tools usable by personal agents: absent keeps,
-                    # `upsert_agent` stores 1 only for the JSON boolean true.
-                    **({"share_tools": agent["share_tools"]} if "share_tools" in agent else {}),
                     # The SAP Joule switch: absent keeps, `upsert_agent`
                     # stores 1 only for the JSON boolean true.
                     **({"expose_joule": agent["expose_joule"]} if "expose_joule" in agent else {}),
@@ -191,8 +194,26 @@ async def import_bundle(bundle: dict) -> list[str]:
                 print(f"  FAIL   agent {agent['name']}: {e}")
                 continue
             print(f"  agent  {agent['name']}")
+            # Tools usable by personal agents: since 2.66.0 the connector
+            # catalogue decides (`share_tools` is derived). An old bundle's
+            # `true` makes the agent_tools entry the migration would make;
+            # `false` is ignored.
+            if agent.get("share_tools") is True:
+                await _offer(session, agent["name"])
         await session.commit()
     return failed
+
+
+async def _offer(session, name: str) -> None:
+    """Offer an old bundle's sharing agent as a connector (when no entry
+    names it yet), committed; each outcome is one line."""
+    from agents.connectors.bundle import offer_old_sharers  # noqa: PLC0415
+
+    notes: list[str] = []
+    await offer_old_sharers(session, [name], principal="script:import_bundle", warnings=notes)
+    await session.commit()
+    for note in notes:
+        print(f"  note   {note}")
 
 
 async def _import_queries(session, queries: list) -> list[str]:
