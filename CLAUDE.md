@@ -104,7 +104,22 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `to_export()` carry it. Read by the turn itself (`memory_tools.scope_of` on
   the row `resolve_agent_ref` reads), so a change needs no reload. It, the
   tables `chat_memory_notes` and `chat_user_settings` are **HANA schema
-  generation 21**; see Agent memory under `agents/webchat/`. Six more
+  generation 21**; see Agent memory under `agents/webchat/`.
+  `AgentConfig.share_tools` (`agent_configs.share_tools`) is, since 2.66.0, a
+  **derived mirror**, not a setting: 1 exactly while an ENABLED `agent_tools`
+  connector offers the agent (`connectors.store.sync_share_tools`, run by every
+  connector write and by the one-time migration); the admin payload, the HTTP
+  import, the seed and `scripts/import_bundle.py` accept the key and ignore it
+  (`share_tools_kwargs()` answers `{}`; a bundle's `share_tools: true` offers the
+  agent through `connectors.bundle.offer_old_sharers`, `false` is ignored, a
+  non-boolean is still refused), and the agent answers carry `offered_as` (the
+  slugs of the enabled entries that offer it) next to the derived `share_tools`.
+  A direct `upsert_agent(share_tools=)` caller can still write the column and
+  desync the mirror until the next connector write (accepted). The connector
+  library's tables and columns (`connectors`, `chat_user_connectors`,
+  `chat_confirmations`, `mcp_oauth_tokens.account_label`,
+  `chat_user_agents.connectors_json`, `orchestrator_config.connectors_migrated_at`)
+  are **HANA schema generation 22**; see `agents/connectors/`. Six more
   tables back the workflow engine: `Workflow`, `WorkflowBranch`,
   `WorkflowStep` (the definition), and `WorkflowRun`, `WorkflowItemRun`,
   `WorkflowStepRun` (what happened on a run). `validate_workflow_parts` is
@@ -1891,8 +1906,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `builtin:bitbucket` entry: the `AgentPayload` gate, storage
   `check_hana_reach` in `agents/db.py` (called by `upsert_agent` and the
   admin update route), the registry build, and the invoke API's 404): an
-  agent with a `builtin:hana` entry cannot `share_tools`
-  (`HANA_SHARE_MESSAGE`; a hand-written sharing row shares nothing). **Every**
+  agent with a `builtin:hana` entry cannot be offered to chat users (until
+  2.65.0 `share_tools`, `HANA_SHARE_MESSAGE`; since 2.66.0 it is a never-connector
+  of `agents.connectors.config.NEVER_URLS`, refused by the `agent_tools` gate, by
+  storage and at the turn). **Every**
   agent with a `builtin:hana` entry, with or without `allow_select` (widened
   from Allow SELECT alone at the final review of Phases 2 and 3: the fixed
   checks read object source of any schema, the database users with their
@@ -5069,39 +5086,27 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     file that is not an upload of this conversation or whose turn stored no
     history; `excluded` is derived from the history, no column.
     `tests/test_webchat_context.py`
-  - **Tools and connectors for personal agents** (design addendum g). An
-    admin agent with `share_tools` (`agent_configs.share_tools`, NOT NULL,
-    `server_default "0"`; "Tools usable by personal agents" in both admin UIs;
-    `AgentPayload.share_tools` lax, absent or `null` keeps; export carries it;
-    the HTTP import, the seed and `scripts/import_bundle.py` store 1 only for
-    the JSON boolean `true`, the script refuses any other value) lends its MCP
-    servers and built-ins to personal agents: `BuildResult.shared_toolsets`
-    holds, for every enabled sharing row, the same guarded `servers` list its
-    specialist gets (never its own function tools: `load_skill`, `delegate_*`,
-    deep, IDE session tools). An agent whose `builtin:bitbucket` entry approves
-    cannot share (422 at `share_tools`, storage
-    `BITBUCKET_APPROVER_SHARE_MESSAGE`, nothing shared at build with one
-    WARNING). A personal agent names up to 5 sources in `tools`
-    (`chat_user_agents.tools_json`; `AgentIn.tools`): each must be enabled and
-    sharing (422 at `tools[i]` "not a tool source you can use"), an advanced
-    source makes the agent advanced and is accepted only from a developer/admin
-    ("advanced tools need the developer role"); an import drops a refused name
-    into `dropped` with a `rule` key and writes the agent without it.
-    `build_personal_agent` attaches `build.shared_toolsets[name]` for each
-    source that still shares and the turn's tier allows (a deep personal
-    agent's sub-agents get them too); with two or more sources every toolset is
-    prefixed by its source's name (`[^A-Za-z0-9_]` → `_`) so two connectors of
-    one name cannot collide; a source that is gone, disabled, no longer sharing
-    or above the tier is counted in the stored note ("… / n tool source(s) no
-    longer available"); a personal-agent turn holds the build's `in_flight`
-    counter so a reload cannot close the shared MCP clients mid-turn. `GET
-    /catalog` answers `tool_sources: [{name, description, tier, connectors}]`
-    (a connector label is the built-in's canonical URL or the MCP URL's host,
-    never a path, query, credential or destination name), filtered by tier
-    like `agents`; the context view lists `{"kind": "connector", "name",
-    "agent"}` per label of each attached source. The web chat editor has a
-    "Tools from admin agents" multi-select (advanced sources disabled for a
-    basic user), the lists a tools badge and a "Shares tools" tag.
+  - **Tools and connectors for personal agents** (design addendum g, replaced
+    by the connector library in 2.66.0; see `agents/connectors/`). Until 2.65.0 an
+    admin agent with the setting `share_tools` lent its MCP servers and built-ins
+    to personal agents, and a personal agent named up to 5 such sources in
+    `tools` (`chat_user_agents.tools_json`). Since 2.66.0 `share_tools` is a
+    derived mirror of the connector catalogue (an enabled `agent_tools`
+    connector offers the agent; see `agents/db.py`), the old setting is accepted
+    and ignored on every write path, and a user's tools are the connectors
+    they enable, narrowed per personal agent by `chat_user_agents.connectors_json`
+    (`null` = every connector the user enabled, else at most 10 connector ids; the
+    editor's "Connectors" field, 422 at `connectors[i]` "connectors: not a
+    connector you can use"; the export does not carry it, because ids belong to
+    one instance; an import drops unknown ids and reports them). The old
+    `tools` key still exists as the legacy path for a personal agent whose
+    `connectors_json` was never written (`user_agents.tool_names` answers `[]`
+    once it was): `build_personal_agent` still attaches
+    `build.shared_toolsets[name]` for such a source, skips one whose agent an
+    attached `agent_tools` connector already lends (`lent`), and `GET /catalog`
+    still answers `tool_sources`; the editor never sends `tools`, and an agent
+    that has it opens. A personal-agent turn holds the build's `in_flight`
+    counter so a reload cannot close the shared MCP clients mid-turn.
     `tests/test_webchat_tools.py`
   - **Dashboards** (`dashboard.py`, design addendum i): the fourth document tool,
     `create_dashboard(filename, title, widgets, description=None)`, stores a
@@ -5152,6 +5157,440 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     of `tests/test_webchat_ui.mjs`. The vendored highlight.js has no ABAP
     grammar: ABAP shows uncoloured (a third-party grammar would be a vendored
     file; not added)
+- `agents/connectors/` — the **connector library** (2.66.0; design
+  `docs/designs/2026-12-23-connector-library.md`, local; operator guide
+  `docs/CONNECTORS_SETUP.md`, local): an admin-curated catalogue of tool
+  sources that a web chat user enables for themselves, each with its own
+  sign-in where one is needed, and sending or changing something only after the
+  user clicks a confirmation card. It replaces `share_tools` ("Tools usable by
+  personal agents"). Five types: `mcp`, `outlook_mail`, `outlook_calendar`,
+  `gmail`, `agent_tools`. **Off with `CHAT_CONNECTORS` exactly `0`** (not in the
+  descriptor, default on: no tools, the user routes and the two confirmation
+  routes are 404, `/chat/api/me` answers `connectors: false`; the admin routes
+  and the catalogue stay).
+  - **Tables** (all **HANA schema generation 22**, nothing undeployed, no
+    `HANA_HDI_ALLOW_DROP`; the new NOT NULL columns without a `server_default`,
+    13 of them, are pinned in `tests/fixtures/hana/not_null_without_default.json`;
+    `_ensure_column` adds the three columns to an existing Postgres or SQLite
+    table): `connectors` (`Connector`: `id` uuid, `slug` (`[a-z][a-z0-9_]{0,23}`,
+    unique `uq_connectors_slug`: it prefixes every tool of the entry), `type`,
+    `name` (120 UTF-16 units), `description` (500), `config_json`, `secret_json`
+    (nullable, deferred and `raiseload`: never read except by `store.secret_of`,
+    never in an answer, a bundle, a log or the history), `enabled` (the admin's
+    switch, `server_default "0"`), `audience` (`everyone` | `advanced`), the
+    audit columns; `has_secret` is a `column_property`),
+    `chat_user_connectors` (`principal`, `connector_id` FK ON DELETE CASCADE,
+    `enabled_at`; unique per pair: the user's own switch), `chat_confirmations`
+    (below), `mcp_oauth_tokens.account_label` (nullable: "Connected as"),
+    `chat_user_agents.connectors_json` (nullable: `null` = every connector the
+    user enabled) and `orchestrator_config.connectors_migrated_at` (nullable,
+    the last column: the migration marker).
+  - `config.py` (standard library; the one gate, `ConnectorConfigError`
+    `<field>: <rule>` never quoting a value; `check_config`, `check_secret`,
+    `needs_secret`, `agent_tools_problem`): defaults are written out
+    (`allow_send` / `allow_write` false, `max_window_days` 31, at most 62),
+    unknown keys refused, name and description refused (never trimmed) for edge
+    whitespace. `outlook_mail`: `tenant` (a GUID or a lower-case domain of at
+    most 64 characters; `common`, `consumers`, `organizations` and the consumers
+    tenant's id are refused: work accounts of ONE tenant), `client_id` (GUID),
+    `allow_send`, `recipient_domains` (at most 20, lower-case, exact match: a
+    subdomain is another domain); `outlook_calendar`: `tenant`, `client_id`,
+    `allow_write`, `attendee_domains`, `max_window_days`; `gmail`: `client_id`,
+    `allow_send`, `recipient_domains`; `agent_tools`: `agent` (an existing admin
+    agent's name); `mcp`: `url`, `auth_mode` (`jwt` | `oauth2` | `destination`,
+    required: no default), `oauth` (only `{"dcr": true}`, or `authorize_url`,
+    `token_url`, `client_id` and an optional `scope`), `destination`,
+    `user_context` (stored only as `true`), `direct_tools` and `hidden_tools` (at
+    most 100 names each, `[A-Za-z0-9_.-]{1,64}`, a name in both is refused). An
+    `mcp` URL goes through the admin agent gate itself
+    (`agents.admin.McpServerPayload`: https, no userinfo, `MCP_URL_ALLOWLIST`, the
+    endpoint rules; its refusal is answered as `config: <the gate's rule>`), and
+    a `builtin:` URL is refused. **Secrets**: exactly `{"client_secret": str}`, 1
+    to 2,048 characters without blanks or control characters; the three OAuth
+    types and an `mcp` entry on a manual oauth2 client need one, every other
+    entry refuses one. An absent or `null` `secret` keeps the stored one, an
+    object replaces it, a stored secret is dropped when the new configuration
+    needs none; an entry that needs a secret is ENABLED only with one (it may be
+    stored disabled without, as a bundle import does). **A change of the sign-in
+    settings** (`store.sign_in_identity`: an `mcp` entry's url, auth mode, oauth
+    without scope, destination; Microsoft tenant and client id; Google client id)
+    on an entry whose secret would be kept is refused: `secret: required when the
+    sign-in settings change`, so a secret never travels to another client; the
+    tokens of the old sign-in key are deleted in the same transaction when no
+    other entry or admin agent shares the key.
+  - `types.py` (standard library at import; heavy modules are imported inside
+    the call, pinned by `test_no_heavy_imports_at_module_level`): `TYPES`,
+    `get_type`, `BaseType` with `fields`, `scopes(config)`, `sign_in_key(config)`,
+    `kind(config)` (`personal` | `single_sign_on` | `shared` | `agent_tools`),
+    `actions(config)`, `card_actions`, `card`, `recheck`, `build_toolset`,
+    `execute`, `activity`, `describe()` (the `GET /types` item). **Kinds**: the
+    three OAuth types and an `mcp` `oauth2` entry are `personal` (each user signs
+    in); `mcp` on `jwt`, or on a `destination` with `user_context`, is
+    `single_sign_on` (the user's own token is forwarded; no JWT bound means a
+    refusal, never the application's identity); `mcp` on a `destination` without
+    `user_context` is `shared` (the destination's technical user, whoever asks:
+    the card says "Shared access (not your account)"); `agent_tools` is its own
+    kind. **Sign-in keys**: Microsoft `connector:microsoft:<digest of lower-cased
+    tenant and client id>`, Google `connector:google:<digest of client id>`,
+    `mcp` oauth2 `agents.oauth2.normalize_mcp_url(url)` (the key an admin agent's
+    server on the same URL uses), the others none. **Entries of one key share one
+    sign-in and one consent**: the scopes asked are the union of the scopes of
+    every admin-enabled entry of the key, so two mail entries on one app
+    registration are one sign-in. **Scopes** (`types.py`): Microsoft base
+    `offline_access openid profile User.Read`; `outlook_mail` adds `Mail.ReadWrite`
+    and, only while `allow_send` is true, `Mail.Send`; `outlook_calendar` adds
+    `Calendars.ReadWrite` and `Calendars.Read.Shared` (always, also with
+    `allow_write` off: `findMeetingTimes` reads attendees' free/busy); `gmail`:
+    `gmail.readonly` and `gmail.compose`. A token whose stored scope lacks one of
+    them is `needs_consent` (sign in again).
+  - `signin.py` + `user_routes.py` (prefix `/chat/api/my/connectors`, included by
+    `agents/webchat/routes.router`, `require_user`, owner-scoped): `GET` lists
+    the entries the caller may see, by slug, each `{id, slug, type,
+    connector_type, name, description, audience, kind, enabled, status, account,
+    shares_sign_in: [id]}`; **status** is `not_enabled`, `needs_sign_in`,
+    `sign_in_expired`, `needs_consent`, `connected` (`account` = the stored
+    label), `single_sign_on`, `shared`, `agent_tools` or `unavailable` (the user
+    enabled it, but the admin switched it off or the audience no longer reaches
+    them: listed so it can be removed, `PUT {enabled: true}` on it is 404).
+    `PUT /{id}` `{enabled: StrictBool}` (`extra="forbid"`) enables or disables
+    for the caller and answers the Item; at most 10 enablement rows per user
+    (`store.MAX_ENABLED`, `You can enable at most 10 connectors`; a first enable
+    by a user with no row yet locks nothing on Postgres and HANA, so more than
+    10 simultaneous first enables could pass: accepted); an `advanced` entry is
+    never listed for, enabled by or attached for a basic user or conversation.
+    `GET /{id}/sign-in` opens the provider's page through
+    `agents/oauth2.begin_authorization` (the existing `/oauth/callback` completes
+    it: `oauth2.find_oauth_spec` asks `signin.spec_for_key` for a `connector:` key
+    and `signin.mcp_spec_for_url` after the agent loop; a failure to begin is a
+    fixed 400 page); Microsoft authority `https://login.microsoftonline.com/
+    <tenant>/oauth2/v2.0/`, Google `accounts.google.com` with `access_type=offline
+    &prompt=consent`. After the callback `signin.record_account_label` stores the
+    account (Graph `GET /me?$select=mail,userPrincipalName`, Gmail `users/me/
+    profile`; none for an `mcp` key; 10 s, no redirect, at most 64 KB; cleaned
+    of control and format characters, cut to 255 UTF-16 units; a failed read
+    stores NULL, never a previous account's label; a refresh keeps the label).
+    `DELETE /{id}/sign-in` (Disconnect) deletes the CALLER's token of the key
+    only (no revocation at Microsoft or Google: the web chat's question tells the
+    user to remove the consent there), expires the caller's pending confirmations
+    of every entry of that key (`disconnected`) and answers the ids of the visible
+    entries that shared the sign-in. **`signin.token_owner()`** is the key of the
+    caller's tokens: the raw `current_principal` (what `/oauth/callback` and
+    `PerUserOAuth2Auth` use), None for a principal over 255 UTF-16 units (it does
+    not fit the token column: sign-in refuses with a fixed page, never a token
+    under another key); the enablement and confirmation rows are keyed by
+    `webchat.store.caller()` (the digest form for a long principal), equal for
+    every principal of 1 to 255 units except one that itself starts with
+    `sha256:`.
+  - **Admin routes** (`admin_routes.py`, `/admin/api/connectors`, each route its
+    own `require_admin`, body at most 64 KB else 413, included by
+    `agents/admin.py`): `GET /types` (`describe()` per type: fields, kinds),
+    `GET` (the list with `users_enabled` and fixed `problems` texts per entry),
+    `POST` 201, `GET /{id}` (with `redirect_uri`, the exact URI the admin
+    registers at Microsoft or Google: `<public base>/oauth/callback`), `PUT /{id}`
+    (**`expected_updated_at` required**: absent or null is 409 `The connector was
+    changed meanwhile: reload it`; `slug` or `type` in the body, even unchanged,
+    is 409; every other field is required; an absent secret is kept), `DELETE
+    /{id}` 204 (the users' enablement goes with it, pending confirmations end
+    `connector_removed`, the tokens of a key nobody else uses go). A 503 `the
+    secret could not be stored` is the store's only database failure text. A
+    write of an `agent_tools` entry reloads the registry (the mirror moves; the
+    answer carries `reloaded` / `reload_failed`, a delete the two `X-OData-*`
+    headers). **The never-connector rule** (`config.agent_tools_problem`): an
+    agent offered as a connector may not hold `builtin:hana`, `builtin:ariba`,
+    `builtin:reconcile`, an approving `builtin:bitbucket` entry, `builtin:odata`
+    with `allow_write`, `allow_send` on `builtin:outlook`, `builtin:gmail`,
+    `builtin:teams`, `builtin:slack` or `builtin:smtp`, or a write switch of the
+    other built-ins (`WRITE_SWITCHES`: git `allow_push` / `allow_pull_request`,
+    Jira and Bitbucket `allow_comment`, SharePoint `allow_upload`; a switch counts
+    unless it is `false` or absent): the `agent_tools` type has no card, so
+    nothing that sends or writes may be lent. Judged at the connector's write
+    (when it is or becomes ENABLED: a disabled entry may name any agent, which is
+    how the migration lists a refused sharer), at every agent save
+    (`store.check_connector_reach`, in `upsert_agent` and the admin update route,
+    before the Bitbucket and HANA checks so a refusal names the connector; an
+    agent of tier `advanced` can only be offered with audience `advanced`) and at
+    the turn. A rename of an agent repoints every `agent_tools` entry naming it
+    (enabled or not, in the same transaction; `agent_links.py`); a delete of an
+    agent that an entry names is 409 (`?force=true` does not override it).
+  - **The one-time migration** (`migration.py`, `migrate_once`, called by
+    `init_db` after the orchestrator row, never raises, marked by
+    `orchestrator_config.connectors_migrated_at`): every admin agent with
+    `share_tools` becomes an `agent_tools` connector (slug from the agent's name,
+    audience its tier); one that holds what `agent_tools_problem` refuses is
+    stored DISABLED with a WARNING naming the fixed rule, so its users lose
+    those tools. A user's enablement rows (and the ids in a personal agent's
+    `connectors_json`) are written only for entries stored enabled; a personal
+    agent whose named sources all ended up disabled gets `[]`, one without tools
+    keeps `null` (every connector the user enables, the migration's included),
+    at most 10 enablement rows per user. **The dry run**
+    (`scripts/connectors_migration_dry_run.py`, writes nothing: the plan is read
+    in a rolled-back transaction; as a CF task `python
+    scripts/connectors_migration_dry_run.py`, locally it reads `DATABASE_URL`):
+    per sharing agent one line `becomes connector "<slug>", audience <a>, enabled
+    | LEFT DISABLED (<rule>)` (or `NOT OFFERED (<rule>)` when no entry can be
+    made, or `already offered as connector "<slug>"`) with `named by N personal
+    agent(s) of M user(s)`, a `summary:` line, and a last line counting the
+    personal agents without a tool list; it prints no user
+    id and no personal-agent name. It reads columns by name through the dialect's
+    inspector, so it runs on a registry still on 2.65.0 (no `connectors` table,
+    no marker column: "not migrated yet"); on a migrated one it says so and lists
+    the `agent_tools` connectors. **Bundle** (`bundle.py`): the export carries
+    the entries by slug without the secret (`has_secret` instead); the HTTP
+    import takes at most 100, each through the store like the admin routes, an
+    entry that needs a secret and has none is stored disabled with a warning, an
+    unchanged entry is not rewritten, `replace` deletes only absent entries when
+    the section is non-empty (answer keys `imported_/created_/updated_/removed_
+    connectors`, `removed_connector_slugs`, `offered_connectors`); an agent that
+    would be removed while a kept entry names it is an error; an old bundle's
+    `share_tools: true` offers the agent by the migration's rules
+    (`offer_old_sharers`). `scripts/copy_registry_config.py` copies `connectors`
+    by slug WITH `secret_json` (the uuid is the target's own); enablement and
+    confirmations are not copied.
+  - **Confirmations** (`confirmations.py`, `confirm_cards.py`,
+    `confirm_outcomes.py`, `confirm_routes.py`): a tool that sends or changes
+    something never does it in the turn. It validates and completes its arguments
+    on the server, then `confirmations.propose` stores a `chat_confirmations` row
+    (`args_json` = canonical JSON of `{action, args, connector_id, type}`,
+    `digest` = SHA-256 of exactly those bytes, TTL 30 minutes, at most 5 per turn
+    and 5 pending per conversation, plain JSON arguments of at most 100,000
+    characters) and answers the model `awaiting_confirmation`; the turn emits a
+    `confirm` part (stored as `{type: "confirm", id}`, answered in the
+    conversation detail as `{type, id, card}`) and a card. **The card** is a pure
+    function of the stored arguments (`type.card(action, args)`: `title`,
+    `account`, `fields`, `body`) with a server-set `action` from the closed list
+    `CARD_ACTIONS` (`mail_send`, `mail_send_reply`, `mail_send_draft`,
+    `calendar_create_event`, `calendar_update_event`, `calendar_cancel_event`,
+    `run_tool`; the web chat chooses its button from it; an unknown stored action
+    renders only "Don't send" and is refused at the click) and a `connector`
+    block (`kind`; `account` null for a shared or `agent_tools` entry, shown as
+    "Shared access (not your account)"). Routes (`/chat/api`, `require_user`):
+    `GET /conversations/{cid}/confirmations/{id}` and `POST` the same path with
+    exactly `{decision: "confirm"|"decline", digest}` (403 for a user who is not
+    signed in; 404 `No such confirmation` for another user's, another
+    conversation's or a channel's, before the body is read; 413 above 4 KB; 422;
+    409 `This request has expired.`, `This request was already decided.`,
+    `This request changed: reload it.`, `This request can no longer be sent.`).
+    **The claim**: ONE conditional `UPDATE ... WHERE status = 'pending' AND
+    expires_at > now AND digest = :stored` (judged by rowcount, no `RETURNING`)
+    moves the row to `sending` (the intent stamp, committed before anything is
+    sent), so a double click or a second tab sends once; the client's digest must
+    equal the stored one (`hmac.compare_digest`) and the stored bytes must still
+    hash to it. Before the claim and again in the executor right before the call
+    the entry is checked afresh (`_check_entry`: exists, admin-enabled, the same
+    type, audience against the CALLER's role at the click, the user's enablement,
+    the configuration read again through the type's gate, the action still in
+    `actions(config)`, then the type's `recheck`, which is where `recipient_domains`
+    and `attendee_domains` are enforced a third time after the proposal and the
+    click). The executor (`type.execute`) runs in a task that copies the deciding
+    request's context (the user's JWT), with `ExecuteContext` (principal, owner,
+    sign-in key, config), within 60 s, and answers one outcome code: success
+    `sent`, `created`, `updated`, `cancelled`, `done`; failure `not_allowed`,
+    `connector_unavailable`, `sign_in_required`, `not_found`, `forbidden`,
+    `throttled`, `invalid_argument`, `draft_changed`, `event_changed`,
+    `not_organizer`, `recipient_not_allowed`, `provider_error`, `tool_error` (an
+    MCP tool ran and reported an error); and **`outcome_unknown`** for anything
+    that may have left (a 5xx, a redirect, a timeout, a lost connection, our own
+    deadline, an exception, an answer outside the closed codes, a cancel at
+    shutdown, a restart: status `unknown`), never repeated. A connection that was
+    never made is `provider_error` ("Not sent"). The statuses are `pending`,
+    `sending`, `done`, `failed`, `declined`, `expired`, `unknown`, every
+    transition a conditional `UPDATE` by rowcount. `outcome.message` is a FIXED
+    text keyed by the code, never the provider's. **The outcomes block**
+    (`confirm_outcomes.outcomes_block`): at the next turn the decided requests
+    the model was not told about go into the user prompt as fixed lines in
+    `<connector-confirmations>` (the tag neutralised in the text; a tool's result
+    text is shown once and then replaced by `Result: shown once, not kept in the
+    conversation.`), and `mark_reported` runs after the turn was stored for status
+    `done`. **Sweeps**: `expire_due` in the app's daily retention pass, a startup
+    pass turns every `sending` row into `unknown`, and the shutdown drain
+    (`confirmations.drain`, 8 s, in the gather with the other drains) lets sends
+    in flight finish. Confirmations are deleted with their conversation
+    (`webchat.store.delete_children`: SQLite does not cascade); a send in flight
+    when its conversation is deleted still sends, and its outcome write then
+    finds no row.
+  - **The per-turn attachment** (`turn.py`, `activity.py`;
+    `TurnInput.connectors` is set by `run.prepare_turn` only for a conversation of
+    kind `chat` that is interactive, so a routine's run, a team channel's turn,
+    an admin agent run straight (it gets `INACTIVE`, no tools and no outcomes
+    block), the classic chat, A2A, jobs, workflows, the invoke API, Joule and the
+    IDE never have connectors). The entries are the caller's enablement rows,
+    narrowed by the personal agent's `connectors_json`, in slug order, at most
+    10; an `advanced` entry is skipped silently in a basic conversation. An
+    entry the admin switched off, with an unreadable type or a slug of the form
+    `delegate` / `delegate_*` is `unavailable`; one that needs a sign-in is
+    reported with a `connector` part (`{connector_id, name, status,
+    connector_type}`) and the sign-in button, and ONE stored note names all
+    entries "Not available in this answer"; the `## Connectors` block of the
+    instructions names them too. Each usable entry's toolset is
+    `_Guarded(PrefixedToolset(inner, slug))`: tool names are `<slug>_<tool>`; a
+    prefixed-name collision keeps the first entry by slug (one WARNING), a clash
+    with the agent's own tool runs the turn once more without connectors (one
+    WARNING, as memory does). The guard turns `OAuthAuthorizationRequired` (also
+    inside exception groups) into the fixed `sign_in_required` result and emits
+    the part once with status `sign_in_expired`; any other failure while
+    connecting leaves that entry without tools (logged by class). **`agent_tools`**
+    is attached from `build.shared_toolsets[<agent>]` and judged again AT THE
+    TURN: the agent row exists and is enabled, the build holds its servers,
+    `agent_tools_problem` does not object, its tier is not above the
+    conversation's access; an entry whose agent's server needs a sign-in answers
+    `sign_in_unavailable` and emits no part. A deep personal agent's sub-agents
+    get the turn's `agent_tools` entries only (never mail, calendar or `mcp`). The
+    clients are closed in `_run`'s `finally` on success, failure and cancel.
+    **What is stored of a turn**: for a tool a type declares in `activity`
+    (`ToolActivity`) the return becomes `{"not_kept": <fixed line>, "ids": [...]}`
+    (ids only in the id form, at most 200), the arguments lose `dropped_args` (for
+    mail and calendar: body, comment, query, addresses, subject, location,
+    attendees; shown as `<n chars>`), a refusal is stored as its code and the
+    fixed text of `activity.ERROR_MESSAGES` (a code outside the type's list is
+    `provider_error`), and `awaiting_confirmation` and error returns are kept
+    (fixed texts); the previews of the tool cards and of run activity are the
+    fixed lines of `activity_summary` / `preview_args` (`registry.
+    _short_tool_output` and `run_activity.redact_args` call them; hooked by
+    the raw tool name). A generic `mcp` connector's tools are declared per turn
+    (`TurnContext.declare`, so the process-global registry stays untouched, a
+    test asserts it): arguments never stored (shown as lengths), a gated tool's
+    answer as its fixed status, **a DIRECT tool's return (`direct_tools`) is
+    stored whole, like any tool return of an admin agent (accepted limit)**. The
+    stored history reads the turn's declarations (`turn._kept`), so a later turn
+    does not resend mail or calendar text.
+  - **The four types.** *`outlook_mail`* (Microsoft Graph, `graph_http.py`
+    `GraphClient`, `graph_mail.py`, the contract in `mail_contract.py`, which
+    `gmail` shares): tools `mail_search(query, folder inbox|sent|drafts|archive,
+    unread_only, days, limit 1..25)`, `mail_read(message_id, start)` (body in
+    parts of 20,000 characters, attachments listed by name and size only),
+    `mail_create_draft`, `mail_create_reply_draft` (a draft stays in the user's
+    mailbox, no card, not domain-checked) and, only with `allow_send`,
+    `mail_send(to, subject, body, cc)`, `mail_send_reply(message_id, body,
+    reply_all)` and `mail_send_draft(draft_id)`: these only propose a card. At
+    most 20 recipients, a subject of 255 and a body of 20,000 characters; a
+    reply's recipients are computed by the SERVER from the message it read
+    (Reply-To, else From; reply all adds To and Cc; the mailbox's own addresses,
+    read from `GET /me`, are left out) and sent as exactly what the card shows;
+    a draft with attachments or without a recipient is refused at the proposal
+    and a draft changed after the card (`changeKey`, body digest, recipients,
+    subject) is `draft_changed`. Sends are `POST /me/sendMail`, `/me/messages/{id}/
+    reply`, `/me/messages/{id}/send` (202). *`outlook_calendar`*
+    (`graph_calendar.py`, `calendar_contract.py`): `calendar_list_events`,
+    `calendar_get_event`, `calendar_find_free_time` (`findMeetingTimes`, at most
+    20 attendees, 15 to 480 minutes) and, with `allow_write`,
+    `calendar_create_event`, `calendar_update_event` (the card shows before and
+    after; `PATCH` with `If-Match` the etag read, 412 is `event_changed`; an
+    attendee keeps their type) and `calendar_cancel_event` (the etag is read again
+    before the cancel and compared: Graph's cancel takes no `If-Match`); times are
+    ISO 8601 with an offset, converted to UTC; a window longer than
+    `max_window_days` is `window_too_long`; only the organizer may update or
+    cancel (`not_organizer`); `attendee_domains` apply to everyone a request
+    reaches (an update notifies the attendee list AFTER the change). *`gmail`*
+    (`gmail_http.py`, `gmail_mail.py`): the same seven tool names over the Gmail
+    API (`users/me/messages`, `drafts`, `messages/send`, `drafts/send`; a Gmail
+    draft id is `r...` and `mail_read` accepts it); an address header the parser
+    cannot read to the same count fails closed (cost: a header like `"a@x"
+    <a@x>` is refused); HTML-only bodies are converted to text (at most
+    1,000,000 characters, in a worker thread); a 403 whose body names a Google
+    rate-limit reason is `throttled` (the one error body that is read, at most
+    16 KB, for those codes only). *`mcp`* (`mcp_type.py`, `mcp_text.py`): the
+    entry's tools, each as `<slug>_<tool>`; **only tools listed in `direct_tools`
+    run without a card**, every other tool shows a `run_tool` card (`Run <tool>`,
+    one field per argument, at most 50 arguments, 2,000 characters each) and runs
+    on the click with the STORED arguments, once; `hidden_tools` are not listed
+    (calling one is `not_found`); a server tool name outside `[A-Za-z0-9_-]{1,64}`
+    or one that makes the prefixed name longer than 64 characters is left out;
+    descriptions and every string of a parameter schema (at every depth) lose
+    control and format characters, descriptions are cut to 1,024, a schema over
+    8 KB or deeper than 16 levels leaves its tool out; results are text cut to
+    4,000 characters (` …[cut]`), binary content a placeholder, the server's
+    `instructions` ignored. The call uses the MCP session's own `call_tool` with
+    a 50 s read timeout (`mcp_type._call`, **through pydantic-ai's private
+    `server._client`**, because `direct_call_tool` turns every `McpError`, a
+    timeout included, into `ModelRetry`): an `isError` result is `tool_error`, a
+    timeout, transport or JSON-RPC error after the request left is
+    `outcome_unknown`. *`agent_tools`*: no tools of its own; the offered agent's
+    servers, as above.
+  - **Front end.** The web chat (`static/chat/connectors.js` pure,
+    `connectorSignin.js` popup and 2 s poll for at most 5 minutes,
+    `render/connectors.js` the Connectors page `#/connectors`,
+    `render/confirmCard.js` the cards and the `connector` part,
+    `connectors.css`; `api.js`, `state.js` (`confirm` and `connector` events),
+    `render/agentEditor.js` ("Connectors": All / Only these, replacing "Tools from
+    admin agents"), `render/agents.js` (a "n connectors" badge),
+    `render/contextDrawer.js` (the next turn's connectors with status)): the page
+    lists every offered entry with a switch, sign-in state ("Connected as ..."),
+    Sign in / Disconnect (a question that names every entry of the shared sign-in
+    and says to remove the consent at the provider), the limit of 10, and a
+    "No longer available" row with Remove; a card shows account, fields and body
+    as text (control and format characters in field values shown as `[U+XXXX]`,
+    the body under `unicode-bidi: plaintext`, nothing as markup), Send / "Create
+    meeting" / ... and "Don't send" ("Don't run"), the outcome line from
+    `outcome.message`, a client-side expiry timer, the focus moved to the status
+    after a decision. UI5 admin (`ui5-admin/`): see its entry. Tests of the front
+    end: `tests/webchat_connectors_ui.mjs` (jsdom, run by
+    `tests/test_webchat_ui.mjs`; the fake server serves the routes from
+    `tests/e2e/webchat_fake_connectors.py`, `--no-connectors` switches them off).
+  - **Personal data.** `chat_user_connectors` (who enabled what),
+    `mcp_oauth_tokens` (the user's access and refresh tokens per sign-in key,
+    and `account_label`, the user's mail address), and `chat_confirmations`:
+    the row keeps what was proposed and sent (recipients, subject and body of a
+    mail, a meeting's attendees and text, an MCP tool's arguments) and, for a
+    tool that ran, its result text (cut to 4,000 characters), until the
+    conversation is deleted (the `CHAT_RETENTION_DAYS` purge reaches it with its
+    conversation). No admin route reads any of them; they are not in the bundle
+    export and are not copied by `scripts/copy_registry_config.py` (the secret of
+    an entry is: it is configuration); readable by anyone with direct database
+    access. Mail and calendar content read by a tool reaches the model and the
+    answer (and, with `NEXUS_SEND_PAYLOAD`, the agent register); the stored
+    history keeps only the fixed lines and ids described above.
+  - **Tests.** `tests/test_connectors_config.py`, `test_connectors_store.py`,
+    `test_connectors_admin_routes.py`, `test_connectors_migration.py`,
+    `test_connectors_dry_run_old_schema.py` (a SQLite registry built from the
+    models with every generation-22 object dropped), `test_connectors_bundle.py`,
+    `test_connectors_signin.py`, `test_connectors_user_routes.py`,
+    `test_connectors_confirmations.py` (the exactly-once claim: dropping the
+    status, expiry or digest condition makes three of them fail),
+    `test_connectors_confirm_routes.py`, `test_connectors_turn.py`,
+    `test_connectors_mcp.py` (a real FastMCP server over uvicorn per test, about
+    36 s), `test_connectors_graph_mail.py`, `test_connectors_graph_calendar.py`
+    (`httpx.MockTransport`), `test_connectors_gmail.py`,
+    `test_connectors_gmail_send.py` (helpers `connectors_confirm_helpers.py`,
+    `connectors_gmail_helpers.py`), `tests/test_hana_hdi.py` (generation 22), the
+    conftest HANA statement compile check, the UI5 admin's `npm test` (1193 of
+    1193 at the last run), the classic admin's `tests/test_admin_ui.py`.
+  - **Accepted limits / not verified.** **Nothing has run against a real MCP
+    server, a Microsoft tenant, a Google account or a model**: every Graph and
+    Gmail answer is the test double's reading of the API reference, the mcp tests
+    use a local FastMCP server, and the one end-to-end test drives the turn's
+    guarded toolset with a `FunctionModel`. Not verified: whether Graph's `/reply`
+    honours `message.toRecipients` / `ccRecipients` with a comment, `$search` on
+    messages with the window applied here, `findMeetingTimes`' answer shape, that
+    cancel has no `If-Match`, `Prefer` with two values, a weak etag in `If-Match`;
+    for Gmail the draft id form `r...`, whether a draft's message id changes on
+    every edit, the archive query, and Google's unbalanced-`q` answer; for `mcp`
+    how the streamable-HTTP client wraps a 401 during `tools/call`, a real DCR
+    registration, the BTP destination service (tests use
+    `LOCAL_DESTINATIONS_FILE`); the dry run's schema inspection on SAP HANA (an
+    HDI container) and on Postgres under `PG_SCHEMA` (tests cover SQLite only;
+    the first dry run on a landscape is the check); the opt-in Postgres and HANA
+    suites and the HDI deploy of generation 22 were not run. `mcp_type._call`
+    reaches pydantic-ai 1.72's private `server._client`, and the split between
+    `tool_error` and `provider_error` of a JSON-RPC refusal relies on its
+    `ModelRetry.__context__`: re-check both at every pydantic-ai bump (the tests
+    pin them). Accepted: a draft changing between the re-read and the send is
+    not caught for Gmail (no conditional send) nor for Graph beyond the
+    `changeKey` read; httpx reads a 401 body before `PerUserOAuth2Auth` re-sends
+    (shared transport code, nothing of it reaches a log or the model);
+    `findMeetingTimes` and update/cancel notify real people, which is why they
+    are cards; the 10 enablement limit and the 5-pending limit can be passed by
+    simultaneous first requests on Postgres and HANA (no row to lock); two `mcp`
+    entries on one URL with different clients share one token key; deferred minors: a `sending` row left by a failed final write
+    stays until the next start; `confirmations.py` is 756 lines and `store.py`
+    627 (split candidates), `gmail_mail.py` about 900; the UI5 admin's
+    `AgentDetail.controller.ts` (1,625 lines) was over the 1,000-line maximum
+    before this release and still is; the bundle import answers 500 on a
+    `ConnectorStoreError`; the dry run reports "not migrated" when the settings
+    row is missing; the where-used answers do not list connectors; the FakeConnectors
+    of the UI5 admin lacks the write switches of `WRITE_SWITCHES` in its
+    `agent_tools` 422. One app instance is assumed (the claim is a database
+    condition, but the drain, the sweeps and the connection pools are per
+    process).
 - `static/chat/` + `templates/webchat.html` — the web chat front end: vanilla
   ES modules, no build step, nothing from a CDN (`static/vendor/`: marked,
   DOMPurify, mermaid, highlight.js 11.12.0 with two GitHub themes). The brand
@@ -5190,7 +5629,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   link `a.sb-link.sb-memory` (shown only when `/me` says `memory: true`), the
   `memory` event in `state.js` (and the tool group "Memory" of the context
   drawer) and the saved-to-memory line of `render/activity.js`
-  (`memoryLines`); `tests/webchat_memory_ui.mjs`
+  (`memoryLines`); `tests/webchat_memory_ui.mjs`. Since 2.66.0 the Connectors
+  page and the confirmation cards (`connectors.js`, `connectorSignin.js`,
+  `render/connectors.js`, `render/confirmCard.js`, `connectors.css`; see
+  `agents/connectors/`), the `confirm` and `connector` events in `state.js` and
+  the "Connectors" field of the agent editor in place of "Tools from admin
+  agents"; `tests/webchat_connectors_ui.mjs`
 - `ui5-inbox/` — the **inbox**, a freestyle SAPUI5 1.120 (TypeScript) app (2.62.0;
   it replaces the vanilla page `templates/inbox.html` + `static/inbox/` of 2.61.0,
   removed with its jsdom test and `tests/e2e/inbox_fake.py`: one inbox, not two),
@@ -6102,7 +6546,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   conversations, each user sees and deletes their own), always sent as the
   boolean `chat_memory` (`setChatMemoryField` / `readChatMemoryField`; a loaded
   agent without the key is on), and a "No memory" tag (`chat-memory-off-tag`)
-  on the list row of an agent whose `chat_memory` is `false`; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
+  on the list row of an agent whose `chat_memory` is `false`; since 2.66.0 the
+  "Tools usable by personal agents" checkbox and its hint are gone (`saveAgent()`
+  and the dirty snapshot no longer carry `share_tools`): a fixed note says chat
+  users get tools through Connectors (UI5 admin), `p#agent-offered-as` lists
+  "Offered as connector: a, b" / "none" from `offered_as` (`textContent`), and
+  the list tag reads "Connector" (for the derived `share_tools`); there is no
+  Connectors area in the classic admin; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
   catalogue services to an agent (checkbox list and Allow writes), the
   catalogue itself is edited only in `ui5-admin/`. An agent save or delete
   reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
@@ -6365,6 +6815,41 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     boolean, and a "No memory" `ObjectStatus` (`chatMemoryOffTag`, tooltip
     `chatMemoryOffTagTooltip`, state Information) on the list row of an agent
     whose `chat_memory` is `false` (`AgentJourney.ts`, `FakeBackend.ts`)
+  - Connectors (2.66.0, `agents/connectors/`): nav item "Connectors" after
+    Analytical queries, routes `connectors` and `connectors/{slug}`;
+    `view/Connectors` (name, slug, type, audience, users who enabled it, enabled,
+    problems with the server's texts; search; "Add connector"),
+    `view/ConnectorDetail` + `controller/ConnectorDetail.controller.ts` (create is
+    the slug `_new` on the same route, one `LeaveGuard`; type picked from `GET
+    /types` and fixed afterwards; fragments `ConnectorConfigForm` (which fields
+    show is what `GET /types` lists for the type) and `ConnectorSignIn` (the
+    redirect URI with Copy, the secret)), `controller/connectors/Questions.ts`,
+    `model/connectors.ts` (a mirror of `config.py` / `store.py` that adds no rule:
+    `toCreate`, `toUpdate`, `needsSecret`, `identityChanged`, `fieldOfRefusal`,
+    `enableTexts`), `service/connectorTypes.ts` and six `AdminService` methods.
+    Audience is a `SegmentedButton`. **Switching on asks first** (a `MessageBox`,
+    Cancel has the initial focus, nothing is emphasized) and says who can then
+    enable it and what the type can do (mail read and send-with-confirmation or
+    no send, the calendar likewise, an MCP server's identity kind and which
+    tools run without a card); Cancel leaves it off. **The secret** shows
+    "Stored, not shown" with Replace / Keep (Keep leaves the `secret` key out of
+    the PUT, an empty Replace is refused before sending); a change of the
+    sign-in identity on an entry with a stored secret shows a strip and is
+    refused before sending until a new secret is typed, and a server 422 on
+    `secret...` marks the field. Save is a GET, a compare of `updated_at` (changed
+    elsewhere: a strip, nothing sent), then the PUT with `expected_updated_at`
+    (409 on create marks the slug, other 409 "changed elsewhere", 404 "deleted",
+    503 a strip, `warnIfNotLive` for the reload outcome); Delete asks (name,
+    slug, number of users). The agent page lost the "Tools usable by personal
+    agents" switch (`share_tools` is no longer sent, kept on `Agent` as the
+    derived read value) and shows read-only "Offered as connector" links from
+    `offered_as` (or "Not offered to chat users."). Tests:
+    `test/unit/connectors.qunit.ts`, `test/integration/FakeConnectors.ts` (a
+    reading of `admin_routes.py` / `store.py`, not a recording; its
+    `agent_tools` 422 lacks the write switches of `WRITE_SWITCHES`),
+    `ConnectorsJourney.ts`, two offered-as tests in `AgentJourney.ts`;
+    `npm test` ran 1193 of 1193 and `ts:check` is clean; seen on the fake
+    backend only, never against `app.py`
   - Invoke API panel on the agent page (`model/invokeSettings.ts`, after Job
     settings): the switch "Expose to the invoke API" (disabled without an API
     slug, with the reason shown; stays enabled while on so it can always be
@@ -7137,7 +7622,52 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   by anyone with direct database access. Rollback: an older version ignores
   the two tables and the column (the notes stay and come back with a later
   version). Not run on a landscape and never with a real model; the opt-in
-  Postgres and HANA suites and the HDI deploy of generation 21 were not run
+  Postgres and HANA suites and the HDI deploy of generation 21 were not run;
+  2.66.0 adds the connector library (`agents/connectors/`, `static/chat/connectors.js`,
+  `connectorSignin.js`, `render/connectors.js`, `render/confirmCard.js`,
+  `ui5-admin/`'s Connectors area): the admin curates connectors (an MCP server, Outlook
+  mail, Outlook calendar, Gmail, or the tools of an admin agent) in the UI5 admin, a web
+  chat user enables the ones they want on a Connectors page and signs in to each, and a
+  mail, a meeting or an MCP tool call that sends or changes something happens only after
+  the user clicks a confirmation card. It REPLACES `share_tools` ("Tools usable by
+  personal agents" is gone from both admin UIs; the key is accepted and ignored and the
+  column is a derived mirror). Three new tables (`connectors`, `chat_user_connectors`,
+  `chat_confirmations`) and three nullable columns (`mcp_oauth_tokens.account_label`,
+  `chat_user_agents.connectors_json`, `orchestrator_config.connectors_migrated_at`): HANA
+  schema generation 22, added by the HDI deploy, nothing undeployed, no
+  `HANA_HDI_ALLOW_DROP`. **No new resource, scope, role, role collection, approuter route
+  or `mta.yaml` environment variable**: `/chat/api/my/connectors` and the confirmation
+  routes go through the catch-all route (scope `user`), `/admin/api/connectors` through
+  `/admin` (scope `admin`), and the sign-in returns to the existing `/oauth/callback`.
+  `CHAT_CONNECTORS` is not in the descriptor (default on; exactly `0` switches the user
+  side off: no tools, those routes 404, `/me` answers `connectors: false`). An operator
+  must, per landscape and before enabling an entry, register an app at Microsoft Entra
+  (single tenant) or Google Cloud (internal Workspace client) with the approuter's
+  `<base>/oauth/callback` as redirect URI and paste its ids and client secret into the
+  Connectors area (`docs/CONNECTORS_SETUP.md`, local). **The first start on 2.66.0 runs
+  the one-time migration** (`init_db`, marked by `connectors_migrated_at`): every agent
+  that shared its tools becomes an `agent_tools` connector, except that an agent holding
+  a sending built-in, Ariba, OData writes, reconcile, HANA, an approving Bitbucket entry
+  or another write switch is stored DISABLED, so its users LOSE those tools; **run
+  `scripts/connectors_migration_dry_run.py` as a CF task on the landscape before the
+  deploy and show its list to the owner** (it runs on a 2.65.0 registry and writes
+  nothing). Personal data: the users' enablement rows, their sign-in tokens and mail
+  address (`account_label`) and, in `chat_confirmations`, what was sent on their behalf
+  (recipients, subject and body of a mail, a meeting's attendees and text, an MCP tool's
+  arguments and result text): kept until the conversation is deleted (the
+  `CHAT_RETENTION_DAYS` purge takes it with the conversation; tokens and enablement rows
+  are never purged), readable by no admin route and not in the bundle export, readable by
+  anyone with direct database access; the client secret of an entry is stored like the
+  other stored credentials, never returned, exported (the export carries `has_secret`) or
+  logged, and `scripts/copy_registry_config.py` copies it. Rollback: an older version
+  ignores the three tables and the columns; `share_tools` still holds what the catalogue
+  derived (an agent the migration left disabled has it at 0, so its sharing does not come
+  back) and `tools_json` was never changed by the migration, so personal agents read
+  their old tool list again; connector sign-in tokens stay as unused rows. Not run on a
+  landscape: nothing has run against a real MCP server, Microsoft tenant, Google account
+  or model; the opt-in Postgres and HANA suites and the HDI deploy of generation 22 were
+  not run, and neither was the dry run's schema inspection on HANA or on Postgres with
+  `PG_SCHEMA`
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -7517,6 +8047,37 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    part ("Saved to memory: <title>") -> the turn is stored without the index
    and without note text in `model_json`, the tool cards with fixed lines only.
    An agent with a tool of the same name runs the turn again without memory.
+15. A web chat turn with connectors (step 9; a regular, interactive conversation of
+   the orchestrator or a personal agent, never a routine, a channel or an admin
+   agent run straight): `prepare_turn` marks the turn `connectors` ->
+   `connectors.turn.for_turn` reads the caller's enablement rows (narrowed by the
+   personal agent's `connectors_json`), the sign-in status of each (`signin.status_for`,
+   tokens read by `token_owner()`), and, per usable entry, builds the type's toolset
+   (a client over the user's own token, an MCP session, or the offered agent's
+   servers re-checked against the never-connector rule) prefixed with the entry's slug
+   and guarded -> an entry that needs a sign-in becomes a `connector` part with the
+   sign-in button and a note, the rest add a `## Connectors` block to the
+   instructions, and the outcomes of earlier confirmations go into the user prompt
+   (`confirm_outcomes.outcomes_block`) -> the model calls read tools (mail,
+   calendar, MCP tools in `direct_tools`) directly; a tool that would send or change
+   something validates its arguments on the server and answers `awaiting_confirmation`
+   after storing a `chat_confirmations` row, and the turn emits a `confirm` part and
+   card -> the turn is stored with the fixed lines and ids in place of mail and
+   calendar text, the clients are closed, and `mark_reported` marks the outcomes the
+   model was told. A tool name clashing with the agent's own runs the turn again
+   without connectors.
+16. `POST /chat/api/conversations/{cid}/confirmations/{id}` (the user clicks a card;
+   `{decision, digest}`): 404 for anything that is not the caller's, 403 for a user
+   who is not signed in, the body and the digest are checked, the entry is checked
+   afresh (enabled, audience of the caller, configuration, action, recipient or
+   attendee domains), then ONE conditional `UPDATE` claims the row
+   (`pending` -> `sending`, committed before anything is sent); a decline is
+   `declined`. The executor runs in a task that copies this request's context (the
+   user's JWT), within 60 s, checks the entry once more, sends ONCE (a Graph or Gmail
+   POST, or the stored arguments of an MCP tool) and records the outcome code
+   (`sent`, `created`, `updated`, `cancelled`, `done` or a fixed failure code; anything
+   that may have left is `outcome_unknown`, never repeated); the answer is the card
+   with its outcome. The next turn's prompt tells the model what happened.
 
 ## Running locally
 ```bash
