@@ -128,7 +128,7 @@ async def test_admin_agent_run_straight_logs_its_own_name(client, monkeypatch,
     seen = Seen()
     specialist = Agent(seen.model())
 
-    async def fake_runner(data):
+    async def fake_runner(data, connectors=None):
         return run.Runner(specialist, "invoice-assistant", None, "m",
                           nexus_agent="invoice-assistant")
     monkeypatch.setattr(run, "resolve_runner", fake_runner)

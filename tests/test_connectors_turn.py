@@ -380,7 +380,7 @@ async def test_a_personal_agents_connectors_narrow_the_entries(client, monkeypat
     agent_id = r.json()["id"]
     captured: dict[str, Any] = {}
 
-    async def build(row_, *, model, build):  # noqa: ARG001
+    async def build(row_, *, model, build, **_turn):  # noqa: ARG001
         script = Script()
         captured["script"] = script
         return Agent(FunctionModel(stream_function=script.stream, model_name="m")), None
@@ -652,3 +652,106 @@ async def test_an_agent_tools_entry_lends_the_builds_tool_sets(client, monkeypat
     assert "helper_tools_lookup" not in script2.tools[0]
     assert ("message", {"text": "Not available in this answer: Helper tools (not available)."}) \
         in events
+
+
+async def _helper_entry(*, enabled_for: str | None = ALICE) -> Any:
+    await _tools_agent("helper")
+    row = await h.make_connector({"slug": "helper_tools", "type": "agent_tools",
+                                  "name": "Helper tools", "description": "",
+                                  "enabled": True, "audience": "everyone",
+                                  "config": {"agent": "helper"}})
+    if enabled_for:
+        await h.enable_for(enabled_for, row.id)
+    return row
+
+
+async def _personal(**fields: Any) -> str:
+    async with SessionLocal() as s:
+        row = ChatUserAgent(principal=ALICE, name="Mine", name_key="mine",
+                            instructions="PARENT-MARK", **fields)
+        s.add(row)
+        await s.commit()
+        return row.id
+
+
+class DeepScript:
+    """The parent (its instructions hold PARENT-MARK) hands one task to a
+    sub-agent; every request records what it offered, by side."""
+
+    def __init__(self) -> None:
+        self.parent: list[set[str]] = []
+        self.child: list[set[str]] = []
+
+    async def stream(self, messages, info):
+        names = {t.name for t in info.function_tools}
+        if "PARENT-MARK" not in (info.instructions or ""):
+            self.child.append(names)
+            yield "child done"
+            return
+        self.parent.append(names)
+        if not any(isinstance(p, ToolReturnPart) for m in messages
+                   for p in getattr(m, "parts", [])):
+            yield {0: DeltaToolCall(name="task", json_args=json.dumps({"description": "Look."}),
+                                    tool_call_id="call-task")}
+            return
+        yield "Done."
+
+
+async def test_a_deep_personal_agents_sub_agents_get_agent_tools_entries_only(
+        client, monkeypatch, kind):
+    mail = await h.make_connector()
+    await connect(ALICE, mail)
+    await _helper_entry()
+    script = DeepScript()
+    _lend(monkeypatch, Script(), "helper")
+    # A personal agent without a model of its own runs on the orchestrator's.
+    run.registry.orchestrator = Agent(FunctionModel(stream_function=script.stream,
+                                                    model_name="m"))
+    agent_id = await _personal(deep=1)
+    _, events = await turn(client, agent_ref=f"mine:{agent_id}", access="advanced")
+    assert events[-1][1]["status"] == "done"
+    # The answering agent has both; its sub-agent only the lent tools, by
+    # the same prefix: mail acts as the person and stays with the parent.
+    assert {"helper_tools_lookup", *TOOLS} <= script.parent[0]
+    assert script.child, "the sub-agent never ran"
+    assert "helper_tools_lookup" in script.child[0]
+    assert not (TOOLS & script.child[0])
+
+
+async def test_a_sub_agent_gets_no_connector_without_an_agent_tools_entry(
+        client, monkeypatch, kind):
+    mail = await h.make_connector()
+    await connect(ALICE, mail)
+    script = DeepScript()
+    _lend(monkeypatch, Script(), "helper")
+    run.registry.orchestrator = Agent(FunctionModel(stream_function=script.stream,
+                                                    model_name="m"))
+    agent_id = await _personal(deep=1)
+    await turn(client, agent_ref=f"mine:{agent_id}", access="advanced")
+    assert TOOLS <= script.parent[0]
+    assert script.child and not (TOOLS & script.child[0])
+    assert not any(n.startswith("helper_tools_") for n in script.child[0])
+
+
+async def test_an_old_tool_source_reachable_through_an_entry_is_attached_once(
+        client, monkeypatch):
+    await _helper_entry()
+    script = Script()
+    _lend(monkeypatch, script, "helper")
+    agent_id = await _personal(tools_json=json.dumps(["helper"]))
+    _, events = await turn(client, agent_ref=f"mine:{agent_id}")
+    assert events[-1][1]["status"] == "done"
+    assert "helper_tools_lookup" in script.tools[0]
+    assert "lookup" not in script.tools[0]
+    # Not a source that is gone: no note about it.
+    assert not any(e == "message" and "tool source" in d.get("text", "") for e, d in events)
+
+
+async def test_an_old_tool_source_stays_when_no_entry_reaches_it(client, monkeypatch):
+    await _helper_entry(enabled_for=None)
+    script = Script()
+    _lend(monkeypatch, script, "helper")
+    agent_id = await _personal(tools_json=json.dumps(["helper"]))
+    await turn(client, agent_ref=f"mine:{agent_id}")
+    assert "lookup" in script.tools[0]
+    assert "helper_tools_lookup" not in script.tools[0]

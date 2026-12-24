@@ -22,8 +22,9 @@ advanced for this conversation) is left out and named in the note too.
 
 **What the agent gets**, built here for this turn and closed at its end
 (:meth:`ConnectorTurn.aclose`), handed to ``Agent.run(toolsets=...)`` and
-never to the registry build (so a delegated specialist, a consulted agent and
-a deep sub-agent do not get them):
+never to the registry build (so a delegated specialist and a consulted agent
+do not get them; a deep personal agent's sub-agents get the ``agent_tools``
+entries only, see below):
 
 * one toolset per entry, its tools prefixed with the entry's slug
   (``work_mail_mail_send``), behind :class:`_Guarded`: a sign-in that fails
@@ -48,6 +49,15 @@ declares in ``activity`` (mail, calendar), the return as ``{"not_kept":
 <the fixed line>, "ids": [...]}`` and the call's arguments without its
 ``dropped_args`` (``body``, ``comment``, ``query``); a refused call's argument
 errors as a fixed text. Chained after the memory's ``stored``.
+
+**A personal agent** (``user_agents.build_personal_agent``, built after this
+turn's connectors): its deep sub-agents get the entries of type
+``agent_tools``, and only those (:attr:`ConnectorTurn.sub_toolsets`: the same
+prefixed and guarded toolsets), as they get the old ``tools`` sources;
+an entry that acts as the person (mail, calendar, a personal or single-sign-on
+mcp) or a shared mcp stays with the answering agent. An old ``tools`` source
+whose agent an attached ``agent_tools`` entry lends (:attr:`ConnectorTurn.lent`)
+is not attached a second time.
 
 A tool name of a connector that clashes with one of the agent's own tools
 (pydantic-ai refuses the run before the first model request): the turn runs
@@ -418,6 +428,10 @@ class ConnectorTurn:
     guards: list[_Guard] = field(default_factory=list)
     closers: list[Callable[[], Any]] = field(default_factory=list)
     attached: list[str] = field(default_factory=list)  # slugs
+    # The attached agent_tools entries: their toolsets for a deep personal
+    # agent's sub-agents, and the admin agents they lend.
+    sub_toolsets: list[Any] = field(default_factory=list)
+    lent: frozenset[str] = frozenset()
 
     def prompt(self, prompt: list[Any]) -> list[Any]:
         """``prompt`` with the outcomes block right before the user's text."""
@@ -571,6 +585,8 @@ async def for_turn(*, wanted: bool, principal: str, conversation_id: str, messag
     attached: list[Entry] = []
     missing: list[Entry] = []
     guarded: list[_Guarded] = []
+    lending: list[_Guarded] = []
+    lent: set[str] = set()
     for entry in entries:
         part = signin.connector_part(entry.row, entry.status)
         if not entry.usable or len(attached) >= MAX_CONNECTORS:
@@ -602,12 +618,18 @@ async def for_turn(*, wanted: bool, principal: str, conversation_id: str, messag
                        emit_part=emit_part,
                        activities={a.tool: a for a in getattr(entry.type, "activity", ())})
         turn.guards.append(guard)
-        guarded.append(_Guarded(PrefixedToolset(inner, entry.row.slug), guard=guard))
+        toolset = _Guarded(PrefixedToolset(inner, entry.row.slug), guard=guard)
+        guarded.append(toolset)
         attached.append(entry)
+        if entry.row.type == "agent_tools":
+            lending.append(toolset)
+            lent.add(entry.config.get("agent"))
     if missing:
         emit_note(note_text(missing))
     turn.attached = [e.row.slug for e in attached]
     turn.toolsets = [_Connectors(guarded)] if guarded else []
+    turn.sub_toolsets = [_Connectors(lending)] if lending else []
+    turn.lent = frozenset(lent)
     turn.instructions = instructions_block(attached, missing)
     return turn
 

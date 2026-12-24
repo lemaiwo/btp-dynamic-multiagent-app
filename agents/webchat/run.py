@@ -75,6 +75,7 @@ import asyncio
 import logging
 import os
 import time
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -370,14 +371,22 @@ async def _personal_model(stored: str | None, picked: str | None) -> tuple[Any, 
     return registry.orchestrator.model, catalog.default_name()
 
 
-async def resolve_runner(data: TurnInput) -> Runner:
+ConnectorsFor = Callable[[Any], Awaitable["connector_turn.ConnectorTurn"]]
+
+
+async def resolve_runner(data: TurnInput, connectors: ConnectorsFor | None = None) -> Runner:
     """The runner of ``data.agent_ref`` (re-read every turn);
-    ``AgentUnavailable`` when it names nothing usable now."""
+    ``AgentUnavailable`` when it names nothing usable now. ``connectors``,
+    when given, makes the turn's connectors once the agent is known and
+    before a personal agent is built (its sub-agents and old sources depend
+    on them)."""
     target = await user_agents.resolve_agent_ref(data.principal, data.agent_ref,
                                                  data.access)
     if isinstance(target, str):
         raise AgentUnavailable(target)
     if target.kind == "orchestrator":
+        if connectors is not None:
+            await connectors(target)
         return Runner(registry.orchestrator, ORCHESTRATOR_AGENT, catalog.build(data.model_name),
                       data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR,
                       memory_scope=memory_tools.scope_of(target), target=target)
@@ -386,12 +395,18 @@ async def resolve_runner(data: TurnInput) -> Runner:
         specialist = build.specialists.get(target.name)
         if specialist is None:
             raise AgentUnavailable(user_agents.AGENT_UNAVAILABLE)
+        if connectors is not None:
+            await connectors(target)
         return Runner(specialist, target.name, None, _model_id(specialist.model),
                       counter=getattr(build, "in_flight", None), nexus_agent=target.name,
                       memory_scope=memory_tools.scope_of(target), target=target)
     model, model_name = await _personal_model(target.user_row.model_name, data.model_name)
+    extra: dict[str, Any] = {}
+    if connectors is not None:
+        conn = await connectors(target)
+        extra = {"lent": conn.lent, "sub_toolsets": conn.sub_toolsets}
     agent, note = await user_agents.build_personal_agent(target.user_row, model=model,
-                                                         build=build)
+                                                         build=build, **extra)
     # Held like a specialist run straight: the shared tool sets of the build
     # (addendum (g)) use its MCP clients, which a reload must not close
     # mid-turn.
@@ -496,29 +511,48 @@ async def _run(turn: Turn, data: TurnInput) -> None:
     status, content, model_json, error = "failed", None, None, None
     counter = None
     connectors = connector_turn.INACTIVE
+    # What the connectors emit while the runner is resolved waits until the
+    # runner's own note is out, so the parts keep their order.
+    held: list[tuple[Any, Any]] | None = []
+    made = False
+
+    def hold(emit: Any) -> Any:
+        return lambda item: held.append((emit, item)) if held is not None else emit(item)
+
+    async def connectors_for(target: Any) -> connector_turn.ConnectorTurn:
+        # The user's connectors (nothing for an admin agent run straight).
+        nonlocal connectors, made
+        made = True
+        connectors = await connector_turn.for_turn(
+            wanted=data.connectors, principal=data.principal,
+            conversation_id=data.conversation_id, message_id=data.assistant_message_id,
+            access=data.access, target=target, build=build,
+            emit_confirm=hold(rec.confirm), emit_part=hold(rec.connector),
+            emit_note=hold(rec.message))
+        return connectors
+
     try:
         try:
-            runner = await resolve_runner(data)
+            # The build, when there is one (an unloaded registry raises on it).
+            build = getattr(registry, "build", None) if getattr(
+                registry, "loaded", False) else None
+            runner = await resolve_runner(data, connectors_for)
+            if not made:
+                await connectors_for(runner.target)
             rec.agent_label = runner.label
             if runner.note:
                 rec.message(runner.note)
+            pending, held = held, None
+            for emit, item in pending:
+                emit(item)
             counter = runner.counter
             if counter is not None:
                 counter.value += 1
             # The answering agent's memory (nothing when it is off).
-            # The build, when there is one (an unloaded registry raises on it).
-            build = getattr(registry, "build", None) if getattr(
-                registry, "loaded", False) else None
             memory = await memory_tools.for_turn(
                 wanted=data.memory, principal=data.principal, scope=runner.memory_scope,
                 conversation_id=data.conversation_id, emit=rec.memory,
                 agent=runner.agent, build=build)
-            # The user's connectors (nothing for an admin agent run straight).
-            connectors = await connector_turn.for_turn(
-                wanted=data.connectors, principal=data.principal,
-                conversation_id=data.conversation_id, message_id=data.assistant_message_id,
-                access=data.access, target=runner.target, build=build,
-                emit_confirm=rec.confirm, emit_part=rec.connector, emit_note=rec.message)
             rec.refused = connectors.failed
             fresh = lambda: all(p["type"] in ("note", "connector") for p in rec.parts)  # noqa: E731
             # The register's run id: every model call of the turn, delegated

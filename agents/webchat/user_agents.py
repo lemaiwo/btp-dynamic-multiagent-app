@@ -33,6 +33,7 @@ from __future__ import annotations
 import json
 import logging
 import re
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
@@ -295,8 +296,9 @@ def personal_instructions(instructions: str, skills: list[tuple[str, str]]) -> s
     return "\n\n".join(parts)
 
 
-async def build_personal_agent(row: ChatUserAgent, *, model: Any,
-                               build: Any) -> tuple[Agent, str | None]:
+async def build_personal_agent(row: ChatUserAgent, *, model: Any, build: Any,
+                               lent: Collection[str] = (),
+                               sub_toolsets: Sequence[Any] = ()) -> tuple[Agent, str | None]:
     """A fresh ``Agent`` for one turn of the personal agent ``row`` and the
     one note of what was skipped (``None`` when nothing was).
 
@@ -308,6 +310,11 @@ async def build_personal_agent(row: ChatUserAgent, *, model: Any,
     conversation's ``agent_ref`` check). Two or more sources are prefixed
     with their agent's name, so the same connector in two sources does not
     make two tools of one name.
+
+    From the turn's connectors (``agents.connectors.turn``): a source named
+    in ``lent`` is reached through an ``agent_tools`` entry this turn and is
+    not attached a second time (nor counted as gone); ``sub_toolsets`` (those
+    entries' toolsets) go to a deep agent's sub-agents with the sources.
     """
     refs = skill_refs(row)
     consults = consult_names(row)
@@ -328,6 +335,8 @@ async def build_personal_agent(row: ChatUserAgent, *, model: Any,
     attached: list[tuple[str, list]] = []
     skipped_tools = 0
     for name in tools:
+        if name in lent:
+            continue
         source = sources.get(name)
         shared = shared_by_name.get(name)
         if source is None or not shared or not agent_allowed(source, tier):
@@ -354,14 +363,15 @@ async def build_personal_agent(row: ChatUserAgent, *, model: Any,
     text = personal_instructions(row.instructions, skills)
     if row.deep:
         # The app's default limits; sub-agents get this agent's own toolsets
-        # (the document tools and the shared tool sets), as an admin deep
-        # agent's get its servers.
+        # (the document tools, the shared tool sets and the turn's agent_tools
+        # connectors), as an admin deep agent's get its servers.
         config = DeepConfig(enabled=True)
         agent = Agent(
             model,
             instructions=[text, lambda: scoped_deep_instructions(config)],
             toolsets=[*shared_toolsets, deep_toolset(
-                config, parent_toolsets=[docgen_toolset(), *shared_toolsets], model=model,
+                config, parent_toolsets=[docgen_toolset(), *shared_toolsets, *sub_toolsets],
+                model=model,
                 agent_name=row.name, retries=_TOOL_RETRIES,
                 progress_handler_factory=_make_progress_handler,
             )],
