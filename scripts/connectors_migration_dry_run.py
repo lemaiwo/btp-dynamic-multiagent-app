@@ -7,11 +7,17 @@ and an agent that holds a sending built-in, Ariba, OData writes, HANA,
 reconcile or an approving Bitbucket entry is LEFT DISABLED, so the users of
 its tools lose them (owner's decision of 2026-12-23).
 
-As a Cloud Foundry task of the app (the registry binding and its environment)::
+``cf run-task`` uses the deployed droplet, which before the deploy is the old
+version without this script, so it cannot be a task of the deployed app. Run it
+as a task of a never-started, route-less copy of the 2.66.0 app that is bound
+to the registry database service (the import of ``agents.db`` needs that
+binding), or from a workstation with ``DATABASE_URL`` set::
 
     python scripts/connectors_migration_dry_run.py
 
-Locally it reads ``DATABASE_URL`` like the app. Per sharing agent one line:
+A task of the deployed app only works once 2.66.0 is deployed, and then the
+script reports the registry as already migrated. Locally it reads
+``DATABASE_URL`` like the app. Per sharing agent one line:
 the connector it becomes (slug, audience), enabled or left disabled and the
 fixed rule why, and how many personal agents of how many users name it.
 A last line counts the personal agents without a tool list of their own,
