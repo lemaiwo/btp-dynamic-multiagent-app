@@ -63,11 +63,18 @@ API = "/chat/api/my/connectors"
 MCP_URL = "https://mcp.example.com/mcp"
 CONVERSATION = "99999999-0000-0000-0000-000000000000"
 
+# Principals whose token form (raw) and row form (``webchat.store.caller()``)
+# differ: a short one that looks like a digest key, and one too long to fit.
+PREFIXED = "sha256:not-a-digest@example.com"
+LONG = "x" * 300 + "@example.com"
+
 DEV = ["user", "developer"]
 CLAIMS: dict[str, dict[str, Any]] = {
     ALICE: {"user_name": ALICE, "email": ALICE, "scope": DEV},
     BOB: {"user_name": BOB, "email": BOB, "scope": ["user"]},
     "robot": {"client_id": "sb-robot", "grant_type": "client_credentials", "scope": DEV},
+    PREFIXED: {"user_name": PREFIXED, "scope": DEV},
+    LONG: {"user_name": LONG, "scope": DEV},
 }
 
 
@@ -525,6 +532,59 @@ async def test_a_disconnect_whose_expiry_fails_keeps_the_sign_in(
     async with SessionLocal() as s:
         assert await get_user_token(s, ALICE, cs.sign_in_key_of(m)) is not None
     assert (await statuses())[held] == PENDING
+
+
+# ---------------------------------------------------------------------------
+# One principal form for sign-in and tokens (signin.token_owner)
+# ---------------------------------------------------------------------------
+async def test_sign_in_and_tokens_use_the_raw_principal(client: AsyncClient) -> None:
+    from agents.notifications import principal_key
+
+    assert principal_key(PREFIXED) != PREFIXED  # the row form is a digest here
+    m = await create(mail())
+    assert (await client.put(f"{API}/{m.id}", json={"enabled": True},
+                             headers=as_(PREFIXED))).status_code == 200
+    r = await client.get(f"{API}/{m.id}/sign-in", headers=as_(PREFIXED))
+    assert r.status_code == 302
+    async with SessionLocal() as s:
+        state = (await s.execute(select(McpOAuthState))).scalar_one()
+        assert state.user_id == PREFIXED  # what /oauth/callback compares with
+        assert await cs.user_enabled_ids(s, principal_key(PREFIXED)) == {m.id}
+    key = cs.sign_in_key_of(m)
+    await token(PREFIXED, key)  # where the callback stores it
+    items = (await client.get(API, headers=as_(PREFIXED))).json()["connectors"]
+    assert items[0]["status"] == "connected"
+    held = await pending(principal_key(PREFIXED), m)  # confirmations: the row form
+    r = await client.delete(f"{API}/{m.id}/sign-in", headers=as_(PREFIXED))
+    assert r.status_code == 200
+    async with SessionLocal() as s:
+        assert await get_user_token(s, PREFIXED, key) is None
+    assert (await statuses())[held] == EXPIRED
+
+
+async def test_a_principal_too_long_cannot_sign_in(client: AsyncClient) -> None:
+    from agents.notifications import principal_key
+
+    m = await create(mail())
+    assert (await client.put(f"{API}/{m.id}", json={"enabled": True},
+                             headers=as_(LONG))).status_code == 200
+    r = await client.get(f"{API}/{m.id}/sign-in", headers=as_(LONG))
+    assert page_says(r, "Your user id is too long to sign in to a connector.")
+    assert LONG not in r.text
+    async with SessionLocal() as s:
+        assert (await s.execute(select(McpOAuthState))).first() is None
+    # A token under the row form is never read as this user's sign-in.
+    key = cs.sign_in_key_of(m)
+    await token(principal_key(LONG), key)
+    items = (await client.get(API, headers=as_(LONG))).json()["connectors"]
+    assert items[0]["status"] == "needs_sign_in" and items[0]["account"] is None
+    # Disconnect still expires the caller's cards and touches no token.
+    held = await pending(principal_key(LONG), m)
+    r = await client.delete(f"{API}/{m.id}/sign-in", headers=as_(LONG))
+    assert r.status_code == 200 and r.json() == {"disconnected": [m.id]}
+    assert (await statuses())[held] == EXPIRED
+    async with SessionLocal() as s:
+        assert await get_user_token(s, principal_key(LONG), key) is not None
 
 
 async def test_unavailable_enablements_count_against_the_limit(client: AsyncClient) -> None:

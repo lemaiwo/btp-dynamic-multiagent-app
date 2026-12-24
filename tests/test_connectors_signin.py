@@ -221,7 +221,7 @@ async def test_a_dcr_mcp_entry_hands_out_its_marker() -> None:
 # ---------------------------------------------------------------------------
 async def statuses(user: str = ALICE) -> dict[str, tuple[str, str, str | None]]:
     async with SessionLocal() as s:
-        items = await signin.user_items(s, user, advanced=True)
+        items = await signin.user_items(s, user, advanced=True, owner=user)
     return {i["slug"]: (i["kind"], i["status"], i["account"]) for i in items}
 
 
@@ -297,7 +297,7 @@ async def test_the_item_shape_and_shared_sign_in() -> None:
     g = await create(gmail())
     await create(mail("hidden", enabled=False))
     async with SessionLocal() as s:
-        items = {i["id"]: i for i in await signin.user_items(s, ALICE, advanced=False)}
+        items = {i["id"]: i for i in await signin.user_items(s, ALICE, advanced=False, owner=ALICE)}
     assert set(items) == {m.id, c.id, g.id}
     assert items[m.id] == {
         "id": m.id, "slug": "work_mail", "type": "outlook_mail",
@@ -312,8 +312,8 @@ async def test_advanced_entries_are_listed_for_advanced_callers_only() -> None:
     await create(mail())
     adv = await create(calendar(audience="advanced"))
     async with SessionLocal() as s:
-        basic = await signin.user_items(s, ALICE, advanced=False)
-        dev = await signin.user_items(s, ALICE, advanced=True)
+        basic = await signin.user_items(s, ALICE, advanced=False, owner=ALICE)
+        dev = await signin.user_items(s, ALICE, advanced=True, owner=ALICE)
     assert adv.id not in {i["id"] for i in basic}
     assert adv.id in {i["id"] for i in dev}
     # shares_sign_in names only what the caller may see.
@@ -497,11 +497,35 @@ async def test_no_token_or_secret_in_an_item() -> None:
     await enable(ALICE, m)
     await token(ALICE, cs.sign_in_key_of(m))
     async with SessionLocal() as s:
-        items = await signin.user_items(s, ALICE, advanced=True)
+        items = await signin.user_items(s, ALICE, advanced=True, owner=ALICE)
     text = json.dumps(items)
     assert TOKEN not in text and SECRET not in text and "refresh-value" not in text
     async with SessionLocal() as s:
         assert (await s.execute(select(McpOAuthToken))).first() is not None
+
+
+def test_the_token_owner_is_the_raw_principal_when_it_fits() -> None:
+    from agents.webchat import store
+
+    def owner_and_row(principal: str | None) -> tuple[str | None, str]:
+        tok = current_principal.set(principal)
+        try:
+            return signin.token_owner(), store.caller()
+        finally:
+            current_principal.reset(tok)
+
+    # Equal up to 255 characters.
+    for principal in (ALICE, "a" * 255):
+        assert owner_and_row(principal) == (principal, principal)
+    # A principal that looks like a digest key: raw for tokens, hashed for rows.
+    owner, row = owner_and_row("sha256:abc")
+    assert owner == "sha256:abc" and row != owner
+    # Too long for the token column (counted in UTF-16 units): no owner at all.
+    owner, row = owner_and_row("a" * 256)
+    assert owner is None and row.startswith("sha256:")
+    for principal in ("\U0001F600" * 128, "a" * 254 + "\U0001F600"):
+        assert owner_and_row(principal)[0] is None  # 256 units, though 255 or fewer characters
+    assert owner_and_row(None)[0] is None and owner_and_row("")[0] is None
 
 
 async def test_the_connector_part_names_the_type() -> None:

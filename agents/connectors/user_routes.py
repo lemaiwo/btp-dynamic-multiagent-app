@@ -6,7 +6,9 @@ With ``CHAT_CONNECTORS`` exactly ``0`` every route is a 404 before anything
 is read. A caller sees only entries the admin switched on whose audience
 their role allows (advanced: ``access.is_developer``); any other entry is the
 404 ``No such connector``, as is an unknown id. The signed-in identity is
-``current_principal`` and the validated claims, never the body.
+``current_principal`` and the validated claims, never the body: enablements
+and confirmations are keyed by ``webchat.store.caller()``, the sign-in and its
+token by ``signin.token_owner()`` (the raw principal ``agents.oauth2`` uses).
 
 - ``GET ""``: ``{limits: {enabled: 10}, connectors: [Item]}``
   (``signin.user_items``).
@@ -46,6 +48,7 @@ NO_SIGN_IN = "This connector needs no sign-in."
 SIGNED_IN_REQUIRED = "A signed-in user is required."
 NOT_STARTED = "The sign-in could not be started."
 NO_BASE_URL = "Open the app through its approuter URL and try again."
+NO_OWNER = "Your user id is too long to sign in to a connector."
 PAGE_TITLE = "Cannot sign in"
 
 
@@ -71,7 +74,8 @@ def _not_found() -> HTTPException:
 @router.get("")
 async def list_connectors() -> dict[str, Any]:
     async with SessionLocal() as db:
-        items = await signin.user_items(db, store.caller(), advanced=caller_is_developer())
+        items = await signin.user_items(db, store.caller(), advanced=caller_is_developer(),
+                                        owner=signin.token_owner())
     return {"limits": {"enabled": cs.MAX_ENABLED}, "connectors": items}
 
 
@@ -98,7 +102,7 @@ async def set_enabled(connector_id: str, body: EnabledIn) -> dict[str, Any]:
     async with SessionLocal() as db:
         try:
             return await signin.user_item(db, principal, connector_id, advanced=advanced,
-                                          unavailable_ok=True)
+                                          owner=signin.token_owner(), unavailable_ok=True)
         except cs.ConnectorNotFound:
             raise _not_found() from None
 
@@ -111,6 +115,9 @@ def _refused(text: str) -> HTMLResponse:
 async def sign_in(connector_id: str) -> HTMLResponse | RedirectResponse:
     if not signed_in(current_claims.get()):
         return _refused(SIGNED_IN_REQUIRED)
+    owner = signin.token_owner()
+    if owner is None:
+        return _refused(NO_OWNER)
     principal = store.caller()
     async with SessionLocal() as db:
         row = await signin.visible_entry(db, connector_id, advanced=caller_is_developer())
@@ -124,7 +131,7 @@ async def sign_in(connector_id: str) -> HTMLResponse | RedirectResponse:
     if not base_url:
         return _refused(NO_BASE_URL)
     try:
-        url = await signin.authorize_url(row, principal=principal, base_url=base_url)
+        url = await signin.authorize_url(row, owner=owner, base_url=base_url)
     except Exception as exc:  # noqa: BLE001 - the class only: texts may name endpoints
         logger.warning("connector %s: the sign-in could not be started (%s)",
                        row.slug, type(exc).__name__)
@@ -139,7 +146,8 @@ async def disconnect(connector_id: str) -> dict[str, Any]:
     async with SessionLocal() as db:
         try:
             ids = await signin.disconnect(db, store.caller(), connector_id,
-                                          advanced=caller_is_developer())
+                                          advanced=caller_is_developer(),
+                                          owner=signin.token_owner())
         except cs.ConnectorNotFound:
             raise _not_found() from None
     return {"disconnected": ids}

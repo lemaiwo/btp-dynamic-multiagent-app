@@ -50,6 +50,7 @@ import httpx
 from sqlalchemy import delete, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agents.auth import current_principal
 from agents.connectors import confirm_outcomes
 from agents.connectors import store as cs
 from agents.connectors.types import get_type
@@ -59,7 +60,7 @@ from agents.db import (
     SessionLocal,
     get_user_tokens,
 )
-from agents.text_units import cut_utf16
+from agents.text_units import cut_utf16, utf16_units
 
 logger = logging.getLogger(__name__)
 
@@ -180,10 +181,38 @@ async def mcp_spec_for_url(server_key: str) -> dict[str, Any] | None:
     return None
 
 
-async def authorize_url(row: Connector, *, principal: str, base_url: str) -> str | None:
+# ---------------------------------------------------------------------------
+# Whose token
+# ---------------------------------------------------------------------------
+OWNER_MAX_UNITS = 255  # mcp_oauth_states / mcp_oauth_tokens.user_id: String(255)
+
+
+def token_owner() -> str | None:
+    """The key of the caller's sign-in and tokens: the raw ``current_principal``,
+    the form ``agents.oauth2`` uses at ``/oauth/callback`` (it compares the
+    flow's user with it) and at run time (``PerUserOAuth2Auth`` reads tokens by
+    it), and which the per-user MCP servers share.
+
+    The connector rows (``chat_user_connectors``, ``chat_confirmations``) are
+    keyed by ``webchat.store.caller()`` instead. The two are equal for every
+    principal of 1 to 255 characters (UTF-16 code units, as HANA counts),
+    except one that itself starts with ``sha256:`` (the row form hashes it;
+    both sides stay consistent in themselves). A longer principal has no owner
+    (None): it does not fit the token column, so the sign-in route refuses it
+    with a fixed page before any flow is stored (never a token under another
+    key), its connectors never read as signed in, and Disconnect deletes no
+    token but still expires the caller's pending confirmations. None also when
+    no principal is bound."""
+    principal = current_principal.get()
+    if not principal or utf16_units(principal) > OWNER_MAX_UNITS:
+        return None
+    return principal
+
+
+async def authorize_url(row: Connector, *, owner: str, base_url: str) -> str | None:
     """A fresh authorize URL for the entry's sign-in, with a state bound to
-    ``principal`` (``agents.oauth2.begin_authorization``); None when the
-    entry has no sign-in or its key has no spec."""
+    ``owner`` (:func:`token_owner`; ``agents.oauth2.begin_authorization``);
+    None when the entry has no sign-in or its key has no spec."""
     from agents import oauth2
 
     key = cs.sign_in_key_of(row)
@@ -193,7 +222,7 @@ async def authorize_url(row: Connector, *, principal: str, base_url: str) -> str
     if spec is None:
         return None
     config = await oauth2.resolve_config(key, spec)
-    return await oauth2.begin_authorization(key, config, user_id=principal, base_url=base_url)
+    return await oauth2.begin_authorization(key, config, user_id=owner, base_url=base_url)
 
 
 # ---------------------------------------------------------------------------
@@ -251,12 +280,12 @@ async def _visible(session: AsyncSession, advanced: bool) -> list[Connector]:
     return [r for r in rows if advanced or r.audience == "everyone"]
 
 
-async def _items(session: AsyncSession, principal: str, rows: list[Connector],
+async def _items(session: AsyncSession, owner: str | None, rows: list[Connector],
                  visible: list[Connector], enabled: set[str]) -> list[dict[str, Any]]:
     offered = {r.id for r in visible}
     keys = {r.id: cs.sign_in_key_of(r) for r in visible}
-    tokens = await get_user_tokens(session, principal,
-                                   sorted({k for k in keys.values() if k}))
+    tokens = (await get_user_tokens(session, owner, sorted({k for k in keys.values() if k}))
+              if owner else {})
     out = []
     for row in rows:
         key = keys.get(row.id)
@@ -287,18 +316,20 @@ async def _items(session: AsyncSession, principal: str, rows: list[Connector],
     return out
 
 
-async def user_items(session: AsyncSession, principal: str, *,
-                     advanced: bool) -> list[dict[str, Any]]:
+async def user_items(session: AsyncSession, principal: str, *, advanced: bool,
+                     owner: str | None) -> list[dict[str, Any]]:
     """Every entry the caller may list (admin-enabled, audience allowed), plus
     those the caller enabled that are no longer offered (status
-    ``unavailable``), by slug, as the ``Item`` of ``GET /chat/api/my/connectors``."""
+    ``unavailable``), by slug, as the ``Item`` of ``GET /chat/api/my/connectors``.
+    ``principal`` keys the enablements (``webchat.store.caller()``), ``owner``
+    the tokens (:func:`token_owner`)."""
     visible = await _visible(session, advanced)
     enabled = await cs.user_enabled_ids(session, principal)
     offered = {r.id for r in visible}
     gone = [r for r in await cs.list_connectors(session)
             if r.id in enabled and r.id not in offered and _readable(r)]
     rows = sorted([*visible, *gone], key=lambda r: r.slug)
-    return await _items(session, principal, rows, visible, enabled)
+    return await _items(session, owner, rows, visible, enabled)
 
 
 async def visible_entry(session: AsyncSession, connector_id: str, *,
@@ -311,7 +342,8 @@ async def visible_entry(session: AsyncSession, connector_id: str, *,
 
 
 async def user_item(session: AsyncSession, principal: str, connector_id: str, *,
-                    advanced: bool, unavailable_ok: bool = False) -> dict[str, Any]:
+                    advanced: bool, owner: str | None,
+                    unavailable_ok: bool = False) -> dict[str, Any]:
     """One ``Item``; ``ConnectorNotFound`` for an entry the caller may not see,
     unless the caller enabled it (``unavailable``) or ``unavailable_ok`` (the
     answer of the caller's own change, which the store already allowed)."""
@@ -324,7 +356,7 @@ async def user_item(session: AsyncSession, principal: str, connector_id: str, *,
             row = None
     if row is None:
         raise cs.ConnectorNotFound(cs.NOT_FOUND)
-    return (await _items(session, principal, [row], visible, enabled))[0]
+    return (await _items(session, owner, [row], visible, enabled))[0]
 
 
 def connector_part(row: Connector, status: str) -> dict[str, Any]:
@@ -339,12 +371,13 @@ def connector_part(row: Connector, status: str) -> dict[str, Any]:
 # Disconnect
 # ---------------------------------------------------------------------------
 async def disconnect(session: AsyncSession, principal: str, connector_id: str, *,
-                     advanced: bool) -> list[str]:
-    """Delete the caller's token of the entry's sign-in key and expire their
-    pending confirmations of every entry of that key; answers the ids of the
-    entries the caller may see that the sign-in served (``[]`` for an entry
-    without a sign-in). ``ConnectorNotFound`` for an entry the caller may
-    not see."""
+                     advanced: bool, owner: str | None) -> list[str]:
+    """Delete the caller's token (``owner``, :func:`token_owner`; none when
+    None) of the entry's sign-in key and expire their pending confirmations
+    (``principal``, the row form) of every entry of that key; answers the ids
+    of the entries the caller may see that the sign-in served (``[]`` for an
+    entry without a sign-in). ``ConnectorNotFound`` for an entry the caller
+    may not see."""
     row = await visible_entry(session, connector_id, advanced=advanced)
     if row is None and connector_id in await cs.user_enabled_ids(session, principal):
         row = await cs.get_connector(session, connector_id)  # unavailable: still removable
@@ -354,8 +387,9 @@ async def disconnect(session: AsyncSession, principal: str, connector_id: str, *
     if not key:
         return []
     every = [r for r in await cs.list_connectors(session) if cs.sign_in_key_of(r) == key]
-    await session.execute(delete(McpOAuthToken).where(
-        McpOAuthToken.user_id == principal, McpOAuthToken.server_key == key))
+    if owner:
+        await session.execute(delete(McpOAuthToken).where(
+            McpOAuthToken.user_id == owner, McpOAuthToken.server_key == key))
     ids = [r.id for r in every]
     # In the token delete's transaction: a sign-in that is gone leaves no card
     # that could still be confirmed, and a failed expiry keeps the sign-in.
@@ -432,7 +466,9 @@ async def _read_label(url: str, params: dict[str, str], fields: tuple[str, ...],
 
 async def record_account_label(principal: str, server_key: str) -> None:
     """Read and store "Connected as ..." for the caller's new token of a
-    ``connector:`` key. Never raises; a failure stores no label."""
+    ``connector:`` key; ``principal`` is the token's owner, the raw principal
+    ``/oauth/callback`` checked (:func:`token_owner`). Never raises; a failure
+    stores no label."""
     request = _profile_request(server_key)
     if request is None or not principal:
         return
@@ -460,5 +496,5 @@ __all__ = [
     "CONNECTOR_PREFIX", "DISCONNECTED_OUTCOME", "SWITCH_ENV", "UNAVAILABLE", "authorize_url",
     "clean_label", "connector_part", "connectors_enabled", "disconnect", "lacks_consent",
     "mcp_spec_for_url", "record_account_label", "spec_for_key", "status_for",
-    "store_account_label", "user_item", "user_items", "visible_entry",
+    "store_account_label", "token_owner", "user_item", "user_items", "visible_entry",
 ]
