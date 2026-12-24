@@ -243,10 +243,22 @@ export async function runConnectorSections({ check, eq, dom }) {
     const c6 = createConfirmCard(C.normalizeCard({ ...mailCard(), action: 'unknown' }), { conversationId: CID });
     check('card: an unknown action shows only "Don\u2019t send", no confirm button',
       c6.el.querySelectorAll('.cc-actions button:not([hidden])').length === 1 && c6.el.querySelector('.cc-actions button:not([hidden])').textContent === 'Don\u2019t send');
-    const c7 = createConfirmCard(C.normalizeCard({ ...mailCard(), connector: { id: 'k3', name: 'Tickets', type: 'mcp' }, connector_type: 'mcp', action: 'run_tool', title: 'Run create_ticket', account: '' }), { conversationId: CID });
-    check('card: an empty account (a shared connector) has no account row, and the user\u2019s address is never put there',
-      ![...c7.el.querySelectorAll('.cc-field dt')].some((n) => n.textContent === C.TEXTS.card_account) && !c7.el.textContent.includes('alice@example.test')
+    const acct = (c) => {
+      const dt = [...c.el.querySelectorAll('.cc-field dt')].find((n) => n.textContent === C.TEXTS.card_account);
+      return dt ? dt.nextElementSibling.textContent : null;
+    };
+    const shared = (kind, over = {}) => createConfirmCard(C.normalizeCard({ ...mailCard(), connector: { id: 'k3', name: 'Tickets', type: 'mcp', kind }, connector_type: 'mcp', action: 'run_tool', title: 'Run create_ticket', account: null, ...over }), { conversationId: CID });
+    const c7 = shared('shared');
+    check('card: a shared connector\u2019s null account reads "Shared access (not your account)", never the user\u2019s address',
+      acct(c7) === C.TEXTS.card_shared_account && C.TEXTS.card_shared_account === 'Shared access (not your account)' && !c7.el.textContent.includes('alice@example.test')
       && c7.el.querySelector('.cc-source').textContent.startsWith('Tickets'));
+    check('card: so does an agent_tools connector, also when the account is ""', acct(shared('agent_tools', { account: '' })) === C.TEXTS.card_shared_account);
+    check('card: a null account on a personal or single-sign-on connector (or no kind) keeps the dash',
+      acct(shared('personal')) === '\u2014' && acct(shared('single_sign_on')) === '\u2014' && acct(shared(undefined)) === '\u2014');
+    check('card: an account the server sends is shown as sent', acct(shared('personal', { account: 'alice@example.test' })) === 'alice@example.test');
+    check('normalizeCard: connector.kind from the closed list, anything else empty',
+      C.normalizeCard({ ...mailCard(), connector: { id: 'x', name: 'X', type: 'mcp', kind: 'shared' } }).connector.kind === 'shared'
+      && C.normalizeCard({ ...mailCard(), connector: { id: 'x', name: 'X', type: 'mcp', kind: '<b>' } }).connector.kind === '');
     const c5 = createConfirmCard(C.normalizeCard({ ...mailCard(), title: 'Cancel meeting', action: 'calendar_cancel_event', body: '', fields: [{ label: 'Meeting', value: 'Review \u202Egnp.exe' }] }), { conversationId: CID });
     check('card: a meeting card names its button; no body block; a bidi override is shown', c5.el.querySelector('.cc-confirm').textContent === 'Cancel meeting'
       && c5.el.querySelector('.cc-body-wrap').hidden && c5.el.querySelectorAll('.cc-field dd')[1].textContent === 'Review [U+202E]gnp.exe');

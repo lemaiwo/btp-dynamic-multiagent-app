@@ -10,7 +10,7 @@
 
 import * as api from '../api.js';
 import {
-  TEXTS, normalizeCard, cardOfPart, cardButtons, cardStatusText, shownStatus, bodyLabel, visibleValue,
+  TEXTS, normalizeCard, cardOfPart, cardButtons, cardAccount, cardStatusText, shownStatus, bodyLabel, visibleValue,
   partText, partShowsNotice, typeLabel,
 } from '../connectors.js';
 import { startSignIn } from '../connectorSignin.js';
@@ -75,7 +75,7 @@ export function createConfirmCard(initial, {
     source.textContent = card.connector.name ? `${card.connector.name} \u00b7 ${typeLabel(card.connector.type)}` : '';
     source.hidden = !card.connector.name;
     fields.replaceChildren();
-    const rows = card.account ? [{ label: TEXTS.card_account, value: card.account }, ...card.fields] : card.fields;
+    const rows = [{ label: TEXTS.card_account, value: cardAccount(card) }, ...card.fields];
     for (const f of rows) {
       const row = el('div', 'cc-field');
       const dd = el('dd', null, visibleValue(f.value));

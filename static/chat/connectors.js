@@ -60,6 +60,7 @@ export const TEXTS = {
   card_unreadable: 'This request could not be read.',
   card_body: 'Message',
   card_account: 'From account',
+  card_shared_account: 'Shared access (not your account)',
   dont_send: 'Don\u2019t send',
   dont_run: 'Don\u2019t run',
 };
@@ -188,7 +189,7 @@ function fieldValue(v) {
 
 /**
  * A Card of the contract, every field checked (an odd value reads as empty,
- * never as markup): {id, connector: {id, name, type}, action, title, account,
+ * never as markup): {id, connector: {id, name, type, kind}, action, title, account,
  * fields: [{label, value}], body, connector_type, status, outcome, created_at, expires_at,
  * decided_at, digest}. null when it has no usable id.
  */
@@ -200,7 +201,7 @@ export function normalizeCard(raw) {
     ? { code: str(c.outcome.code), message: str(c.outcome.message) } : null;
   return {
     id: c.id,
-    connector: { id: conn.id == null ? '' : String(conn.id), name: str(conn.name), type: str(conn.type) },
+    connector: { id: conn.id == null ? '' : String(conn.id), name: str(conn.name), type: str(conn.type), kind: KINDS.has(conn.kind) ? conn.kind : '' },
     connector_type: str(c.connector_type) || str(conn.type),
     action: str(c.action),
     title: str(c.title) || 'Request',
@@ -215,6 +216,17 @@ export function normalizeCard(raw) {
     decided_at: str(c.decided_at),
     digest: str(c.digest),
   };
+}
+
+const SHARED_KINDS = new Set(['shared', 'agent_tools']);
+/**
+ * What the account line of a card says: the account the server sent; for a
+ * shared or agent_tools connector without one a fixed text (one technical
+ * sign-in, never the user's own address); otherwise a dash.
+ */
+export function cardAccount(card) {
+  if (card?.account) return card.account;
+  return SHARED_KINDS.has(card?.connector?.kind) ? TEXTS.card_shared_account : '\u2014';
 }
 
 /** The card of a `confirm` part: the stored part is answered as the Card (its keys, or under `card`). */
