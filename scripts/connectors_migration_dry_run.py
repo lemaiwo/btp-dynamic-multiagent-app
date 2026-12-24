@@ -14,6 +14,11 @@ As a Cloud Foundry task of the app (the registry binding and its environment)::
 Locally it reads ``DATABASE_URL`` like the app. Per sharing agent one line:
 the connector it becomes (slug, audience), enabled or left disabled and the
 fixed rule why, and how many personal agents of how many users name it.
+A last line counts the personal agents without a tool list of their own,
+which use every connector their user enables. It reads only the columns it
+needs, by name, so it runs on a registry that is still on 2.65.0 (no
+connectors table, no marker column: "not migrated yet"); on a migrated one it
+says so and lists the ``agent_tools`` connectors there are instead.
 Agent and connector names are admin data; a user id or the name of a
 personal agent is never printed, only counts. Nothing is written: the plan is
 read in a transaction that is rolled back (``agents.connectors.migration.
@@ -47,7 +52,15 @@ def lines_of(plan: Any) -> list[str]:
     out = ["connectors migration dry run (nothing is written)"]
     if plan.migrated_at is not None:
         out.append(f"the migration ran on this database at {plan.migrated_at.isoformat()}: "
-                   "it will not run again, nothing would change")
+                   "it will not run again; the agent_tools connectors now:")
+        if not plan.existing_entries:
+            out.append("no agent_tools connector")
+        for entry in plan.existing_entries:
+            agent = f'agent "{entry.agent}"' if entry.agent else "an agent that does not read"
+            state = "enabled" if entry.enabled else "disabled"
+            out.append(f'connector "{entry.slug}": offers {agent}, audience {entry.audience}, '
+                       f"{state}")
+        out.append(_without_list(plan))
         return out
     if not plan.entries:
         out.append("no admin agent shares its tools: the migration makes no connector")
@@ -77,7 +90,16 @@ def lines_of(plan: Any) -> list[str]:
         out.append(f"{plan.stale_personal_agents} personal agent(s) of {plan.stale_users} "
                    "user(s) also name an agent that no longer shares its tools: that name "
                    "is dropped")
+    out.append(_without_list(plan))
     return out
+
+
+def _without_list(plan: Any) -> str:
+    """The personal agents that name no tool source of their own: they get
+    every connector their user enables (the owner's answer 4)."""
+    return (f"{plan.without_tool_list} personal agent(s) of {plan.without_tool_list_users} "
+            "user(s) have no tool list of their own: they use every connector their user "
+            "enables")
 
 
 async def report(session_factory: Any = None) -> list[str]:

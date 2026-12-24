@@ -274,6 +274,8 @@ async def test_the_dry_run_lists_each_agent_with_counts_and_no_user():
         "summary: 2 enabled, 2 left disabled, 0 already offered, 0 not offered",
         "1 personal agent(s) of 1 user(s) also name an agent that no longer shares its "
         "tools: that name is dropped",
+        "1 personal agent(s) of 1 user(s) have no tool list of their own: they use every "
+        "connector their user enables",
     ]
     text = "\n".join(lines)
     for private in (ALICE, BOB, CAROL, DAVE, "alice", "helper", "Wide"):
@@ -312,7 +314,7 @@ async def test_every_write_switch_leaves_the_entry_disabled_and_the_dry_run_says
         assert (f'agent "{name}": becomes connector "{name.lower()}", audience everyone, '
                 f"LEFT DISABLED (an agent offered as a connector may not hold {rule}); "
                 "named by no personal agent") in lines
-    assert lines[-1] == "summary: 0 enabled, 4 left disabled, 0 already offered, 0 not offered"
+    assert lines[-2] == "summary: 0 enabled, 4 left disabled, 0 already offered, 0 not offered"
     counts = await migration.migrate_once()
     assert (counts["enabled"], counts["disabled"]) == (0, 4)
     assert all(row.enabled == 0 for row in (await entries()).values())
@@ -325,8 +327,15 @@ async def test_the_dry_run_after_the_migration_says_nothing_changes():
     lines = await dry_run.report()
     assert lines[0] == "connectors migration dry run (nothing is written)"
     assert lines[1].startswith("the migration ran on this database at ")
-    assert lines[1].endswith(": it will not run again, nothing would change")
-    assert len(lines) == 2
+    assert lines[1].endswith(": it will not run again; the agent_tools connectors now:")
+    # The entries there are, then the personal agents without a list (Dave's).
+    assert lines[2:] == [
+        'connector "expert": offers agent "Expert", audience advanced, enabled',
+        'connector "mailer": offers agent "Mailer", audience everyone, disabled',
+        'connector "notes_reader": offers agent "Notes Reader", audience everyone, enabled',
+        "1 personal agent(s) of 1 user(s) have no tool list of their own: they use every "
+        "connector their user enables",
+    ]
 
 
 async def test_the_dry_run_names_an_agent_already_offered():

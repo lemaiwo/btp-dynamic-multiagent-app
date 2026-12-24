@@ -23,8 +23,11 @@ An agent an ``agent_tools`` entry already names is left alone. A second
 start changes nothing, so an entry the admin deletes afterwards is never made
 again. :func:`plan_migration` is the read-only half, which
 ``scripts/connectors_migration_dry_run.py`` prints for the owner before a
-deploy; :func:`migrate_once` never raises (a failure is rolled back, logged by
-class, and tried again at the next start, with ``share_tools`` untouched).
+deploy: it reads columns by name and works on a 2.65.0 registry too (no
+connectors table, no marker column), and both halves take their decision
+from :func:`decide`. :func:`migrate_once` never raises (a failure is rolled
+back, logged by class, and tried again at the next start, with
+``share_tools`` untouched).
 """
 
 from __future__ import annotations
@@ -37,7 +40,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import select
+from sqlalchemy import inspect, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.connectors import config as cc
@@ -71,6 +74,17 @@ class PlannedEntry:
 
 
 @dataclass
+class ExistingEntry:
+    """An ``agent_tools`` entry of a database (``agent`` None when its
+    configuration does not read)."""
+
+    slug: str
+    agent: str | None
+    audience: str
+    enabled: bool
+
+
+@dataclass
 class MigrationPlan:
     migrated_at: datetime | None
     entries: list[PlannedEntry] = field(default_factory=list)
@@ -78,6 +92,12 @@ class MigrationPlan:
     # longer sharing: those names were dropped by the web chat already.
     stale_personal_agents: int = 0
     stale_users: int = 0
+    # Personal agents (and their users) without a tool list of their own:
+    # after the migration they use every connector their user enables.
+    without_tool_list: int = 0
+    without_tool_list_users: int = 0
+    # A migrated database: the agent_tools entries there are.
+    existing_entries: list[ExistingEntry] = field(default_factory=list)
 
 
 # ---------------------------------------------------------------------------
@@ -161,15 +181,34 @@ async def offer_agent(
 
 
 # ---------------------------------------------------------------------------
-# Plan (read only) and apply
+# The decision (shared by the plan and the migration)
 # ---------------------------------------------------------------------------
-async def _orchestrator(session: AsyncSession, *, lock: bool) -> Any:
-    from agents.db import OrchestratorConfig, has_row_locks
-
-    query = select(OrchestratorConfig).where(OrchestratorConfig.id == 1)
-    if lock and has_row_locks(session):
-        query = query.with_for_update()
-    return (await session.execute(query)).scalar_one_or_none()
+def decide(
+    agents: list[Any], named: dict[str, str], taken: set[str],
+) -> list[tuple[Any, PlannedEntry, dict[str, Any] | None]]:
+    """For each sharing agent (by name): what it becomes, and the create body
+    of its entry (None when an entry names it already). ``taken`` grows by
+    every slug handed out. The one decision of :func:`plan_migration` and
+    :func:`migrate_once`, so the dry run cannot list what the start does
+    not do."""
+    out: list[tuple[Any, PlannedEntry, dict[str, Any] | None]] = []
+    for agent in agents:
+        if agent.name in named:
+            out.append((agent, PlannedEntry(agent.name, named[agent.name], _tier_of(agent),
+                                            existing=named[agent.name]), None))
+            continue
+        slug = slug_for(agent.name, taken)
+        body, problem = entry_for(agent, slug)
+        refused = None
+        try:
+            check_body(body)
+        except cc.ConnectorConfigError as exc:
+            refused = str(exc)
+        if refused is None:
+            taken.add(slug)
+        out.append((agent, PlannedEntry(agent.name, slug, body["audience"], problem=problem,
+                                        refused=refused), body))
+    return out
 
 
 def _names_in(raw: str | None) -> list[str]:
@@ -182,6 +221,128 @@ def _names_in(raw: str | None) -> list[str]:
     return list(dict.fromkeys(v for v in value if isinstance(v, str)))
 
 
+# ---------------------------------------------------------------------------
+# Plan (read only): columns by name, so it reads a 2.65.0 registry as well
+# ---------------------------------------------------------------------------
+# What a sharing agent's decision reads (`entry_for`, `AgentConfig.mcp_servers`):
+# all of these exist since long before 2.66.0.
+_AGENT_COLUMNS = ("name", "description", "tier", "mcp_url", "auth_mode", "oauth_json",
+                  "extra_servers_json")
+
+
+async def _schema(session: AsyncSession) -> tuple[bool, bool]:
+    """``(connectors table, migration marker column)`` of this database: a
+    registry of 2.65.0 has neither. Read through the dialect's inspector."""
+    conn = await session.connection()
+
+    def look(sync_conn: Any) -> tuple[bool, bool]:
+        found = inspect(sync_conn)
+        columns = {str(c["name"]).lower() for c in found.get_columns("orchestrator_config")}
+        return found.has_table("connectors"), "connectors_migrated_at" in columns
+
+    return await conn.run_sync(look)
+
+
+async def _sharing_agents(session: AsyncSession) -> list[Any]:
+    """The sharing agents as transient ``AgentConfig`` objects holding only
+    :data:`_AGENT_COLUMNS` (never added to a session)."""
+    from agents.db import AgentConfig
+
+    columns = [getattr(AgentConfig, name) for name in _AGENT_COLUMNS]
+    rows = await session.execute(
+        select(*columns).where(AgentConfig.share_tools == 1).order_by(AgentConfig.name))
+    return [AgentConfig(**dict(zip(_AGENT_COLUMNS, row, strict=True))) for row in rows.all()]
+
+
+async def _entries(session: AsyncSession) -> list[ExistingEntry]:
+    """The ``agent_tools`` entries there are, by slug (columns by name)."""
+    from agents.db import Connector
+
+    rows = await session.execute(
+        select(Connector.slug, Connector.config_json, Connector.enabled, Connector.audience)
+        .where(Connector.type == "agent_tools").order_by(Connector.slug))
+    out: list[ExistingEntry] = []
+    for slug, raw, enabled, audience in rows.all():
+        try:
+            agent = json.loads(raw or "{}").get("agent")
+        except (ValueError, AttributeError):
+            agent = None
+        out.append(ExistingEntry(slug, agent if isinstance(agent, str) else None,
+                                 audience, bool(enabled)))
+    return out
+
+
+async def plan_migration(session: AsyncSession) -> MigrationPlan:
+    """What :func:`migrate_once` would do now. Writes nothing. Works on a
+    registry of 2.65.0 (no connectors table, no marker column: not migrated
+    yet, no entry) and of 2.66.0; on a migrated one it answers the entries
+    there are instead."""
+    from agents.db import ChatUserAgent, Connector, OrchestratorConfig
+
+    has_connectors, has_marker = await _schema(session)
+    migrated_at = None
+    if has_marker:
+        migrated_at = (await session.execute(
+            select(OrchestratorConfig.connectors_migrated_at)
+            .where(OrchestratorConfig.id == 1))).scalar_one_or_none()
+    plan = MigrationPlan(migrated_at=migrated_at)
+    if migrated_at is not None:
+        plan.existing_entries = await _entries(session) if has_connectors else []
+        rows = await session.execute(select(ChatUserAgent.principal)
+                                     .where(ChatUserAgent.connectors_json.is_(None)))
+        _count_without_list(plan, [principal for (principal,) in rows.all()])
+        return plan
+    existing = await _entries(session) if has_connectors else []
+    named: dict[str, str] = {}
+    for entry in existing:
+        if entry.agent is not None:
+            named.setdefault(entry.agent, entry.slug)
+    taken = set()
+    if has_connectors:
+        taken = {slug for (slug,) in (await session.execute(select(Connector.slug))).all()}
+    for _agent, planned, _body in decide(await _sharing_agents(session), named, taken):
+        plan.entries.append(planned)
+    by_agent = {entry.agent: entry for entry in plan.entries}
+    users: dict[str, set[str]] = {}
+    stale: set[str] = set()
+    without: list[str] = []
+    rows = await session.execute(select(ChatUserAgent.principal, ChatUserAgent.tools_json))
+    for principal, raw in rows.all():
+        names = _names_in(raw)
+        if not names:
+            without.append(principal)
+            continue
+        for name in names:
+            if name in by_agent:
+                by_agent[name].personal_agents += 1
+                users.setdefault(name, set()).add(principal)
+        if any(name not in by_agent for name in names):
+            plan.stale_personal_agents += 1
+            stale.add(principal)
+    for name, principals in users.items():
+        by_agent[name].users = len(principals)
+    plan.stale_users = len(stale)
+    _count_without_list(plan, without)
+    return plan
+
+
+def _count_without_list(plan: MigrationPlan, principals: list[str]) -> None:
+    plan.without_tool_list = len(principals)
+    plan.without_tool_list_users = len(set(principals))
+
+
+# ---------------------------------------------------------------------------
+# Apply (the start, on the 2.66.0 schema)
+# ---------------------------------------------------------------------------
+async def _orchestrator(session: AsyncSession, *, lock: bool) -> Any:
+    from agents.db import OrchestratorConfig, has_row_locks
+
+    query = select(OrchestratorConfig).where(OrchestratorConfig.id == 1)
+    if lock and has_row_locks(session):
+        query = query.with_for_update()
+    return (await session.execute(query)).scalar_one_or_none()
+
+
 async def _personal_tools(session: AsyncSession) -> list[tuple[Any, list[str]]]:
     """Every personal agent that names tool sources, with the names."""
     from agents.db import ChatUserAgent
@@ -189,50 +350,6 @@ async def _personal_tools(session: AsyncSession) -> list[tuple[Any, list[str]]]:
     result = await session.execute(
         select(ChatUserAgent).where(ChatUserAgent.tools_json.is_not(None)))
     return [(row, names) for row in result.scalars() if (names := _names_in(row.tools_json))]
-
-
-async def plan_migration(session: AsyncSession) -> MigrationPlan:
-    """What :func:`migrate_once` would do now. Writes nothing."""
-    from agents.db import AgentConfig
-
-    settings = await _orchestrator(session, lock=False)
-    plan = MigrationPlan(migrated_at=None if settings is None else settings.connectors_migrated_at)
-    sharing = (await session.execute(
-        select(AgentConfig).where(AgentConfig.share_tools == 1).order_by(AgentConfig.name)
-    )).scalars().all()
-    named = await named_agents(session)
-    taken = {row.slug for row in await cs.list_connectors(session)}
-    for agent in sharing:
-        if agent.name in named:
-            plan.entries.append(PlannedEntry(
-                agent.name, named[agent.name], _tier_of(agent), existing=named[agent.name]))
-            continue
-        slug = slug_for(agent.name, taken)
-        body, problem = entry_for(agent, slug)
-        refused = None
-        try:
-            check_body(body)
-        except cc.ConnectorConfigError as exc:
-            refused = str(exc)
-        if refused is None:
-            taken.add(slug)
-        plan.entries.append(PlannedEntry(
-            agent.name, slug, body["audience"], problem=problem, refused=refused))
-    by_agent = {entry.agent: entry for entry in plan.entries}
-    users: dict[str, set[str]] = {}
-    stale: set[str] = set()
-    for personal, names in await _personal_tools(session):
-        for name in names:
-            if name in by_agent:
-                by_agent[name].personal_agents += 1
-                users.setdefault(name, set()).add(personal.principal)
-        if any(name not in by_agent for name in names):
-            plan.stale_personal_agents += 1
-            stale.add(personal.principal)
-    for name, principals in users.items():
-        by_agent[name].users = len(principals)
-    plan.stale_users = len(stale)
-    return plan
 
 
 async def _apply(session: AsyncSession) -> dict[str, int]:
@@ -247,20 +364,25 @@ async def _apply(session: AsyncSession) -> dict[str, int]:
     taken = {row.slug for row in await cs.list_connectors(session)}
     # Agent name -> the id of the ENABLED entry offering it.
     offered: dict[str, str] = {}
-    for agent in sharing:
-        if agent.name in named:
+    for agent, planned, body in decide(list(sharing), named, taken):
+        if planned.existing is not None:
             counts["kept"] += 1
             continue
+        if planned.refused is not None or body is None:
+            counts["refused"] += 1
+            logger.warning("connectors migration: agent %s was not offered: %s",
+                           agent.name, planned.refused)
+            continue
         try:
-            row, problem = await offer_agent(session, agent, taken, principal=PRINCIPAL)
+            row = await cs.create_connector(session, body, principal=PRINCIPAL, commit=False)
         except (cc.ConnectorConfigError, cs.ConnectorConflict) as exc:
             counts["refused"] += 1
             logger.warning("connectors migration: agent %s was not offered: %s", agent.name, exc)
             continue
-        if problem:
+        if planned.problem:
             counts["disabled"] += 1
             logger.warning("connectors migration: agent %s is offered as connector %s, "
-                           "switched off: %s", agent.name, row.slug, problem)
+                           "switched off: %s", agent.name, row.slug, planned.problem)
         else:
             counts["enabled"] += 1
             offered[agent.name] = row.id
@@ -324,6 +446,6 @@ async def migrate_once(session_factory: Any = None) -> dict[str, int] | None:
 
 
 __all__ = [
-    "MigrationPlan", "PlannedEntry", "description_for", "entry_for", "migrate_once",
-    "named_agents", "offer_agent", "plan_migration", "slug_for",
+    "ExistingEntry", "MigrationPlan", "PlannedEntry", "decide", "description_for", "entry_for",
+    "migrate_once", "named_agents", "offer_agent", "plan_migration", "slug_for",
 ]
