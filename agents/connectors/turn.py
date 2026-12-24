@@ -54,9 +54,13 @@ declares in ``activity`` (mail, calendar), the return as ``{"not_kept":
 ``dropped_args`` (``body``, ``comment``, ``query``); its refusal as the code
 and the fixed message of ``activity.ERROR_MESSAGES``, nothing else the type
 answered; a refused call's argument errors as a fixed text; the outcomes block
-without the tools' result texts (``OutcomesBlock.stored``). The return of a
-tool no type declares (a generic ``mcp`` server's) is stored as any tool
-return. Chained after the memory's ``stored``.
+without the tools' result texts (``OutcomesBlock.stored``). A tool whose
+names come from a server (a generic ``mcp`` connector) is judged by what its
+type declared for this turn (``TurnContext.declare``): no argument values, the
+return of a gated tool as its fixed answer, a refusal by its code; only a
+direct tool's return is stored whole, like any tool return. A refusal is
+rebuilt from its code also for a tool that keeps its return. Chained after
+the memory's ``stored``.
 
 **Cancel**: a cancel while a type builds its toolset closes what the types
 opened so far before it goes on.
@@ -529,7 +533,8 @@ class ConnectorTurn:
         out: list[ModelMessage] = []
         for message in messages:
             if isinstance(message, (ModelRequest, ModelResponse)):
-                parts = [self._outcomes_kept(_kept(p, names)) for p in message.parts]
+                parts = [self._outcomes_kept(_kept(p, names, self.activities))
+                         for p in message.parts]
                 if any(a is not b for a, b in zip(parts, message.parts)):
                     message = replace(message, parts=parts)
             out.append(message)
@@ -568,21 +573,28 @@ class ConnectorTurn:
                 logger.warning("connectors: closing a client failed (%s)", type(exc).__name__)
 
 
-def _kept(part: Any, names: dict[str, tuple[str, dict[str, ca.ToolActivity]]]) -> Any:
+def _kept(part: Any, names: dict[str, tuple[str, dict[str, ca.ToolActivity]]],
+          declared: ca.TurnActivities | None = None) -> Any:
+    """What the stored copy keeps of ``part``: by the type's own declaration
+    of the tool, else by what the type declared for this turn under the full
+    name (a server's tools); a tool with neither is kept as it is."""
     name = getattr(part, "tool_name", None)
     if name not in names:
         return part
     raw, activities = names[name]
     activity = activities.get(raw)
+    if activity is None and declared is not None:
+        activity = declared.get(name)
     if activity is None:
         return part
     if isinstance(part, ToolCallPart):
         return replace(part, args=_dropped(activity, part.args))
-    if isinstance(part, ToolReturnPart) and not activity.keep_return:
+    if isinstance(part, ToolReturnPart):
         content = part.content
         if ca.is_error(content):
             return replace(part, content=ca.stored_error(activity, content))
-        if isinstance(content, dict) and content.get("status") == ca.AWAITING:
+        if activity.keep_return or (isinstance(content, dict)
+                                    and content.get("status") == ca.AWAITING):
             return part
         return replace(part, content={"not_kept": ca.summary_line(activity, content),
                                       "ids": ca.ids_of(activity, content)})
