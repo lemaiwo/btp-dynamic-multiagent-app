@@ -197,7 +197,8 @@ def execute_context(env: dict[str, Any]) -> cf.ExecuteContext:
     row = env["row"]
     return cf.ExecuteContext(principal=ALICE, conversation_id=env["cid"],
                              confirmation_id="c-1", connector_id=row.id, slug=row.slug,
-                             type=row.type, config=env["config"])
+                             type=row.type, config=env["config"], owner=ALICE,
+                             sign_in_key=env["key"])
 
 
 def code(answer: dict[str, Any]) -> str:
@@ -735,3 +736,13 @@ def test_card_and_recheck_of_the_contract():
     assert KIND.recheck("mail_send", {**SEND_ARGS, "cc": ["x@example.org"]},
                         config) == "recipient_not_allowed"
     assert KIND.recheck("mail_send", {"to": "x"}, {}) == "not_allowed"
+
+
+async def test_execute_uses_the_deciding_owner_only(graph):
+    env = await setup()
+    ctx = execute_context(env)
+    no_owner = cf.ExecuteContext(**{**ctx.__dict__, "owner": None})
+    assert await gm.execute("mail_send", SEND_ARGS, no_owner) == {"outcome": "sign_in_required"}
+    other = cf.ExecuteContext(**{**ctx.__dict__, "owner": h.BOB})
+    assert await gm.execute("mail_send", SEND_ARGS, other) == {"outcome": "sign_in_required"}
+    assert graph.requests == []

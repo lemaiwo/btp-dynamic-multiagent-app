@@ -146,7 +146,8 @@ def execute_context(env: dict[str, Any], **config: Any) -> cf.ExecuteContext:
     row = env["row"]
     return cf.ExecuteContext(principal=ALICE, conversation_id=env["cid"],
                              confirmation_id="c-1", connector_id=row.id, slug=row.slug,
-                             type=row.type, config={**env["config"], **config})
+                             type=row.type, config={**env["config"], **config}, owner=ALICE,
+                             sign_in_key=env["key"])
 
 
 def code(answer: dict[str, Any]) -> str:

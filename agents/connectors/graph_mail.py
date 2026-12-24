@@ -532,7 +532,6 @@ async def _send(client: GraphClient, action: str, args: dict[str, Any]) -> dict[
 async def execute(action: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]:
     """Send one confirmed request (``confirmations.ExecuteContext``) as the
     deciding user, once; the outcome code."""
-    from agents.connectors import signin
     from agents.connectors.types import TYPES
 
     if action not in mc.SEND_TOOLS or ctx.config.get("allow_send") is not True:
@@ -540,8 +539,10 @@ async def execute(action: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]
     refused = mc.recheck(action, args, ctx.config)
     if refused:
         return {"outcome": refused}
-    client = GraphClient.for_user(TYPES[TYPE_NAME].sign_in_key(ctx.config),
-                                  signin.token_owner())
+    # The deciding user's token key and the entry's sign-in key, as the
+    # mechanism read them (ExecuteContext); no owner means no token.
+    key = getattr(ctx, "sign_in_key", None) or TYPES[TYPE_NAME].sign_in_key(ctx.config)
+    client = GraphClient.for_user(key, getattr(ctx, "owner", None))
     try:
         return await _send(client, action, args)
     except OAuthAuthorizationRequired:
