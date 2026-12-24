@@ -84,7 +84,12 @@ async def world(monkeypatch: Any) -> Any:
     as the server serves it (``E2EApp``), and the token request routed to it."""
     import app as app_module
 
-    for name in ("CHAT_CONNECTORS", "CHAT_MEMORY", "AUTH_TOKEN_HEADER", "OIDC_ISSUER"):
+    # Set here, not at import: other modules of a wider run set some of these
+    # at their import (PUBLIC_BASE_URL moved the sign-in's redirect URI off
+    # BASE), and monkeypatch gives the previous values back afterwards.
+    for name, value in server.RUNTIME_ENV.items():
+        monkeypatch.setenv(name, value)
+    for name in server.RUNTIME_UNSET:
         monkeypatch.delenv(name, raising=False)
     idp = server.FakeIdp()
     graph = server.FakeGraph(idp.access_tokens)
@@ -182,6 +187,27 @@ async def test_one_sign_in_connects_both(world: Any) -> None:
     token = world.idp.log[1]
     assert token["client_ok"] and token["pkce_ok"] and token["redirect_ok"]
     assert [(c["method"], c["path"]) for c in world.graph.calls] == [("GET", "/me")]
+
+
+@pytest.fixture
+def leftover_env(monkeypatch: Any) -> None:
+    """What other test modules leave in the environment at their import
+    (tests/test_run_activity.py, the workflow runner tests: PUBLIC_BASE_URL),
+    plus switches a shell may hold; set before ``world``."""
+    monkeypatch.setenv("PUBLIC_BASE_URL", "https://app.example.com")
+    monkeypatch.setenv("MCP_URL_ALLOWLIST", "other.example.com")
+    monkeypatch.setenv("CHAT_CONNECTORS", "0")
+    monkeypatch.setenv("AUTH_REQUIRED", "true")
+
+
+async def test_world_does_not_depend_on_the_environment_it_finds(
+        leftover_env: None, world: Any) -> None:
+    """Failed in a wider run before the fixture set PUBLIC_BASE_URL itself: the
+    sign-in's redirect URI followed another module's value and the fake
+    sign-in refused it (400)."""
+    client = world.client
+    await _enable_and_sign_in(client, await _admin_setup(client))
+    assert world.idp.log[1]["redirect_ok"]
 
 
 async def test_summary_stores_no_mail_text(world: Any) -> None:

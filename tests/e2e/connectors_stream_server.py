@@ -86,14 +86,22 @@ CLIENT_ID = "5d2c4b1a-2222-4e3f-8a9b-abcdef012345"
 CLIENT_SECRET = "placeholder-not-a-real-secret"
 
 
+# What the app reads per request (not only at import), so the test sets them
+# in its fixture as well: another test module may have set them at import
+# (several set PUBLIC_BASE_URL), and the sign-in's redirect URI follows
+# PUBLIC_BASE_URL, which the fake sign-in holds to BASE.
+RUNTIME_ENV = {"MCP_URL_ALLOWLIST": "", "PUBLIC_BASE_URL": BASE}
+RUNTIME_UNSET = ("VCAP_SERVICES", "VCAP_APPLICATION", "AUTH_REQUIRED", "OIDC_ISSUER",
+                 "CHAT_CONNECTORS", "CHAT_MEMORY", "AUTH_TOKEN_HEADER")
+
+
 def configure_env(environ: MutableMapping[str, str] = os.environ) -> None:
     """Point the app at the throw-away SQLite file and unreachable
     placeholders. Overrides rather than defaults: a developer's shell
     ``DATABASE_URL`` must never receive e2e writes."""
+    environ.update(RUNTIME_ENV)
     environ.update({
         "DATABASE_URL": f"sqlite+aiosqlite:///{DB_FILE.as_posix()}",
-        "MCP_URL_ALLOWLIST": "",
-        "PUBLIC_BASE_URL": BASE,
         # The registry build constructs an AI Core client; nothing calls it.
         "AICORE_CLIENT_ID": "e2e",
         "AICORE_CLIENT_SECRET": "e2e",
@@ -103,8 +111,7 @@ def configure_env(environ: MutableMapping[str, str] = os.environ) -> None:
         "IDE_SEED": "false",
         "DATA_CATALOG_EMBEDDINGS": "0",
     })
-    for name in ("VCAP_SERVICES", "VCAP_APPLICATION", "AUTH_REQUIRED", "OIDC_ISSUER",
-                 "CHAT_CONNECTORS", "CHAT_MEMORY", "AUTH_TOKEN_HEADER"):
+    for name in RUNTIME_UNSET:
         environ.pop(name, None)
 
 
