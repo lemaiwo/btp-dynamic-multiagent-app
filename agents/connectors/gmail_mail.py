@@ -848,9 +848,13 @@ def _draft_changed(args: dict[str, Any], view: dict[str, Any]) -> bool:
 async def execute(action: str, args: dict[str, Any], ctx: Any, *,
                   sign_in_key: str) -> dict[str, Any]:
     """Send the stored ``args`` of ``action`` once (see the module); an
-    outcome of ``confirmations``. Runs as the deciding user."""
-    if signin.token_owner() is None:
+    outcome of ``confirmations``. Runs as the deciding user: the token key is
+    ``ctx.owner`` (``signin.token_owner()`` of the deciding request) and the
+    sign-in key ``ctx.sign_in_key`` (``sign_in_key`` when the context has
+    none)."""
+    if getattr(ctx, "owner", None) is None or signin.token_owner() != ctx.owner:
         return _outcome("sign_in_required")
+    sign_in_key = getattr(ctx, "sign_in_key", None) or sign_in_key
     code = mc.recheck(action, args, ctx.config)
     if code is not None:
         return _outcome(code)

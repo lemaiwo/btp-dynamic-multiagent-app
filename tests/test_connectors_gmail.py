@@ -192,7 +192,8 @@ class Env:
         return cf.ExecuteContext(principal=ALICE, conversation_id=self.cid,
                                  confirmation_id="c1", connector_id=self.row.id,
                                  slug=self.row.slug, type="gmail",
-                                 config=config or self.config)
+                                 config=config or self.config, owner=ALICE,
+                                 sign_in_key=self.key)
 
     async def rows(self) -> list[ChatConfirmation]:
         async with SessionLocal() as s:
@@ -695,6 +696,20 @@ async def test_execute_without_a_token_is_sign_in_required(env: Env) -> None:
     env.fake.requests.clear()
     assert await ctypes.TYPES["gmail"].execute("mail_send", args, env.exec_ctx()) == {
         "outcome": "sign_in_required"}
+    assert env.fake.requests == []
+
+
+async def test_execute_needs_the_deciding_users_token_key(env: Env) -> None:
+    await env.call("mail_send", to=[CAROL], subject="s", body="b")
+    args = json.loads((await env.rows())[0].args_json)["args"]
+    env.fake.requests.clear()
+    no_owner = cf.ExecuteContext(principal=ALICE, conversation_id=env.cid,
+                                 confirmation_id="c1", connector_id=env.row.id,
+                                 slug=env.row.slug, type="gmail", config=env.config)
+    kind = ctypes.TYPES["gmail"]
+    assert await kind.execute("mail_send", args, no_owner) == {"outcome": "sign_in_required"}
+    other = cf.ExecuteContext(**{**no_owner.__dict__, "owner": "bob@example.com"})
+    assert await kind.execute("mail_send", args, other) == {"outcome": "sign_in_required"}
     assert env.fake.requests == []
 
 
