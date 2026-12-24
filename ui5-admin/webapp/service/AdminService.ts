@@ -14,6 +14,9 @@ import type {
     InaDescribeResult, InaQuery, InaQueryInput, InaQuerySummary, InaQueryUpdate, InaTestResult
 } from "./inaTypes";
 import type {
+    ConnectorCreate, ConnectorDetail, ConnectorSaved, ConnectorSummary, ConnectorTypeInfo, ConnectorUpdate
+} from "./connectorTypes";
+import type {
     ModelProviderName, ModelProviderSave, ModelProviderTestResult, ModelProvidersSaved, ModelProvidersStatus
 } from "./modelProviderTypes";
 import type { CostMonths, ModelPrices, ModelPricesSave } from "./costTypes";
@@ -465,6 +468,43 @@ export default class AdminService {
         return this.request<InaTestResult>(`${AdminService.inaQueryPath(name)}/test`, {
             method: "POST", ...AdminService.json({})
         });
+    }
+
+    // --- connectors ---
+    // The connector catalogue web chat users enable (`/admin/api/connectors`).
+    // An entry is addressed by its id; the secret is never answered.
+    private static connectorPath(id: string): string {
+        return `connectors/${encodeURIComponent(id)}`;
+    }
+
+    /** The types and their fields. */
+    public connectorTypes(): Promise<ConnectorTypeInfo[]> {
+        return this.request<ConnectorTypeInfo[]>("connectors/types");
+    }
+
+    public listConnectors(): Promise<ConnectorSummary[]> {
+        return this.request<ConnectorSummary[]>("connectors");
+    }
+
+    public getConnector(id: string): Promise<ConnectorDetail> {
+        return this.request<ConnectorDetail>(AdminService.connectorPath(id));
+    }
+
+    public createConnector(body: ConnectorCreate): Promise<ConnectorSaved> {
+        return this.request<ConnectorSaved>("connectors", { method: "POST", ...AdminService.json(body) });
+    }
+
+    /** `expected_updated_at` is required: a 409 when the entry moved. */
+    public updateConnector(id: string, body: ConnectorUpdate): Promise<ConnectorSaved> {
+        return this.request<ConnectorSaved>(AdminService.connectorPath(id), {
+            method: "PUT", ...AdminService.json(body)
+        });
+    }
+
+    /** Resolves with what the 204 says about the reload of the running
+     *  agents (`X-OData-*`, as every admin delete). */
+    public deleteConnector(id: string): Promise<ReloadOutcome> {
+        return this.remove(AdminService.connectorPath(id));
     }
 
     // --- data catalogue ---

@@ -187,7 +187,7 @@ opaTest("a list that cannot be read says so, with a retry, instead of looking em
     Then.iStopTheApp();
 });
 
-opaTest("the side navigation item sits between OData services and Data catalogue and is selected on both routes", function (Given: Common, When: Common, Then: Common) {
+opaTest("the side navigation item sits between OData services and Connectors and is selected on both routes", function (Given: Common, When: Common, Then: Common) {
     Given.iStartTheApp("ina-queries");
 
     Then.waitFor({
@@ -198,7 +198,7 @@ opaTest("the side navigation item sits between OData services and Data catalogue
             const keys = (navigation.getItem() as NavigationList).getItems().map((item) => item.getKey());
             const index = keys.indexOf("inaQueries");
             Opa5.assert.strictEqual(keys[index - 1], "odataServices", "it follows OData services");
-            Opa5.assert.strictEqual(keys[index + 1], "dataCatalog", "and precedes the data catalogue");
+            Opa5.assert.strictEqual(keys[index + 1], "connectors", "and precedes Connectors");
             Opa5.assert.strictEqual(navigation.getSelectedKey(), "inaQueries", "it is the selected item");
         }
     });

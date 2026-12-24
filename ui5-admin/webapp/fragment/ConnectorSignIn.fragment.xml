@@ -1,0 +1,78 @@
+<core:FragmentDefinition
+    xmlns="sap.m"
+    xmlns:core="sap.ui.core"
+    xmlns:f="sap.ui.layout.form">
+    <!-- The OAuth client of the entry: the address the admin registers at
+         Microsoft or Google, and the client secret. The secret is never
+         answered by the server: a stored one is "stored, not shown" and can
+         only be replaced. -->
+    <Panel
+        id="conSignInPanel"
+        visible="{= ${con>/loaded} &amp;&amp; ${con>/needsSecret} }"
+        class="sapUiResponsiveMargin"
+        width="auto">
+        <headerToolbar>
+            <Toolbar>
+                <Title text="{i18n>conSignInTitle}" level="H2" />
+            </Toolbar>
+        </headerToolbar>
+        <MessageStrip
+            id="conNewSignIn"
+            visible="{con>/identityNotice}"
+            type="Warning"
+            showIcon="true"
+            class="sapUiSmallMarginBottom"
+            text="{i18n>conNewSignInNotice}" />
+        <f:SimpleForm
+            id="conSignInForm"
+            editable="true"
+            layout="ResponsiveGridLayout"
+            columnsM="1"
+            columnsL="1"
+            columnsXL="1"
+            labelSpanS="12"
+            labelSpanM="3"
+            labelSpanL="3"
+            labelSpanXL="3">
+            <Label text="{i18n>conRedirectUri}" labelFor="conRedirectUri" />
+            <VBox>
+                <HBox alignItems="Center" visible="{= !!${con>/redirectUri} }">
+                    <Text id="conRedirectUri" text="{con>/redirectUri}" class="odataTechnical sapUiTinyMarginEnd" />
+                    <Button id="conCopyRedirectUri" icon="sap-icon://copy" tooltip="{i18n>conCopy}" type="Transparent"
+                        press=".onCopyRedirectUri" />
+                </HBox>
+                <Text id="conRedirectUriHint"
+                    text="{= ${con>/redirectUri} ? ${i18n>conRedirectUriHint} : ${i18n>conRedirectUriLater} }"
+                    class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conClientSecret}" required="true" labelFor="conSecret" />
+            <VBox>
+                <HBox id="conSecretStoredBox" alignItems="Center"
+                    visible="{= ${con>/hasSecret} &amp;&amp; !${con>/data/replaceSecret} }">
+                    <Text id="conSecretStored" text="{i18n>conSecretStored}" class="sapUiSmallMarginEnd" />
+                    <Button id="conSecretReplace" text="{i18n>conSecretReplace}" press=".onReplaceSecret" />
+                </HBox>
+                <HBox alignItems="Center"
+                    visible="{= !${con>/hasSecret} || ${con>/data/replaceSecret} }">
+                    <Input
+                        id="conSecret"
+                        type="Password"
+                        value="{con>/data/secret}"
+                        autocomplete="false"
+                        width="24rem"
+                        valueState="{ path: 'con>/errors/secret', formatter: '.formatErrorState' }"
+                        valueStateText="{con>/errors/secret}"
+                        valueLiveUpdate="true" liveChange=".onFieldEdit">
+                        <customData><core:CustomData key="field" value="secret" /></customData>
+                    </Input>
+                    <Button id="conSecretKeep" text="{i18n>conSecretKeep}" visible="{con>/hasSecret}"
+                        class="sapUiSmallMarginBegin" press=".onKeepSecret" />
+                </HBox>
+                <Text id="conSecretHint"
+                    text="{= ${con>/hasSecret} ? ${i18n>conSecretHintStored} : ${i18n>conSecretHintNone} }"
+                    class="odataHint" />
+            </VBox>
+        </f:SimpleForm>
+    </Panel>
+</core:FragmentDefinition>

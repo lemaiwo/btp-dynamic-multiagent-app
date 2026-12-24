@@ -80,20 +80,26 @@
                             <Text id="agentTierHint" text="{i18n>tierHint}" class="sapUiTinyMarginTop" />
                         </VBox>
 
-                        <Label text="{i18n>shareTools}" labelFor="agentShareTools" />
+                        <!-- Chat users get an agent's tools through the
+                             Connectors area (type "Tools of an admin agent");
+                             the page only says which connectors offer it. -->
+                        <Label id="agentOfferedAsLabel" text="{i18n>offeredAs}" />
                         <VBox>
-                            <Switch
-                                id="agentShareTools"
-                                state="{agent>/data/share_tools}"
-                                ariaDescribedBy="agentShareToolsHint" />
-                            <Text id="agentShareToolsHint" text="{i18n>shareToolsHint}" class="sapUiTinyMarginTop" />
-                            <MessageStrip
-                                id="agentShareToolsError"
-                                type="Error"
-                                showIcon="true"
-                                text="{agent>/errors/share_tools}"
-                                visible="{= !!${agent>/errors/share_tools} }"
-                                class="sapUiTinyMarginTop" />
+                            <HBox
+                                id="agentOfferedAs"
+                                wrap="Wrap"
+                                visible="{= ${agent>/offeredAs}.length > 0 }"
+                                items="{ path: 'agent>/offeredAs', templateShareable: false }">
+                                <Link
+                                    text="{agent>slug}"
+                                    tooltip="{i18n>offeredAsOpen}"
+                                    ariaLabelledBy="agentOfferedAsLabel"
+                                    press=".onOpenConnector"
+                                    class="sapUiSmallMarginEnd" />
+                            </HBox>
+                            <Text id="agentOfferedAsNone" text="{i18n>offeredAsNone}"
+                                visible="{= ${agent>/offeredAs}.length === 0 }" />
+                            <Text id="agentOfferedAsHint" text="{i18n>offeredAsHint}" class="sapUiTinyMarginTop" />
                         </VBox>
 
                         <Label text="{i18n>channelSafe}" labelFor="agentChannelSafe" />
