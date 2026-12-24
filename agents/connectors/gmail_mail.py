@@ -232,6 +232,21 @@ def _addresses(header: str, argument: str, rule: str = NO_ADDRESS_RULE) -> list[
     return out
 
 
+def _single_headers(payload: dict[str, Any], names: tuple[str, ...], argument: str,
+                    rule: str) -> None:
+    """Refuse a payload that holds one of the recipient headers ``names``
+    (lower case) more than once: ``gmail_tools._headers`` keeps the last of
+    two, so the card and the domain check would miss the first while Gmail
+    may send to both."""
+    seen: set[str] = set()
+    for header in payload.get("headers") or []:
+        name = str(header.get("name", "")).lower() if isinstance(header, dict) else ""
+        if name in names:
+            if name in seen:
+                raise mc.ArgumentError(argument, rule)
+            seen.add(name)
+
+
 def _dedupe(values: list[str], *, minus: set[str] | None = None) -> list[str]:
     seen = set(minus or ())
     out: list[str] = []
@@ -521,7 +536,10 @@ class GmailMailbox:
         message, _ = await self.message(
             message_id, "metadata",
             headers=("From", "Reply-To", "To", "Cc", "Subject", "Message-ID", "References"))
-        head = _headers(message.get("payload") or {})
+        payload = message.get("payload") or {}
+        _single_headers(payload, ("from", "reply-to", "to", "cc"), "message_id",
+                        NO_ADDRESS_RULE)
+        head = _headers(payload)
         own = await self.own_address()
         sender = _addresses(head.get("from", ""), "message_id")
         reply_to = _addresses(head.get("reply-to", ""), "message_id")
@@ -579,6 +597,7 @@ class GmailMailbox:
         if not isinstance(message, dict):
             raise GmailError("provider_error")
         payload = message.get("payload") or {}
+        _single_headers(payload, ("to", "cc", "bcc"), "draft_id", DRAFT_ADDRESS_RULE)
         head = _headers(payload)
         to = _addresses(head.get("to", ""), "draft_id", DRAFT_ADDRESS_RULE)
         cc = _addresses(head.get("cc", ""), "draft_id", DRAFT_ADDRESS_RULE)

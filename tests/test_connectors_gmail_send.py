@@ -455,3 +455,31 @@ async def test_a_failed_read_of_a_reply_draft_is_not_may_have_been_saved(env: En
     env.fake.hook = lambda r: httpx.Response(503) if r.method == "POST" else None
     written = await env.call("mail_create_reply_draft", message_id="18d2", body="Thanks")
     assert written["error"]["code"] == "outcome_unknown"
+
+
+@pytest.mark.parametrize("name", ["To", "cc", "BCC"])
+async def test_a_draft_with_a_recipient_header_twice_is_refused(env: Env, name: str) -> None:
+    # A header map keeps only the last of two: the card would miss the first
+    # while Gmail may send to both.
+    draft = _draft("r-782", cc="dan@example.org", bcc="erin@example.org")
+    draft["message"]["payload"]["headers"].append(
+        {"name": name, "value": "eve@evil.example"})
+    env.fake.drafts["r-782"] = draft
+    answer = await env.call("mail_send_draft", draft_id="r-782")
+    assert answer["error"] == {"code": "invalid_argument", "argument": "draft_id",
+                               "rule": DRAFT_RULE,
+                               "message": mc.ERROR_MESSAGES["invalid_argument"]}
+    assert await env.rows() == [] and env.cards == []
+
+
+@pytest.mark.parametrize(("name", "reply_all"), [
+    ("From", False), ("reply-to", False), ("TO", True), ("Cc", True)])
+async def test_a_reply_to_a_message_with_a_recipient_header_twice_is_refused(
+        env: Env, name: str, reply_all: bool) -> None:
+    original = message("18d3", cc="dan@example.org", reply_to="carol@example.org")
+    original["payload"]["headers"].append({"name": name, "value": "eve@evil.example"})
+    env.fake.messages["18d3"] = original
+    for tool in ("mail_send_reply", "mail_create_reply_draft"):
+        answer = await env.call(tool, message_id="18d3", body="Thanks", reply_all=reply_all)
+        assert answer["error"]["rule"] == "a recipient of this message has no usable address"
+    assert await env.rows() == [] and env.fake.posts == []
