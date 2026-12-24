@@ -202,13 +202,15 @@ class GraphClient:
 
     # -- reads ------------------------------------------------------------
     async def read(self, path: str, *, params: dict[str, Any] | None = None,
-                   headers: dict[str, str] | None = None) -> dict[str, Any]:
-        """A GET whose answer is a JSON object; a 429 is repeated (see the
-        module). :class:`GraphError` for every failure."""
+                   headers: dict[str, str] | None = None, method: str = "GET",
+                   body: Any = None) -> dict[str, Any]:
+        """A read whose answer is a JSON object; a 429 is repeated (see the
+        module). A GET, or a POST that changes nothing (``findMeetingTimes``).
+        :class:`GraphError` for every failure."""
         for attempt in range(READ_RETRIES + 1):
             try:
                 status, data, retry_after = await self._exchange(
-                    "GET", path, params=params, headers=headers, body=None)
+                    method, path, params=params, headers=headers, body=body)
             except (OAuthAuthorizationRequired, GraphError):
                 raise
             except (httpx.TransportError, TimeoutError) as exc:

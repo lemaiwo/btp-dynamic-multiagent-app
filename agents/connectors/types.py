@@ -30,8 +30,8 @@ from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from agents.connectors import activity as ca
+from agents.connectors import calendar_contract, mail_contract
 from agents.connectors import config as cc
-from agents.connectors import mail_contract
 
 KINDS = ("personal", "single_sign_on", "shared", "agent_tools")
 
@@ -244,6 +244,27 @@ class OutlookCalendarType(_MicrosoftType):
 
     def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
         return CALENDAR_WRITE_ACTIONS if config.get("allow_write") is True else ()
+
+    # The calendar contract (agents/connectors/calendar_contract.py); the
+    # Graph side (agents/connectors/graph_calendar.py) is loaded when used.
+    activity = calendar_contract.ACTIVITY
+
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        return calendar_contract.card(action, args)
+
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None:
+        return calendar_contract.recheck(action, args, config)
+
+    def build_toolset(self, context: Any) -> Any:
+        from agents.connectors import graph_calendar
+
+        return graph_calendar.build_toolset(context)
+
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
+        from agents.connectors import graph_calendar
+
+        return await graph_calendar.execute(action, args, context)
 
 
 class GmailType(BaseType):
