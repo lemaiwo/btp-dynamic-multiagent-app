@@ -5118,7 +5118,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     has it NULL, so after a rollback it has no tool sources until edited again. A
     personal-agent turn holds the build's `in_flight` counter so a reload cannot
     close the shared MCP clients an `agent_tools` connector lends mid-turn.
-    Removed in 01ea8a72. Tests: `tests/test_webchat_tools.py`.
+    Removed in 01ea8a72 (`tool_names`, `tool_sources`, `shares_tools`, `ConnectorTurn.lent` and the `sources` argument of `personal_tier` are gone; the
+    clash fallback turn is a fresh `ConnectorTurn`, not a copy of `INACTIVE`). Tests: `tests/test_webchat_tools.py`.
   - **Dashboards** (`dashboard.py`, design addendum i): the fourth document tool,
     `create_dashboard(filename, title, widgets, description=None)`, stores a
     validated spec (pydantic, `extra="forbid"`: 1..12 widgets of `bar | line |
@@ -5617,7 +5618,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     real-backend run for a browser: `tests/e2e/connectors_stream_server.py`
     (TEST-ONLY, never imported by `agents/` or `app.py`, left out of the MTA
     archive; `tests/test_connectors_stream_server.py` checks both and proves its
-    script, 12 tests) starts the real `app.py` on 127.0.0.1:7934 on a throw-away
+    script) starts the real `app.py` on 127.0.0.1:7934 on a throw-away
     SQLite file with an empty registry, a scripted `FunctionModel` in place of
     every model, an in-memory Graph double (`httpx.MockTransport` handed to the
     code's own seams `graph_http.HTTP_TRANSPORT` and `signin.HTTP_TRANSPORT`), fake
