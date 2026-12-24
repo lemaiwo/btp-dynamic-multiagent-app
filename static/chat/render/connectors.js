@@ -9,7 +9,7 @@
 
 import * as api from '../api.js';
 import {
-  TEXTS, normalizeConnectors, normalizeItem, enabledCount, statusText, needsSignIn, signInLabel, canDisconnect,
+  TEXTS, normalizeConnectors, normalizeItem, enabledCount, statusText, needsSignIn, signInLabel, canDisconnect, isUnavailable,
   showsNotice, sharedNames, sharesText, disconnectText, typeLabel,
 } from '../connectors.js';
 import { startSignIn, signingIn } from '../connectorSignin.js';
@@ -134,6 +134,18 @@ export function createConnectorsPage(root, { notify, begin = startSignIn }) {
     li.appendChild(main);
 
     const act = el('div', 'row-actions connector-actions');
+    if (isUnavailable(it)) {
+      const h = el('p', 'connector-unavailable', TEXTS.unavailable_hint);
+      h.id = `${hid}-gone`;
+      main.appendChild(h);
+      const b = button(TEXTS.remove, 'btn small ghost danger-text connector-remove', () => remove(it));
+      b.setAttribute('aria-label', `${TEXTS.remove}: ${it.name}`);
+      b.setAttribute('aria-describedby', h.id);
+      b.disabled = busy.has(it.id);
+      act.appendChild(b);
+      li.appendChild(act);
+      return li;
+    }
     const sw = el('label', 'connector-switch');
     const box = document.createElement('input');
     box.type = 'checkbox';
@@ -191,6 +203,23 @@ export function createConnectorsPage(root, { notify, begin = startSignIn }) {
       busy.delete(it.id);
     }
     render(); // a refused change shows the stored state again
+  }
+
+  // an entry no longer offered: switching it off removes it from the list and frees its place
+  async function remove(it) {
+    busy.add(it.id);
+    render();
+    try {
+      await api.setConnectorEnabled(it.id, false);
+      data.items = data.items.filter((i) => i.id !== it.id);
+      messages.delete(it.id);
+      notify(TEXTS.removed);
+    } catch (e) {
+      if (e?.status !== 401) notify(e?.detail || TEXTS.remove_failed, 'error');
+    } finally {
+      busy.delete(it.id);
+    }
+    render();
   }
 
   // must run inside the click: the browser blocks a window opened later

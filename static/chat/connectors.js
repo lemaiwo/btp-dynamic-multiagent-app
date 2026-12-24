@@ -31,6 +31,11 @@ export const TEXTS = {
   revoke_hint: 'This removes the sign-in from this app. To withdraw the permission itself, remove the app in your Microsoft or Google account settings.',
   mcp_shared_key: 'Admin agents that use the same server with your sign-in lose it too.',
   advanced: 'Advanced',
+  unavailable: 'No longer available',
+  unavailable_hint: 'The admin no longer offers this connector to you. Remove it to free its place.',
+  remove: 'Remove',
+  removed: 'Removed.',
+  remove_failed: 'The connector could not be removed.',
   // the agent editor
   agent_field: 'Connectors',
   agent_sub: 'Accounts and tools this agent may use in your conversations. Connectors you have not enabled are skipped.',
@@ -69,7 +74,7 @@ const TYPE_LABELS = {
 export function typeLabel(type) { return TYPE_LABELS[type] || 'Connector'; }
 
 const KINDS = new Set(['personal', 'single_sign_on', 'shared', 'agent_tools']);
-const STATUSES = new Set(['not_enabled', 'needs_sign_in', 'connected', 'sign_in_expired', 'needs_consent', 'single_sign_on', 'shared', 'agent_tools']);
+const STATUSES = new Set(['not_enabled', 'needs_sign_in', 'connected', 'sign_in_expired', 'needs_consent', 'single_sign_on', 'shared', 'agent_tools', 'unavailable']);
 /** The statuses that a sign-in clears. */
 export const SIGN_IN_STATUSES = new Set(['needs_sign_in', 'sign_in_expired', 'needs_consent']);
 
@@ -115,10 +120,13 @@ export function statusText(item) {
     case 'single_sign_on': return { text: 'Uses your sign-in to this app', tone: 'ok' };
     case 'shared': return { text: 'Shared access, not your own account', tone: 'info' };
     case 'agent_tools': return { text: 'Tools of an admin agent, with the admin\u2019s connections', tone: 'info' };
+    case 'unavailable': return { text: TEXTS.unavailable, tone: 'warn' };
     default: return { text: 'Not enabled', tone: 'off' };
   }
 }
 
+/** Enabled once, no longer offered to the user: only Remove (PUT {enabled: false}) applies; it still counts against the limit. */
+export const isUnavailable = (item) => item?.status === 'unavailable';
 /** A sign-in button is offered: enabled, a personal account, not signed in (or expired, or lacking a permission). */
 export const needsSignIn = (item) => !!item && item.enabled && item.kind === 'personal' && SIGN_IN_STATUSES.has(item.status);
 /** The sign-in button's label: "Sign in" the first time, "Sign in again" after. */

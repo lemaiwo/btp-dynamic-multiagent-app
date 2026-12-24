@@ -59,6 +59,8 @@ ENTRIES = [
     {"id": "c-tickets", "slug": "tickets", "type": "mcp", "name": "Tickets", "description": "The ticket system of acme-example (one technical user)", "audience": "everyone", "kind": "shared", "key": None},
     {"id": "c-docs", "slug": "docs", "type": "agent_tools", "name": "Example docs", "description": "The tools of the docs agent", "audience": "everyone", "kind": "agent_tools", "key": None},
     {"id": "c-dev", "slug": "dev_system", "type": "mcp", "name": "Dev system", "description": "An example development system", "audience": "advanced", "kind": "personal", "key": "https://mcp.example.com/dev"},
+    # enabled once, no longer offered (the admin switched it off): listed only while enabled, status unavailable
+    {"id": "c-retired", "slug": "retired_tools", "type": "mcp", "name": "Retired tools", "description": "A tool server of acme-example that was switched off", "audience": "everyone", "kind": "personal", "key": "https://mcp.example.com/retired", "offered": False},
 ]
 KIND_STATUS = {"shared": "shared", "agent_tools": "agent_tools", "single_sign_on": "single_sign_on"}
 
@@ -83,19 +85,26 @@ class ConnectorFake:
         self.on = on
         self.developer = developer
         self.lock = threading.Lock()
-        self.enabled = {"c-mail", "c-cal", "c-gmail", "c-tickets"}
+        self.enabled = {"c-mail", "c-cal", "c-gmail", "c-tickets", "c-retired"}
         self.tokens: dict[str, dict] = {"google": {"account": "alice.old@example.test", "expired": True}}
         self.cards: dict[str, dict] = {}
 
     # ---- the list ----
     def entries(self) -> list[dict]:
         """The entries the caller may see, ordered by slug (as the backend answers)."""
-        return sorted((e for e in ENTRIES if e["audience"] == "everyone" or self.developer), key=lambda e: e["slug"])
+        return sorted((e for e in ENTRIES if (e["audience"] == "everyone" or self.developer) and self.offered(e) or e["id"] in self.enabled and not self.offered(e)),
+                      key=lambda e: e["slug"])
+
+    @staticmethod
+    def offered(e: dict) -> bool:
+        return e.get("offered", True)
 
     def entry(self, cid: str) -> dict | None:
         return next((e for e in self.entries() if e["id"] == cid), None)
 
     def status(self, e: dict) -> tuple[str, str | None]:
+        if not self.offered(e):
+            return "unavailable", None
         if e["id"] not in self.enabled:
             return "not_enabled", None
         if e["kind"] in KIND_STATUS:
@@ -109,8 +118,8 @@ class ConnectorFake:
 
     def item(self, e: dict) -> dict:
         status, account = self.status(e)
-        shares = [o["id"] for o in self.entries() if o["id"] != e["id"] and e["key"] and o["key"] == e["key"]]
-        return {"id": e["id"], "slug": e["slug"], "type": e["type"], "name": e["name"], "description": e["description"],
+        shares = [] if not self.offered(e) else [o["id"] for o in self.entries() if o["id"] != e["id"] and e["key"] and o["key"] == e["key"] and self.offered(o)]
+        return {"id": e["id"], "slug": e["slug"], "type": e["type"], "connector_type": e["type"], "name": e["name"], "description": e["description"],
                 "audience": e["audience"], "kind": e["kind"], "enabled": e["id"] in self.enabled, "status": status,
                 "account": account, "shares_sign_in": shares}
 
@@ -140,6 +149,9 @@ class ConnectorFake:
             if not isinstance(body, dict) or set(body) != {"enabled"} or not isinstance(body["enabled"], bool):
                 return h.send_json(422, {"detail": [{"loc": ["body", "enabled"], "msg": "must be a boolean", "type": "value_error"}]})
             with self.lock:
+                if body["enabled"] and not self.offered(e):
+                    return h.detail(404, NO_CONNECTOR)
+                # the limit counts every enablement row, unavailable ones included
                 if body["enabled"] and e["id"] not in self.enabled and len(self.enabled) >= MAX_ENABLED:
                     return h.detail(409, LIMIT)
                 (self.enabled.add if body["enabled"] else self.enabled.discard)(e["id"])
@@ -147,8 +159,8 @@ class ConnectorFake:
         if len(parts) == 2 and parts[1] == "sign-in" and method == "DELETE":
             with self.lock:
                 # every visible entry of the sign-in key, this one included; none for an entry without a sign-in
-                ids = [o["id"] for o in self.entries() if e["key"] and o["key"] == e["key"]]
-                if e["key"]:
+                ids = [] if not self.offered(e) else [o["id"] for o in self.entries() if e["key"] and o["key"] == e["key"] and self.offered(o)]
+                if e["key"] and self.offered(e):
                     self.tokens.pop(e["key"], None)
                 for c in self.cards.values():
                     if c["connector"]["id"] in ids and c["status"] == "pending":
@@ -160,7 +172,7 @@ class ConnectorFake:
         """GET /my/connectors/{id}/sign-in (a window): the example provider signs in after 3 seconds."""
         with self.lock:
             e = self.entry(cid) if self.on else None
-            refusal = ("This connector is not available." if e is None else "Enable the connector first." if e["id"] not in self.enabled
+            refusal = ("This connector is not available." if e is None or not self.offered(e) else "Enable the connector first." if e["id"] not in self.enabled
                        else "This connector needs no sign-in." if e["kind"] != "personal" else None)
         if refusal:
             page = f"<!doctype html><meta charset=utf-8><title>Cannot sign in</title><h1>Cannot sign in</h1><p>{refusal}</p>".encode()

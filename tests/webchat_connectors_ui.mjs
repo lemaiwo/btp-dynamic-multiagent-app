@@ -54,6 +54,10 @@ export async function runConnectorSections({ check, eq, dom }) {
       C.showsNotice(list.items[0]) && !C.showsNotice(list.items[4]) && !C.showsNotice({ ...list.items[0], type: 'mcp' }));
     check('the notice is the fixed text of the plan', C.TEXTS.notice === 'What you connect is read by the AI model: mail and calendar content can appear in answers and in this conversation\u2019s history. Nothing is sent or changed until you confirm it on a card.');
     check('sharedNames / sharesText: the other connectors of one sign-in', eq(C.sharedNames(list.items[0], list.items), ['Calendar']) && C.sharesText(['Calendar']) === 'Same sign-in as Calendar' && C.sharesText([]) === '');
+    const una = C.normalizeItem({ id: 'u1', name: 'Gone', kind: 'personal', enabled: true, status: 'unavailable', account: 'x', shares_sign_in: ['k1'] });
+    check('unavailable: kept as a status, no account, no sign-in, no disconnect, still counted as enabled',
+      una.status === 'unavailable' && una.account === null && C.statusText(una).text === C.TEXTS.unavailable && !C.needsSignIn(una) && !C.canDisconnect(una)
+      && C.enabledCount([una]) === 1 && C.isUnavailable(una));
     check('sharedNames: an entry named by slug matches too', eq(C.sharedNames({ ...list.items[0], shares_sign_in: ['calendar'] }, list.items), ['Calendar']));
     const q = C.disconnectText(list.items[1], list.items);
     check('disconnectText: names every connector of the sign-in and how to withdraw the permission', q.text.startsWith('Calendar and Work mail share one sign-in') && q.text.includes(C.TEXTS.revoke_hint) && !q.text.includes(C.TEXTS.mcp_shared_key));
@@ -335,6 +339,20 @@ export async function runConnectorSections({ check, eq, dom }) {
     await page.load();
     check('page: at the limit a connector that is off cannot be switched on, and says why', row('k4').querySelector('.connector-toggle').disabled && row('k4').querySelector('.connector-limit').textContent === C.TEXTS.limit_hint
       && row('k4').querySelector('.connector-toggle').getAttribute('aria-describedby') === row('k4').querySelector('.connector-limit').id);
+    // an entry the user enabled that is no longer offered: listed, counted, removable, never signed in
+    const gone = { id: 'k9', slug: 'old_tools', type: 'mcp', name: 'Old tools', description: '', audience: 'everyone', kind: 'personal', enabled: true, status: 'unavailable', account: null, shares_sign_in: [] };
+    state = { limits: { enabled: 2 }, connectors: [items().connectors[1], { ...items().connectors[3], audience: 'everyone' }, gone] };
+    routes['PUT /my/connectors/k9'] = ({ body }) => ({ body: { ...gone, enabled: body.enabled } });
+    await page.load();
+    check('page: an unavailable connector says so, has Remove and no switch, sign-in or disconnect',
+      row('k9').querySelector('.connector-status').textContent === C.TEXTS.unavailable && row('k9').querySelector('.connector-unavailable').textContent === C.TEXTS.unavailable_hint
+      && row('k9').querySelector('.connector-remove').textContent === C.TEXTS.remove && row('k9').querySelector('.connector-remove').getAttribute('aria-label') === 'Remove: Old tools'
+      && !row('k9').querySelector('.connector-toggle') && !row('k9').querySelector('.connector-signin') && !row('k9').querySelector('.connector-disconnect'));
+    check('page: an unavailable connector counts against the limit', host.querySelector('.connectors-count').textContent === '2 of 2 enabled' && row('k4').querySelector('.connector-toggle').disabled);
+    row('k9').querySelector('.connector-remove').click();
+    await tick();
+    check('page: Remove PUTs {enabled: false}, the row goes and frees the place', eq(calls.filter((c) => c.path === '/my/connectors/k9').at(-1)?.body, { enabled: false })
+      && !row('k9') && notes.at(-1)[0] === C.TEXTS.removed && !row('k4').querySelector('.connector-toggle').disabled && host.querySelector('.connectors-count').textContent === '1 of 2 enabled');
     state = { limits: { enabled: 10 }, connectors: [] };
     await page.load();
     check('page: none offered says so', host.querySelector('.connectors-empty').textContent === C.TEXTS.empty);
