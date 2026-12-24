@@ -220,13 +220,17 @@ export function normalizeCard(raw) {
 
 const SHARED_KINDS = new Set(['shared', 'agent_tools']);
 /**
- * What the account line of a card says: the account the server sent; for a
- * shared or agent_tools connector without one a fixed text (one technical
- * sign-in, never the user's own address); otherwise a dash.
+ * What the account line of a card says, or null for no line: the account the
+ * server sent; for a shared or agent_tools connector without one a fixed text
+ * (one technical sign-in, never the user's own address); a dash for a
+ * personal or single-sign-on connector without one; no line when the kind is
+ * unknown (a removed entry: its name already says so).
  */
 export function cardAccount(card) {
   if (card?.account) return card.account;
-  return SHARED_KINDS.has(card?.connector?.kind) ? TEXTS.card_shared_account : '\u2014';
+  const kind = card?.connector?.kind;
+  if (SHARED_KINDS.has(kind)) return TEXTS.card_shared_account;
+  return kind ? '\u2014' : null;
 }
 
 /** The card of a `confirm` part: the stored part is answered as the Card (its keys, or under `card`). */

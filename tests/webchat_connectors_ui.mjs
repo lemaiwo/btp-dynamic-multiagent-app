@@ -253,8 +253,11 @@ export async function runConnectorSections({ check, eq, dom }) {
       acct(c7) === C.TEXTS.card_shared_account && C.TEXTS.card_shared_account === 'Shared access (not your account)' && !c7.el.textContent.includes('alice@example.test')
       && c7.el.querySelector('.cc-source').textContent.startsWith('Tickets'));
     check('card: so does an agent_tools connector, also when the account is ""', acct(shared('agent_tools', { account: '' })) === C.TEXTS.card_shared_account);
-    check('card: a null account on a personal or single-sign-on connector (or no kind) keeps the dash',
-      acct(shared('personal')) === '\u2014' && acct(shared('single_sign_on')) === '\u2014' && acct(shared(undefined)) === '\u2014');
+    check('card: a null account on a personal or single-sign-on connector keeps the dash',
+      acct(shared('personal')) === '\u2014' && acct(shared('single_sign_on')) === '\u2014');
+    const removed = createConfirmCard(C.normalizeCard({ ...mailCard(), connector: { id: 'k1', name: 'Removed connector', type: 'outlook_mail', kind: null }, account: null }), { conversationId: CID });
+    check('card: kind null (a removed entry): no account line at all, neither a dash nor "Shared access"',
+      acct(removed) === null && acct(shared(undefined)) === null && removed.el.querySelector('.cc-source').textContent.startsWith('Removed connector'));
     check('card: an account the server sends is shown as sent', acct(shared('personal', { account: 'alice@example.test' })) === 'alice@example.test');
     check('normalizeCard: connector.kind from the closed list, anything else empty',
       C.normalizeCard({ ...mailCard(), connector: { id: 'x', name: 'X', type: 'mcp', kind: 'shared' } }).connector.kind === 'shared'

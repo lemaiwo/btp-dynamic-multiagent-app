@@ -75,7 +75,8 @@ export function createConfirmCard(initial, {
     source.textContent = card.connector.name ? `${card.connector.name} \u00b7 ${typeLabel(card.connector.type)}` : '';
     source.hidden = !card.connector.name;
     fields.replaceChildren();
-    const rows = [{ label: TEXTS.card_account, value: cardAccount(card) }, ...card.fields];
+    const account = cardAccount(card);
+    const rows = account === null ? card.fields : [{ label: TEXTS.card_account, value: account }, ...card.fields];
     for (const f of rows) {
       const row = el('div', 'cc-field');
       const dd = el('dd', null, visibleValue(f.value));
