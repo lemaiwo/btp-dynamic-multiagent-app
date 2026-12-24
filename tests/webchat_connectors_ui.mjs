@@ -64,11 +64,15 @@ export async function runConnectorSections({ check, eq, dom }) {
       && C.validateAgentConnectors(Array.from({ length: 11 }, (_, i) => `c${i}`)) === C.TEXTS.agent_limit);
     const card = C.normalizeCard(mailCard());
     check('normalizeCard: a list value is one string; the account and digest kept', card.fields[0].value === 'bob@example.test, carol@example.test' && card.account === 'alice@example.test' && card.digest === 'd1');
-    check('normalizeCard: a bad id or no object is null; odd fields read as empty, never as markup',
+    check('normalizeCard: a bad id or no object is null; odd fields read as a dash, never as markup',
       C.normalizeCard({ id: '<script>' }) === null && C.normalizeCard(null) === null
-      && eq(C.normalizeCard({ id: 'abc', fields: [{ label: 3, value: { x: 1 } }], status: 'weird' }).fields, [{ label: '\u2014', value: '' }])
+      && eq(C.normalizeCard({ id: 'abc', fields: [{ label: 3, value: { x: 1 } }], status: 'weird' }).fields, [{ label: '\u2014', value: '\u2014' }])
       && C.normalizeCard({ id: 'abc', status: 'weird' }).status === 'pending');
-    check('cardOfPart: a stored part is the Card (its keys, or under card)', C.cardOfPart({ type: 'confirm', ...mailCard() }).title === 'Send mail' && C.cardOfPart({ type: 'confirm', card: mailCard() }).id === CARD_ID);
+    check('cardOfPart: a stored part is the Card (its keys, or under card)', C.cardOfPart({ type: 'confirm', ...mailCard() }).title === 'Send mail' && C.cardOfPart({ type: 'confirm', id: CARD_ID, card: mailCard() }).id === CARD_ID);
+    check('cardOfPart: {type, id, card: null} (the request is gone) and a bare {type, id} are no card, never an empty pending one',
+      C.cardOfPart({ type: 'confirm', id: CARD_ID, card: null }) === null && C.cardOfPart({ type: 'confirm', id: CARD_ID }) === null);
+    const typed = C.normalizeCard(mailCard({ fields: [{ label: 'Online meeting', value: true }, { label: 'Room', value: null }, { label: 'Count', value: 3 }, { label: 'Ids', value: ['a', 7] }] }));
+    check('normalizeCard: field values of every type the server sends (bool, null, number, list)', eq(typed.fields.map((f) => f.value), ['yes', '\u2014', '3', 'a, 7']));
     check('cardButtons: named by the action, "Don\u2019t send" beside it',
       eq(C.cardButtons({ title: 'Send reply' }), { confirm: 'Send', decline: 'Don\u2019t send' }) && C.cardButtons({ title: 'Create meeting' }).confirm === 'Create meeting'
       && C.cardButtons({ title: 'Cancel meeting' }).confirm === 'Cancel meeting' && eq(C.cardButtons({ title: 'Run create_ticket', action: 'mcp_tool' }), { confirm: 'Run', decline: 'Don\u2019t run' }));
@@ -195,6 +199,26 @@ export async function runConnectorSections({ check, eq, dom }) {
     check('card: a 409 shows the server\u2019s text and the card read again (new digest, buttons back)',
       c2.el.querySelector('.cc-error').textContent === 'This request changed: reload it.' && !c2.el.querySelector('.cc-error').hidden
       && c2.card().digest === 'd2' && c2.el.querySelectorAll('.cc-field').length === 2 && !c2.el.querySelector('.cc-confirm').disabled);
+    // 409 "can no longer be sent": the re-read card is failed, its buttons gone, its outcome the server's text
+    const gone = createConfirmCard(C.normalizeCard(mailCard()), {
+      conversationId: CID,
+      decide: async () => { const e = new Error('x'); e.status = 409; e.detail = 'This request can no longer be sent.'; throw e; },
+      reread: async () => mailCard({ status: 'failed', outcome: { code: 'connector_unavailable', message: 'Not sent: the connector is no longer available.' } }),
+    });
+    gone.el.querySelector('.cc-confirm').click();
+    await tick();
+    check('card: 409 "can no longer be sent" shows the text, then the failed card without buttons',
+      gone.el.querySelector('.cc-error').textContent === 'This request can no longer be sent.' && gone.el.querySelector('.cc-actions').hidden
+      && gone.el.querySelector('.cc-status').textContent === 'Not sent: the connector is no longer available.');
+    const texts = [];
+    for (const [status, detail] of [[403, 'A signed-in user is required'], [413, 'The request body is larger than 4 KB'], [422, 'decision must be confirm or decline'], [500, 'Internal']]) {
+      const c = createConfirmCard(C.normalizeCard(mailCard()), { conversationId: CID, decide: async () => { const e = new Error('x'); e.status = status; e.detail = detail; throw e; } });
+      c.el.querySelector('.cc-confirm').click();
+      await tick();
+      texts.push(c.el.querySelector('.cc-error').textContent);
+    }
+    check('card: 403 / 413 / 422 show the server\u2019s fixed text, a 500 the local one',
+      eq(texts, ['A signed-in user is required', 'The request body is larger than 4 KB', 'decision must be confirm or decline', C.TEXTS.card_decide_failed]));
     const declines = [];
     const c3 = createConfirmCard(C.normalizeCard(mailCard()), { conversationId: CID, decide: async (cid, id, d) => { declines.push(d); return mailCard({ status: 'declined' }); } });
     document.body.append(c3.el);

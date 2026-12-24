@@ -174,8 +174,8 @@ function fieldValue(v) {
   if (typeof v === 'string') return v;
   if (typeof v === 'number' && Number.isFinite(v)) return String(v);
   if (typeof v === 'boolean') return v ? 'yes' : 'no';
-  if (Array.isArray(v)) return v.map(fieldValue).filter((x) => x !== '').join(', ');
-  return '';
+  if (Array.isArray(v)) return v.map(fieldValue).filter((x) => x !== '' && x !== '\u2014').join(', ');
+  return '\u2014'; // null: shown as a dash, never as an empty line
 }
 
 /**
@@ -211,7 +211,10 @@ export function normalizeCard(raw) {
 /** The card of a `confirm` part: the stored part is answered as the Card (its keys, or under `card`). */
 export function cardOfPart(part) {
   if (!part || typeof part !== 'object') return null;
-  if (part.card && typeof part.card === 'object') return normalizeCard(part.card);
+  // the server answers a stored part as {type, id, card: Card | null}: null = the request is gone
+  if ('card' in part) return part.card && typeof part.card === 'object' ? normalizeCard(part.card) : null;
+  // a Card always has a title: a bare {type, id} is no card (never an empty pending one with buttons)
+  if (typeof part.title !== 'string' || !part.title) return null;
   const { type: _t, ...rest } = part;
   return normalizeCard(rest);
 }

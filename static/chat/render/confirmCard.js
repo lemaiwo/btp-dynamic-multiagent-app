@@ -131,7 +131,8 @@ export function createConfirmCard(initial, {
     } catch (e) {
       if (e?.status === 409) { showError(e.detail || TEXTS.card_decide_failed); reload = true; }
       else if (e?.status === 404) showError(e.detail || TEXTS.card_unreadable);
-      else if (e?.status !== 401) showError(TEXTS.card_decide_failed);
+      // 403 / 413 / 422: the server's fixed text; anything else the local one
+      else if (e?.status !== 401) showError([403, 413, 422].includes(e?.status) && typeof e?.detail === 'string' && e.detail ? e.detail : TEXTS.card_decide_failed);
     } finally {
       busy = false;
     }

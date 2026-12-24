@@ -22,7 +22,9 @@ in-memory state and demo data only:
   ``turn``: a ``connector`` part when the mail connector needs a sign-in,
   else a ``confirm`` card (a mail with a long body, a meeting, or a card that
   already expired). A stored ``confirm`` part is ``{type, id}`` and is
-  answered as the current Card by ``resolve_parts``.
+  answered as ``{type, id, card: Card | null}`` by ``resolve_parts``. A confirm
+  of a connector the user switched off meanwhile is 409 ``This request can no
+  longer be sent.`` and the card ``failed``.
 - personal agents: ``connectors`` (``null`` or at most 10 ids of entries the
   user may enable, else 422 at ``connectors[i]``).
 """
@@ -46,6 +48,7 @@ BAD_DECISION = "decision must be confirm or decline"
 EXPIRED = "This request has expired."
 DECIDED = "This request was already decided."
 CHANGED = "This request changed: reload it."
+NO_LONGER = "This request can no longer be sent."
 ACCOUNT = "alice@example.test"
 
 # key = the sign-in key; Work mail and Calendar share one app registration
@@ -178,7 +181,7 @@ class ConnectorFake:
     def card(self, c: dict) -> dict:
         out = {k: v for k, v in c.items() if k != "conversation_id"}
         if out["status"] == "pending" and datetime.fromisoformat(out["expires_at"].replace("Z", "+00:00")) <= now():
-            c.update(status="expired", decided_at=iso(now()))
+            c.update(status="expired", decided_at=iso(now()), outcome={"code": "expired", "message": "Expired: nothing was sent."})
             out = {k: v for k, v in c.items() if k != "conversation_id"}
         return out
 
@@ -214,7 +217,12 @@ class ConnectorFake:
             if body["digest"] != c["digest"]:
                 return h.detail(409, CHANGED)
             if body["decision"] == "decline":
-                c.update(status="declined", decided_at=iso(now()))
+                c.update(status="declined", decided_at=iso(now()), outcome={"code": "declined", "message": "Not sent: you chose not to send it."})
+                return h.send_json(200, self.card(c))
+            if c["connector"]["id"] not in self.enabled:
+                # the user switched the connector off meanwhile: the row fails, the decision is refused
+                c.update(status="failed", decided_at=iso(now()), outcome={"code": "connector_unavailable", "message": "Not sent: the connector is no longer available."})
+                return h.detail(409, NO_LONGER)
                 return h.send_json(200, self.card(c))
             c.update(status="sending")
         threading.Event().wait(0.6)  # the one send
@@ -224,11 +232,11 @@ class ConnectorFake:
             return h.send_json(200, self.card(c))
 
     def resolve_parts(self, detail: dict) -> dict:
-        """A stored `confirm` part {type, id} is answered as the current Card."""
+        """A stored `confirm` part {type, id} is answered as {type, id, card: Card | null}."""
         with self.lock:
             for m in detail.get("messages", []):
-                m["parts"] = [{"type": "confirm", **self.card(self.cards[p["id"]])} if p.get("type") == "confirm" and p.get("id") in self.cards else p
-                              for p in m.get("parts", [])]
+                m["parts"] = [{"type": "confirm", "id": p.get("id"), "card": self.card(self.cards[p["id"]]) if p.get("id") in self.cards else None}
+                              if p.get("type") == "confirm" else p for p in m.get("parts", [])]
         return detail
 
     def propose(self, conv_id: str, action: str, title: str, entry_id: str, fields: list[dict], body: str, *, expired: bool = False) -> dict:
@@ -263,7 +271,7 @@ class ConnectorFake:
         if "meeting" in t:
             card = self.propose(conv_id, "calendar_create_event", "Create meeting", "c-cal",
                                 [{"label": "Subject", "value": "Quarter review"}, {"label": "When", "value": "2026-12-29 10:00 to 10:30 (UTC+01:00)"},
-                                 {"label": "Attendees", "value": ["bob@example.test", "carol@example.test"]}, {"label": "Online meeting", "value": "yes"}],
+                                 {"label": "Attendees", "value": ["bob@example.test", "carol@example.test"]}, {"label": "Online meeting", "value": True}],
                                 "Agenda: the numbers of the quarter.")
             return [("text", "I prepared the meeting. Check it on the card: nothing is sent until you confirm."), ("confirm", card)]
         card = self.propose(conv_id, "mail_send", "Send mail", "c-mail",
