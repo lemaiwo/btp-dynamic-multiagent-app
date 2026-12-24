@@ -62,7 +62,15 @@ export const TEXTS = {
   card_account: 'From account',
   card_shared_account: 'Shared access (not your account)',
   dont_send: 'Don\u2019t send',
+  dont_create: 'Don\u2019t create',
+  dont_change: 'Don\u2019t change',
+  keep_meeting: 'Keep the meeting',
   dont_run: 'Don\u2019t run',
+  // a declined card, worded for its action when the server sends no text
+  declined_create: 'Not created: you chose not to create the meeting.',
+  declined_change: 'Not changed: you chose not to change the meeting.',
+  declined_cancel: 'Not cancelled: you kept the meeting.',
+  declined_run: 'Not run: you chose not to run it.',
 };
 
 const TYPE_LABELS = {
@@ -264,10 +272,23 @@ const CARD_ACTIONS = {
  * `confirm` is null for "unknown" or any action outside the list: the server
  * refuses to send it, so only the decline is offered.
  */
+// the decline button and the declined status of each action; mail and anything
+// outside the list keep "Don't send" / "Not sent"
+const DECLINES = {
+  calendar_create_event: [TEXTS.dont_create, TEXTS.declined_create],
+  calendar_update_event: [TEXTS.dont_change, TEXTS.declined_change],
+  calendar_cancel_event: [TEXTS.keep_meeting, TEXTS.declined_cancel],
+  run_tool: [TEXTS.dont_run, TEXTS.declined_run],
+};
+const actionOf = (card) => (typeof card?.action === 'string' ? card.action : '');
+const declineOf = (card) => {
+  const a = actionOf(card);
+  return Object.hasOwn(DECLINES, a) ? DECLINES[a] : [TEXTS.dont_send, TEXTS.card_declined];
+};
 export function cardButtons(card) {
-  const a = typeof card?.action === 'string' ? card.action : '';
+  const a = actionOf(card);
   const confirm = Object.hasOwn(CARD_ACTIONS, a) ? CARD_ACTIONS[a] : null;
-  return { confirm, decline: a === 'run_tool' ? TEXTS.dont_run : TEXTS.dont_send };
+  return { confirm, decline: declineOf(card)[0] };
 }
 
 const OUTCOME_TEXTS = {
@@ -296,7 +317,7 @@ export function cardStatusText(card, now = Date.now()) {
     case 'pending': return { text: TEXTS.card_waiting, tone: 'wait' };
     case 'sending': return { text: TEXTS.card_sending, tone: 'wait' };
     case 'done': return { text: msg || TEXTS.card_done, tone: 'ok' };
-    case 'declined': return { text: TEXTS.card_declined, tone: 'off' };
+    case 'declined': return { text: card?.outcome?.message || declineOf(card)[1], tone: 'off' };
     case 'expired': return { text: card?.outcome?.message || TEXTS.card_expired, tone: 'off' };
     case 'unknown': return { text: msg || TEXTS.card_unknown, tone: 'warn' };
     default: return { text: msg || TEXTS.card_failed, tone: 'error' };

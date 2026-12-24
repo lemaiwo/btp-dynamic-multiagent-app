@@ -84,6 +84,20 @@ export async function runConnectorSections({ check, eq, dom }) {
       && eq(btn('run_tool', 'Run create_ticket'), { confirm: 'Run', decline: 'Don\u2019t run' }));
     check('cardButtons: "unknown", or an action outside the list, has no confirm button (a title is no hint)',
       btn('unknown').confirm === null && btn('unknown').decline === 'Don\u2019t send' && btn('post_message', 'Send mail').confirm === null && btn('', 'Run x').confirm === null);
+    check('cardButtons: the decline button follows the action (mail and unknown "Don\u2019t send")',
+      btn('mail_send').decline === 'Don\u2019t send' && btn('mail_send_reply').decline === 'Don\u2019t send' && btn('mail_send_draft').decline === 'Don\u2019t send'
+      && btn('calendar_create_event').decline === 'Don\u2019t create' && btn('calendar_update_event').decline === 'Don\u2019t change'
+      && btn('calendar_cancel_event').decline === 'Keep the meeting' && btn('run_tool').decline === 'Don\u2019t run'
+      && btn('unknown').decline === 'Don\u2019t send' && btn('post_message').decline === 'Don\u2019t send');
+    const declined = (action, message = '') => C.cardStatusText({ action, status: 'declined', outcome: message ? { code: 'declined', message } : null }).text;
+    check('cardStatusText: a declined card without the server\u2019s text is worded for its action',
+      declined('mail_send') === 'Not sent: you chose not to send it.' && declined('unknown') === 'Not sent: you chose not to send it.'
+      && declined('calendar_create_event') === 'Not created: you chose not to create the meeting.'
+      && declined('calendar_update_event') === 'Not changed: you chose not to change the meeting.'
+      && declined('calendar_cancel_event') === 'Not cancelled: you kept the meeting.'
+      && declined('run_tool') === 'Not run: you chose not to run it.');
+    check('cardStatusText: a declined card shows the server\u2019s text when it sends one',
+      declined('calendar_cancel_event', 'Kept: the meeting was not cancelled.') === 'Kept: the meeting was not cancelled.');
     check('normalizeCard: connector_type is read, from the card or else its connector',
       C.normalizeCard(mailCard({ connector_type: 'gmail' })).connector_type === 'gmail' && C.normalizeCard(mailCard()).connector_type === 'outlook_mail');
     check('cardStatusText: tool_error is worded like the server (the tool ran), never "Not sent"',

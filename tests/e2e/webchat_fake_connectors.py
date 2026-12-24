@@ -19,9 +19,9 @@ in-memory state and demo data only:
   decision's refusals in the contract's order (404, 413, 422, 409) with its
   fixed texts. A confirmed card is "sent" after 0.6 s and answered ``done``.
 - A turn whose text holds "mail", "meeting" or "expired" is answered by
-  ``turn``: a ``connector`` part when the mail connector needs a sign-in,
-  else a ``confirm`` card (a mail with a long body, a meeting, or a card that
-  already expired). A stored ``confirm`` part is ``{type, id}`` and is
+  ``turn``: a meeting is a ``confirm`` card at once; otherwise a ``connector``
+  part when the mail connector needs a sign-in, else a ``confirm`` card (a
+  mail with a long body, or a card that already expired). A stored ``confirm`` part is ``{type, id}`` and is
   answered as ``{type, id, card: Card | null}`` by ``resolve_parts``. A confirm
   of a connector the user switched off meanwhile is 409 ``This request can no
   longer be sent.`` and the card ``failed``.
@@ -65,6 +65,13 @@ ENTRIES = [
 # the server's closed list of card actions (CARD_ACTIONS); "unknown" is a stored action its type does not declare
 CARD_ACTIONS = {"mail_send", "mail_send_reply", "mail_send_draft", "calendar_create_event", "calendar_update_event",
                 "calendar_cancel_event", "run_tool"}
+# a declined card's outcome text per action (mail and anything else: "Not sent")
+DECLINED_TEXTS = {
+    "calendar_create_event": "Not created: you chose not to create the meeting.",
+    "calendar_update_event": "Not changed: you chose not to change the meeting.",
+    "calendar_cancel_event": "Not cancelled: you kept the meeting.",
+    "run_tool": "Not run: you chose not to run it.",
+}
 KIND_STATUS = {"shared": "shared", "agent_tools": "agent_tools", "single_sign_on": "single_sign_on"}
 
 LONG_BODY = (
@@ -232,7 +239,8 @@ class ConnectorFake:
             if body["digest"] != c["digest"]:
                 return h.detail(409, CHANGED)
             if body["decision"] == "decline":
-                c.update(status="declined", decided_at=iso(now()), outcome={"code": "declined", "message": "Not sent: you chose not to send it."})
+                message = DECLINED_TEXTS.get(c["action"], "Not sent: you chose not to send it.")
+                c.update(status="declined", decided_at=iso(now()), outcome={"code": "declined", "message": message})
                 return h.send_json(200, self.card(c))
             if c["connector"]["id"] not in self.enabled:
                 # the user switched the connector off meanwhile: the row fails, the decision is refused
@@ -292,6 +300,12 @@ class ConnectorFake:
         if "legacy" in t:
             card = self.propose(conv_id, "unknown", "Request", "c-mail", [{"label": "Subject", "value": "An older request"}], "")
             return [("text", "This request cannot be sent any more."), ("confirm", card)]
+        if "meeting" in t:
+            card = self.propose(conv_id, "calendar_create_event", "Create meeting", "c-cal",
+                                [{"label": "Subject", "value": "Quarter review"}, {"label": "When", "value": "Tue 29 Dec 2026, 09:00 UTC to 09:30 UTC"},
+                                 {"label": "Attendees", "value": ["bob@example.test", "carol@example.test"]}, {"label": "Online meeting", "value": True}],
+                                "Agenda: the numbers of the quarter.")
+            return [("text", "I prepared the meeting. Check it on the card: nothing is sent until you confirm."), ("confirm", card)]
         with self.lock:
             mail = next(e for e in ENTRIES if e["id"] == "c-mail")
             status, _ = self.status(mail)
@@ -300,12 +314,6 @@ class ConnectorFake:
                     ("connector", {"connector_id": mail["id"], "name": mail["name"], "status": status if status != "not_enabled" else "needs_sign_in",
                                    "connector_type": mail["type"]}),
                     ("note", "Work mail could not be attached: it needs a sign-in.")]
-        if "meeting" in t:
-            card = self.propose(conv_id, "calendar_create_event", "Create meeting", "c-cal",
-                                [{"label": "Subject", "value": "Quarter review"}, {"label": "When", "value": "2026-12-29 10:00 to 10:30 (UTC+01:00)"},
-                                 {"label": "Attendees", "value": ["bob@example.test", "carol@example.test"]}, {"label": "Online meeting", "value": True}],
-                                "Agenda: the numbers of the quarter.")
-            return [("text", "I prepared the meeting. Check it on the card: nothing is sent until you confirm."), ("confirm", card)]
         card = self.propose(conv_id, "mail_send", "Send mail", "c-mail",
                             [{"label": "To", "value": ["bob@example.test"]}, {"label": "Cc", "value": ["carol@example.test"]},
                              {"label": "Subject", "value": "The numbers of the quarter"}],
