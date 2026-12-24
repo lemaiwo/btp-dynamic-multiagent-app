@@ -54,6 +54,7 @@ export async function runConnectorSections({ check, eq, dom }) {
       C.showsNotice(list.items[0]) && !C.showsNotice(list.items[4]) && !C.showsNotice({ ...list.items[0], type: 'mcp' }));
     check('the notice is the fixed text of the plan', C.TEXTS.notice === 'What you connect is read by the AI model: mail and calendar content can appear in answers and in this conversation\u2019s history. Nothing is sent or changed until you confirm it on a card.');
     check('sharedNames / sharesText: the other connectors of one sign-in', eq(C.sharedNames(list.items[0], list.items), ['Calendar']) && C.sharesText(['Calendar']) === 'Same sign-in as Calendar' && C.sharesText([]) === '');
+    check('sharedNames: an entry named by slug matches too', eq(C.sharedNames({ ...list.items[0], shares_sign_in: ['calendar'] }, list.items), ['Calendar']));
     const q = C.disconnectText(list.items[1], list.items);
     check('disconnectText: names every connector of the sign-in and how to withdraw the permission', q.text.startsWith('Calendar and Work mail share one sign-in') && q.text.includes(C.TEXTS.revoke_hint) && !q.text.includes(C.TEXTS.mcp_shared_key));
     check('disconnectText: an mcp connector says admin agents on the same server lose the sign-in too', C.disconnectText({ ...list.items[2], type: 'mcp', shares_sign_in: [] }, []).text.includes(C.TEXTS.mcp_shared_key));

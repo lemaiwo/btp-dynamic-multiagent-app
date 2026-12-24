@@ -5,10 +5,11 @@ TEST-ONLY, standard library only. Answers as the API contract of
 in-memory state and demo data only:
 
 - ``GET /my/connectors`` -> ``{limits: {enabled: 10}, connectors: [Item]}``
-  (an advanced entry only for a developer); ``PUT /my/connectors/{id}``
+  ordered by slug (an advanced entry only for a developer); ``PUT /my/connectors/{id}``
   ``{enabled: <strict bool>}`` -> Item (404 ``No such connector``, 409 ``You
   can enable at most 10 connectors``); ``DELETE /my/connectors/{id}/sign-in``
-  -> ``{disconnected: [id]}`` (every connector of the sign-in; their pending
+  -> ``{disconnected: [id]}`` (every visible connector of the sign-in, the one
+  asked for included; ``[]`` for an entry without a sign-in; their pending
   cards become ``expired`` / ``disconnected``).
 - ``GET /my/connectors/{id}/sign-in`` is a window, not an AJAX call: a page
   of the "example provider" that signs in after 3 seconds (the token is set
@@ -85,7 +86,8 @@ class ConnectorFake:
 
     # ---- the list ----
     def entries(self) -> list[dict]:
-        return [e for e in ENTRIES if e["audience"] == "everyone" or self.developer]
+        """The entries the caller may see, ordered by slug (as the backend answers)."""
+        return sorted((e for e in ENTRIES if e["audience"] == "everyone" or self.developer), key=lambda e: e["slug"])
 
     def entry(self, cid: str) -> dict | None:
         return next((e for e in self.entries() if e["id"] == cid), None)
@@ -141,7 +143,8 @@ class ConnectorFake:
                 return h.send_json(200, self.item(e))
         if len(parts) == 2 and parts[1] == "sign-in" and method == "DELETE":
             with self.lock:
-                ids = [o["id"] for o in self.entries() if e["key"] and o["key"] == e["key"]] or [e["id"]]
+                # every visible entry of the sign-in key, this one included; none for an entry without a sign-in
+                ids = [o["id"] for o in self.entries() if e["key"] and o["key"] == e["key"]]
                 if e["key"]:
                     self.tokens.pop(e["key"], None)
                 for c in self.cards.values():
@@ -157,7 +160,7 @@ class ConnectorFake:
             refusal = ("This connector is not available." if e is None else "Enable the connector first." if e["id"] not in self.enabled
                        else "This connector needs no sign-in." if e["kind"] != "personal" else None)
         if refusal:
-            page = f"<!doctype html><title>Sign-in</title><p>{refusal}</p>".encode()
+            page = f"<!doctype html><meta charset=utf-8><title>Cannot sign in</title><h1>Cannot sign in</h1><p>{refusal}</p>".encode()
             return h.send_bytes(400, page, "text/html; charset=utf-8")
         key = e["key"]
 

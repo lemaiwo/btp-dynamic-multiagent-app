@@ -132,7 +132,8 @@ export const showsNotice = (item) => !!item && item.status === 'needs_sign_in' &
 /** The names of the other connectors one sign-in serves (in the list's order). */
 export function sharedNames(item, items) {
   const ids = new Set(item?.shares_sign_in || []);
-  return (items || []).filter((i) => i.id !== item?.id && ids.has(i.id)).map((i) => i.name);
+  // the server may name the other entries by id or by slug: either matches
+  return (items || []).filter((i) => i.id !== item?.id && (ids.has(i.id) || ids.has(i.slug))).map((i) => i.name);
 }
 export function sharesText(names) {
   return names.length ? `Same sign-in as ${names.join(', ')}` : '';
