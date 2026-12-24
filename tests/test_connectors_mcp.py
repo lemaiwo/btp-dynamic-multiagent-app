@@ -16,6 +16,7 @@ import sys
 from pathlib import Path
 from typing import Annotated, Any
 
+import httpx
 import pytest
 from pydantic import Field
 from sqlalchemy import update
@@ -837,3 +838,44 @@ async def test_a_tool_gone_from_the_server_before_the_click_fails_not_found(serv
                                digest=cards[0]["digest"], advanced=False)
     assert card["status"] == "failed" and card["outcome"]["code"] == "not_found"
     assert server.calls == []
+
+
+# ---------------------------------------------------------------------------
+# Fix round 2: every schema string, a bounded session exit
+# ---------------------------------------------------------------------------
+def test_every_string_of_a_schema_is_cleaned():
+    bidi = "a\u202eb\x07c"
+    cleaned = mt.mx.clean_schema({
+        "type": "object",
+        "properties": {"x": {"type": "string", "enum": [bidi], "default": bidi,
+                             "const": bidi, "examples": [bidi], "pattern": bidi,
+                             "description": bidi}},
+        "required": ["x"]})
+    prop = cleaned["properties"]["x"]
+    for key in ("default", "const", "pattern", "description"):
+        assert prop[key] == "abc", key
+    assert prop["enum"] == ["abc"] and prop["examples"] == ["abc"]
+    assert cleaned["required"] == ["x"]
+
+
+def test_a_property_name_the_rule_would_change_leaves_the_tool_out():
+    assert mt.mx.clean_schema({"type": "object",
+                               "properties": {"x\u202e": {"type": "string"}}}) is None
+    assert mt.mx.clean_schema({"type": "object", "properties": {
+        "x": {"type": "object", "properties": {"in\x07ner": {"type": "string"}}}}}) is None
+
+
+async def test_a_session_exit_that_hangs_is_bounded(monkeypatch):
+    monkeypatch.setattr(mt, "EXIT_SECONDS", 0.2)
+
+    class Hanging:
+        http_client = httpx.AsyncClient()
+
+        async def __aexit__(self, *_a):
+            await asyncio.sleep(30)
+
+    server = Hanging()
+    started = asyncio.get_running_loop().time()
+    await mt._close(server, True)
+    assert asyncio.get_running_loop().time() - started < 5
+    assert server.http_client.is_closed

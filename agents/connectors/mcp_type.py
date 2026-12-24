@@ -97,6 +97,10 @@ TIMEOUT_SECONDS = 30.0
 # The read timeout of one tools/call: below the confirmation executor's own
 # deadline (``confirmations.EXECUTE_SECONDS``), so our answer is the one used.
 CALL_TIMEOUT_SECONDS = 50.0
+# How long closing a session may take: the exit runs in the task that entered
+# the session (anyio's cancel scopes demand it), bounded so a server that
+# never answers the close cannot hold the executor or the turn.
+EXIT_SECONDS = 5.0
 
 
 class NoUserToken(Exception):
@@ -304,7 +308,8 @@ async def build_toolset(ctx: Any) -> AbstractToolset:
 async def _close(server: PerRunMCPServer, entered: bool) -> None:
     try:
         if entered:
-            await server.__aexit__(None, None, None)
+            async with asyncio.timeout(EXIT_SECONDS):
+                await server.__aexit__(None, None, None)
     except Exception as exc:  # noqa: BLE001 - the outcome is already known
         logger.warning("connectors: closing an MCP session failed (%s)", type(exc).__name__)
     finally:

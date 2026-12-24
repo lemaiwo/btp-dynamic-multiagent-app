@@ -86,21 +86,35 @@ def description(text: Any, *, confirm: bool) -> str:
 
 
 def _walk(value: Any, depth: int) -> Any:
+    """Every string at every depth cleaned by :func:`plain` (a description or
+    title also cut to :data:`DESCRIPTION_MAX`): enum, default, const, examples
+    and pattern values come from the server as much as a description does. A
+    key the rule would change is refused, never rewritten: it may be a
+    property name, which the server would no longer recognise."""
     if depth > SCHEMA_DEPTH:
         raise ValueError("depth")
     if isinstance(value, dict):
-        return {k: (plain(v)[:DESCRIPTION_MAX] if k in _TEXT_KEYS and isinstance(v, str)
-                    else _walk(v, depth + 1))
-                for k, v in value.items()}
+        out: dict[str, Any] = {}
+        for key, item in value.items():
+            if not isinstance(key, str) or plain(key) != key:
+                raise ValueError("key")
+            if key in _TEXT_KEYS and isinstance(item, str):
+                out[key] = plain(item)[:DESCRIPTION_MAX]
+            else:
+                out[key] = _walk(item, depth + 1)
+        return out
     if isinstance(value, list):
-        return [_walk(v, depth + 1) for v in value]
+        return [_walk(item, depth + 1) for item in value]
+    if isinstance(value, str):
+        return plain(value)
     return value
 
 
 def clean_schema(schema: Any) -> dict[str, Any] | None:
-    """The parameter schema with every description and title cleaned and cut;
-    None when it is no object, too deep or over :data:`SCHEMA_MAX` characters
-    (its tool is then left out)."""
+    """The parameter schema with every string cleaned (descriptions and titles
+    also cut); None when it is no object, too deep, holds a key the cleaning
+    would change or is over :data:`SCHEMA_MAX` characters (its tool is then
+    left out)."""
     if not isinstance(schema, dict):
         return None
     try:
