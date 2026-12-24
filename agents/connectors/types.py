@@ -315,6 +315,29 @@ class McpType(BaseType):
     def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
         return (MCP_RUN_ACTION,)
 
+    # Toolset, card, re-check and executor: agents.connectors.mcp_type
+    # (imported here, at the call: it loads the model layer).
+    def build_toolset(self, context: Any) -> Any:
+        from agents.connectors import mcp_type
+
+        return mcp_type.build_toolset(context)
+
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        from agents.connectors import mcp_type
+
+        return mcp_type.card(action, args)
+
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None:
+        from agents.connectors import mcp_type
+
+        return mcp_type.recheck(action, args, config)
+
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
+        from agents.connectors import mcp_type
+
+        return await mcp_type.execute(action, args, context)
+
 
 class AgentToolsType(BaseType):
     name = "agent_tools"
