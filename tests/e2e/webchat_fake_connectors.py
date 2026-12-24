@@ -261,12 +261,15 @@ class ConnectorFake:
         if action not in CARD_ACTIONS and action != "unknown":
             raise ValueError("not an action of the closed list")
         e = next(x for x in ENTRIES if x["id"] == entry_id)
+        # the connector type's own account: the user's mailbox for personal mail and calendar,
+        # "" otherwise (a shared mcp entry has no account that could honestly be shown)
+        account = ACCOUNT if e["type"] in ("outlook_mail", "outlook_calendar", "gmail") and e["kind"] == "personal" else ""
         t = now()
         cid = str(uuid.uuid4())
         canon = json.dumps([action, entry_id, fields, body], sort_keys=True)
         c = {"id": cid, "conversation_id": conv_id, "connector": {"id": e["id"], "name": e["name"], "type": e["type"]},
              "connector_type": e["type"], "action": action,
-             "title": title, "account": ACCOUNT, "fields": fields, "body": body, "status": "pending", "outcome": None,
+             "title": title, "account": account, "fields": fields, "body": body, "status": "pending", "outcome": None,
              "created_at": iso(t - timedelta(minutes=31) if expired else t), "expires_at": iso(t - timedelta(minutes=1) if expired else t + timedelta(minutes=30)),
              "decided_at": None, "digest": hashlib.sha256(canon.encode()).hexdigest()}
         with self.lock:
