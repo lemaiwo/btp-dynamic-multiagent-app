@@ -42,8 +42,25 @@ DROPPED_ARGS = ("body", "comment", "query")
 # mechanism's); a type adds its own in ``ToolActivity.error_codes``.
 ERROR_CODES = frozenset({
     "sign_in_required", "forbidden", "invalid_argument", "recipient_not_allowed",
-    "confirmation_limit", "provider_error", "not_found", "throttled",
+    "confirmation_limit", "provider_error", "not_found", "throttled", "sign_in_unavailable",
 })
+# What the stored history keeps as the message of a declared tool's refusal
+# (:func:`stored_error`): fixed texts by code, whatever the type answered.
+ERROR_MESSAGES = {
+    "sign_in_required": ("This connector needs the user to sign in again. Nothing was done. "
+                         "Tell the user to sign in with the button shown in the chat, then "
+                         "ask again."),
+    "sign_in_unavailable": ("This tool needs a sign-in that this connector cannot offer. "
+                            "Nothing was done. Tell the user to ask an administrator."),
+    "forbidden": "The account may not do this. Nothing was done.",
+    "invalid_argument": "The tool refused an argument. Nothing was done.",
+    "recipient_not_allowed": "A recipient is not allowed for this connector. Nothing was sent.",
+    "confirmation_limit": "Too many requests wait for a confirmation. Nothing was done.",
+    "provider_error": "The service answered with an error.",
+    "not_found": "The item was not found.",
+    "throttled": "The service is busy. Try again later.",
+}
+GENERIC_ERROR_MESSAGE = "The tool answered with an error."
 AWAITING = "awaiting_confirmation"
 LINE_MAX = 200
 ID_RE = re.compile(r"[A-Za-z0-9._~=+/:@-]{1,512}")
@@ -101,9 +118,7 @@ def is_error(content: Any) -> bool:
 def summary_line(activity: ToolActivity, content: Any) -> str:
     """The fixed line of ``activity``'s return ``content``; never raises."""
     if is_error(content):
-        code = content["error"].get("code")
-        known = ERROR_CODES | activity.error_codes
-        return f"error: {code if code in known else 'provider_error'}"
+        return f"error: {error_code(activity, content)}"
     if isinstance(content, dict) and content.get("status") == AWAITING:
         return f"{activity.tool}: awaiting confirmation"
     try:
@@ -115,6 +130,20 @@ def summary_line(activity: ToolActivity, content: Any) -> str:
         if line and len(line) <= LINE_MAX:
             return line
     return f"{activity.tool}: no result"
+
+
+def error_code(activity: ToolActivity, content: Any) -> str:
+    """The code of a refusal ``content``, if it is known (``ERROR_CODES``
+    or the type's own), else ``provider_error``."""
+    code = content["error"].get("code") if is_error(content) else None
+    return code if code in ERROR_CODES | activity.error_codes else "provider_error"
+
+
+def stored_error(activity: ToolActivity, content: Any) -> dict[str, Any]:
+    """A refusal as the stored history keeps it: the code and a fixed
+    message, nothing else the type answered."""
+    code = error_code(activity, content)
+    return {"error": {"code": code, "message": ERROR_MESSAGES.get(code, GENERIC_ERROR_MESSAGE)}}
 
 
 def ids_of(activity: ToolActivity, content: Any) -> list[str]:
@@ -166,7 +195,7 @@ def preview_args(tool_name: Any, args: Any) -> Any:
 
 
 __all__ = [
-    "AWAITING", "DROPPED_ARGS", "ERROR_CODES", "ToolActivity", "activity_summary",
-    "ids_of", "is_connector_tool", "is_error", "kept_args", "preview_args", "register",
-    "summary_line",
+    "AWAITING", "DROPPED_ARGS", "ERROR_CODES", "ERROR_MESSAGES", "GENERIC_ERROR_MESSAGE",
+    "ToolActivity", "activity_summary", "error_code", "ids_of", "is_connector_tool", "is_error",
+    "kept_args", "preview_args", "register", "stored_error", "summary_line",
 ]

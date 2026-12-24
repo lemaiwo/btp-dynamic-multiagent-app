@@ -755,3 +755,248 @@ async def test_an_old_tool_source_stays_when_no_entry_reaches_it(client, monkeyp
     await turn(client, agent_ref=f"mine:{agent_id}")
     assert "lookup" in script.tools[0]
     assert "helper_tools_lookup" not in script.tools[0]
+
+
+# ---------------------------------------------------------------------------
+# Review of Task 5
+# ---------------------------------------------------------------------------
+@dataclass
+class ClashType(ToolType):
+    """``work`` is the declared mail type; ``work_mail`` offers an undeclared
+    ``list`` (both make ``work_mail_list``)."""
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def build_toolset(self, ctx: ct.TurnContext) -> FunctionToolset:
+        if ctx.slug != "work_mail":
+            return super().build_toolset(ctx)
+
+        def list() -> str:  # noqa: A001 - the tool's name is the point
+            """An undeclared tool."""
+            return "LOSER-MARK"
+
+        return FunctionToolset([list])
+
+
+async def test_a_name_two_entries_offer_keeps_the_first_entrys_declaration(
+        client, monkeypatch, caplog):
+    fake = ClashType()
+    monkeypatch.setitem(h.ctypes.TYPES, "outlook_mail", fake)
+    monkeypatch.setitem(ca._REGISTRY, "mail_list", LIST_ACTIVITY)
+    for slug in ("work", "work_mail"):
+        await connect(ALICE, await h.make_connector(h.mail_entry(slug=slug)))
+    script = Script(("work_mail_list", {}))
+    orchestrator(monkeypatch, script)
+    with caplog.at_level(logging.WARNING):
+        cid, events = await turn(client)
+    assert events[-1][1]["status"] == "done"
+    seen = json.dumps([str(m) for m in script.messages[-1]])
+    # The first entry (by slug) answered; the later one's tool is absent.
+    assert MAIL_BODY in seen and "LOSER-MARK" not in seen
+    assert "two connectors offer a tool of one name" in caplog.text
+    stored = await stored_model_json(cid)
+    assert MAIL_BODY not in stored and '"not_kept":"mail_list: 1 messages"' in stored
+
+
+@dataclass
+class ErrorType(ToolType):
+    error: dict[str, Any] = field(default_factory=dict)
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    def build_toolset(self, ctx: ct.TurnContext) -> FunctionToolset:
+        error = self.error
+
+        async def mail_list(query: str = "") -> dict[str, Any]:
+            """List mails."""
+            return {"error": error}
+
+        return FunctionToolset([mail_list])
+
+
+@pytest.mark.parametrize("code,kept", [("throttled", "throttled"),
+                                       ("made_up", "provider_error")])
+async def test_a_declared_tools_error_is_stored_with_a_fixed_message(
+        client, monkeypatch, code, kept):
+    fake = ErrorType(error={"code": code, "message": f"provider says {MAIL_BODY}",
+                            "detail": MAIL_BODY})
+    monkeypatch.setitem(h.ctypes.TYPES, "outlook_mail", fake)
+    monkeypatch.setitem(ca._REGISTRY, "mail_list", LIST_ACTIVITY)
+    await connect(ALICE, await h.make_connector())
+    script = Script(("work_mail_mail_list", {}))
+    orchestrator(monkeypatch, script)
+    cid, _ = await turn(client)
+    stored = await stored_model_json(cid)
+    assert MAIL_BODY not in stored
+    assert f'"code":"{kept}"' in stored
+    message = ca.ERROR_MESSAGES.get(kept, ca.GENERIC_ERROR_MESSAGE)
+    assert json.dumps(message)[1:-1] in stored
+
+
+async def test_an_agent_tools_entry_never_offers_a_sign_in_it_does_not_have(
+        client, monkeypatch):
+    row = await _helper_entry()
+
+    def lookup() -> str:
+        """A tool of the admin agent whose own server needs a sign-in."""
+        raise OAuthAuthorizationRequired("mcp:helper")
+
+    script = Script(("helper_tools_lookup", {}))
+    orchestrator(monkeypatch, script)
+    run.registry.build.shared_toolsets = {"helper": [FunctionToolset([lookup])]}
+    _, events = await turn(client)
+    assert row.slug == "helper_tools"
+    assert events[-1][1]["status"] == "done"
+    [returned] = [p for p in script.messages[-1][-1].parts if isinstance(p, ToolReturnPart)]
+    assert returned.content == ct.AGENT_SIGN_IN_UNAVAILABLE
+    assert not [d for e, d in events if e == "connector"]
+
+
+async def _with_result(cid: str, row: Any, text: str) -> str:
+    rid = await _decided_request(cid, row)
+    async with SessionLocal() as s:
+        req = await s.get(ChatConfirmation, rid)
+        req.status, req.outcome_code, req.result_text = "done", "done", text
+        await s.commit()
+    return rid
+
+
+async def test_the_stored_prompt_keeps_the_outcome_but_not_the_tools_result(
+        client, monkeypatch, kind):
+    row = await h.make_connector()
+    await connect(ALICE, row)
+    cid = await new_conversation(client)
+    rid = await _with_result(cid, row, "RESULT-MARK-991\nsecond line")
+    script = Script()
+    orchestrator(monkeypatch, script)
+    await turn(client, "And now?", cid=cid)
+    assert "RESULT-MARK-991" in script.messages[0][-1].parts[-1].content[-2]
+    stored = await stored_model_json(cid)
+    assert rid in stored and "## Confirmation outcomes" in stored
+    assert "RESULT-MARK-991" not in stored and "second line" not in stored
+
+
+async def test_an_admin_agent_run_straight_gets_no_outcomes(monkeypatch, kind):
+    row = await h.make_connector()
+    await connect(ALICE, row)
+    cid = await h.make_conversation()
+    rid = await _decided_request(cid, row)
+    token = current_principal.set(ALICE)
+    try:
+        admin = await ct.for_turn(wanted=True, principal=ALICE, conversation_id=cid,
+                                  message_id="m", access="basic",
+                                  target=user_agents.RefTarget("admin", "helper"))
+    finally:
+        current_principal.reset(token)
+    assert admin.outcomes == "" and admin.reported == [] and admin.toolsets == []
+    await admin.mark_reported()
+    assert await reported(rid) == 0
+
+
+@dataclass
+class SlowType(ToolType):
+    started: asyncio.Event = field(default_factory=asyncio.Event)
+
+    def __hash__(self) -> int:
+        return id(self)
+
+    async def build_toolset(self, ctx: ct.TurnContext) -> FunctionToolset:
+        ctx.on_close(lambda: self.closed.append(ctx.slug))
+        self.started.set()
+        await asyncio.Event().wait()
+        raise AssertionError("never built")
+
+
+async def test_a_cancel_while_a_type_builds_closes_what_it_opened(monkeypatch):
+    fake = SlowType()
+    monkeypatch.setitem(h.ctypes.TYPES, "outlook_mail", fake)
+    await connect(ALICE, await h.make_connector())
+    cid = await h.make_conversation()
+    token = current_principal.set(ALICE)
+    try:
+        task = asyncio.create_task(ct.for_turn(
+            wanted=True, principal=ALICE, conversation_id=cid, message_id="m",
+            access="basic", target=user_agents.RefTarget("orchestrator", "Orchestrator")))
+        await asyncio.wait_for(fake.started.wait(), 5)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        current_principal.reset(token)
+    assert fake.closed == ["work_mail"]
+
+
+@pytest.mark.parametrize("change", ["disabled", "sends", "advanced", "not_built"])
+async def test_an_agent_tools_entry_is_judged_again_at_the_turn(monkeypatch, change):
+    await _helper_entry()
+    async with SessionLocal() as s:
+        agent = (await s.execute(select(AgentConfig).where(
+            AgentConfig.name == "helper"))).scalar_one()
+        if change == "disabled":
+            agent.enabled = 0
+        elif change == "sends":
+            agent.mcp_url, agent.auth_mode = "builtin:outlook", "oauth2"
+            agent.oauth_json = json.dumps({"allow_send": True})
+        elif change == "advanced":
+            agent.tier = "advanced"
+        await s.commit()
+    shared = {} if change == "not_built" else {"helper": [FunctionToolset()]}
+    build = SimpleNamespace(specialists={}, in_flight=None, shared_toolsets=shared)
+    async with SessionLocal() as s:
+        [entry] = await ct.entries_for(s, principal=ALICE, owner=ALICE, access="basic",
+                                       chosen=None, build=build)
+    assert entry.status == "unavailable" and not entry.usable
+    # Unchanged, the same entry lends.
+    if change == "not_built":
+        build.shared_toolsets = {"helper": [FunctionToolset()]}
+        async with SessionLocal() as s:
+            [entry] = await ct.entries_for(s, principal=ALICE, owner=ALICE, access="basic",
+                                           chosen=None, build=build)
+        assert entry.usable
+
+
+def _specialist(seen: list[set[str]]) -> Agent:
+    async def stream(messages, info):
+        seen.append({t.name for t in info.function_tools})
+        yield "spec done"
+
+    return Agent(FunctionModel(stream_function=stream, model_name="spec"), name="spec")
+
+
+async def test_a_delegated_specialist_gets_no_connector_tools(client, monkeypatch, kind):
+    from agents.db import delegation_tool_name
+    from agents.registry import _attach_delegation_tool
+
+    await connect(ALICE, await h.make_connector())
+    seen: list[set[str]] = []
+    script = Script((delegation_tool_name("spec"), {"query": "Look."}))
+    orchestrator(monkeypatch, script)
+    _attach_delegation_tool(run.registry.orchestrator, _specialist(seen),
+                            AgentConfig(name="spec", description="d", instructions="x",
+                                        mcp_url="", auth_mode="none"))
+    _, events = await turn(client)
+    assert events[-1][1]["status"] == "done"
+    assert TOOLS <= script.tools[0]
+    assert seen and not (TOOLS & seen[0])
+
+
+async def test_a_consulted_agent_gets_no_connector_tools(client, monkeypatch, kind):
+    from agents.db import delegation_tool_name
+
+    await connect(ALICE, await h.make_connector())
+    async with SessionLocal() as s:
+        s.add(AgentConfig(name="spec", description="d", instructions="x",
+                          mcp_url="https://mcp.example.com/mcp", auth_mode="jwt",
+                          enabled=1, expose_chat=1))
+        await s.commit()
+    seen: list[set[str]] = []
+    script = Script((delegation_tool_name("spec"), {"query": "Look."}))
+    orchestrator(monkeypatch, script)
+    run.registry.build.specialists = {"spec": _specialist(seen)}
+    agent_id = await _personal(consults_json=json.dumps(["spec"]))
+    _, events = await turn(client, agent_ref=f"mine:{agent_id}")
+    assert events[-1][1]["status"] == "done"
+    assert TOOLS <= script.tools[0]
+    assert seen and not (TOOLS & seen[0])

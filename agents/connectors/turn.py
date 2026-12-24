@@ -30,13 +30,17 @@ entries only, see below):
   (``work_mail_mail_send``), behind :class:`_Guarded`: a sign-in that fails
   while the tools are listed leaves the entry without tools, one that fails
   in a call is the tool error ``sign_in_required``; either emits the entry's
-  ``connector`` part once and the turn goes on. Two entries' tools of the same
-  prefixed name: the later one (by slug) is left out (:class:`_Connectors`);
+  ``connector`` part once and the turn goes on. An ``agent_tools`` entry has no
+  sign-in: a server of its agent that needs one is the tool error
+  ``sign_in_unavailable`` and no part. Two entries' tools of the same prefixed
+  name: the later one (by slug) is left out and its name maps to the kept
+  tool's entry only (:class:`_Connectors`);
 * the ``## Connectors`` block in the instructions (:func:`instructions_block`:
   slug, name, description and status as data between ``<connectors>`` tags,
   the tag neutralised in the text, and the fixed lines);
 * the confirmation outcomes block (``confirm_outcomes.outcomes_block``) in the
-  USER prompt right before the user's text; its rows are marked reported
+  USER prompt right before the user's text (never for an admin agent run
+  straight, which gets nothing here); its rows are marked reported
   (:meth:`ConnectorTurn.mark_reported`) only after the turn was stored.
 
 **Sending** goes through ``confirmations.propose`` with the turn's
@@ -47,8 +51,15 @@ assistant message, the recorder's ``confirm``): the type's tool gets it as
 **What the turn stores** (:meth:`ConnectorTurn.stored`): of a tool a type
 declares in ``activity`` (mail, calendar), the return as ``{"not_kept":
 <the fixed line>, "ids": [...]}`` and the call's arguments without its
-``dropped_args`` (``body``, ``comment``, ``query``); a refused call's argument
-errors as a fixed text. Chained after the memory's ``stored``.
+``dropped_args`` (``body``, ``comment``, ``query``); its refusal as the code
+and the fixed message of ``activity.ERROR_MESSAGES``, nothing else the type
+answered; a refused call's argument errors as a fixed text; the outcomes block
+without the tools' result texts (``OutcomesBlock.stored``). The return of a
+tool no type declares (a generic ``mcp`` server's) is stored as any tool
+return. Chained after the memory's ``stored``.
+
+**Cancel**: a cancel while a type builds its toolset closes what the types
+opened so far before it goes on.
 
 **A personal agent** (``user_agents.build_personal_agent``, built after this
 turn's connectors): its deep sub-agents get the entries of type
@@ -88,6 +99,7 @@ from pydantic_ai.messages import (
     RetryPromptPart,
     ToolCallPart,
     ToolReturnPart,
+    UserPromptPart,
 )
 from pydantic_ai.toolsets import AbstractToolset, CombinedToolset, PrefixedToolset, WrapperToolset
 from pydantic_ai.toolsets.combined import _CombinedToolsetTool
@@ -114,11 +126,12 @@ _RESERVED_SLUG = re.compile(r"delegate(?:_.*)?")
 _TAG = re.compile(r"<\s*/?\s*connectors", re.IGNORECASE)
 _CONFLICT = re.compile(r"conflicts with existing tool.*'([^']+)'", re.DOTALL)
 
-SIGN_IN_REQUIRED = {"error": {
-    "code": "sign_in_required",
-    "message": ("This connector needs the user to sign in again. Nothing was done. Tell "
-                "the user to sign in with the button shown in the chat, then ask again."),
-}}
+SIGN_IN_REQUIRED = {"error": {"code": "sign_in_required",
+                              "message": ca.ERROR_MESSAGES["sign_in_required"]}}
+# An agent_tools entry has no sign-in of its own: a server of the lent agent
+# that needs one is a dead end for this connector, never its "Sign in" part.
+AGENT_SIGN_IN_UNAVAILABLE = {"error": {"code": "sign_in_unavailable",
+                                       "message": ca.ERROR_MESSAGES["sign_in_unavailable"]}}
 NOT_KEPT_ARGS = "The arguments of this connector tool call were refused."
 NOTE_LEAD = "Not available in this answer: "
 NOTE_REASONS = {
@@ -323,15 +336,18 @@ class _Guard:
     names: dict[str, str] = field(default_factory=dict)  # prefixed -> raw tool name
     failed: bool = False
     noted: bool = False
+    lends: bool = False  # an agent_tools entry: no sign-in to offer
 
     def sign_in(self) -> None:
+        if self.lends:
+            return
         if not self.noted:
             self.noted = True
             self.emit_part(dict(self.part))
 
     def fail(self, step: str, exc: Exception) -> None:
         self.failed = True
-        if needs_sign_in(exc):
+        if needs_sign_in(exc) and not self.lends:
             self.sign_in()
         else:
             logger.warning("connectors: %s of connector '%s' failed (%s)", step, self.slug,
@@ -388,6 +404,8 @@ class _Guarded(WrapperToolset):
         except Exception as exc:
             if not needs_sign_in(exc):
                 raise
+            if self.guard.lends:
+                return dict(AGENT_SIGN_IN_UNAVAILABLE)
             self.guard.sign_in()
             return SIGN_IN_REQUIRED
 
@@ -405,6 +423,11 @@ class _Connectors(CombinedToolset):
                 if name in tools:
                     logger.warning("connectors: two connectors offer a tool of one name; "
                                    "the second is left out")
+                    # Its name maps to the kept tool's entry, never to this one.
+                    guard = getattr(toolset, "guard", None)
+                    kept = getattr(tools[name].source_toolset, "guard", None)
+                    if guard is not None and guard is not kept:
+                        guard.names.pop(name, None)
                     continue
                 tools[name] = _CombinedToolsetTool(
                     toolset=tool.toolset, tool_def=tool.tool_def, max_retries=tool.max_retries,
@@ -424,6 +447,7 @@ class ConnectorTurn:
     toolsets: list[Any] = field(default_factory=list)
     instructions: str | None = None
     outcomes: str = ""
+    outcomes_stored: str = ""  # the block without the tools' result texts
     reported: list[str] = field(default_factory=list)
     guards: list[_Guard] = field(default_factory=list)
     closers: list[Callable[[], Any]] = field(default_factory=list)
@@ -453,7 +477,8 @@ class ConnectorTurn:
                 raise
         logger.warning("connectors: agent '%s' has a tool named like a connector tool; this "
                        "turn runs without connectors", agent)
-        return await call(replace(INACTIVE, outcomes=self.outcomes))
+        return await call(replace(INACTIVE, outcomes=self.outcomes,
+                                  outcomes_stored=self.outcomes_stored))
 
     def _clash(self, exc: BaseException) -> bool:
         if isinstance(exc, BaseExceptionGroup):
@@ -469,8 +494,17 @@ class ConnectorTurn:
         return tool_name in self._names() and ca.is_error(content)
 
     def _names(self) -> dict[str, tuple[str, dict[str, ca.ToolActivity]]]:
-        return {name: (raw, guard.activities) for guard in self.guards
-                for name, raw in guard.names.items()}
+        """Prefixed name -> (raw name, declarations) of the tools the turn
+        kept. Should two entries still claim a name, a declared tool wins
+        (the stored copy then keeps less, never more)."""
+        out: dict[str, tuple[str, dict[str, ca.ToolActivity]]] = {}
+        for guard in self.guards:
+            for name, raw in guard.names.items():
+                held = out.get(name)
+                if held is not None and held[1].get(held[0]) is not None:
+                    continue
+                out[name] = (raw, guard.activities)
+        return out
 
     # -- what is stored ---------------------------------------------------
     def stored(self, messages: list[ModelMessage]) -> list[ModelMessage]:
@@ -478,16 +512,25 @@ class ConnectorTurn:
         declared tool's return, none of its dropped arguments. A new message
         where something changed; every other message is the original."""
         names = self._names()
-        if not names:
+        if not names and not self.outcomes:
             return messages
         out: list[ModelMessage] = []
         for message in messages:
             if isinstance(message, (ModelRequest, ModelResponse)):
-                parts = [_kept(p, names) for p in message.parts]
+                parts = [self._outcomes_kept(_kept(p, names)) for p in message.parts]
                 if any(a is not b for a, b in zip(parts, message.parts)):
                     message = replace(message, parts=parts)
             out.append(message)
         return out
+
+    def _outcomes_kept(self, part: Any) -> Any:
+        """The user prompt with the outcomes block as it is stored (no
+        tool's result text)."""
+        if self.outcomes and isinstance(part, UserPromptPart) \
+                and not isinstance(part.content, str) and self.outcomes in part.content:
+            return replace(part, content=[self.outcomes_stored if i == self.outcomes else i
+                                          for i in part.content])
+        return part
 
     async def mark_reported(self) -> None:
         """The outcomes the model was shown are reported (after the turn was
@@ -525,8 +568,9 @@ def _kept(part: Any, names: dict[str, tuple[str, dict[str, ca.ToolActivity]]]) -
         return replace(part, args=_dropped(activity, part.args))
     if isinstance(part, ToolReturnPart) and not activity.keep_return:
         content = part.content
-        if ca.is_error(content) or (isinstance(content, dict)
-                                    and content.get("status") == ca.AWAITING):
+        if ca.is_error(content):
+            return replace(part, content=ca.stored_error(activity, content))
+        if isinstance(content, dict) and content.get("status") == ca.AWAITING:
             return part
         return replace(part, content={"not_kept": ca.summary_line(activity, content),
                                       "ids": ca.ids_of(activity, content)})
@@ -567,19 +611,35 @@ async def for_turn(*, wanted: bool, principal: str, conversation_id: str, messag
                    emit_note: Callable[[str], None] = lambda _t: None) -> ConnectorTurn:
     """The connectors of one turn, or :data:`INACTIVE` (see the module). A
     failure to read them is logged by class and the turn runs without."""
-    if not wanted or not signin.connectors_enabled():
+    if not wanted or not signin.connectors_enabled() or not wants_connectors(target):
         return INACTIVE
     owner = signin.token_owner()
     try:
         async with SessionLocal() as db:
             block = await co.outcomes_block(db, conversation_id, principal)
-            entries = (await entries_for(db, principal=principal, owner=owner, access=access,
-                                         chosen=chosen_ids(target), build=build)
-                       if wants_connectors(target) else [])
+            entries = await entries_for(db, principal=principal, owner=owner, access=access,
+                                        chosen=chosen_ids(target), build=build)
     except Exception as exc:  # noqa: BLE001
         logger.warning("connectors: not available for this turn (%s)", type(exc).__name__)
         return INACTIVE
-    turn = ConnectorTurn(outcomes=block.text, reported=list(block.ids))
+    turn = ConnectorTurn(outcomes=block.text, outcomes_stored=block.stored,
+                         reported=list(block.ids))
+    try:
+        await _attach(turn, entries, principal=principal, owner=owner, access=access,
+                conversation_id=conversation_id, message_id=message_id, build=build,
+                emit_confirm=emit_confirm, emit_part=emit_part, emit_note=emit_note)
+    except BaseException:
+        # A cancel while a type built its toolset: close what it opened.
+        await asyncio.shield(turn.aclose())
+        raise
+    return turn
+
+
+async def _attach(turn: ConnectorTurn, entries: list[Entry], *, principal: str,
+                  owner: str | None, access: str, conversation_id: str, message_id: str,
+                  build: Any, emit_confirm: Callable[[dict[str, Any]], None],
+                  emit_part: Callable[[dict[str, Any]], None],
+                  emit_note: Callable[[str], None]) -> None:
     propose = cf.ProposeContext(principal=principal, conversation_id=conversation_id,
                                 message_id=message_id, emit=emit_confirm)
     attached: list[Entry] = []
@@ -616,7 +676,8 @@ async def for_turn(*, wanted: bool, principal: str, conversation_id: str, messag
         guard = _Guard(slug=entry.row.slug,
                        part={**part, "status": "sign_in_expired"},
                        emit_part=emit_part,
-                       activities={a.tool: a for a in getattr(entry.type, "activity", ())})
+                       activities={a.tool: a for a in getattr(entry.type, "activity", ())},
+                       lends=entry.row.type == "agent_tools")
         turn.guards.append(guard)
         toolset = _Guarded(PrefixedToolset(inner, entry.row.slug), guard=guard)
         guarded.append(toolset)
@@ -631,7 +692,6 @@ async def for_turn(*, wanted: bool, principal: str, conversation_id: str, messag
     turn.sub_toolsets = [_Connectors(lending)] if lending else []
     turn.lent = frozenset(lent)
     turn.instructions = instructions_block(attached, missing)
-    return turn
 
 
 async def context_items(principal: str, access: str, target: Any,
