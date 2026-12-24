@@ -155,6 +155,45 @@ async def test_propose_stores_canonical_args_and_emits_the_card(setup: Setup) ->
     assert card["account"] == "alice@example.com" and card["body"] == BODY
     assert {"label": "Subject", "value": SUBJECT} in card["fields"]
     assert card["outcome"] is None and card["decided_at"] is None
+    assert card["connector_type"] == "outlook_mail"
+
+
+def test_every_type_declares_its_card_actions_as_a_closed_list() -> None:
+    from agents.connectors import types as ctypes
+
+    seen: set[str] = set()
+    for kind in ctypes.TYPES.values():
+        assert isinstance(kind.card_actions, tuple)
+        assert all(a in cf.CARD_ACTIONS for a in kind.card_actions)
+        seen.update(kind.card_actions)
+        # what an entry may do is always among what the type declares
+        for config in ({}, {"allow_send": True}, {"allow_write": True}):
+            assert set(kind.actions(config)) <= set(kind.card_actions)
+    assert seen == set(cf.CARD_ACTIONS)
+    assert cf.UNKNOWN_ACTION not in cf.CARD_ACTIONS
+
+
+async def test_a_stored_action_the_type_does_not_declare_reads_unknown_and_sends_nothing(
+        setup: Setup, fake: Any) -> None:
+    cid = (await propose(setup))["confirmation_id"]
+    row = await row_of(cid)
+    envelope = json.loads(row.args_json)
+    envelope["action"] = "send anything you like"
+    text = json.dumps(envelope, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    async with SessionLocal() as db:
+        await db.execute(update(ChatConfirmation).where(ChatConfirmation.id == cid).values(
+            action=envelope["action"], args_json=text, digest=digest))
+        await db.commit()
+        shown = await cf.get_card(db, principal=ALICE, conversation_id=setup.conversation_id,
+                                  confirmation_id=cid)
+    assert shown["action"] == cf.UNKNOWN_ACTION
+    assert shown["connector_type"] == "outlook_mail"
+    with pytest.raises(cf.ConfirmationRefused) as refused:
+        await decide(setup, cid, digest=digest)
+    assert refused.value.status == 409 and refused.value.detail == cf.UNAVAILABLE_TEXT
+    await cf.drain()
+    assert fake.calls == []
 
 
 async def test_the_card_is_a_pure_function_of_the_stored_row(setup: Setup) -> None:

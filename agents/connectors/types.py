@@ -45,6 +45,10 @@ CALENDAR_WRITE_ACTIONS = (
 # A generic MCP tool not in ``direct_tools``: one action, the tool's name
 # goes into the stored arguments (card title "Run <tool>").
 MCP_RUN_ACTION = "run_tool"
+# Every action a confirmation card can carry: the closed list the web chat
+# chooses its button label from. Each type declares its part in
+# ``card_actions``; ``actions(config)`` is always a subset of it.
+CARD_ACTIONS = (*MAIL_SEND_ACTIONS, *CALENDAR_WRITE_ACTIONS, MCP_RUN_ACTION)
 
 _LATER = "filled by a later task of the connector library plan"
 
@@ -70,6 +74,7 @@ class ConnectorType(Protocol):
 
     name: str
     label: str
+    card_actions: tuple[str, ...]
 
     def check_config(self, config: Any) -> dict[str, Any]: ...
     def check_secret(self, config: dict[str, Any], secret: Any) -> dict[str, Any] | None: ...
@@ -94,6 +99,9 @@ class BaseType:
     label = ""
     fields: tuple[FieldSpec, ...] = ()
     kind_by_auth: dict[str, str] = {}
+    # The actions this type can ever ask to confirm (a closed list, part of
+    # ``CARD_ACTIONS``); what one entry may do is ``actions(config)``.
+    card_actions: tuple[str, ...] = ()
 
     def check_config(self, config: Any) -> dict[str, Any]:
         return cc.check_config(self.name, config)
@@ -166,6 +174,7 @@ class _MicrosoftType(BaseType):
 class OutlookMailType(_MicrosoftType):
     name = "outlook_mail"
     label = "Outlook mail"
+    card_actions = MAIL_SEND_ACTIONS
     fields = (
         FieldSpec("tenant", "text", required=True),
         FieldSpec("client_id", "guid", required=True),
@@ -185,6 +194,7 @@ class OutlookMailType(_MicrosoftType):
 class OutlookCalendarType(_MicrosoftType):
     name = "outlook_calendar"
     label = "Outlook calendar"
+    card_actions = CALENDAR_WRITE_ACTIONS
     fields = (
         FieldSpec("tenant", "text", required=True),
         FieldSpec("client_id", "guid", required=True),
@@ -205,6 +215,7 @@ class OutlookCalendarType(_MicrosoftType):
 class GmailType(BaseType):
     name = "gmail"
     label = "Gmail"
+    card_actions = MAIL_SEND_ACTIONS
     kind_by_auth = {"oauth2": "personal"}
     fields = (
         FieldSpec("client_id", "text", required=True),
@@ -228,6 +239,7 @@ class GmailType(BaseType):
 class McpType(BaseType):
     name = "mcp"
     label = "MCP server"
+    card_actions = (MCP_RUN_ACTION,)
     kind_by_auth = {
         "jwt": "single_sign_on",
         "oauth2": "personal",

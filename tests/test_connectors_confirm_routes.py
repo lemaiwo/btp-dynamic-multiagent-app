@@ -128,6 +128,8 @@ async def test_get_answers_the_card(client: Any, pending: dict[str, str]) -> Non
     assert card["id"] == pending["id"] and card["status"] == "pending"
     assert card["digest"] == pending["digest"]
     assert card["title"] == "Send mail"
+    assert card["action"] == "mail_send" and card["connector_type"] == "outlook_mail"
+    assert card["connector"]["name"] == card["connector"]["name"].strip() != ""
 
 
 @pytest.mark.parametrize("who,how", [("bob", "user"), ("alice", "conv"), ("alice", "badid")])
@@ -144,7 +146,10 @@ async def test_decide_confirm(client: Any, pending: dict[str, str], fake: Any) -
     r = await client.post(url(pending), json={"decision": "confirm",
                                               "digest": pending["digest"]})
     assert r.status_code == 200
-    assert r.json()["status"] == "done"
+    answer = r.json()
+    assert answer["status"] == "done" and answer["action"] == "mail_send"
+    assert answer["connector_type"] == "outlook_mail"
+    assert answer["outcome"] == {"code": "sent", "message": cf.OUTCOME_MESSAGES["sent"]}
     assert len(fake.calls) == 1
 
 

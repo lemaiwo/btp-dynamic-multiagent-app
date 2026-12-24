@@ -100,6 +100,7 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agents.connectors.types import CARD_ACTIONS as CARD_ACTIONS  # re-exported
 from agents.connectors.types import MCP_RUN_ACTION, TYPES
 from agents.db import (
     ChatConfirmation,
@@ -178,6 +179,10 @@ TITLES = {
     "calendar_cancel_event": "Cancel meeting",
 }
 REMOVED_CONNECTOR_NAME = "Removed connector"
+# The card's ``action`` is one of ``CARD_ACTIONS`` (each type declares its
+# part); a stored action its type does not declare is shown as this, and is
+# never confirmed (the decision refuses it).
+UNKNOWN_ACTION = "unknown"
 
 # Refusals of the routes (``ConfirmationRefused``).
 NOT_FOUND = "No such confirmation"
@@ -413,6 +418,11 @@ def card(row: ChatConfirmation, connector: Connector | None, *,
     it)."""
     envelope = _envelope(row)
     shown = _shown(row, envelope)
+    type_name = envelope["type"] if envelope else (
+        connector.type if connector is not None else "")
+    kind = TYPES.get(type_name)
+    action = row.action if kind is not None and row.action in kind.card_actions else (
+        UNKNOWN_ACTION)
     status, code = row.status, row.outcome_code
     if status == PENDING and as_utc(row.expires_at) <= (now or _now()):
         status, code = EXPIRED, "expired"
@@ -425,10 +435,10 @@ def card(row: ChatConfirmation, connector: Connector | None, *,
         "connector": {
             "id": row.connector_id,
             "name": connector.name if connector is not None else REMOVED_CONNECTOR_NAME,
-            "type": envelope["type"] if envelope else (
-                connector.type if connector is not None else ""),
+            "type": type_name,
         },
-        "action": row.action,
+        "connector_type": type_name,
+        "action": action,
         "title": shown["title"],
         "account": shown["account"],
         "fields": shown["fields"],
