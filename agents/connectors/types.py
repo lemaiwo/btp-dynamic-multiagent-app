@@ -80,6 +80,8 @@ class ConnectorType(Protocol):
     def actions(self, config: dict[str, Any]) -> tuple[str, ...]: ...
     def build_toolset(self, context: Any) -> Any: ...
     def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]: ...
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None: ...
     async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]: ...
     def describe(self) -> dict[str, Any]: ...
 
@@ -119,6 +121,15 @@ class BaseType:
 
     def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
         raise NotImplementedError(_LATER)
+
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None:
+        """Whether the stored arguments of ``action`` still fit the entry's
+        configuration ``config`` (a narrowed ``recipient_domains``, ...): an
+        outcome code of ``agents.connectors.confirmations`` that refuses, or
+        None. Called by ``confirmations.propose`` and again at the decision
+        on the configuration as it is then; no I/O."""
+        return None
 
     async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
         raise NotImplementedError(_LATER)

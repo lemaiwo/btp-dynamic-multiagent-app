@@ -63,6 +63,9 @@ from agents.auth import (  # noqa: E402
     token_header,
 )
 from agents.chat_app import dynamic_chat_app  # noqa: E402
+from agents.connectors import confirm_outcomes as connector_outcomes  # noqa: E402
+from agents.connectors import confirmations as connector_confirmations  # noqa: E402
+from agents.connectors.confirm_routes import router as connector_confirm_router  # noqa: E402
 from agents.data_catalog import embedding_run  # noqa: E402
 from agents.data_catalog.embedding_routes import (  # noqa: E402
     drain_deploys as drain_embedding_deploys,
@@ -260,6 +263,9 @@ async def _purge_ide_sessions() -> int:
         webchat_store.CHAT_RETENTION_DAYS >= 1,
         lambda s: webchat_store.purge_older_than(s, webchat_store.CHAT_RETENTION_DAYS),
     )
+    # Connector confirmation cards nobody decided in time: `expired` (their
+    # record goes with the conversation, purged above). Always on.
+    await _pass("connector confirmations expired", True, connector_outcomes.expire_due)
     # Workflow approval steps past their expiry are decided `expired` (the
     # same effect as a rejection). Always on. Not a `_pass`: expire_due opens
     # a session per approval it decides, and never raises.
@@ -376,6 +382,11 @@ async def lifespan(app: FastAPI):
         chat_reset = await webchat_store.reset_running(session)
         # Reconciliation runs are tasks of one process too (agents/reconcile/run.py).
         swept_rc = await reconcile_runs_store.sweep_running_at_startup(session)
+        # A confirmed connector request whose send was in flight when the
+        # previous process ended: whether it left is unknown (never resent).
+        swept_cf = await connector_outcomes.sweep_at_startup(session)
+    if swept_cf:
+        logger.info("Marked %d connector confirmation(s) left sending as unknown", swept_cf)
     # Team channel mentions: a chain's token lived in the previous process's
     # memory only, so every open mention fails as `interrupted`.
     swept_mentions = await channel_runner.sweep_at_startup()
@@ -502,9 +513,18 @@ async def lifespan(app: FastAPI):
     # Side by side, not one after the other: Cloud Foundry kills the app 10 s
     # after SIGTERM. An AI Core deploy in flight is waited for, never
     # cancelled (drain_embedding_deploys, bounded, never raises).
+    # A confirmed connector request (a mail, a meeting) being sent runs in
+    # its own task: let it record its outcome. Bounded; one still running
+    # stays `sending`, which the next start marks `unknown`.
+    async def drain_connector_confirmations() -> None:
+        left = await connector_confirmations.drain(8.0)
+        if left:
+            logger.warning("%d connector confirmation(s) still sending at shutdown", left)
+
     await asyncio.gather(
         drain_embedding_deploys(),
         drain_ide_approvals(),
+        drain_connector_confirmations(),
         _stop_nexus(3.0),
     )
     # A write whose run was cancelled above still has its result to store
@@ -764,6 +784,8 @@ app.include_router(webchat_page_router)
 app.include_router(webchat_router)
 app.include_router(webchat_my_router)
 app.include_router(webchat_channel_router)
+# The confirmation cards of the connector library (agents/connectors).
+app.include_router(connector_confirm_router)
 # The inbox (GET /inbox and /inbox/api/...), approver or admin scope and a
 # signed-in user; before the chat mount.
 app.include_router(inbox_page_router)
