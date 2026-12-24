@@ -77,9 +77,15 @@ export async function runConnectorSections({ check, eq, dom }) {
       C.cardOfPart({ type: 'confirm', id: CARD_ID, card: null }) === null && C.cardOfPart({ type: 'confirm', id: CARD_ID }) === null);
     const typed = C.normalizeCard(mailCard({ fields: [{ label: 'Online meeting', value: true }, { label: 'Room', value: null }, { label: 'Count', value: 3 }, { label: 'Ids', value: ['a', 7] }] }));
     check('normalizeCard: field values of every type the server sends (bool, null, number, list)', eq(typed.fields.map((f) => f.value), ['yes', '\u2014', '3', 'a, 7']));
-    check('cardButtons: named by the action, "Don\u2019t send" beside it',
-      eq(C.cardButtons({ title: 'Send reply' }), { confirm: 'Send', decline: 'Don\u2019t send' }) && C.cardButtons({ title: 'Create meeting' }).confirm === 'Create meeting'
-      && C.cardButtons({ title: 'Cancel meeting' }).confirm === 'Cancel meeting' && eq(C.cardButtons({ title: 'Run create_ticket', action: 'mcp_tool' }), { confirm: 'Run', decline: 'Don\u2019t run' }));
+    const btn = (action, title = '') => C.cardButtons({ action, title });
+    check('cardButtons: keyed on the closed list of actions, never on the title',
+      eq(btn('mail_send'), { confirm: 'Send', decline: 'Don\u2019t send' }) && btn('mail_send_reply').confirm === 'Send' && btn('mail_send_draft').confirm === 'Send'
+      && btn('calendar_create_event').confirm === 'Create meeting' && btn('calendar_update_event').confirm === 'Change meeting' && btn('calendar_cancel_event').confirm === 'Cancel meeting'
+      && eq(btn('run_tool', 'Run create_ticket'), { confirm: 'Run', decline: 'Don\u2019t run' }));
+    check('cardButtons: "unknown", or an action outside the list, has no confirm button (a title is no hint)',
+      btn('unknown').confirm === null && btn('unknown').decline === 'Don\u2019t send' && btn('post_message', 'Send mail').confirm === null && btn('', 'Run x').confirm === null);
+    check('normalizeCard: connector_type is read, from the card or else its connector',
+      C.normalizeCard(mailCard({ connector_type: 'gmail' })).connector_type === 'gmail' && C.normalizeCard(mailCard()).connector_type === 'outlook_mail');
     check('cardStatusText: the outcome message is the server\u2019s; a code without one falls back to ours',
       C.cardStatusText({ status: 'done', outcome: { code: 'sent', message: 'Sent to 2 recipients.' } }).text === 'Sent to 2 recipients.'
       && C.cardStatusText({ status: 'failed', outcome: { code: 'draft_changed', message: '' } }).text === 'Not sent: the draft changed since this card was made.'
@@ -234,6 +240,9 @@ export async function runConnectorSections({ check, eq, dom }) {
     c3.el.remove();
     const c4 = createConfirmCard(C.normalizeCard(mailCard({ expires_at: '2000-01-01T00:00:00Z' })), { conversationId: CID, decide: async () => { throw new Error('never'); } });
     check('card: past its expiry it reads expired, without buttons', c4.el.classList.contains('status-expired') && c4.el.querySelector('.cc-actions').hidden && c4.el.querySelector('.cc-status').textContent === C.TEXTS.card_expired);
+    const c6 = createConfirmCard(C.normalizeCard({ ...mailCard(), action: 'unknown' }), { conversationId: CID });
+    check('card: an unknown action shows only "Don\u2019t send", no confirm button',
+      c6.el.querySelectorAll('.cc-actions button:not([hidden])').length === 1 && c6.el.querySelector('.cc-actions button:not([hidden])').textContent === 'Don\u2019t send');
     const c5 = createConfirmCard(C.normalizeCard({ ...mailCard(), title: 'Cancel meeting', action: 'calendar_cancel_event', body: '', fields: [{ label: 'Meeting', value: 'Review \u202Egnp.exe' }] }), { conversationId: CID });
     check('card: a meeting card names its button; no body block; a bidi override is shown', c5.el.querySelector('.cc-confirm').textContent === 'Cancel meeting'
       && c5.el.querySelector('.cc-body-wrap').hidden && c5.el.querySelectorAll('.cc-field dd')[1].textContent === 'Review [U+202E]gnp.exe');

@@ -72,7 +72,7 @@
 .cc-error { margin: 6px 0 0; font-size: 13.5px; color: var(--danger); }
 .cc-error[hidden] { display: none; }
 .cc-actions { display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px; }
-.cc-actions[hidden] { display: none; }
+.cc-actions[hidden], .cc-actions .btn[hidden] { display: none; }
 .cc-confirm { border-color: var(--accent); color: var(--accent); }
 @media (max-width: 640px) {
   .cc-field { grid-template-columns: minmax(0, 1fr); gap: 0; margin-bottom: 4px; }

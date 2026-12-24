@@ -62,6 +62,9 @@ ENTRIES = [
     # enabled once, no longer offered (the admin switched it off): listed only while enabled, status unavailable
     {"id": "c-retired", "slug": "retired_tools", "type": "mcp", "name": "Retired tools", "description": "A tool server of acme-example that was switched off", "audience": "everyone", "kind": "personal", "key": "https://mcp.example.com/retired", "offered": False},
 ]
+# the server's closed list of card actions (CARD_ACTIONS); "unknown" is a stored action its type does not declare
+CARD_ACTIONS = {"mail_send", "mail_send_reply", "mail_send_draft", "calendar_create_event", "calendar_update_event",
+                "calendar_cancel_event", "run_tool"}
 KIND_STATUS = {"shared": "shared", "agent_tools": "agent_tools", "single_sign_on": "single_sign_on"}
 
 LONG_BODY = (
@@ -235,12 +238,15 @@ class ConnectorFake:
                 # the user switched the connector off meanwhile: the row fails, the decision is refused
                 c.update(status="failed", decided_at=iso(now()), outcome={"code": "connector_unavailable", "message": "Not sent: the connector is no longer available."})
                 return h.detail(409, NO_LONGER)
-                return h.send_json(200, self.card(c))
+            if c["action"] not in CARD_ACTIONS:
+                # an action its type does not declare: refused, nothing sent
+                c.update(status="failed", decided_at=iso(now()), outcome={"code": "not_allowed", "message": "Not sent: the connector no longer allows this."})
+                return h.detail(409, NO_LONGER)
             c.update(status="sending")
         threading.Event().wait(0.6)  # the one send
         with self.lock:
-            code = "created" if c["action"] == "calendar_create_event" else "sent"
-            c.update(status="done", decided_at=iso(now()), outcome={"code": code, "message": "Meeting created." if code == "created" else "Sent."})
+            code, message = {"calendar_create_event": ("created", "Meeting created."), "run_tool": ("done", "Done.")}.get(c["action"], ("sent", "Sent."))
+            c.update(status="done", decided_at=iso(now()), outcome={"code": code, "message": message})
             return h.send_json(200, self.card(c))
 
     def resolve_parts(self, detail: dict) -> dict:
@@ -252,11 +258,14 @@ class ConnectorFake:
         return detail
 
     def propose(self, conv_id: str, action: str, title: str, entry_id: str, fields: list[dict], body: str, *, expired: bool = False) -> dict:
+        if action not in CARD_ACTIONS and action != "unknown":
+            raise ValueError("not an action of the closed list")
         e = next(x for x in ENTRIES if x["id"] == entry_id)
         t = now()
         cid = str(uuid.uuid4())
         canon = json.dumps([action, entry_id, fields, body], sort_keys=True)
-        c = {"id": cid, "conversation_id": conv_id, "connector": {"id": e["id"], "name": e["name"], "type": e["type"]}, "action": action,
+        c = {"id": cid, "conversation_id": conv_id, "connector": {"id": e["id"], "name": e["name"], "type": e["type"]},
+             "connector_type": e["type"], "action": action,
              "title": title, "account": ACCOUNT, "fields": fields, "body": body, "status": "pending", "outcome": None,
              "created_at": iso(t - timedelta(minutes=31) if expired else t), "expires_at": iso(t - timedelta(minutes=1) if expired else t + timedelta(minutes=30)),
              "decided_at": None, "digest": hashlib.sha256(canon.encode()).hexdigest()}
@@ -268,17 +277,25 @@ class ConnectorFake:
     @staticmethod
     def wants(text: str) -> bool:
         t = text.lower()
-        return any(w in t for w in ("mail", "meeting", "expired"))
+        return any(w in t for w in ("mail", "meeting", "expired", "ticket", "legacy"))
 
     def turn(self, text: str, conv_id: str) -> list[tuple[str, object]]:
         """-> [(event, data)]: text deltas, a connector part or a confirm card."""
         t = text.lower()
+        if "ticket" in t:
+            card = self.propose(conv_id, "run_tool", "Run create_ticket", "c-tickets",
+                                [{"label": "Title", "value": "Printer on floor 2"}, {"label": "Priority", "value": 3}], "")
+            return [("text", "I prepared the ticket. Check it on the card: nothing runs until you confirm."), ("confirm", card)]
+        if "legacy" in t:
+            card = self.propose(conv_id, "unknown", "Request", "c-mail", [{"label": "Subject", "value": "An older request"}], "")
+            return [("text", "This request cannot be sent any more."), ("confirm", card)]
         with self.lock:
             mail = next(e for e in ENTRIES if e["id"] == "c-mail")
             status, _ = self.status(mail)
         if status != "connected":
             return [("text", "I can prepare that mail once your Work mail is connected."),
-                    ("connector", {"connector_id": mail["id"], "name": mail["name"], "status": status if status != "not_enabled" else "needs_sign_in"}),
+                    ("connector", {"connector_id": mail["id"], "name": mail["name"], "status": status if status != "not_enabled" else "needs_sign_in",
+                                   "connector_type": mail["type"]}),
                     ("note", "Work mail could not be attached: it needs a sign-in.")]
         if "meeting" in t:
             card = self.propose(conv_id, "calendar_create_event", "Create meeting", "c-cal",

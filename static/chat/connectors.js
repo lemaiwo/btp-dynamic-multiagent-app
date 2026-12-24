@@ -189,7 +189,7 @@ function fieldValue(v) {
 /**
  * A Card of the contract, every field checked (an odd value reads as empty,
  * never as markup): {id, connector: {id, name, type}, action, title, account,
- * fields: [{label, value}], body, status, outcome, created_at, expires_at,
+ * fields: [{label, value}], body, connector_type, status, outcome, created_at, expires_at,
  * decided_at, digest}. null when it has no usable id.
  */
 export function normalizeCard(raw) {
@@ -201,6 +201,7 @@ export function normalizeCard(raw) {
   return {
     id: c.id,
     connector: { id: conn.id == null ? '' : String(conn.id), name: str(conn.name), type: str(conn.type) },
+    connector_type: str(c.connector_type) || str(conn.type),
     action: str(c.action),
     title: str(c.title) || 'Request',
     account: str(c.account),
@@ -236,20 +237,21 @@ export function isPastExpiry(card, now = Date.now()) {
 /** The status the card shows. */
 export const shownStatus = (card, now = Date.now()) => (isPastExpiry(card, now) ? 'expired' : card.status);
 
-const CONFIRM_LABELS = {
-  'Send mail': 'Send', 'Send reply': 'Send', 'Send draft': 'Send',
-  'Create meeting': 'Create meeting', 'Change meeting': 'Change meeting', 'Cancel meeting': 'Cancel meeting',
+// the server's closed list of actions (CARD_ACTIONS): the confirm label of each
+const CARD_ACTIONS = {
+  mail_send: 'Send', mail_send_reply: 'Send', mail_send_draft: 'Send',
+  calendar_create_event: 'Create meeting', calendar_update_event: 'Change meeting', calendar_cancel_event: 'Cancel meeting',
+  run_tool: 'Run',
 };
-/** The two buttons of a card, named by its action: {confirm, decline}. */
+/**
+ * The two buttons of a card, keyed on its action alone: {confirm, decline}.
+ * `confirm` is null for "unknown" or any action outside the list: the server
+ * refuses to send it, so only the decline is offered.
+ */
 export function cardButtons(card) {
-  const mcp = card?.action === 'mcp_tool' || /^Run /.test(card?.title || '');
-  if (mcp) return { confirm: 'Run', decline: TEXTS.dont_run };
-  if (CONFIRM_LABELS[card?.title]) return { confirm: CONFIRM_LABELS[card.title], decline: TEXTS.dont_send };
-  const a = String(card?.action || '');
-  if (/create_event|create_meeting/.test(a)) return { confirm: 'Create meeting', decline: TEXTS.dont_send };
-  if (/update_event|change_meeting/.test(a)) return { confirm: 'Change meeting', decline: TEXTS.dont_send };
-  if (/cancel_event|cancel_meeting/.test(a)) return { confirm: 'Cancel meeting', decline: TEXTS.dont_send };
-  return { confirm: 'Send', decline: TEXTS.dont_send };
+  const a = typeof card?.action === 'string' ? card.action : '';
+  const confirm = Object.hasOwn(CARD_ACTIONS, a) ? CARD_ACTIONS[a] : null;
+  return { confirm, decline: a === 'run_tool' ? TEXTS.dont_run : TEXTS.dont_send };
 }
 
 const OUTCOME_TEXTS = {

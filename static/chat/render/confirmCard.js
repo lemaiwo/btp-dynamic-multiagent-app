@@ -91,11 +91,12 @@ export function createConfirmCard(initial, {
     status.textContent = st.text;
     status.className = `cc-status tone-${st.tone}`;
     const b = cardButtons(card);
-    go.textContent = b.confirm;
+    go.textContent = b.confirm || '';
+    go.hidden = !b.confirm; // an action outside the closed list: the server would refuse it
     decline.textContent = b.decline;
     const pending = shown === 'pending';
     actions.hidden = !pending;
-    go.disabled = busy || !pending;
+    go.disabled = busy || !pending || !b.confirm;
     decline.disabled = busy || !pending;
     root.setAttribute('aria-busy', String(busy));
     armExpiry();
