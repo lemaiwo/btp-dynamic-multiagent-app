@@ -600,7 +600,16 @@ async def find_oauth_spec(server_key: str) -> dict[str, Any] | None:
 
     Callers need the spec (not just the resolved config) to tell a DCR server
     from a manually configured one.
+
+    A ``connector:`` key (one sign-in per OAuth client of the connector
+    library) is answered by ``agents.connectors.signin.spec_for_key``; a URL
+    no admin agent uses may be a connector ``mcp`` entry's (looked up after
+    the agents).
     """
+    from agents.connectors import signin
+
+    if server_key.startswith(signin.CONNECTOR_PREFIX):
+        return await signin.spec_for_key(server_key)
     async with SessionLocal() as session:
         rows = await list_agents(session)
     for r in rows:
@@ -609,7 +618,7 @@ async def find_oauth_spec(server_key: str) -> dict[str, Any] | None:
                 continue
             if normalize_mcp_url(str(s["url"])) == server_key and isinstance(s.get("oauth"), dict):
                 return s["oauth"]
-    return None
+    return await signin.mcp_spec_for_url(server_key)
 
 
 async def find_oauth_config(server_key: str) -> Oauth2Config | None:

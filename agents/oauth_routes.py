@@ -18,6 +18,7 @@ from fastapi import APIRouter, Request
 from fastapi.responses import HTMLResponse, RedirectResponse
 
 from agents.auth import current_base_url, current_principal
+from agents.connectors import signin
 from agents.oauth2 import begin_authorization_for_agent, complete_authorization
 
 logger = logging.getLogger(__name__)
@@ -110,9 +111,10 @@ async def oauth_callback(request: Request) -> HTMLResponse:
             ok=False,
         )
 
+    principal = current_principal.get()
     try:
-        await complete_authorization(
-            code=code, state=state, principal=current_principal.get()
+        server_key = await complete_authorization(
+            code=code, state=state, principal=principal
         )
     except ValueError as e:
         return _page("Authorization failed", str(e), ok=False)
@@ -123,6 +125,13 @@ async def oauth_callback(request: Request) -> HTMLResponse:
             "An unexpected error occurred while completing sign-in. Please retry.",
             ok=False,
         )
+
+    # "Connected as ..." of a connector sign-in: best effort, never fails the page.
+    try:
+        await signin.record_account_label(principal or "", server_key)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("OAuth callback: the account label was not recorded (%s)",
+                       type(exc).__name__)
 
     return _page(
         "You're signed in",
