@@ -269,6 +269,28 @@ class GmailType(BaseType):
     def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
         return MAIL_SEND_ACTIONS if config.get("allow_send") is True else ()
 
+    # The mail contract, shared with outlook_mail; the Gmail side
+    # (agents/connectors/gmail_mail.py) is loaded when used.
+    activity = mail_contract.ACTIVITY
+
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        return mail_contract.card(action, args)
+
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None:
+        return mail_contract.recheck(action, args, config)
+
+    def build_toolset(self, context: Any) -> Any:
+        from agents.connectors import gmail_mail
+
+        return gmail_mail.build_toolset(context)
+
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
+        from agents.connectors import gmail_mail
+
+        return await gmail_mail.execute(action, args, context,
+                                        sign_in_key=str(self.sign_in_key(context.config)))
+
 
 class McpType(BaseType):
     name = "mcp"
