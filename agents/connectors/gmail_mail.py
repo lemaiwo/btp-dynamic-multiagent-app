@@ -144,7 +144,10 @@ _NEVER_LEFT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
 _OUTCOME_OF = {"forbidden": "forbidden", "not_found": "not_found", "throttled": "throttled",
                "sign_in_required": "sign_in_required"}
 
-ATTACHMENT_RULE = "a draft with attachments cannot be sent from here"
+# The rule texts outlook_mail answers for the same cases (graph_mail.py).
+ATTACHMENT_RULE = "a draft with attachments is sent from the mail app"
+NO_ADDRESS_RULE = "a recipient of this message has no usable address"
+NOBODY_RULE = "this message has nobody to reply to"
 
 # Tests set an httpx transport here; None is the network.
 HTTP_TRANSPORT: httpx.AsyncBaseTransport | None = None
@@ -318,7 +321,7 @@ def _addresses(header: str, argument: str) -> list[str]:
         try:
             out.append(mc.check_address(address, argument))
         except mc.ArgumentError:
-            raise mc.ArgumentError(argument, "holds an address that is not local@domain") from None
+            raise mc.ArgumentError(argument, NO_ADDRESS_RULE) from None
     return out
 
 
@@ -586,16 +589,19 @@ class GmailMailbox:
         sender = _addresses(head.get("from", ""), "message_id")
         reply_to = _addresses(head.get("reply-to", ""), "message_id")
         original_to = _addresses(head.get("to", ""), "message_id")
-        # A message of the user's own (sent by them): the reply goes to its
-        # recipients, as Gmail's own Reply does.
+        # As outlook_mail: to the Reply-To, else the sender; reply_all adds the
+        # original To (and its Cc as Cc); the account's own address left out.
+        # A message of the user's own (sent by them) goes to its recipients,
+        # as Gmail's own Reply does.
         mine = (bool(sender) and sender[0].lower() == own) or (
             "SENT" in (message.get("labelIds") or []))
-        to = _dedupe(original_to) if mine else _dedupe(reply_to or sender, minus={own})
+        first = original_to if mine else (reply_to or sender)
+        to = _dedupe([*first, *original_to] if reply_all else first, minus={own})
         if not to:
-            raise mc.ArgumentError("message_id", "the message has no address to reply to")
+            raise mc.ArgumentError("message_id", NOBODY_RULE)
         cc: list[str] = []
         if reply_all:
-            cc = _dedupe([*original_to, *_addresses(head.get("cc", ""), "message_id")],
+            cc = _dedupe(_addresses(head.get("cc", ""), "message_id"),
                          minus={own, *(a.lower() for a in to)})
         mc.check_recipient_count(to, cc)
         thread_id = message.get("threadId")

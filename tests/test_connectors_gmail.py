@@ -518,8 +518,8 @@ async def test_reply_draft_threads_and_takes_recipients_from_the_message(env: En
     post = env.fake.posts[0]
     assert json.loads(post.content)["message"]["threadId"] == "18c0aaaabbbbcccc"
     sent = raw_of(post)
-    assert sent["To"] == "team@example.org"
-    assert sent["Cc"] == "frank@example.org, dan@example.org"
+    assert sent["To"] == "team@example.org, frank@example.org"
+    assert sent["Cc"] == "dan@example.org"
     assert sent["Subject"] == f"Re: {SUBJECT}"
     assert sent["In-Reply-To"] == "<m1@example.org>"
     assert sent["References"] == "<r0@example.org> <m1@example.org>"
@@ -569,6 +569,18 @@ async def test_a_reply_card_names_the_recipients_read_from_the_message(env: Env)
     stored = json.loads(row.args_json)["args"]
     assert stored["to"] == [CAROL] and stored["thread_id"] == "18c0aaaabbbbcccc"
     assert stored["in_reply_to"] == "<m1@example.org>"
+
+
+@pytest.mark.parametrize(("frm", "rule"), [
+    ("Group: ;", "this message has nobody to reply to"),
+    ("Odd <not-an-address>", "a recipient of this message has no usable address")])
+async def test_a_reply_without_a_usable_sender_is_refused(env: Env, frm: str,
+                                                         rule: str) -> None:
+    """The same rule texts as outlook_mail (graph_mail.reply_recipients)."""
+    env.fake.messages["18c9"] = message("18c9", frm=frm)
+    answer = await env.call("mail_send_reply", message_id="18c9", body="Hi")
+    assert answer["error"]["code"] == "invalid_argument"
+    assert answer["error"]["rule"] == rule and await env.rows() == []
 
 
 async def test_a_reply_to_a_message_of_mine_goes_to_its_recipients(env: Env) -> None:
@@ -716,7 +728,7 @@ async def test_a_draft_with_attachments_is_refused(env: Env) -> None:
     env.fake.drafts["r-778"] = _draft("r-778", attachments=(("x.pdf", 10),))
     answer = await env.call("mail_send_draft", draft_id="r-778")
     assert answer["error"] == {"code": "invalid_argument", "argument": "draft_id",
-                               "rule": gm.ATTACHMENT_RULE,
+                               "rule": "a draft with attachments is sent from the mail app",
                                "message": mc.ERROR_MESSAGES["invalid_argument"]}
     assert await env.rows() == []
 
