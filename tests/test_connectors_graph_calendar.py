@@ -43,7 +43,7 @@ from agents.db import (  # noqa: E402
     upsert_user_token,
 )
 from tests import connectors_confirm_helpers as h  # noqa: E402
-from tests.test_connectors_graph_mail import FakeGraph  # noqa: E402
+from tests.test_connectors_graph_mail import FAILURES, FakeGraph  # noqa: E402
 
 ALICE = h.ALICE
 KIND = ctypes.TYPES["outlook_calendar"]
@@ -76,10 +76,13 @@ def graph(monkeypatch) -> FakeGraph:
     fake = FakeGraph()
     monkeypatch.setattr(gh, "HTTP_TRANSPORT", httpx.MockTransport(fake.handler))
 
-    async def no_sleep(_seconds: float) -> None:
-        return None
+    waits: list[float] = []
+
+    async def no_sleep(seconds: float) -> None:
+        waits.append(seconds)
 
     monkeypatch.setattr(gh, "sleep", no_sleep)
+    fake.waits = waits  # type: ignore[attr-defined]
     return fake
 
 
@@ -339,6 +342,8 @@ async def test_update_card_shows_before_and_after(graph):
     assert args["before"]["start"] == "2026-12-28T09:00:00Z"
     assert args["after"]["start"] == "2026-12-28T10:00:00Z"
     assert args["after"]["attendees"] == ["bob@example.com", "carol@example.com"]
+    assert args["before"]["types"] == ["required", "optional"]
+    assert args["after"]["types"] == ["required", "required"]
     assert args["body"] is None
     assert cards[0]["title"] == "Change meeting"
     assert cards[0]["fields"] == [
@@ -367,6 +372,51 @@ async def test_update_refusals(graph, graph_event, kwargs, expected):
     tools = tools_for(env)
     graph.on("GET", "/me/events/AAMk-ev1=", (200, event(**graph_event)))
     assert code(await tools.calendar_update_event("AAMk-ev1=", **kwargs)) == expected
+    assert await stored_args() == []
+
+
+ROOM = {"emailAddress": {"name": "Room 4", "address": "room4@example.com"}, "type": "resource",
+        "status": {"response": "accepted"}}
+
+
+async def test_update_keeps_each_attendees_type(graph):
+    # An optional attendee and a room stay what they are when somebody is
+    # added: the PATCH sends each with its own type, the new one required,
+    # and the card names the types it sends.
+    env = await setup()
+    cards: list[dict[str, Any]] = []
+    tools = tools_for(env, cards)
+    graph.on("GET", "/me/events/AAMk-ev1=", (200, event(attendees=[*event()["attendees"], ROOM])))
+    answer = await tools.calendar_update_event("AAMk-ev1=", add_attendees=["carol@example.com"])
+    assert answer["status"] == "awaiting_confirmation"
+    (args,) = await stored_args()
+    assert args["before"]["types"] == ["required", "optional", "resource"]
+    assert args["after"]["types"] == ["required", "optional", "resource", "required"]
+    assert cards[0]["fields"][-1] == {"label": "Attendees after", "value": [
+        "bob@example.com", "dan@example.org (optional)", "room4@example.com (resource)",
+        "carol@example.com"]}
+    graph.requests.clear()
+    graph.on("PATCH", "/me/events/AAMk-ev1=", (200, {"id": "AAMk-ev1="}))
+    assert await gc.execute(cc.UPDATE, args, execute_context(env)) == {"outcome": "updated"}
+    (request,) = graph.requests
+    assert json.loads(request.content) == {"attendees": [
+        {"emailAddress": {"address": "bob@example.com"}, "type": "required"},
+        {"emailAddress": {"address": "dan@example.org"}, "type": "optional"},
+        {"emailAddress": {"address": "room4@example.com"}, "type": "resource"},
+        {"emailAddress": {"address": "carol@example.com"}, "type": "required"}]}
+
+
+@pytest.mark.parametrize("node", [
+    {"emailAddress": {"address": "eve@example.com"}},
+    {"emailAddress": {"address": "eve@example.com"}, "type": "chair"},
+    {"emailAddress": {"address": "eve@example.com"}, "type": None},
+])
+async def test_update_refuses_an_attendee_type_it_cannot_keep(graph, node):
+    env = await setup()
+    tools = tools_for(env)
+    graph.on("GET", "/me/events/AAMk-ev1=", (200, event(attendees=[node])))
+    assert code(await tools.calendar_update_event("AAMk-ev1=", subject="New")) == (
+        "invalid_argument")
     assert await stored_args() == []
 
 
@@ -498,6 +548,112 @@ async def test_execute_cancel_reads_the_etag_first(graph):
     assert json.loads(cancel.content) == {"comment": "Moved"}
 
 
+# A PATCH expects 200: there an empty 200 is the success, a 204 the odd 2xx.
+PATCH_FAILURES = [f for f in FAILURES if f[0] != 200] + [(204, "outcome_unknown")]
+
+
+@pytest.mark.parametrize("answer,outcome", PATCH_FAILURES)
+async def test_execute_update_outcomes_never_repeat(graph, answer, outcome):
+    env = await setup()
+    args = await _update_args(graph, tools_for(env))
+    graph.on("PATCH", "/me/events/AAMk-ev1=", answer)
+    assert await gc.execute(cc.UPDATE, args, execute_context(env)) == {"outcome": outcome}
+    assert len(graph.requests) == 1
+
+
+async def _cancel_args(graph, tools) -> dict[str, Any]:
+    graph.on("GET", "/me/events/AAMk-ev1=", (200, event()))
+    await tools.calendar_cancel_event("AAMk-ev1=", comment="Moved")
+    (args,) = await stored_args()
+    graph.requests.clear()
+    return args
+
+
+@pytest.mark.parametrize("answer,outcome", FAILURES)
+async def test_execute_cancel_outcomes_never_repeat(graph, answer, outcome):
+    env = await setup()
+    args = await _cancel_args(graph, tools_for(env))
+    graph.on("POST", "/me/events/AAMk-ev1=/cancel", answer)
+    assert await gc.execute(cc.CANCEL, args, execute_context(env)) == {"outcome": outcome}
+    assert len(graph.sent("POST", "/me/events/AAMk-ev1=/cancel")) == 1
+
+
+@pytest.mark.parametrize("answer,outcome", [
+    (httpx.ReadTimeout("x"), "provider_error"), (500, "provider_error"),
+    (429, "throttled"), (404, "not_found"),
+])
+async def test_execute_cancel_etag_read_failure_is_not_sent(graph, answer, outcome):
+    env = await setup()
+    args = await _cancel_args(graph, tools_for(env))
+    graph.on("GET", "/me/events/AAMk-ev1=", answer)
+    graph.on("POST", "/me/events/AAMk-ev1=/cancel", 202)
+    assert await gc.execute(cc.CANCEL, args, execute_context(env)) == {"outcome": outcome}
+    assert len(graph.sent("GET", "/me/events/AAMk-ev1=")) == 1
+    assert graph.sent("POST", "/me/events/AAMk-ev1=/cancel") == []
+    assert graph.waits == []  # type: ignore[attr-defined]
+
+
+async def test_execute_cancel_etag_read_has_its_own_short_budget(graph, monkeypatch):
+    env = await setup()
+    args = await _cancel_args(graph, tools_for(env))
+    deadlines: list[tuple[str, float]] = []
+    real = gh.GraphClient._exchange
+
+    async def spy(self, method, path, **kwargs):
+        deadlines.append((method, kwargs.get("deadline", gh.TIMEOUT_SECONDS)))
+        return await real(self, method, path, **kwargs)
+
+    monkeypatch.setattr(gh.GraphClient, "_exchange", spy)
+    graph.on("POST", "/me/events/AAMk-ev1=/cancel", 202)
+    assert await gc.execute(cc.CANCEL, args, execute_context(env)) == {"outcome": "cancelled"}
+    assert deadlines == [("GET", gh.PRE_SEND_TIMEOUT_SECONDS), ("POST", gh.TIMEOUT_SECONDS)]
+
+
+@pytest.mark.parametrize("action,broken", [
+    (cc.CREATE, {**CREATE_ARGS, "start": "tomorrow"}),
+    (cc.CREATE, {**CREATE_ARGS, "body": None}),
+    (cc.CREATE, {k: v for k, v in CREATE_ARGS.items() if k != "subject"}),
+    (cc.UPDATE, {"account": "", "event_id": "AAMk-ev1=", "etag": ETAG, "body": None,
+                 "before": {"subject": "a", "start": "2026-12-28T09:00:00Z",
+                            "end": "2026-12-28T10:00:00Z", "location": "",
+                            "attendees": ["bob@example.com"], "types": ["required"]},
+                 "after": {"subject": "a", "start": "2026-12-28T09:00:00Z",
+                           "end": "2026-12-28T10:00:00Z", "location": "",
+                           "attendees": ["bob@example.com", "eve@example.com"],
+                           "types": ["required"]}}),
+    (cc.CANCEL, {"account": "", "event_id": "AAMk-ev1=", "etag": "no-quotes", "subject": "a",
+                 "start": "x", "end": "y", "attendees": [], "comment": ""}),
+    (cc.CANCEL, {"account": "", "event_id": "AAMk ev1", "etag": ETAG, "subject": "a",
+                 "start": "x", "end": "y", "attendees": [], "comment": ""}),
+])
+async def test_execute_checks_the_stored_request_before_sending(graph, action, broken):
+    env = await setup()
+    assert await gc.execute(action, broken, execute_context(env)) == {"outcome": "not_allowed"}
+    assert graph.requests == []
+
+
+async def test_execute_lets_a_late_error_reach_the_mechanism(graph, monkeypatch):
+    # Anything raised by or after the call is not "not sent": it reaches the
+    # confirmation mechanism, which records the outcome as unknown.
+    env = await setup()
+
+    async def broken_write(self, *args, **kwargs):
+        raise KeyError("late")
+
+    monkeypatch.setattr(gh.GraphClient, "write", broken_write)
+    with pytest.raises(KeyError):
+        await gc.execute(cc.CREATE, CREATE_ARGS, execute_context(env))
+
+
+async def test_execute_401_on_a_patch_is_sign_in_required(graph):
+    env = await setup()
+    args = await _update_args(graph, tools_for(env))
+    graph.on("PATCH", "/me/events/AAMk-ev1=", httpx.Response(401))
+    assert await gc.execute(cc.UPDATE, args, execute_context(env)) == {
+        "outcome": "sign_in_required"}
+    assert len(graph.requests) == 1
+
+
 async def test_execute_without_token_is_sign_in_required(graph):
     env = await setup(signed_in=False)
     assert await gc.execute(cc.CREATE, CREATE_ARGS, execute_context(env)) == {
@@ -567,6 +723,20 @@ def test_card_rejects_another_shape():
         KIND.card(cc.CREATE, {"subject": 1})
     with pytest.raises(ValueError):
         KIND.card(cc.UPDATE, {"before": {}})
+    side = {"subject": "a", "start": "2026-12-28T09:00:00Z", "end": "2026-12-28T10:00:00Z",
+            "location": "", "attendees": ["bob@example.com"]}
+    untyped = {"account": "", "event_id": "AAMk-ev1=", "etag": ETAG, "body": None,
+               "before": side, "after": {**side, "subject": "b"}}
+    with pytest.raises(ValueError):
+        KIND.card(cc.UPDATE, untyped)
+    assert KIND.recheck(cc.UPDATE, untyped, {}) == "not_allowed"
+    typed = {**untyped, "before": {**side, "types": ["required"]},
+             "after": {**side, "subject": "b", "types": ["optional"]}}
+    assert KIND.recheck(cc.UPDATE, typed, {}) is None
+    assert KIND.recheck(cc.UPDATE, {**typed, "after": {**typed["after"], "types": ["chair"]}},
+                        {}) == "not_allowed"
+    assert KIND.recheck(cc.CREATE, {**CREATE_ARGS, "attendees": ["Bob <bob@example.com>"]},
+                        {}) == "not_allowed"
     with pytest.raises(ValueError):
         KIND.card("mail_send", CREATE_ARGS)
     assert KIND.recheck(cc.UPDATE, {"after": "x"}, {}) == "not_allowed"

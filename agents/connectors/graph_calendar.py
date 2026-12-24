@@ -39,8 +39,14 @@ from agents.bitbucket_tools import _shown_text
 from agents.connectors import calendar_contract as cc
 from agents.connectors import confirmations as cf
 from agents.connectors import mail_contract as mc
-from agents.connectors.graph_http import GraphClient, GraphError, is_id, segment
-from agents.connectors.graph_mail import account_label, outcome_of
+from agents.connectors.graph_http import (
+    GraphClient,
+    GraphError,
+    account_label,
+    is_id,
+    outcome_of,
+    segment,
+)
 from agents.oauth2 import OAuthAuthorizationRequired
 from agents.tool_results import result_chars
 
@@ -90,22 +96,32 @@ def _location(event: dict[str, Any]) -> str:
                        cc.LOCATION_MAX)
 
 
-def _attendee_addresses(event: dict[str, Any]) -> list[str] | None:
-    """The attendees' addresses as read (resources included); None when one
-    is not a usable address."""
-    out: list[str] = []
+def _attendees(event: dict[str, Any]) -> tuple[list[str], list[str]] | None:
+    """The attendees' addresses and types as read (resources included); None
+    when an address is not usable or a type is not one of
+    ``calendar_contract.ATTENDEE_TYPES``."""
+    addresses: list[str] = []
+    types: list[str] = []
     for node in event.get("attendees") or []:
-        email = node.get("emailAddress") if isinstance(node, dict) else None
+        if not isinstance(node, dict) or node.get("type") not in cc.ATTENDEE_TYPES:
+            return None
+        email = node.get("emailAddress")
         try:
-            out.append(mc.check_address(email.get("address") if isinstance(email, dict)
-                                        else None))
+            addresses.append(mc.check_address(email.get("address") if isinstance(email, dict)
+                                              else None))
         except mc.ArgumentError:
             return None
-    return out
+        types.append(node["type"])
+    return addresses, types
 
 
-def _attendee_nodes(addresses: list[str]) -> list[dict[str, Any]]:
-    return [{"emailAddress": {"address": a}, "type": "required"} for a in addresses]
+def _attendee_nodes(addresses: list[str], types: list[str] | None = None,
+                    ) -> list[dict[str, Any]]:
+    """Graph's attendee list; each with its own type (``required`` when no
+    types are given: a new meeting, free/busy)."""
+    kinds = types if types is not None else ["required"] * len(addresses)
+    return [{"emailAddress": {"address": a}, "type": t}
+            for a, t in zip(addresses, kinds, strict=True)]
 
 
 def _summary(event: dict[str, Any]) -> dict[str, Any]:
@@ -334,7 +350,8 @@ class CalendarTools:
         if finish is not None:
             after["end"] = cc.utc_text(finish)
         try:
-            after["attendees"] = attendees_after(before["attendees"], added, removed)
+            after["attendees"], after["types"] = attendees_after(
+                before["attendees"], before["types"], added, removed)
             self._event_length(cc.parse_time(after["start"], "start"),
                                cc.parse_time(after["end"], "end"))
         except mc.ArgumentError as exc:
@@ -364,33 +381,35 @@ class CalendarTools:
 
 def event_state(event: dict[str, Any]) -> dict[str, Any] | None:
     """What the card shows of an event and an update compares: subject,
-    start, end, location (all shown text) and the attendees' addresses; None
-    when a time or an address cannot be read."""
+    start, end, location (all shown text), the attendees' addresses and their
+    types; None when a time, an address or a type cannot be read."""
     start, end = _time(event.get("start")), _time(event.get("end"))
-    attendees = _attendee_addresses(event)
-    if start is None or end is None or attendees is None:
+    read = _attendees(event)
+    if start is None or end is None or read is None:
         return None
     return {"subject": _shown_text(event.get("subject"), mc.SUBJECT_MAX), "start": start,
-            "end": end, "location": _location(event), "attendees": attendees}
+            "end": end, "location": _location(event), "attendees": read[0], "types": read[1]}
 
 
-def attendees_after(current: list[str], added: list[str], removed: list[str]) -> list[str]:
-    """``current`` without ``removed`` (each must be an attendee) and with
-    ``added`` (repeats dropped, case-insensitive)."""
+def attendees_after(current: list[str], types: list[str], added: list[str],
+                    removed: list[str]) -> tuple[list[str], list[str]]:
+    """``current`` (with its ``types``) without ``removed`` (each must be an
+    attendee) and with ``added`` (repeats dropped, case-insensitive): an
+    attendee who stays keeps its type, a new one is ``required``."""
     folded = {a.lower() for a in current}
     for address in removed:
         if address.lower() not in folded:
             raise mc.ArgumentError("remove_attendees", "names someone who is not an attendee")
     gone = {a.lower() for a in removed}
-    out = [a for a in current if a.lower() not in gone]
-    seen = {a.lower() for a in out}
+    kept = [(a, t) for a, t in zip(current, types, strict=True) if a.lower() not in gone]
+    seen = {a.lower() for a, _t in kept}
     for address in added:
         if address.lower() not in seen:
             seen.add(address.lower())
-            out.append(address)
-    if len(out) > max(len(current), cc.MAX_ATTENDEES):
+            kept.append((address, "required"))
+    if len(kept) > max(len(current), cc.MAX_ATTENDEES):
         raise mc.ArgumentError("add_attendees", f"at most {cc.MAX_ATTENDEES} attendees")
-    return out
+    return [a for a, _t in kept], [t for _a, t in kept]
 
 
 # ---------------------------------------------------------------------------
@@ -455,44 +474,85 @@ def _patch_of(args: dict[str, Any]) -> dict[str, Any]:
     if "location" in changed:
         patch["location"] = {"displayName": after["location"]}
     if "attendees" in changed:
-        patch["attendees"] = _attendee_nodes(after["attendees"])
+        patch["attendees"] = _attendee_nodes(after["attendees"],
+                                             cc.attendee_types(after))
     if "body" in changed:
         patch["body"] = {"contentType": "Text", "content": args["body"]}
     return patch
 
 
-async def _run(client: GraphClient, action: str, args: dict[str, Any]) -> dict[str, Any]:
+def plan(action: str, args: dict[str, Any]) -> dict[str, Any]:
+    """What the executor sends, built and checked from the stored arguments
+    BEFORE anything is sent: ``{path, body, etag}``. ``ValueError`` (also
+    for a ``KeyError``/``TypeError`` of a malformed row) when the arguments
+    are not of the contract's shape: "not sent"."""
+    try:
+        if action == cc.CREATE:
+            event: dict[str, Any] = {
+                "subject": mc.check_subject(args["subject"]),
+                "body": {"contentType": "Text", "content": _text_arg(args["body"])},
+                "start": _graph_time(_utc_arg(args["start"])),
+                "end": _graph_time(_utc_arg(args["end"])),
+                "attendees": _attendee_nodes(cc.reached(action, args)),
+                "isOnlineMeeting": args["online_meeting"] is True,
+            }
+            if _text_arg(args["location"]):
+                event["location"] = {"displayName": args["location"]}
+            if args["online_meeting"] is True:
+                event["onlineMeetingProvider"] = "teamsForBusiness"
+            return {"path": "/me/events", "body": event, "etag": None}
+        path = f"/me/events/{segment(args['event_id'], 'event_id')}"
+        etag = args.get("etag")
+        if not isinstance(etag, str) or not cc.ETAG_RE.fullmatch(etag):
+            raise ValueError("etag")
+        if action == cc.UPDATE:
+            cc.reached(action, args)
+            body = _patch_of(args)
+            for key in ("start", "end"):
+                if key in body:
+                    _utc_arg(args["after"][key])
+        else:
+            body = {"comment": _text_arg(args["comment"])}
+        return {"path": path, "body": body, "etag": etag}
+    except (mc.ArgumentError, KeyError, TypeError, AttributeError) as exc:
+        raise ValueError("shape") from exc
+
+
+def _text_arg(value: Any) -> str:
+    if not isinstance(value, str):
+        raise ValueError("text")
+    return value
+
+
+def _utc_arg(value: Any) -> str:
+    if not cc.is_utc_text(value):
+        raise ValueError("time")
+    return value
+
+
+async def _run(client: GraphClient, action: str, sent: dict[str, Any]) -> dict[str, Any]:
+    """Send what :func:`plan` built, once; anything raised here reaches the
+    caller (a :class:`GraphError` is mapped by its ``sent``, anything else
+    is the mechanism's unknown)."""
     if action == cc.CREATE:
-        event: dict[str, Any] = {
-            "subject": args["subject"],
-            "body": {"contentType": "Text", "content": args["body"]},
-            "start": _graph_time(args["start"]), "end": _graph_time(args["end"]),
-            "attendees": _attendee_nodes(args["attendees"]),
-            "isOnlineMeeting": args["online_meeting"] is True,
-        }
-        if args["location"]:
-            event["location"] = {"displayName": args["location"]}
-        if args["online_meeting"] is True:
-            event["onlineMeetingProvider"] = "teamsForBusiness"
-        await client.write("POST", "/me/events", body=event, expect=(201,))
+        await client.write("POST", sent["path"], body=sent["body"], expect=(201,))
         return {"outcome": "created"}
-    path = f"/me/events/{segment(args['event_id'], 'event_id')}"
-    if not cc.ETAG_RE.fullmatch(str(args.get("etag"))):
-        return {"outcome": "not_allowed"}
     if action == cc.UPDATE:
         try:
-            await client.write("PATCH", path, body=_patch_of(args),
-                               headers={"If-Match": args["etag"]}, expect=(200,))
+            await client.write("PATCH", sent["path"], body=sent["body"],
+                               headers={"If-Match": sent["etag"]}, expect=(200,))
         except GraphError as exc:
             if exc.status == 412:
                 return {"outcome": "event_changed"}
             raise
         return {"outcome": "updated"}
-    now = await client.read(path, params={"$select": STATE_FIELDS}, headers=PREFER)
-    if _etag(now) != args["etag"] or now.get("isCancelled") is True:
+    # Read again right before the cancel (own short budget, no retry: a slow
+    # Graph is "not sent", never unknown).
+    now = await client.read_before_send(sent["path"], params={"$select": STATE_FIELDS},
+                                        headers=PREFER)
+    if _etag(now) != sent["etag"] or now.get("isCancelled") is True:
         return {"outcome": "event_changed"}
-    await client.write("POST", f"{path}/cancel", body={"comment": args["comment"]},
-                       expect=(202,))
+    await client.write("POST", f"{sent['path']}/cancel", body=sent["body"], expect=(202,))
     return {"outcome": "cancelled"}
 
 
@@ -508,14 +568,16 @@ async def execute(action: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]
         return {"outcome": refused}
     # The deciding user's token key and the entry's sign-in key, as the
     # mechanism read them (ExecuteContext); no owner means no token.
+    try:
+        sent = plan(action, args)
+    except ValueError:
+        return {"outcome": "not_allowed"}
     key = getattr(ctx, "sign_in_key", None) or TYPES[TYPE_NAME].sign_in_key(ctx.config)
     client = GraphClient.for_user(key, getattr(ctx, "owner", None))
     try:
-        return await _run(client, action, args)
+        return await _run(client, action, sent)
     except OAuthAuthorizationRequired:
         return {"outcome": "sign_in_required"}
-    except (mc.ArgumentError, KeyError, TypeError):
-        return {"outcome": "not_allowed"}
     except GraphError as exc:
         return {"outcome": outcome_of(exc)}
     finally:
@@ -523,4 +585,4 @@ async def execute(action: str, args: dict[str, Any], ctx: Any) -> dict[str, Any]
 
 
 __all__ = ["CalendarTools", "attendees_after", "build_toolset", "event_state", "execute",
-           "toolset_for"]
+           "plan", "toolset_for"]

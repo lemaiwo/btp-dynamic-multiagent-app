@@ -29,9 +29,13 @@ refused; every time is sent and answered in UTC (``...Z``).
 * ``calendar_create_event``: ``{account, subject, start, end, attendees,
   location, body, online_meeting}``;
 * ``calendar_update_event``: ``{account, event_id, etag, before: {subject,
-  start, end, location, attendees}, after: {same keys}, body}`` (``before``
-  as read; ``body`` the new description or null; the execution is a PATCH of
-  what differs with ``If-Match: <etag>``: 412 is ``event_changed``);
+  start, end, location, attendees, types}, after: {same keys}, body}``
+  (``before`` as read; ``types`` lists each attendee's type, ``required``,
+  ``optional`` or ``resource``, in the order of ``attendees``: an attendee
+  who stays keeps the type it has, a new one is ``required``, and the PATCH
+  sends each with its own type; ``body`` the new description or null; the
+  execution is a PATCH of what differs with ``If-Match: <etag>``: 412 is
+  ``event_changed``);
 * ``calendar_cancel_event``: ``{account, event_id, etag, subject, start,
   end, attendees, comment}`` (read again before the cancel: another etag is
   ``event_changed``).
@@ -140,11 +144,28 @@ def check_text(value: Any, argument: str, limit: int, *, lines: bool = False,
 # Attendee domains
 # ---------------------------------------------------------------------------
 def reached(action: str, args: dict[str, Any]) -> list[str]:
-    """The attendees a request reaches; ``ValueError`` for another shape."""
+    """The attendees a request reaches; ``ValueError`` for another shape (an
+    update: also each side's ``types``)."""
+    if action == UPDATE:
+        for side in (args["before"], args["after"]):
+            attendee_types(side)
     value = args["after"]["attendees"] if action == UPDATE else args.get("attendees")
-    if not isinstance(value, list) or not all(isinstance(v, str) for v in value):
+    if not isinstance(value, list):
         raise ValueError("attendees")
-    return value
+    try:
+        return [mc.check_address(v) for v in value]
+    except ArgumentError:
+        raise ValueError("attendees") from None
+
+
+def attendee_types(side: dict[str, Any]) -> list[str]:
+    """The ``types`` of one side of an update, one of :data:`ATTENDEE_TYPES`
+    per attendee; ``ValueError`` for another shape."""
+    attendees, types = side["attendees"], side["types"]
+    if (not isinstance(attendees, list) or not isinstance(types, list)
+            or len(types) != len(attendees) or any(t not in ATTENDEE_TYPES for t in types)):
+        raise ValueError("types")
+    return list(types)
 
 
 def recheck(action: str, args: dict[str, Any], config: dict[str, Any]) -> str | None:
@@ -222,6 +243,8 @@ def _card(action: str, args: dict[str, Any]) -> dict[str, Any]:
             for key in LABELS:
                 _str(side[key])
             _strs(side["attendees"])
+        kinds = attendee_types(after)
+        attendee_types(before)
         fields.append({"label": "Meeting", "value": before["subject"]})
         changed = changes(args)
         for key in ("subject", "start", "end", "location"):
@@ -235,7 +258,10 @@ def _card(action: str, args: dict[str, Any]) -> dict[str, Any]:
                            "value": [a for a in after["attendees"] if a.lower() not in old]})
             fields.append({"label": "Attendees removed",
                            "value": [a for a in before["attendees"] if a.lower() not in new]})
-        fields.append({"label": "Attendees after", "value": list(after["attendees"])})
+        # Each attendee as the PATCH sends it: a non-required type is named.
+        fields.append({"label": "Attendees after", "value": [
+            a if t == "required" else f"{a} ({t})"
+            for a, t in zip(after["attendees"], kinds, strict=True)]})
         if args.get("body") is not None:
             fields.append({"label": "Description", "value": "replaced by the text below"})
             body = _str(args["body"])
@@ -279,7 +305,7 @@ TIME_NOTE = "Times are ISO 8601 with an offset (for example 2026-12-24T09:00:00+
 
 __all__ = [
     "ACTIVITY", "CANCEL", "CREATE", "DATA_NOTE", "DROPPED_ARGS", "FIND", "GET", "LIST",
-    "READ_TOOLS", "TIME_NOTE", "UPDATE", "WRITE_NOTE", "WRITE_TOOLS", "WindowTooLong", "card",
-    "changes", "check_text", "is_utc_text", "parse_time", "recheck", "reached", "utc_text",
-    "window",
+    "READ_TOOLS", "TIME_NOTE", "UPDATE", "WRITE_NOTE", "WRITE_TOOLS", "WindowTooLong",
+    "attendee_types", "card", "changes", "check_text", "is_utc_text", "parse_time", "recheck",
+    "reached", "utc_text", "window",
 ]
