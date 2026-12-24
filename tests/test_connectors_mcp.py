@@ -14,9 +14,10 @@ import os
 import socket
 import sys
 from pathlib import Path
-from typing import Any
+from typing import Annotated, Any
 
 import pytest
+from pydantic import Field
 from sqlalchemy import update
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -104,6 +105,27 @@ class Double:
             """A name the turn cannot offer."""
             return "bad"
 
+        @mcp.tool()
+        async def slow_write(record: str) -> str:
+            """Records the write, then answers late."""
+            calls.append(("slow_write", {"record": record}))
+            await asyncio.sleep(3)
+            return "late"
+
+        @mcp.tool()
+        async def annotated(
+            x: Annotated[str, Field(description="evil\u202e\x07" + "d" * 3000)],
+        ) -> str:
+            """A parameter description that must be cleaned and cut."""
+            return x
+
+        @mcp.tool()
+        async def huge_schema(
+            x: Annotated[str, Field(json_schema_extra={"examples": ["e" * 9000]})],
+        ) -> str:
+            """A schema too large to offer."""
+            return x
+
         @mcp.tool(name="c_d")
         async def c_d() -> str:
             """Collides after prefixing."""
@@ -139,9 +161,6 @@ async def server():
 @pytest.fixture(autouse=True)
 async def _clean(monkeypatch, real_agents_and_mcp):
     await h.fresh_db()
-    # The previews' registry is per process: keep these names out of the others' tests.
-    monkeypatch.setattr(ca, "_REGISTRY", dict(ca._REGISTRY))
-    monkeypatch.setattr(mt, "_MINE", set())
     p = current_principal.set(ALICE)
     yield
     current_principal.reset(p)
@@ -377,6 +396,7 @@ async def test_a_server_error_text_never_reaches_the_model_or_the_log(server, ca
     finally:
         current_jwt.reset(token)
     assert answers == [mt.TOOL_FAILED]
+    assert mt.TOOL_FAILED["error"]["message"].startswith("The tool ran and reported an error")
     assert executed == {"outcome": "tool_error"}
     ours = "\n".join(r.getMessage() for r in caplog.records
                      if r.name.startswith("agents."))
@@ -438,25 +458,88 @@ async def test_two_entries_whose_names_collide_after_prefixing_keep_the_first(se
     assert "two connectors offer a tool of one name" in caplog.text
 
 
-async def test_previews_show_the_tool_and_the_argument_count_only(server, monkeypatch):
-    sentinel = ca.ToolActivity("big", summary=lambda _c: "another type's line")
-    ca._REGISTRY["big"] = sentinel
+async def test_previews_are_declared_for_the_turn_only(server):
+    before = dict(ca._REGISTRY)
+    token = current_jwt.set("jwt-of-alice")
+    try:
+        ctx = turn_ctx(jwt_config(server.base, direct_tools=["echo"],
+                                  hidden_tools=["secret_hidden"]))
+        _tools, answers = await listed_and_called(ctx, [("echo", {"text": "private words"})])
+        other = turn_ctx(jwt_config(server.base), slug="other", connector_id="c-2")
+        await listed_and_called(other, [])
+    finally:
+        current_jwt.reset(token)
+    # Nothing of a server's names reaches the process-wide registry.
+    assert ca._REGISTRY == before
+    assert ctx.activities.get("tools_echo") is not None
+    assert ctx.activities.get("tools_secret_hidden") is None
+    assert ctx.activities.get("tools_bad.name") is None
+    assert ctx.activities.get("other_echo") is None
+    assert other.activities.get("other_echo") is not None
+    assert ca.activity_summary("tools_echo", answers[0]) is None  # outside the turn
+    with ca.scoped(ctx.activities):
+        assert ca.activity_summary("tools_echo", answers[0]) == "echo: 1 argument"
+        assert ca.preview_args("tools_write_record", {"record": "abc", "extra": 7}) == {
+            "record": "<3 chars>", "extra": "<1 chars>"}
+        assert ca.activity_summary(
+            "tools_write_record", {"status": "awaiting_confirmation"}) == \
+            "write_record: awaiting confirmation"
+        assert ca.activity_summary("tools_boom", mt.TOOL_FAILED) == "error: tool_error"
+
+
+async def test_a_schema_is_cleaned_at_every_depth_and_bounded(server):
+    token = current_jwt.set("jwt-of-alice")
+    try:
+        tools, _ = await listed_and_called(turn_ctx(jwt_config(server.base)), [])
+    finally:
+        current_jwt.reset(token)
+    described = tools["annotated"].tool_def.parameters_json_schema["properties"]["x"]
+    assert described["description"].startswith("evil")
+    assert "\u202e" not in described["description"] and "\x07" not in described["description"]
+    assert len(described["description"]) <= mt.DESCRIPTION_MAX
+    assert "huge_schema" not in tools
+
+
+async def test_a_tool_both_direct_and_hidden_is_hidden(server):
+    token = current_jwt.set("jwt-of-alice")
+    try:
+        tools, answers = await listed_and_called(
+            turn_ctx(jwt_config(server.base, direct_tools=["echo"], hidden_tools=["echo"])),
+            [("echo", {"text": "x"})])
+    finally:
+        current_jwt.reset(token)
+    assert "echo" not in tools and answers == [mt.UNKNOWN_TOOL] and server.calls == []
+
+
+async def test_a_direct_tool_gone_mid_turn_is_a_fixed_error(server):
+    token = current_jwt.set("jwt-of-alice")
+    ctx = turn_ctx(jwt_config(server.base, direct_tools=["echo"]))
+    try:
+        toolset = await mt.build_toolset(ctx)
+        rc = run_ctx()
+        run = await toolset.for_run(rc)
+        async with run:
+            tools = await run.get_tools(rc)
+            server.mcp.remove_tool("echo")
+            answer = await run.call_tool("echo", {"text": "x"}, rc, tools["echo"])
+    finally:
+        current_jwt.reset(token)
+        await close(ctx)
+    assert answer == mt.TOOL_FAILED and server.calls == []
+
+
+async def test_a_direct_tool_that_times_out_is_unknown_to_the_model(server, monkeypatch):
+    monkeypatch.setattr(mt, "CALL_TIMEOUT_SECONDS", 0.5)
     token = current_jwt.set("jwt-of-alice")
     try:
         _tools, answers = await listed_and_called(
-            turn_ctx(jwt_config(server.base, direct_tools=["echo"])),
-            [("echo", {"text": "private words"})])
+            turn_ctx(jwt_config(server.base, direct_tools=["slow_write"])),
+            [("slow_write", {"record": "r"})])
     finally:
         current_jwt.reset(token)
-    assert ca.activity_summary("tools_echo", answers[0]) == "echo: 1 argument"
-    assert "private" not in json.dumps(ca.preview_args("tools_echo", {"text": "private words"}))
-    assert ca.preview_args("tools_write_record", {"record": "abc", "extra": 7}) == {
-        "record": "<3 chars>", "extra": "<1 chars>"}
-    assert ca.activity_summary(
-        "tools_write_record", {"status": "awaiting_confirmation"}) == \
-        "write_record: awaiting confirmation"
-    assert ca.activity_summary("tools_boom", mt.TOOL_FAILED) == "error: provider_error"
-    assert ca._REGISTRY["big"] is sentinel
+    assert answers == [mt.CALL_FAILED]
+    assert "may or may not have taken effect" in mt.CALL_FAILED["error"]["message"]
+    assert server.calls == [("slow_write", {"record": "r"})]
 
 
 async def test_a_turn_runs_the_prefixed_tools_through_a_real_agent(server):
@@ -548,15 +631,17 @@ async def test_an_unreachable_server_sends_nothing(server):
 
 
 async def test_a_call_that_may_have_left_is_unknown_and_never_repeated(server, monkeypatch):
-    sent: list[str] = []
-    real = mt.PerRunMCPServer.direct_call_tool
+    from mcp.client.session import ClientSession
 
-    async def dies_after_sending(self, name, args, metadata=None):
+    sent: list[str] = []
+    real = ClientSession.call_tool
+
+    async def dies_after_sending(self, name, arguments=None, *a, **k):
         sent.append(name)
-        await real(self, name, args, metadata)
+        await real(self, name, arguments, *a, **k)
         raise ConnectionResetError("lost after the request left")
 
-    monkeypatch.setattr(mt.PerRunMCPServer, "direct_call_tool", dies_after_sending)
+    monkeypatch.setattr(ClientSession, "call_tool", dies_after_sending)
     token = current_jwt.set("jwt-of-alice")
     try:
         answer = await mt.execute("run_tool", stored("echo", text="once"),
@@ -567,25 +652,101 @@ async def test_a_call_that_may_have_left_is_unknown_and_never_repeated(server, m
     assert sent == ["echo"] and server.calls == [("echo", {"text": "once"})]
 
 
-async def test_a_json_rpc_refusal_is_provider_error_not_tool_error(server, monkeypatch):
+async def test_a_slow_confirmed_call_is_unknown_and_sent_once(server, monkeypatch):
+    monkeypatch.setattr(mt, "CALL_TIMEOUT_SECONDS", 0.5)
+    token = current_jwt.set("jwt-of-alice")
+    try:
+        answer = await mt.execute("run_tool", stored("slow_write", record="r1"),
+                                  exec_ctx(jwt_config(server.base)))
+    finally:
+        current_jwt.reset(token)
+    assert answer == {"outcome": "outcome_unknown"}
+    assert server.calls == [("slow_write", {"record": "r1"})]
+
+
+async def test_a_json_rpc_error_after_the_request_left_is_unknown(server, monkeypatch):
+    from mcp.client.session import ClientSession
     from mcp.shared.exceptions import McpError
     from mcp.types import ErrorData
-    from pydantic_ai.exceptions import ModelRetry
 
-    async def refused(self, name, args, metadata=None):
-        try:
-            raise McpError(ErrorData(code=-32602, message=SECRET_TEXT))
-        except McpError as e:
-            raise ModelRetry(e.error.message) from None
+    sent: list[str] = []
 
-    monkeypatch.setattr(mt.PerRunMCPServer, "direct_call_tool", refused)
+    async def refused(self, name, arguments=None, *a, **k):
+        sent.append(name)
+        raise McpError(ErrorData(code=-32603, message=SECRET_TEXT))
+
+    monkeypatch.setattr(ClientSession, "call_tool", refused)
     token = current_jwt.set("jwt-of-alice")
     try:
         answer = await mt.execute("run_tool", stored("echo", text="t"),
                                   exec_ctx(jwt_config(server.base)))
     finally:
         current_jwt.reset(token)
-    assert answer == {"outcome": "provider_error"}
+    assert answer == {"outcome": "outcome_unknown"} and sent == ["echo"]
+
+
+def _capture_servers(monkeypatch) -> list:
+    made: list = []
+    real = mt._server
+
+    async def capturing(*args, **kwargs):
+        server = await real(*args, **kwargs)
+        made.append(server)
+        return server
+
+    monkeypatch.setattr(mt, "_server", capturing)
+    return made
+
+
+async def test_the_executor_closes_its_session_on_failure_and_on_cancel(server, monkeypatch):
+    made = _capture_servers(monkeypatch)
+    token = current_jwt.set("jwt-of-alice")
+    try:
+        failed = await mt.execute("run_tool", stored("boom"), exec_ctx(jwt_config(server.base)))
+        task = asyncio.create_task(mt.execute("run_tool", stored("slow_write", record="c"),
+                                              exec_ctx(jwt_config(server.base))))
+        while not server.calls:
+            await asyncio.sleep(0.02)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        current_jwt.reset(token)
+    assert failed == {"outcome": "tool_error"}
+    assert len(made) == 2
+    assert [(m.http_client.is_closed, m.is_running) for m in made] == [(True, False)] * 2
+
+
+async def test_the_executor_without_a_sign_in_spec_is_unavailable(server, monkeypatch):
+    async def no_spec(_key):
+        return None
+
+    monkeypatch.setattr(mt, "find_oauth_spec", no_spec)
+    config = {"url": server.base, "auth_mode": "oauth2", "oauth": {"dcr": True}}
+    answer = await mt.execute("run_tool", stored("echo", text="t"), exec_ctx(config))
+    assert answer == {"outcome": "connector_unavailable"} and server.calls == []
+
+
+async def test_a_personal_entry_without_owner_or_spec_asks_for_a_sign_in(server, monkeypatch):
+    async def no_spec(_key):
+        return None
+
+    config = {"url": server.base, "auth_mode": "oauth2", "oauth": {"dcr": True}}
+    for case in ("owner", "spec"):
+        ctx = turn_ctx(config)
+        if case == "owner":
+            ctx.owner = None
+        else:
+            monkeypatch.setattr(mt, "find_oauth_spec", no_spec)
+        toolset = await mt.build_toolset(ctx)  # built: the turn's guard asks for a sign-in
+        rc = run_ctx()
+        run = await toolset.for_run(rc)
+        with pytest.raises(BaseException) as raised:
+            async with run:
+                await run.get_tools(rc)
+        assert ct.needs_sign_in(raised.value), case
+        await close(ctx)
+    assert server.calls == []
 
 
 async def test_the_executor_reads_the_token_owner_from_its_context(server, monkeypatch):

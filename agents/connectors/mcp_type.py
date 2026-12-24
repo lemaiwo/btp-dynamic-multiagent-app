@@ -1,85 +1,90 @@
 """The ``mcp`` connector type: a generic remote MCP server (design
-2026-12-23, "Generic ``mcp`` tools need a card unless listed").
+2026-12-23, "Generic ``mcp`` tools need a card unless listed"). The server's
+text (names, schemas, results, the card) is ``agents.connectors.mcp_text``.
 
 **What the model gets** (:func:`build_toolset`, one turn): the server's tools,
 named as the server names them (the turn prefixes them with the entry's slug),
 in a session of this turn only, as the turn's user:
 
 * a tool in ``hidden_tools`` does not exist: not listed, not callable, never
-  proposed (a call by its name answers ``not_found``);
+  proposed (a call by its name answers ``not_found``); hidden wins over
+  ``direct_tools``;
 * a tool in ``direct_tools`` runs at once, one ``tools/call``;
 * every other tool only PROPOSES: its call stores the tool's name and the
   arguments the model sent as a confirmation (action ``run_tool``,
   ``confirmations.propose``) and answers ``awaiting_confirmation``; nothing
   reaches the server until the user clicks the card (:func:`execute`).
 
+A tool whose name or schema the turn cannot offer safely is left out (one
+INFO line with the count). Each offered tool is declared for the turn's
+previews (``TurnContext.declare``: ``<tool>: <n> arguments``, every argument
+shown as its length; nothing is written to the process-wide registry).
+
 **Identity** (:func:`_server`). ``jwt``: the user's own JWT of this turn (or
-of the deciding request), and without one the entry is refused, never an
-application identity (``agents.shared.create_mcp_server``'s local browser
-sign-in is not used). ``oauth2``: ``PerUserOAuth2Auth`` under the entry's
-sign-in key (its normalized URL, so DCR and the token row are the same as an
-admin agent's server on that URL), the spec from ``oauth2.find_oauth_spec``;
-the token is read for ``current_principal``, which is
-``signin.token_owner()``, and a user without an owner is refused.
-``destination``: ``create_mcp_server``'s destination route; with
-``user_context`` the user's JWT must be bound (else refused), without it the
-destination's technical user and never the person's token (the kind
-``shared``). Every client is the turn's own, closed at its end.
+of the deciding request); without one the entry is refused ("not available"),
+never an application identity (``agents.shared.create_mcp_server``'s local
+browser sign-in is not used). ``oauth2``: ``PerUserOAuth2Auth`` under the
+entry's sign-in key (its normalized URL, so DCR and the token row are the same
+as an admin agent's server on that URL), the spec from
+``oauth2.find_oauth_spec``; the token is read for ``current_principal``, which
+is ``signin.token_owner()``. A personal entry without a token owner or a spec
+is built as a toolset that raises ``OAuthAuthorizationRequired`` when the
+turn enters it, so the turn shows its sign-in button. ``destination``:
+``create_mcp_server``'s destination route; with ``user_context`` the user's JWT
+must be bound (else refused), without it the destination's technical user and
+never the person's token (the kind ``shared``). Every client is the turn's own,
+closed at its end.
 
-**Text from the server is data.** A tool name the turn could not use safely
-(not 1 to 64 of ``A-Za-z0-9_-``, or too long with the slug) is left out;
-a description is cut to :data:`DESCRIPTION_MAX` without control or format
-characters; a result is text cut at :data:`RESULT_MAX` with a marker; an error
-reaches the model and the card only as a fixed text of a closed code
-(``provider_error``, ``not_found``, ``invalid_argument``; a sign-in failure
-is the turn's ``sign_in_required``), never the server's or the exception's
-text (the class goes to the log, never a URL, token or header).
-
-**The card** (:func:`card`, pure): "Run <tool>", a ``Tool`` field and one
-field per argument (its name and its value: text, number, boolean, null or a
-list of texts and numbers as they are, anything else as compact JSON), each
-value at most :data:`VALUE_MAX` characters, all at most :data:`VALUES_MAX`,
-at most :data:`MAX_ARGS` names of :data:`ARG_KEY_RE`; arguments that do not
-fit are refused before anything is stored (``invalid_argument``).
+**One ``tools/call``** (:func:`_call`) goes through the MCP session's own
+``call_tool`` with a read timeout of :data:`CALL_TIMEOUT_SECONDS`, never
+pydantic-ai's ``direct_call_tool`` (which turns every ``McpError``, the read
+timeout included, into ``ModelRetry`` and so hides whether the call left). A
+result with ``isError``: the tool ran and reported an error (``tool_error``,
+:data:`mcp_text.TOOL_FAILED` for the model). A timeout, a transport error or a
+JSON-RPC error after the request was written: the outcome is unknown
+(:data:`mcp_text.CALL_FAILED` for the model, ``outcome_unknown`` for a card),
+never repeated.
 
 **The executor** (:func:`execute`) runs the STORED arguments once, in a fresh
-session as the deciding user: the tool must be listed by the server now (else
-``not_found``) and not be hidden (``recheck``: ``not_allowed``); then one
-``tools/call``. Nothing reached the server (no sign-in, unreachable, the
-listing failed) or the server refused (a JSON-RPC error, a 401): a failure
-code; the tool ran and reported an error (isError): ``tool_error``. Anything
-else after the call was sent (a timeout, a lost connection): ``outcome_unknown``, never repeated.
-
-**Previews** (the tool card and the run activity): a connector's tool names
-are the server's, so they are registered with
-``agents.connectors.activity`` when listed (:func:`_register_previews`): the
-line is ``<tool>: <n> arguments`` (no result text) and every argument shows
-as its length. A name another type declared is never replaced; at most
-:data:`MAX_PREVIEW_NAMES` names per process.
+session as the deciding user (``ExecuteContext.owner`` and ``.sign_in_key``):
+refused before anything is sent are a re-check (``not_allowed``: hidden now),
+no user (``sign_in_required``), no usable entry (``connector_unavailable``),
+a failed connect or listing (``sign_in_required`` when the auth refused, else
+``provider_error``) and a tool the server no longer lists (``not_found``).
+After that, one call: ``done`` with the cut result text, ``tool_error``, or
+``outcome_unknown``.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
-import math
-import re
-import unicodedata
 from dataclasses import dataclass, field, replace
+from datetime import timedelta
 from typing import Any
 
 import httpx
-from mcp.shared.exceptions import McpError
-from pydantic_ai.exceptions import ModelRetry
-from pydantic_ai.messages import BinaryContent
-from pydantic_ai.toolsets import WrapperToolset
+from mcp import types as mcp_types
+from pydantic_ai.toolsets import AbstractToolset, WrapperToolset
 
 from agents import shared
 from agents.auth import current_jwt
-from agents.connectors import activity as ca
 from agents.connectors import confirmations as cf
+from agents.connectors import mcp_text as mx
 from agents.connectors import signin
+from agents.connectors.mcp_text import (  # noqa: F401 - re-exported
+    ARGS_DO_NOT_FIT,
+    CALL_FAILED,
+    CUT_MARK,
+    DESCRIPTION_MAX,
+    TOOL_FAILED,
+    UNKNOWN_TOOL,
+    card,
+    card_fields,
+    recheck,
+    result_text,
+    safe_name,
+)
 from agents.connectors.turn import needs_sign_in
 from agents.connectors.types import MCP_RUN_ACTION, TYPES
 from agents.destination_auth import DestinationUserRequired
@@ -88,41 +93,10 @@ from agents.shared import PerRunMCPServer, mcp_endpoint_url
 
 logger = logging.getLogger(__name__)
 
-# A tool name the model may call: what every model provider accepts.
-TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
-NAME_MAX = 64
-ARG_KEY_RE = re.compile(r"[A-Za-z0-9_.$@-]{1,64}")
-MAX_ARGS = 50
-VALUE_MAX = 2000
-VALUES_MAX = 20000
-RESULT_MAX = 4000
-CUT_MARK = " …[cut]"
-DESCRIPTION_MAX = 1024
-MAX_PREVIEW_NAMES = 1000
 TIMEOUT_SECONDS = 30.0
-_REMOVED = frozenset({"Cc", "Cf", "Cs", "Co", "Cn"})
-
-CONFIRM_NOTE = ("Needs the user's confirmation: a call shows the user a card with these "
-                "arguments, and the tool runs only when they confirm. ")
-
-
-def _error(code: str, message: str) -> dict[str, Any]:
-    return {"error": {"code": code, "message": message}}
-
-
-TOOL_FAILED = _error(
-    "provider_error",
-    "The tool reported an error. Its text is not shown here. Tell the user the call failed.")
-CALL_FAILED = _error(
-    "provider_error",
-    "The connector could not complete the call. It may or may not have taken effect: tell "
-    "the user, and do not repeat it without asking.")
-UNKNOWN_TOOL = _error("not_found", "This connector offers no tool of this name.")
-ARGS_DO_NOT_FIT = _error(
-    "invalid_argument",
-    f"The arguments cannot be shown on a confirmation card: at most {MAX_ARGS} argument "
-    "names of letters, digits and _ . $ @ -, each value at most 2,000 characters and "
-    "20,000 in all. Nothing was prepared.")
+# The read timeout of one tools/call: below the confirmation executor's own
+# deadline (``confirmations.EXECUTE_SECONDS``), so our answer is the one used.
+CALL_TIMEOUT_SECONDS = 50.0
 
 
 class NoUserToken(Exception):
@@ -131,157 +105,6 @@ class NoUserToken(Exception):
 
 class NoSignInSpec(Exception):
     """An ``oauth2`` entry whose sign-in key has no spec (no longer offered)."""
-
-
-# ---------------------------------------------------------------------------
-# Names, descriptions, results
-# ---------------------------------------------------------------------------
-def safe_name(name: Any, room: int = NAME_MAX) -> bool:
-    """Whether a server's tool name may be offered: the safe form, and with
-    the prefix it gets at most ``room`` characters."""
-    return isinstance(name, str) and len(name) <= room and TOOL_NAME_RE.fullmatch(name) is not None
-
-
-def _plain(text: str, keep_lines: bool = True) -> str:
-    return "".join(ch for ch in text
-                   if (keep_lines and ch in "\n\t") or unicodedata.category(ch) not in _REMOVED)
-
-
-def _description(text: Any, *, confirm: bool) -> str:
-    kept = _plain(text)[:DESCRIPTION_MAX] if isinstance(text, str) else ""
-    return (CONFIRM_NOTE + kept) if confirm else kept
-
-
-def _as_text(value: Any) -> str:
-    if isinstance(value, str):
-        return value
-    if isinstance(value, BinaryContent):
-        return f"[binary content not shown: {len(value.data)} bytes]"
-    if isinstance(value, list):
-        value = [_as_text(v) if isinstance(v, BinaryContent) else v for v in value]
-    try:
-        return json.dumps(value, ensure_ascii=False, default=lambda _v: "[not shown]")
-    except (TypeError, ValueError):
-        return "[result not shown]"
-
-
-def result_text(result: Any) -> tuple[str, bool]:
-    """A tool result as text without control or format characters (line
-    feeds and tabs kept), cut at :data:`RESULT_MAX`; and whether it was cut."""
-    text = _plain(_as_text(result))
-    if len(text) <= RESULT_MAX:
-        return text, False
-    return text[:RESULT_MAX] + CUT_MARK, True
-
-
-# ---------------------------------------------------------------------------
-# The card
-# ---------------------------------------------------------------------------
-def _shown_value(value: Any) -> tuple[Any, int]:
-    """A card field value and its size in characters; ``ValueError`` for a
-    value that is no JSON."""
-    if value is None or isinstance(value, (bool, str, int)):
-        shown = value
-    elif isinstance(value, float) and math.isfinite(value):
-        shown = value
-    elif isinstance(value, list) and all(
-            isinstance(v, (str, int)) and not isinstance(v, bool) for v in value):
-        shown = list(value)
-    else:
-        shown = json.dumps(value, ensure_ascii=False, sort_keys=True, allow_nan=False,
-                           separators=(",", ":"))
-    size = len(shown) if isinstance(shown, str) else len(
-        json.dumps(shown, ensure_ascii=False))
-    return shown, size
-
-
-def card_fields(arguments: Any) -> list[dict[str, Any]]:
-    """One field per argument; ``ValueError`` when they do not fit a card."""
-    if not isinstance(arguments, dict) or len(arguments) > MAX_ARGS:
-        raise ValueError("arguments")
-    fields: list[dict[str, Any]] = []
-    total = 0
-    for key, value in arguments.items():
-        if not isinstance(key, str) or ARG_KEY_RE.fullmatch(key) is None:
-            raise ValueError("argument name")
-        shown, size = _shown_value(value)
-        if size > VALUE_MAX:
-            raise ValueError("value size")
-        total += size
-        fields.append({"label": key, "value": shown})
-    if total > VALUES_MAX:
-        raise ValueError("size")
-    return fields
-
-
-def _stored(args: Any) -> tuple[str, dict[str, Any]]:
-    if not isinstance(args, dict) or set(args) != {"tool", "arguments"}:
-        raise ValueError("args")
-    tool = args["tool"]
-    if not safe_name(tool):
-        raise ValueError("tool")
-    card_fields(args["arguments"])
-    return tool, args["arguments"]
-
-
-def card(action: str, args: dict[str, Any]) -> dict[str, Any]:
-    """Title, fields and body of a stored ``run_tool`` request (pure);
-    ``ValueError`` when the request is not one (it is then never stored and
-    never confirmed)."""
-    if action != MCP_RUN_ACTION:
-        raise ValueError("action")
-    tool, arguments = _stored(args)
-    return {"title": f"Run {tool}",
-            "fields": [{"label": "Tool", "value": tool}, *card_fields(arguments)],
-            "body": ""}
-
-
-def recheck(action: str, args: dict[str, Any], config: dict[str, Any]) -> str | None:
-    """``not_allowed`` for anything but a ``run_tool`` of a tool of the safe
-    form that the entry does not hide now; None when it may go."""
-    if action != MCP_RUN_ACTION or not isinstance(args, dict):
-        return "not_allowed"
-    tool = args.get("tool")
-    if not safe_name(tool) or tool in (config.get("hidden_tools") or ()):
-        return "not_allowed"
-    return None
-
-
-# ---------------------------------------------------------------------------
-# The previews
-# ---------------------------------------------------------------------------
-class _EveryKey(tuple):
-    """``dropped_args`` that holds every argument name: a preview shows each
-    argument as its length, never its value."""
-
-    def __contains__(self, _key: object) -> bool:
-        return True
-
-
-def _preview_line(content: Any) -> str | None:
-    if isinstance(content, dict) and isinstance(content.get("mcp_tool"), str) \
-            and type(content.get("arguments")) is int:
-        count = content["arguments"]
-        return f"{content['mcp_tool']}: {count} argument{'' if count == 1 else 's'}"
-    return None
-
-
-_MINE: set[str] = set()
-
-
-def _register_previews(names: list[str]) -> None:
-    """Make ``names`` known to the previews (see the module); a name another
-    type declared keeps its declaration."""
-    fresh = []
-    for name in names:
-        if name in _MINE or name in ca._REGISTRY:  # the package's registry
-            continue
-        if len(_MINE) >= MAX_PREVIEW_NAMES:
-            break
-        _MINE.add(name)
-        fresh.append(ca.ToolActivity(name, summary=_preview_line, keep_return=True,
-                                     dropped_args=_EveryKey()))
-    ca.register(*fresh)
 
 
 # ---------------------------------------------------------------------------
@@ -348,6 +171,15 @@ def _needs_user(exc: BaseException) -> bool:
     return False
 
 
+async def _call(server: PerRunMCPServer, name: str,
+                arguments: dict[str, Any]) -> mcp_types.CallToolResult:
+    """One ``tools/call`` on the server's own session (see the module); the
+    session is entered (again) for the call."""
+    async with server:
+        return await server._client.call_tool(  # the session pydantic-ai opened
+            name, arguments, read_timeout_seconds=timedelta(seconds=CALL_TIMEOUT_SECONDS))
+
+
 # ---------------------------------------------------------------------------
 # The turn's toolset
 # ---------------------------------------------------------------------------
@@ -361,27 +193,32 @@ class McpToolset(WrapperToolset):
     direct: frozenset[str] = frozenset()
     hidden: frozenset[str] = frozenset()
     propose: Any = None  # the turn's cf.ProposeContext
+    declare: Any = None  # the turn's TurnContext.declare
     skipped: list[int] = field(default_factory=lambda: [0])
 
     async def get_tools(self, ctx: Any) -> dict[str, Any]:
         tools = await self.wrapped.get_tools(ctx)
-        room = NAME_MAX - len(self.slug) - 1
+        room = mx.NAME_MAX - len(self.slug) - 1
         out: dict[str, Any] = {}
         skipped = 0
         for name, tool in tools.items():
             if name in self.hidden:
                 continue
-            if not safe_name(name, room):
+            schema = mx.clean_schema(tool.tool_def.parameters_json_schema)
+            if not safe_name(name, room) or schema is None:
                 skipped += 1
                 continue
-            tool_def = replace(tool.tool_def, metadata=None, description=_description(
-                tool.tool_def.description, confirm=name not in self.direct))
+            tool_def = replace(
+                tool.tool_def, metadata=None, parameters_json_schema=schema,
+                description=mx.description(tool.tool_def.description,
+                                           confirm=name not in self.direct))
             out[name] = replace(tool, toolset=self, tool_def=tool_def, max_retries=1)
         if skipped and skipped != self.skipped[0]:
             self.skipped[0] = skipped
-            logger.info("connectors: connector '%s' left out %d tool(s) whose names it "
-                        "cannot offer", self.slug, skipped)
-        _register_previews(list(out))
+            logger.info("connectors: connector '%s' left out %d tool(s) it cannot offer",
+                        self.slug, skipped)
+        if self.declare is not None:
+            self.declare(*(mx.declaration(name, direct=name in self.direct) for name in out))
         return out
 
     async def call_tool(self, name: str, tool_args: dict[str, Any], ctx: Any,
@@ -397,19 +234,19 @@ class McpToolset(WrapperToolset):
                                     action=MCP_RUN_ACTION,
                                     args={"tool": name, "arguments": dict(tool_args)})
         try:
-            result = await self.wrapped.direct_call_tool(name, tool_args)
+            result = await _call(self.wrapped, name, tool_args)
         except asyncio.CancelledError:
             raise
-        except ModelRetry:
-            logger.info("connectors: a tool of connector '%s' reported an error", self.slug)
-            return TOOL_FAILED
         except Exception as exc:
             if needs_sign_in(exc):
                 raise  # the turn answers sign_in_required and shows the button
-            logger.warning("connectors: a tool call of connector '%s' failed (%s)", self.slug,
-                           type(exc).__name__)
+            logger.warning("connectors: a tool call of connector '%s' failed (%s); outcome "
+                           "unknown", self.slug, type(exc).__name__)
             return CALL_FAILED
-        text, cut = result_text(result)
+        if result.isError:
+            logger.info("connectors: a tool of connector '%s' reported an error", self.slug)
+            return TOOL_FAILED
+        text, cut = mx.call_result_text(result)
         answer: dict[str, Any] = {"mcp_tool": name, "arguments": len(tool_args),
                                   "result": text}
         if cut:
@@ -417,17 +254,48 @@ class McpToolset(WrapperToolset):
         return answer
 
 
-async def build_toolset(ctx: Any) -> McpToolset:
-    """The entry's toolset for one turn (``agents.connectors.turn.TurnContext``);
-    raises when the entry cannot act as this user (the turn leaves it out)."""
+class _SignInFirst(AbstractToolset):
+    """A personal entry that cannot act as this user yet (no token owner, or
+    its sign-in is no longer offered): entering it raises
+    ``OAuthAuthorizationRequired``, which the turn shows as its sign-in
+    button."""
+
+    def __init__(self, sign_in_key: str | None) -> None:
+        self._key = sign_in_key or ""
+
+    @property
+    def id(self) -> str | None:
+        return None
+
+    def _refusal(self) -> OAuthAuthorizationRequired:
+        return OAuthAuthorizationRequired(self._key, None, reason="no-token")
+
+    async def __aenter__(self) -> _SignInFirst:
+        raise self._refusal()
+
+    async def get_tools(self, ctx: Any) -> dict[str, Any]:
+        raise self._refusal()
+
+    async def call_tool(self, name: str, tool_args: dict[str, Any], ctx: Any,
+                        tool: Any) -> Any:
+        raise self._refusal()
+
+
+async def build_toolset(ctx: Any) -> AbstractToolset:
+    """The entry's toolset for one turn (``agents.connectors.turn.TurnContext``).
+    Raises :class:`NoUserToken` for an entry that needs the user's JWT and has
+    none (the turn names it "not available")."""
     config = ctx.config
-    server = await _server(config, sign_in_key=ctx.sign_in_key, owner=ctx.owner,
-                           jwt=current_jwt.get())
+    try:
+        server = await _server(config, sign_in_key=ctx.sign_in_key, owner=ctx.owner,
+                               jwt=current_jwt.get())
+    except (OAuthAuthorizationRequired, NoSignInSpec):
+        return _SignInFirst(ctx.sign_in_key)
     ctx.on_close(server.http_client.aclose)
     return McpToolset(server, slug=ctx.slug, connector_id=ctx.connector_id,
                       direct=frozenset(config.get("direct_tools") or ()),
                       hidden=frozenset(config.get("hidden_tools") or ()),
-                      propose=ctx.propose)
+                      propose=ctx.propose, declare=getattr(ctx, "declare", None))
 
 
 # ---------------------------------------------------------------------------
@@ -439,10 +307,14 @@ async def _close(server: PerRunMCPServer, entered: bool) -> None:
             await server.__aexit__(None, None, None)
     except Exception as exc:  # noqa: BLE001 - the outcome is already known
         logger.warning("connectors: closing an MCP session failed (%s)", type(exc).__name__)
-    try:
-        await server.http_client.aclose()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("connectors: closing an MCP client failed (%s)", type(exc).__name__)
+    finally:
+        # Also when a cancel arrives while the session closes: the client is
+        # closed in a task of its own that the cancel cannot reach.
+        try:
+            await asyncio.shield(server.http_client.aclose())
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("connectors: closing an MCP client failed (%s)",
+                           type(exc).__name__)
 
 
 def _not_sent(exc: BaseException, step: str, confirmation_id: str) -> dict[str, Any]:
@@ -461,7 +333,7 @@ async def execute(action: str, args: dict[str, Any], context: Any) -> dict[str, 
     if code:
         return {"outcome": code}
     try:
-        tool, arguments = _stored(args)
+        tool, arguments = mx.stored(args)
     except ValueError:
         return {"outcome": "not_allowed"}
     try:
@@ -494,29 +366,25 @@ async def execute(action: str, args: dict[str, Any], context: Any) -> dict[str, 
         if tool not in listed:
             return {"outcome": "not_found"}
         try:
-            result = await server.direct_call_tool(tool, arguments)
+            result = await _call(server, tool, arguments)
         except asyncio.CancelledError:
             raise
-        except ModelRetry as exc:
-            # The server answered. pydantic-ai raises ModelRetry for a JSON-RPC
-            # error (inside its ``except McpError``: the call was refused, the
-            # tool did not run) and for a result with isError (the tool ran).
-            if isinstance(exc.__context__, McpError):
-                return {"outcome": "provider_error"}
-            return {"outcome": "tool_error"}
         except Exception as exc:  # noqa: BLE001
-            if _needs_user(exc):
-                return {"outcome": "sign_in_required"}  # refused (401), not run
+            if needs_sign_in(exc):
+                # PerUserOAuth2Auth refused before sending, or the server
+                # answered 401 and no refresh helped: the tool did not run.
+                return {"outcome": "sign_in_required"}
             logger.warning("connector confirmation %s: the tool call raised %s; outcome "
                            "unknown", context.confirmation_id, type(exc).__name__)
             return {"outcome": cf.UNKNOWN_OUTCOME}
-        return {"outcome": "done", "result": result_text(result)[0]}
+        if result.isError:
+            return {"outcome": mx.TOOL_ERROR}
+        return {"outcome": "done", "result": mx.call_result_text(result)[0]}
     finally:
         await _close(server, entered)
 
 
 __all__ = [
-    "ARGS_DO_NOT_FIT", "CALL_FAILED", "McpToolset", "NoSignInSpec", "NoUserToken",
-    "TOOL_FAILED", "UNKNOWN_TOOL", "build_toolset", "card", "card_fields", "execute",
-    "recheck", "result_text", "safe_name",
+    "CALL_TIMEOUT_SECONDS", "McpToolset", "NoSignInSpec", "NoUserToken", "build_toolset",
+    "card", "execute", "recheck",
 ]
