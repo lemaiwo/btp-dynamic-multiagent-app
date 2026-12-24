@@ -101,7 +101,7 @@ from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.connectors.types import CARD_ACTIONS as CARD_ACTIONS  # re-exported
-from agents.connectors.types import MCP_RUN_ACTION, TYPES
+from agents.connectors.types import KINDS, MCP_RUN_ACTION, TYPES
 from agents.db import (
     ChatConfirmation,
     ChatConversation,
@@ -410,6 +410,35 @@ def _shown(row: ChatConfirmation, envelope: dict[str, Any] | None) -> dict[str, 
             "body": ""}
 
 
+# Kinds whose requests do not go out as the user: the card shows no account,
+# whatever the type's card names (the web chat says "Shared access").
+NO_ACCOUNT_KINDS = ("shared", "agent_tools")
+
+
+def _kind_of(connector: Connector | None) -> str | None:
+    """The entry's kind as it is stored now (its type over its configuration),
+    or None when it cannot be told (the entry is gone, its type unknown)."""
+    if connector is None:
+        return None
+    kind_type = TYPES.get(connector.type)
+    if kind_type is None:
+        return None
+    try:
+        value = kind_type.kind(_config_of(connector))
+    except Exception:  # noqa: BLE001 - a stored config the type cannot read
+        return None
+    return value if value in KINDS else None
+
+
+def _account(shown: dict[str, Any], kind: str | None) -> str | None:
+    """Who acts, as the card shows it: the type's account only for an entry
+    that acts as the user; never on a shared one, never when the kind is
+    unknown; an empty account is null."""
+    if kind is None or kind in NO_ACCOUNT_KINDS:
+        return None
+    return shown.get("account") or None
+
+
 def card(row: ChatConfirmation, connector: Connector | None, *,
          now: datetime | None = None) -> dict[str, Any]:
     """The Card of the contract, from the stored row alone (plus the entry's
@@ -423,6 +452,7 @@ def card(row: ChatConfirmation, connector: Connector | None, *,
     kind = TYPES.get(type_name)
     action = row.action if kind is not None and row.action in kind.card_actions else (
         UNKNOWN_ACTION)
+    entry_kind = _kind_of(connector)
     status, code = row.status, row.outcome_code
     if status == PENDING and as_utc(row.expires_at) <= (now or _now()):
         status, code = EXPIRED, "expired"
@@ -436,11 +466,12 @@ def card(row: ChatConfirmation, connector: Connector | None, *,
             "id": row.connector_id,
             "name": connector.name if connector is not None else REMOVED_CONNECTOR_NAME,
             "type": type_name,
+            "kind": entry_kind,
         },
         "connector_type": type_name,
         "action": action,
         "title": shown["title"],
-        "account": shown["account"],
+        "account": _account(shown, entry_kind),
         "fields": shown["fields"],
         "body": shown["body"],
         "status": status,

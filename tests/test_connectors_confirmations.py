@@ -151,7 +151,7 @@ async def test_propose_stores_canonical_args_and_emits_the_card(setup: Setup) ->
     assert card["id"] == cid and card["status"] == "pending" and card["digest"] == row.digest
     assert card["title"] == "Send mail" and card["action"] == "mail_send"
     assert card["connector"] == {"id": setup.connector_id, "name": "Work mail",
-                                 "type": "outlook_mail"}
+                                 "type": "outlook_mail", "kind": "personal"}
     assert card["account"] == "alice@example.com" and card["body"] == BODY
     assert {"label": "Subject", "value": SUBJECT} in card["fields"]
     assert card["outcome"] is None and card["decided_at"] is None
@@ -194,6 +194,28 @@ async def test_a_stored_action_the_type_does_not_declare_reads_unknown_and_sends
     assert refused.value.status == 409 and refused.value.detail == cf.UNAVAILABLE_TEXT
     await cf.drain()
     assert fake.calls == []
+
+
+async def test_an_empty_account_from_the_type_is_null(setup: Setup) -> None:
+    args = send_args()
+    args["account"] = ""
+    await propose(setup, args)
+    assert setup.events[0]["account"] is None
+    assert setup.events[0]["connector"]["kind"] == "personal"
+
+
+@pytest.mark.parametrize("kind", ["shared", "agent_tools"])
+async def test_a_shared_connector_never_shows_an_account(setup: Setup, fake: Any,
+                                                         monkeypatch: Any, kind: str) -> None:
+    # the type's card names a person's address; on a shared entry it is dropped
+    monkeypatch.setattr(type(fake), "kind", lambda self, config: kind)
+    cid = (await propose(setup))["confirmation_id"]
+    assert setup.events[0]["account"] is None
+    assert setup.events[0]["connector"]["kind"] == kind
+    async with SessionLocal() as db:
+        shown = await cf.get_card(db, principal=ALICE, conversation_id=setup.conversation_id,
+                                  confirmation_id=cid)
+    assert shown["account"] is None and shown["connector"]["kind"] == kind
 
 
 async def test_the_card_is_a_pure_function_of_the_stored_row(setup: Setup) -> None:
@@ -516,6 +538,8 @@ async def test_removed_connector(setup: Setup, fake: Any) -> None:
     assert card["outcome"]["code"] == "connector_removed"
     assert card["connector"]["name"] == cf.REMOVED_CONNECTOR_NAME
     assert card["fields"]  # the record still shows what would have been sent
+    # who would have acted can no longer be told: no kind, no account
+    assert card["connector"]["kind"] is None and card["account"] is None
     assert fake.calls == []
 
 
