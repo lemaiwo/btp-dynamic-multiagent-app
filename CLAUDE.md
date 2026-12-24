@@ -5239,10 +5239,18 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     registration are one sign-in. **Scopes** (`types.py`): Microsoft base
     `offline_access openid profile User.Read`; `outlook_mail` adds `Mail.ReadWrite`
     and, only while `allow_send` is true, `Mail.Send`; `outlook_calendar` adds
-    `Calendars.ReadWrite` and `Calendars.Read.Shared` (always, also with
-    `allow_write` off: `findMeetingTimes` reads attendees' free/busy); `gmail`:
-    `gmail.readonly` and `gmail.compose`. A token whose stored scope lacks one of
-    them is `needs_consent` (sign in again).
+    `Calendars.Read` plus `Calendars.Read.Shared` (`findMeetingTimes` reads
+    attendees' free/busy) and `Calendars.ReadWrite` in place of `Calendars.Read`
+    only while `allow_write` is true; `gmail`: `gmail.readonly` and
+    `gmail.compose`. A token whose stored scope lacks one of them is
+    `needs_consent` (sign in again). An executor whose stored sign-in lacks
+    `Calendars.ReadWrite` (calendar) or `Mail.Send` (mail) answers
+    `sign_in_required` before anything is sent (`graph_http.lacks_write_consent`,
+    judged only when a scope is recorded; the sign-in was made before the entry
+    allowed the write). Gmail refuses a draft with To, Cc or Bcc twice, and a
+    message to reply to with From, Reply-To, To or Cc twice, with the fixed "no
+    usable address" rule (a header map would keep only the last, so the card and
+    the domain check would miss the first).
   - `signin.py` + `user_routes.py` (prefix `/chat/api/my/connectors`, included by
     `agents/webchat/routes.router`, `require_user`, owner-scoped): `GET` lists
     the entries the caller may see, by slug, each `{id, slug, type,
