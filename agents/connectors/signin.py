@@ -15,7 +15,8 @@ and nothing else (never an answer or a log line).
 
 **Status** (:func:`status_for`), derived, never stored: ``not_enabled`` (the
 user did not enable the entry), ``single_sign_on`` / ``shared`` /
-``agent_tools`` by the entry's kind, and for a personal entry
+``agent_tools`` by the entry's kind, ``unavailable`` (enabled by the
+user, no longer offered to them: listed so it can be removed), and for a personal entry
 ``needs_sign_in`` (no token), ``sign_in_expired`` (expired and nothing to
 refresh with), ``needs_consent`` (the stored scope is non-empty and lacks one
 the entry needs: compared case-insensitively, Graph's resource prefix
@@ -81,6 +82,8 @@ LABEL_MAX_UNITS = 255
 LABEL_TIMEOUT_SECONDS = 10.0
 LABEL_MAX_BYTES = 64 * 1024
 DISCONNECTED_OUTCOME = "disconnected"
+# An entry the user enabled that is no longer offered to them.
+UNAVAILABLE = "unavailable"
 
 # Providers do not always echo these in a token answer's ``scope``.
 _UNECHOED = frozenset({"offline_access", "openid", "profile", "email"})
@@ -250,20 +253,28 @@ async def _visible(session: AsyncSession, advanced: bool) -> list[Connector]:
 
 
 async def _items(session: AsyncSession, principal: str, rows: list[Connector],
-                 visible: list[Connector]) -> list[dict[str, Any]]:
-    enabled = await cs.user_enabled_ids(session, principal)
+                 visible: list[Connector], enabled: set[str]) -> list[dict[str, Any]]:
+    offered = {r.id for r in visible}
     keys = {r.id: cs.sign_in_key_of(r) for r in visible}
     tokens = await get_user_tokens(session, principal,
                                    sorted({k for k in keys.values() if k}))
     out = []
     for row in rows:
         key = keys.get(row.id)
-        kind, status, account = status_for(
-            row, enabled=row.id in enabled, token=tokens.get(key) if key else None)
+        if row.id in offered:
+            kind, status, account = status_for(
+                row, enabled=row.id in enabled, token=tokens.get(key) if key else None)
+        else:
+            # Enabled once, no longer offered (switched off by the admin, or an
+            # audience the caller's role no longer reaches): listed so it can
+            # be removed, never used.
+            kind = get_type(row.type).kind(cs.config_of(row))
+            status, account = UNAVAILABLE, None
         out.append({
             "id": row.id,
             "slug": row.slug,
             "type": row.type,
+            "connector_type": row.type,
             "name": row.name,
             "description": row.description,
             "audience": row.audience,
@@ -279,10 +290,16 @@ async def _items(session: AsyncSession, principal: str, rows: list[Connector],
 
 async def user_items(session: AsyncSession, principal: str, *,
                      advanced: bool) -> list[dict[str, Any]]:
-    """Every entry the caller may list (admin-enabled, audience allowed), by
-    slug, as the ``Item`` of ``GET /chat/api/my/connectors``."""
+    """Every entry the caller may list (admin-enabled, audience allowed), plus
+    those the caller enabled that are no longer offered (status
+    ``unavailable``), by slug, as the ``Item`` of ``GET /chat/api/my/connectors``."""
     visible = await _visible(session, advanced)
-    return await _items(session, principal, visible, visible)
+    enabled = await cs.user_enabled_ids(session, principal)
+    offered = {r.id for r in visible}
+    gone = [r for r in await cs.list_connectors(session)
+            if r.id in enabled and r.id not in offered and _readable(r)]
+    rows = sorted([*visible, *gone], key=lambda r: r.slug)
+    return await _items(session, principal, rows, visible, enabled)
 
 
 async def visible_entry(session: AsyncSession, connector_id: str, *,
@@ -295,13 +312,28 @@ async def visible_entry(session: AsyncSession, connector_id: str, *,
 
 
 async def user_item(session: AsyncSession, principal: str, connector_id: str, *,
-                    advanced: bool) -> dict[str, Any]:
-    """One ``Item``; ``ConnectorNotFound`` for an entry the caller may not see."""
+                    advanced: bool, unavailable_ok: bool = False) -> dict[str, Any]:
+    """One ``Item``; ``ConnectorNotFound`` for an entry the caller may not see,
+    unless the caller enabled it (``unavailable``) or ``unavailable_ok`` (the
+    answer of the caller's own change, which the store already allowed)."""
     visible = await _visible(session, advanced)
+    enabled = await cs.user_enabled_ids(session, principal)
     row = next((r for r in visible if r.id == connector_id), None)
+    if row is None and (connector_id in enabled or unavailable_ok):
+        row = await cs.get_connector(session, connector_id)
+        if row is not None and not _readable(row):
+            row = None
     if row is None:
         raise cs.ConnectorNotFound(cs.NOT_FOUND)
-    return (await _items(session, principal, [row], visible))[0]
+    return (await _items(session, principal, [row], visible, enabled))[0]
+
+
+def connector_part(row: Connector, status: str) -> dict[str, Any]:
+    """The ``connector`` part / event of a turn (a "Sign in" prompt): the
+    entry, its type (the web chat shows the mail and calendar notice by it)
+    and the status that keeps it from the turn."""
+    return {"connector_id": row.id, "name": row.name, "status": status,
+            "connector_type": row.type}
 
 
 # ---------------------------------------------------------------------------
@@ -315,6 +347,8 @@ async def disconnect(session: AsyncSession, principal: str, connector_id: str, *
     without a sign-in). ``ConnectorNotFound`` for an entry the caller may
     not see."""
     row = await visible_entry(session, connector_id, advanced=advanced)
+    if row is None and connector_id in await cs.user_enabled_ids(session, principal):
+        row = await cs.get_connector(session, connector_id)  # unavailable: still removable
     if row is None:
         raise cs.ConnectorNotFound(cs.NOT_FOUND)
     key = cs.sign_in_key_of(row)
@@ -428,8 +462,8 @@ async def record_account_label(principal: str, server_key: str) -> None:
 
 
 __all__ = [
-    "CONNECTOR_PREFIX", "DISCONNECTED_OUTCOME", "SWITCH_ENV", "authorize_url",
-    "clean_label", "connectors_enabled", "disconnect", "lacks_consent",
+    "CONNECTOR_PREFIX", "DISCONNECTED_OUTCOME", "SWITCH_ENV", "UNAVAILABLE", "authorize_url",
+    "clean_label", "connector_part", "connectors_enabled", "disconnect", "lacks_consent",
     "mcp_spec_for_url", "record_account_label", "spec_for_key", "status_for",
     "store_account_label", "user_item", "user_items", "visible_entry",
 ]

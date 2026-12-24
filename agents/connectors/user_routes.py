@@ -10,7 +10,9 @@ their role allows (advanced: ``access.is_developer``); any other entry is the
 
 - ``GET ""``: ``{limits: {enabled: 10}, connectors: [Item]}``
   (``signin.user_items``).
-- ``PUT /{id}`` ``{enabled: <strict bool>}``: the Item; 409 past the limit.
+- ``PUT /{id}`` ``{enabled: <strict bool>}``: the updated Item; 409 past the
+  limit (every enablement row counts). Removing always works for the user's
+  own enablement, also of an entry no longer offered (listed ``unavailable``).
 - ``GET /{id}/sign-in``: opened by the page in a popup; a 302 to the
   provider's authorize URL with a state bound to the caller, or the HTML
   page of ``agents/oauth_routes._page`` (400) with a fixed text. The
@@ -87,7 +89,8 @@ async def set_enabled(connector_id: str, body: EnabledIn) -> dict[str, Any]:
             raise HTTPException(status_code=409, detail=cs.ENABLE_LIMIT_TEXT) from None
     async with SessionLocal() as db:
         try:
-            return await signin.user_item(db, principal, connector_id, advanced=advanced)
+            return await signin.user_item(db, principal, connector_id, advanced=advanced,
+                                          unavailable_ok=True)
         except cs.ConnectorNotFound:
             raise _not_found() from None
 

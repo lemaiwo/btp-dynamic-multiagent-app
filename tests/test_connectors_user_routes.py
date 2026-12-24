@@ -220,6 +220,7 @@ async def test_the_list(client: AsyncClient, validator: None) -> None:
     assert [i["id"] for i in body["connectors"]] == [c.id, m.id]  # by slug
     first = body["connectors"][1]
     assert first == {"id": m.id, "slug": "work_mail", "type": "outlook_mail",
+                     "connector_type": "outlook_mail",
                      "name": "Work mail", "description": "Your mailbox",
                      "audience": "everyone", "kind": "personal", "enabled": False,
                      "status": "not_enabled", "account": None, "shares_sign_in": [c.id]}
@@ -389,3 +390,56 @@ async def test_disconnect_refusals(client: AsyncClient, validator: None) -> None
                                       "destination": "D"}})
     r = await client.delete(f"{API}/{shared.id}/sign-in")
     assert r.status_code == 200 and r.json() == {"disconnected": []}
+
+
+async def admin_off(row: Connector) -> None:
+    async with SessionLocal() as s:
+        current = await cs.get_connector(s, row.id)
+        await cs.update_connector(s, row.id, {
+            "name": current.name, "description": current.description, "enabled": False,
+            "audience": current.audience, "config": cs.config_of(current)}, principal=ADMIN)
+
+
+async def test_an_enablement_no_longer_offered_is_listed_unavailable_and_removable(
+        client: AsyncClient, validator: None) -> None:
+    m = await create(mail())
+    adv = await create(calendar(audience="advanced"))
+    await enable(BOB, m)
+    await enable(BOB, adv)  # enabled while Bob still had advanced access
+    await token(BOB, cs.sign_in_key_of(m))
+    await admin_off(m)
+    items = {i["id"]: i for i in (await client.get(API, headers=as_(BOB))).json()["connectors"]}
+    assert set(items) == {m.id, adv.id}
+    for cid in (m.id, adv.id):
+        assert items[cid]["status"] == "unavailable" and items[cid]["enabled"] is True
+        assert items[cid]["account"] is None and items[cid]["shares_sign_in"] == []
+    # No sign-in, no enabling again; removing and disconnecting always work.
+    r = await client.get(f"{API}/{m.id}/sign-in", headers=as_(BOB))
+    assert page_says(r, "This connector is not available.")
+    r = await client.put(f"{API}/{m.id}", json={"enabled": True}, headers=as_(BOB))
+    assert r.status_code == 404
+    r = await client.delete(f"{API}/{m.id}/sign-in", headers=as_(BOB))
+    assert r.status_code == 200 and r.json() == {"disconnected": []}
+    async with SessionLocal() as s:
+        assert await get_user_token(s, BOB, cs.sign_in_key_of(m)) is None
+    r = await client.put(f"{API}/{m.id}", json={"enabled": False}, headers=as_(BOB))
+    assert r.status_code == 200
+    assert (r.json()["enabled"], r.json()["status"]) == (False, "unavailable")
+    r = await client.put(f"{API}/{adv.id}", json={"enabled": False}, headers=as_(BOB))
+    assert r.status_code == 200
+    assert (await client.get(API, headers=as_(BOB))).json()["connectors"] == []
+    # Nothing left to remove: 404.
+    r = await client.put(f"{API}/{m.id}", json={"enabled": False}, headers=as_(BOB))
+    assert r.status_code == 404
+
+
+async def test_unavailable_enablements_count_against_the_limit(client: AsyncClient) -> None:
+    rows = [await create(mail(f"mail_{i}", client_id=f"{i:08d}-2222-3333-4444-555555555555"))
+            for i in range(11)]
+    for row in rows[:10]:
+        await enable(ALICE, row)
+    await admin_off(rows[0])
+    r = await client.put(f"{API}/{rows[10].id}", json={"enabled": True})
+    assert r.status_code == 409
+    assert (await client.put(f"{API}/{rows[0].id}", json={"enabled": False})).status_code == 200
+    assert (await client.put(f"{API}/{rows[10].id}", json={"enabled": True})).status_code == 200

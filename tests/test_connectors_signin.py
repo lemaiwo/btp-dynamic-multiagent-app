@@ -300,7 +300,8 @@ async def test_the_item_shape_and_shared_sign_in() -> None:
         items = {i["id"]: i for i in await signin.user_items(s, ALICE, advanced=False)}
     assert set(items) == {m.id, c.id, g.id}
     assert items[m.id] == {
-        "id": m.id, "slug": "work_mail", "type": "outlook_mail", "name": "Work Mail",
+        "id": m.id, "slug": "work_mail", "type": "outlook_mail",
+        "connector_type": "outlook_mail", "name": "Work Mail",
         "description": "", "audience": "everyone", "kind": "personal", "enabled": False,
         "status": "not_enabled", "account": None, "shares_sign_in": [c.id]}
     assert items[c.id]["shares_sign_in"] == [m.id]
@@ -501,3 +502,10 @@ async def test_no_token_or_secret_in_an_item() -> None:
     assert TOKEN not in text and SECRET not in text and "refresh-value" not in text
     async with SessionLocal() as s:
         assert (await s.execute(select(McpOAuthToken))).first() is not None
+
+
+async def test_the_connector_part_names_the_type() -> None:
+    m = await create(mail())
+    assert signin.connector_part(m, "needs_sign_in") == {
+        "connector_id": m.id, "name": "Work Mail", "status": "needs_sign_in",
+        "connector_type": "outlook_mail"}

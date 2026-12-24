@@ -434,9 +434,14 @@ async def set_user_enabled(
     advanced: bool, commit: bool = True,
 ) -> bool:
     """Enable (``True``) or disable an entry for ``principal``; answers the
-    state it leaves. ``ConnectorNotFound`` for an entry the user may not see
-    (unknown, switched off, or advanced for a basic user); ``EnableLimit``
-    past :data:`MAX_ENABLED` entries the user can still see.
+    state it leaves. Enabling: ``ConnectorNotFound`` for an entry the user
+    may not see (unknown, switched off, or advanced for a basic user);
+    ``EnableLimit`` past :data:`MAX_ENABLED` enablement rows of the user,
+    every row counted (also one of an entry no longer offered: else switching
+    entries off and on would let a user hold more). Disabling always removes
+    the user's own row, also of an entry no longer offered (the web chat lists
+    it as ``unavailable``); ``ConnectorNotFound`` only when there is no row and
+    the entry is not one the user may see.
 
     Enabling serialises per user: on SQLite ``begin_exclusive_write``, on
     Postgres and HANA the user's existing enablement rows ``FOR UPDATE``, so
@@ -444,29 +449,30 @@ async def set_user_enabled(
     nothing; at most :data:`MAX_ENABLED` simultaneous first enables could
     pass together (accepted: each adds one row).
     """
-    if enabled:
-        await begin_exclusive_write(session)
+    if not enabled:
+        removed = await session.execute(
+            delete(ChatUserConnector).where(ChatUserConnector.principal == principal,
+                                            ChatUserConnector.connector_id == connector_id))
+        if not removed.rowcount:
+            visible = await session.execute(
+                select(Connector.id).where(Connector.id == connector_id, _visible(advanced)))
+            if visible.scalar_one_or_none() is None:
+                await session.rollback()
+                raise ConnectorNotFound(NOT_FOUND)
+        if commit:
+            await session.commit()
+        return False
+    await begin_exclusive_write(session)
     visible = await session.execute(
         select(Connector.id).where(Connector.id == connector_id, _visible(advanced)))
     if visible.scalar_one_or_none() is None:
         raise ConnectorNotFound(NOT_FOUND)
-    if not enabled:
-        await session.execute(
-            delete(ChatUserConnector).where(ChatUserConnector.principal == principal,
-                                            ChatUserConnector.connector_id == connector_id))
-        if commit:
-            await session.commit()
-        return False
     mine = select(ChatUserConnector.connector_id).where(ChatUserConnector.principal == principal)
     if has_row_locks(session):
         mine = mine.with_for_update()
     held = {connector_id_ for (connector_id_,) in (await session.execute(mine)).all()}
     if connector_id not in held:
-        counted = await session.execute(
-            select(func.count()).select_from(ChatUserConnector)
-            .join(Connector, Connector.id == ChatUserConnector.connector_id)
-            .where(ChatUserConnector.principal == principal, _visible(advanced)))
-        if int(counted.scalar_one()) >= MAX_ENABLED:
+        if len(held) >= MAX_ENABLED:
             await session.rollback()
             raise EnableLimit(ENABLE_LIMIT_TEXT)
         await _begin_before_savepoint(session)

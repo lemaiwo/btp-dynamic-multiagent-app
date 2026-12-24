@@ -292,11 +292,31 @@ async def test_the_limit_of_ten() -> None:
         with pytest.raises(cs.EnableLimit) as info:
             await cs.set_user_enabled(s, ALICE, rows[10].id, True, advanced=False)
     assert str(info.value) == "You can enable at most 10 connectors"
-    # An entry the admin switched off no longer counts against the user.
+    # Every enablement row counts, also of an entry the admin switched off
+    # (else switching entries off and on lets a user hold more than ten)...
     async with SessionLocal() as s:
         await cs.update_connector(s, rows[0].id, edit(rows[0], enabled=False), principal=ADMIN)
     async with SessionLocal() as s:
+        with pytest.raises(cs.EnableLimit):
+            await cs.set_user_enabled(s, ALICE, rows[10].id, True, advanced=False)
+    # ...and the user can always remove it, though the entry is no longer offered.
+    async with SessionLocal() as s:
+        assert await cs.set_user_enabled(s, ALICE, rows[0].id, False, advanced=False) is False
+    async with SessionLocal() as s:
         assert await cs.set_user_enabled(s, ALICE, rows[10].id, True, advanced=False) is True
+        assert rows[0].id not in await cs.user_enabled_ids(s, ALICE)
+
+
+async def test_removing_what_was_never_enabled_and_is_not_offered_is_404() -> None:
+    off = await create(mail("off_mail", enabled=False))
+    adv = await create(mail("adv_mail", audience="advanced"))
+    async with SessionLocal() as s:
+        for connector_id in (off.id, adv.id, "missing"):
+            with pytest.raises(cs.ConnectorNotFound):
+                await cs.set_user_enabled(s, ALICE, connector_id, False, advanced=False)
+        # Offered and not enabled: removing is a no-op, not a 404.
+        visible = await create(mail("visible_mail"))
+        assert await cs.set_user_enabled(s, ALICE, visible.id, False, advanced=False) is False
 
 
 async def test_the_limit_holds_for_concurrent_enables() -> None:
