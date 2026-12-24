@@ -100,6 +100,7 @@ from typing import Any
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agents.connectors.store import sign_in_key_of
 from agents.connectors.types import CARD_ACTIONS as CARD_ACTIONS  # re-exported
 from agents.connectors.types import KINDS, MCP_RUN_ACTION, TYPES
 from agents.db import (
@@ -107,6 +108,7 @@ from agents.db import (
     ChatConversation,
     ChatUserConnector,
     Connector,
+    McpOAuthToken,
     SessionLocal,
     as_utc,
     begin_exclusive_write,
@@ -142,6 +144,9 @@ FAILURE_OUTCOMES = frozenset({
     "not_allowed", "connector_unavailable", "disconnected", "sign_in_required",
     "recipient_not_allowed", "draft_changed", "event_changed", "not_found", "forbidden",
     "throttled", "provider_error",
+    # the tool ran and itself reported an error (an MCP result with isError):
+    # final, never repeated; it may have done part of its work
+    "tool_error",
 })
 UNKNOWN_OUTCOME = "outcome_unknown"
 
@@ -166,6 +171,7 @@ OUTCOME_MESSAGES: dict[str, str] = {
     "forbidden": "Not sent: the account may not do this.",
     "throttled": "Not sent: the service is busy. Ask again in a moment.",
     "provider_error": "Not sent: the service refused it.",
+    "tool_error": "The tool ran and reported an error.",
     UNKNOWN_OUTCOME: "The outcome is unknown: check before you try again.",
 }
 
@@ -255,6 +261,11 @@ class ExecuteContext:
     slug: str
     type: str
     config: dict[str, Any]
+    # The deciding user's token key (``signin.token_owner()`` in the deciding
+    # request's context; None for a principal that has none) and the entry's
+    # sign-in key (None for kinds without a sign-in).
+    owner: str | None = None
+    sign_in_key: str | None = None
 
 
 def _now() -> datetime:
@@ -430,17 +441,46 @@ def _kind_of(connector: Connector | None) -> str | None:
     return value if value in KINDS else None
 
 
-def _account(shown: dict[str, Any], kind: str | None) -> str | None:
-    """Who acts, as the card shows it: the type's account only for an entry
-    that acts as the user; never on a shared one, never when the kind is
-    unknown; an empty account is null."""
+def _account(shown: dict[str, Any], kind: str | None,
+             account_label: str | None) -> str | None:
+    """Who acts, as the card shows it: for an entry that acts as the user, the
+    type's account, else the label of the user's own sign-in to the entry;
+    never on a shared one, never when the kind is unknown; empty is null."""
     if kind is None or kind in NO_ACCOUNT_KINDS:
         return None
-    return shown.get("account") or None
+    return shown.get("account") or account_label or None
+
+
+async def _sign_in_labels(db: AsyncSession,
+                          connectors: list[Connector | None]) -> dict[str, str]:
+    """The account labels of the CALLER's sign-ins (``signin.token_owner()``,
+    the request's own principal) to these entries, by sign-in key; only for
+    entries that act as the user. Never another user's token row."""
+    from agents.connectors import signin  # signin imports this module's outcomes
+
+    owner = signin.token_owner()
+    if owner is None:
+        return {}
+    keys = sorted({key for c in connectors
+                   if c is not None and _kind_of(c) not in (None, *NO_ACCOUNT_KINDS)
+                   and (key := sign_in_key_of(c))})
+    if not keys:
+        return {}
+    found = await db.execute(
+        select(McpOAuthToken.server_key, McpOAuthToken.account_label)
+        .where(McpOAuthToken.user_id == owner, McpOAuthToken.server_key.in_(keys)))
+    return {key: label for key, label in found.all() if label}
+
+
+def _label_for(labels: dict[str, str], connector: Connector | None) -> str | None:
+    if connector is None or not labels:
+        return None
+    key = sign_in_key_of(connector)
+    return labels.get(key) if key else None
 
 
 def card(row: ChatConfirmation, connector: Connector | None, *,
-         now: datetime | None = None) -> dict[str, Any]:
+         now: datetime | None = None, account_label: str | None = None) -> dict[str, Any]:
     """The Card of the contract, from the stored row alone (plus the entry's
     current name; a deleted entry is :data:`REMOVED_CONNECTOR_NAME`). A
     pending row past its expiry is shown ``expired`` (the next write records
@@ -471,7 +511,7 @@ def card(row: ChatConfirmation, connector: Connector | None, *,
         "connector_type": type_name,
         "action": action,
         "title": shown["title"],
-        "account": _account(shown, entry_kind),
+        "account": _account(shown, entry_kind, account_label),
         "fields": shown["fields"],
         "body": shown["body"],
         "status": status,
@@ -591,7 +631,8 @@ async def _propose(db: AsyncSession, ctx: ProposeContext, connector_id: str, act
         digest=digest_of(text), status=PENDING, created_at=now, expires_at=now + TTL,
         reported=0)
     db.add(stored)
-    shown = card(stored, row, now=now)
+    labels = await _sign_in_labels(db, [row])
+    shown = card(stored, row, now=now, account_label=_label_for(labels, row))
     slug = row.slug
     await db.commit()
     logger.info("connector confirmation %s proposed: connector %s, action %s, principal %s",
@@ -683,16 +724,20 @@ async def get_card(db: AsyncSession, *, principal: str, conversation_id: str,
         row, connector = await _owned(db, principal=principal,
                                       conversation_id=conversation_id,
                                       confirmation_id=confirmation_id)
-    return card(row, connector)
+    labels = await _sign_in_labels(db, [connector])
+    return card(row, connector, account_label=_label_for(labels, connector))
 
 
 async def cards_for(db: AsyncSession, conversation_id: str,
                     principal: str) -> dict[str, dict[str, Any]]:
     """Every card of one conversation by id, in one query (the conversation
     detail answers each stored ``confirm`` part as its card)."""
-    rows = await db.execute(owned_query(principal, conversation_id))
+    pairs = (await db.execute(owned_query(principal, conversation_id))).all()
+    labels = await _sign_in_labels(db, [connector for _row, connector in pairs])
     now = _now()
-    return {row.id: card(row, connector, now=now) for row, connector in rows.all()}
+    return {row.id: card(row, connector, now=now,
+                         account_label=_label_for(labels, connector))
+            for row, connector in pairs}
 
 
 # ---------------------------------------------------------------------------
@@ -865,6 +910,12 @@ async def _record(confirmation_id: str, status: str, code: str, result: str | No
     logger.info("connector confirmation %s: %s (%s)", confirmation_id, status, code)
 
 
+def _token_owner() -> str | None:
+    from agents.connectors import signin  # signin imports this module's outcomes
+
+    return signin.token_owner()
+
+
 async def _execute(
     *, confirmation_id: str, principal: str, conversation_id: str, connector_id: str,
     type_: str, action: str, args_json: str, advanced: bool,
@@ -877,10 +928,11 @@ async def _execute(
                 db, principal=principal, connector_id=connector_id, type_=type_,
                 action=action, args=args, advanced=advanced)
             slug = entry.slug if entry is not None else ""
+            key = sign_in_key_of(entry) if entry is not None else None
     except Exception as exc:  # noqa: BLE001 - nothing was sent
         logger.warning("connector confirmation %s: the entry could not be read (%s)",
                        confirmation_id, type(exc).__name__)
-        refusal, slug, config = "connector_unavailable", "", {}
+        refusal, slug, config, key = "connector_unavailable", "", {}, None
     if refusal:
         logger.info("connector confirmation %s refused before sending: outcome %s",
                     confirmation_id, refusal)
@@ -888,7 +940,8 @@ async def _execute(
         return
     context = ExecuteContext(principal=principal, conversation_id=conversation_id,
                              confirmation_id=confirmation_id, connector_id=connector_id,
-                             slug=slug, type=type_, config=config)
+                             slug=slug, type=type_, config=config,
+                             owner=_token_owner(), sign_in_key=key)
     status, code, result = UNKNOWN, UNKNOWN_OUTCOME, None
     scope = asyncio.timeout(EXECUTE_SECONDS)
     try:

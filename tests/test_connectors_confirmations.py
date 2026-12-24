@@ -794,3 +794,125 @@ async def test_nothing_of_the_arguments_or_result_in_a_log_line(
     assert not any(r.exc_info for r in caplog.records if r.name.startswith("agents.connectors"))
     for secret in (SUBJECT, BODY, "bob@example.com", "result-marker-77", "boom"):
         assert secret not in text
+
+
+# ---------------------------------------------------------------------------
+# Additions for the mcp type: tool_error, owner and sign_in_key, the
+# account label of the user's sign-in
+# ---------------------------------------------------------------------------
+@pytest.fixture
+def as_alice() -> Any:
+    from agents.auth import current_principal
+
+    token = current_principal.set(ALICE)
+    yield ALICE
+    current_principal.reset(token)
+
+
+async def _store_token(user: str, key: str, label: str | None) -> None:
+    from agents.db import McpOAuthToken
+
+    async with SessionLocal() as db:
+        db.add(McpOAuthToken(user_id=user, server_key=key, access_token="test-token",
+                             token_type="Bearer", account_label=label))
+        await db.commit()
+
+
+@pytest.fixture
+async def tokens() -> Any:
+    from sqlalchemy import delete
+
+    from agents.db import McpOAuthToken
+
+    yield _store_token
+    async with SessionLocal() as db:
+        await db.execute(delete(McpOAuthToken))
+        await db.commit()
+
+
+async def _key_of(setup: Setup) -> str:
+    async with SessionLocal() as db:
+        row = await cstore.get_connector(db, setup.connector_id)
+    key = cstore.sign_in_key_of(row)
+    assert key
+    return key
+
+
+async def test_tool_error_is_a_final_failure_of_its_own(setup: Setup, fake: Any) -> None:
+    assert "tool_error" in cf.FAILURE_OUTCOMES
+    assert cf.OUTCOME_MESSAGES["tool_error"] != cf.OUTCOME_MESSAGES["provider_error"]
+    fake.outcome = {"outcome": "tool_error", "result": "the tool's own error text"}
+    cid = (await propose(setup))["confirmation_id"]
+    card = await decide(setup, cid)
+    assert card["status"] == "failed"
+    assert card["outcome"] == {"code": "tool_error",
+                               "message": cf.OUTCOME_MESSAGES["tool_error"]}
+    # final: a second click sends nothing more
+    with pytest.raises(cf.ConfirmationRefused):
+        await decide(setup, cid)
+    assert len(fake.calls) == 1
+    async with SessionLocal() as db:
+        block = await co.outcomes_block(db, setup.conversation_id, ALICE)
+    assert co.CODE_LINES["tool_error"] in block.text
+    assert co.OUTCOME_LINES["failed"] not in block.text  # not "nothing was changed"
+    assert cf.OUTCOME_MESSAGES["tool_error"] in block.text
+
+
+async def test_the_executor_gets_owner_and_sign_in_key(setup: Setup, fake: Any,
+                                                       as_alice: str) -> None:
+    cid = (await propose(setup))["confirmation_id"]
+    await decide(setup, cid)
+    _action, _args, context = fake.calls[0]
+    assert context.owner == ALICE
+    assert context.sign_in_key == await _key_of(setup)
+
+
+async def test_the_executor_owner_is_none_without_a_principal(setup: Setup,
+                                                              fake: Any) -> None:
+    cid = (await propose(setup))["confirmation_id"]
+    await decide(setup, cid)
+    assert fake.calls[0][2].owner is None
+
+
+def test_execute_context_keeps_its_shape_with_defaults() -> None:
+    ctx = cf.ExecuteContext(principal="p", conversation_id="c", confirmation_id="i",
+                            connector_id="k", slug="s", type="t", config={})
+    assert ctx.owner is None and ctx.sign_in_key is None
+
+
+async def test_an_empty_account_is_the_users_sign_in_label(setup: Setup, tokens: Any,
+                                                           as_alice: str) -> None:
+    key = await _key_of(setup)
+    await tokens(ALICE, key, "alice@work.example")
+    await tokens(BOB, key, "bob@work.example")
+    cid = (await propose(setup, send_args(account="")))["confirmation_id"]
+    assert setup.events[0]["account"] == "alice@work.example"
+    async with SessionLocal() as db:
+        shown = await cf.get_card(db, principal=ALICE, conversation_id=setup.conversation_id,
+                                  confirmation_id=cid)
+        listed = await cf.cards_for(db, setup.conversation_id, ALICE)
+    assert shown["account"] == listed[cid]["account"] == "alice@work.example"
+
+
+async def test_the_types_own_account_wins_over_the_label(setup: Setup, tokens: Any,
+                                                         as_alice: str) -> None:
+    await tokens(ALICE, await _key_of(setup), "alice@work.example")
+    await propose(setup)
+    assert setup.events[0]["account"] == "alice@example.com"
+
+
+async def test_no_label_of_another_user_and_none_without_a_principal(
+        setup: Setup, tokens: Any) -> None:
+    await tokens(BOB, await _key_of(setup), "bob@work.example")
+    await propose(setup, send_args(account=""))
+    assert setup.events[0]["account"] is None
+
+
+@pytest.mark.parametrize("kind", ["shared", "agent_tools"])
+async def test_a_shared_connector_never_shows_the_label(setup: Setup, fake: Any, tokens: Any,
+                                                        as_alice: str, monkeypatch: Any,
+                                                        kind: str) -> None:
+    await tokens(ALICE, await _key_of(setup), "alice@work.example")
+    monkeypatch.setattr(type(fake), "kind", lambda self, config: kind)
+    await propose(setup, send_args(account=""))
+    assert setup.events[0]["account"] is None

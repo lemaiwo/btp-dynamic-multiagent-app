@@ -58,6 +58,13 @@ OUTCOME_LINES = {
     UNKNOWN: ("The user confirmed it, but the outcome is unknown: it may or may not have "
               "been carried out. Tell the user to check before trying again."),
 }
+# A line by outcome code, where the status line would say too much: a tool
+# that ran and reported an error may have done part of its work.
+CODE_LINES = {
+    "tool_error": ("The user confirmed it and the tool ran, but the tool reported an "
+                   "error. It may have done part of the work: tell the user to check "
+                   "before trying again."),
+}
 BLOCK_HEADING = "## Confirmation outcomes"
 BLOCK_INTRO = (
     "Since your last answer the user decided on requests you made in this conversation. "
@@ -152,7 +159,7 @@ def _line(row: ChatConfirmation, connector: Connector | None, *, result: bool = 
     shown = card(row, connector)
     name = connector.name if connector is not None else REMOVED_CONNECTOR_NAME
     line = (f'- request {row.id}: {shown["title"]} on connector "{name}". '
-            f'{OUTCOME_LINES[row.status]}')
+            f'{CODE_LINES.get(row.outcome_code or "", OUTCOME_LINES[row.status])}')
     if shown["outcome"]:
         line += f' Outcome: {shown["outcome"]["message"]}'
     if row.result_text and result:
