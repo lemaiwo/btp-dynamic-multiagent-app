@@ -834,10 +834,6 @@ async def test_a_403_on_a_write_is_the_fixed_forbidden_outcome(graph):
         "outcome": "forbidden"}
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "signin.lacks_consent does not count Calendars.ReadWrite as covering "
-    "Calendars.Read: a writing sign-in reads as needs_consent once allow_write "
-    "is switched off (signin.py, not this module)"))
 async def test_a_writing_sign_in_still_serves_a_read_only_entry(graph):
     env = await setup(allow_write=False)
     await _grant(env, " ".join(WRITE_SCOPES))

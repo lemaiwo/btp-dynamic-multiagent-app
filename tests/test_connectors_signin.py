@@ -273,6 +273,51 @@ async def test_needs_consent_only_for_a_non_empty_scope_that_lacks_one() -> None
     assert got["work_mail"][1] == "connected" and got["calendar"][1] == "needs_consent"
 
 
+MS_KEY = signin.MICROSOFT_PREFIX + "0123456789abcdef"
+GOOGLE_KEY = signin.GOOGLE_PREFIX + "0123456789abcdef"
+
+
+def test_a_wider_graph_grant_serves_a_narrower_want() -> None:
+    for granted, needed in (
+            ("Calendars.ReadWrite User.Read", ("Calendars.Read", "User.Read")),
+            ("https://graph.microsoft.com/calendars.readwrite User.Read",
+             ("Calendars.Read", "User.Read")),
+            ("Calendars.ReadWrite.Shared", ("Calendars.Read.Shared",)),
+            ("Calendars.Read", ("Calendars.Read",))):
+        assert not signin.lacks_consent(granted, needed, server_key=MS_KEY), granted
+
+
+def test_a_narrower_graph_grant_does_not_serve_a_wider_want() -> None:
+    for granted, needed in (
+            ("Calendars.Read User.Read", ("Calendars.ReadWrite",)),
+            ("Calendars.Read.Shared", ("Calendars.ReadWrite.Shared",)),
+            # Only the exact suffix rule: no other inference.
+            ("Mail.ReadWrite", ("Calendars.Read",)),
+            ("Calendars.ReadWrite.Shared", ("Calendars.Read",)),
+            ("Calendars.ReadWrite", ("Calendars.Read.Shared",)),
+            ("Calendars.ReadWrite", ("Calendars.ReadBasic",)),
+            ("Calendars.ReadWriteX", ("Calendars.Read",))):
+        assert signin.lacks_consent(granted, needed, server_key=MS_KEY), (granted, needed)
+
+
+def test_the_wider_grant_rule_is_for_microsoft_keys_only() -> None:
+    granted, needed = "Calendars.ReadWrite", ("Calendars.Read",)
+    for key in (GOOGLE_KEY, None, "https://mcp.example.com/mcp"):
+        assert signin.lacks_consent(granted, needed, server_key=key), key
+    assert signin.lacks_consent(granted, needed)
+
+
+async def test_a_writing_sign_in_reads_connected_on_a_read_only_calendar() -> None:
+    c = await create(calendar(allow_write=False))
+    key = cs.sign_in_key_of(c)
+    await enable(ALICE, c)
+    await token(ALICE, key,
+                scope="Calendars.ReadWrite Calendars.ReadWrite.Shared User.Read")
+    assert (await statuses())["calendar"][1] == "connected"
+    await token(ALICE, key, scope="Mail.ReadWrite Calendars.Read.Shared User.Read")
+    assert (await statuses())["calendar"][1] == "needs_consent"
+
+
 async def test_status_of_the_other_kinds() -> None:
     sso = await create(entry("sso", "mcp", {"url": MCP_URL, "auth_mode": "jwt"}))
     shared = await create(entry("shared_one", "mcp", {

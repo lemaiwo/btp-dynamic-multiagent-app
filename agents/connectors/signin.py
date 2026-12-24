@@ -235,12 +235,35 @@ def _scope_name(scope: str) -> str:
     return lowered
 
 
-def lacks_consent(stored_scope: str | None, needed: tuple[str, ...]) -> bool:
-    """True when a stored scope is non-empty and lacks one of ``needed``."""
+# Microsoft Graph names a permission's write form by replacing ``Read`` with
+# ``ReadWrite``; the write form includes the read. Only these two suffixes.
+_GRAPH_WIDER = ((".read", ".readwrite"), (".read.shared", ".readwrite.shared"))
+
+
+def _served(name: str, granted: set[str], *, graph: bool) -> bool:
+    if name in granted:
+        return True
+    if graph:
+        for narrow, wide in _GRAPH_WIDER:
+            if name.endswith(narrow) and name[:-len(narrow)] + wide in granted:
+                return True
+    return False
+
+
+def lacks_consent(stored_scope: str | None, needed: tuple[str, ...], *,
+                  server_key: str | None = None) -> bool:
+    """True when a stored scope is non-empty and lacks one of ``needed``.
+
+    For a Microsoft sign-in key (``server_key``) a granted ``<X>.ReadWrite``
+    serves a wanted ``<X>.Read`` and ``<X>.ReadWrite.Shared`` a wanted
+    ``<X>.Read.Shared`` (Graph's naming), so switching an entry's writes off
+    asks no new sign-in for the narrower permission. Nothing else is inferred,
+    and never for another key (the names are compared as stored)."""
     granted = {_scope_name(s) for s in (stored_scope or "").split()}
     if not granted:
         return False
-    return any(_scope_name(s) not in granted for s in needed
+    graph = bool(server_key) and server_key.startswith(MICROSOFT_PREFIX)
+    return any(not _served(_scope_name(s), granted, graph=graph) for s in needed
                if _scope_name(s) not in _UNECHOED)
 
 
@@ -262,7 +285,8 @@ def status_for(row: Connector, *, enabled: bool,
         return kind, "needs_sign_in", None
     if verdict == "expired":
         return kind, "sign_in_expired", None
-    if lacks_consent(token.scope, kind_type.scopes(config)):
+    if lacks_consent(token.scope, kind_type.scopes(config),
+                     server_key=cs.sign_in_key_of(row)):
         return kind, "needs_consent", None
     return kind, "connected", token.account_label
 
