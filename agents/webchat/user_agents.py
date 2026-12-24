@@ -161,8 +161,23 @@ def consult_names(row: ChatUserAgent) -> list[str]:
 
 
 def tool_names(row: ChatUserAgent) -> list[str]:
-    """The admin agents whose tools this personal agent names (addendum (g))."""
+    """The admin agents whose tools this personal agent names (addendum (g)),
+    read only while its ``connectors_json`` was never written: the connector
+    library's migration moves them into ``agent_tools`` connectors and writes
+    ``connectors_json``, and a save in the new editor writes no ``tools``."""
+    if getattr(row, "connectors_json", None) is not None:
+        return []
     return [n for n in load_list(getattr(row, "tools_json", None)) if isinstance(n, str)]
+
+
+def connector_ids(row: ChatUserAgent) -> list[str] | None:
+    """The connector ids this personal agent uses (``connectors_json``);
+    None (NULL) means every connector its owner enabled. A stored value that
+    is no list reads as none at all (the safe direction)."""
+    raw = getattr(row, "connectors_json", None)
+    if raw is None:
+        return None
+    return [i for i in load_list(raw) if isinstance(i, str)]
 
 
 def personal_tier(row: ChatUserAgent, usable: dict[str, AgentConfig],

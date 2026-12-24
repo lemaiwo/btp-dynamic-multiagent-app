@@ -25,6 +25,8 @@ from contextvars import ContextVar
 from datetime import datetime, timezone
 from typing import Any, Iterator
 
+from agents.connectors.activity import is_connector_tool
+from agents.connectors.activity import preview_args as connector_preview_args
 from agents.memory_activity import is_memory_tool
 from agents.memory_activity import preview_args as memory_preview_args
 from agents.progress import ProgressUpdate, current_progress
@@ -120,6 +122,9 @@ def redact_args(tool_name: Any, args: Any) -> Any:
     ``update_register`` only ``rows`` as a count (:func:`_register_preview`).
     For the web chat's memory tools only ``scope``, ``note_id`` and the
     lengths of ``title`` and ``content`` (``agents/memory_activity.py``).
+    For a connector's mail and calendar tools (``<slug>_<tool>``) the
+    ``body``, ``comment`` and ``query`` as their lengths
+    (``agents/connectors/activity.py``).
     It fails
     closed: arguments handed over as JSON text are read as such, and any
     shape other than an object whose ``sql`` is a string (or, for
@@ -137,6 +142,8 @@ def redact_args(tool_name: Any, args: Any) -> Any:
     redacted here; it is the model's own context, not a preview."""
     if is_memory_tool(tool_name):
         return memory_preview_args(args)
+    if is_connector_tool(tool_name):
+        return connector_preview_args(tool_name, args)
     if isinstance(tool_name, str) and _UPLOAD_WORKBOOK.fullmatch(tool_name):
         return _upload_preview(args)
     if isinstance(tool_name, str) and _UPDATE_REGISTER.fullmatch(tool_name):

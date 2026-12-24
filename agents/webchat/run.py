@@ -93,6 +93,7 @@ from pydantic_ai.messages import (
 
 from agents import model_usage
 from agents.access import BASIC, current_access
+from agents.connectors import turn as connector_turn
 from agents.db import SessionLocal
 from agents.errors import describe_exception, mask_text
 from agents.memory_activity import is_error as memory_error
@@ -302,6 +303,8 @@ class TurnRecorder:
         # The files that have a card, so no file is shown twice.
         self._file_ids: set[str] = set()
         self.note = WORKING
+        # Whether an own tool's return is a refusal (the turn's connectors).
+        self.refused: Any = lambda _name, _content: False
         self.delegations = 0
         self.last_activity = time.monotonic()
         self._noted = False
@@ -434,6 +437,25 @@ class TurnRecorder:
         self.turn.publish("memory", data)
         self._touch()
 
+    def confirm(self, card: dict[str, Any]) -> None:
+        """A stored confirmation card (``agents/connectors/confirmations.py``):
+        the part keeps its id, the event is the card."""
+        self.parts.append({"type": "confirm", "id": card["id"]})
+        self.turn.publish("confirm", card)
+        self._touch()
+
+    def connector(self, part: dict[str, Any]) -> None:
+        """A connector that needs a sign-in; one part per connector."""
+        data = {"type": "connector", **part}
+        same = [i for i, p in enumerate(self.parts) if p["type"] == "connector"
+                and p.get("connector_id") == part.get("connector_id")]
+        if same:
+            self.parts[same[0]] = data
+        else:
+            self.parts.append(data)
+        self.turn.publish("connector", part)
+        self._touch()
+
     def message(self, text: str) -> None:
         self.parts.append({"type": "note", "text": text})
         self.turn.publish("message", {"text": text})
@@ -526,6 +548,7 @@ class TurnRecorder:
                     # A memory tool's refusal is its return value, not a raise.
                     failed = failed or (is_memory_tool(result.tool_name)
                                         and memory_error(content))
+                    failed = failed or self.refused(result.tool_name, content)
                 self.tool_end(f"own:{result.tool_call_id}", not failed, output)
                 if (not failed and result.tool_name in TOOL_NAMES
                         and isinstance(content, dict) and content.get("file_id")):
@@ -572,6 +595,9 @@ class TurnInput:
     # prepare_turn, for a regular conversation or a routine; a team channel
     # builds its TurnInput itself and stays without.
     memory: bool = False
+    # Connectors may be attached (connector_turn.for_turn decides): set only
+    # by prepare_turn, for a regular conversation somebody watches.
+    connectors: bool = False
 
 
 class _Unattended:
@@ -612,6 +638,7 @@ async def prepare_turn(db: Any, conv: Any, *, principal: str, text: str,
         title=title,
         interactive=interactive,
         memory=getattr(conv, "kind", store.CHAT) == store.CHAT,
+        connectors=getattr(conv, "kind", store.CHAT) == store.CHAT and interactive,
     )
     return data, {
         "user_message_id": rows.user_message_id,
@@ -638,6 +665,8 @@ class Runner:
     nexus_agent: str = ORCHESTRATOR
     # The agent's memory scope (memory_tools.scope_of); None: no memory.
     memory_scope: str | None = None
+    # The resolved agent_ref (user_agents.RefTarget): who gets connectors.
+    target: Any = None
 
 
 def _model_id(model: Any) -> str | None:
@@ -677,7 +706,7 @@ async def resolve_runner(data: TurnInput) -> Runner:
     if target.kind == "orchestrator":
         return Runner(registry.orchestrator, ORCHESTRATOR_AGENT, catalog.build(data.model_name),
                       data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR,
-                      memory_scope=memory_tools.scope_of(target))
+                      memory_scope=memory_tools.scope_of(target), target=target)
     build = registry.build
     if target.kind == "admin":
         specialist = build.specialists.get(target.name)
@@ -685,7 +714,7 @@ async def resolve_runner(data: TurnInput) -> Runner:
             raise AgentUnavailable(user_agents.AGENT_UNAVAILABLE)
         return Runner(specialist, target.name, None, _model_id(specialist.model),
                       counter=getattr(build, "in_flight", None), nexus_agent=target.name,
-                      memory_scope=memory_tools.scope_of(target))
+                      memory_scope=memory_tools.scope_of(target), target=target)
     model, model_name = await _personal_model(target.user_row.model_name, data.model_name)
     agent, note = await user_agents.build_personal_agent(target.user_row, model=model,
                                                          build=build)
@@ -694,7 +723,7 @@ async def resolve_runner(data: TurnInput) -> Runner:
     # mid-turn.
     return Runner(agent, target.name, None, _model_id(model) or model_name, note=note,
                   counter=getattr(build, "in_flight", None), nexus_agent=PERSONAL_AGENT,
-                  memory_scope=memory_tools.scope_of(target))
+                  memory_scope=memory_tools.scope_of(target), target=target)
 
 
 async def _save_generated(turn: Turn, name: str, media_type: str, data: bytes) -> dict[str, Any]:
@@ -707,8 +736,9 @@ async def _save_generated(turn: Turn, name: str, media_type: str, data: bytes) -
 
 async def _finalize(turn: Turn, rec: TurnRecorder | None, *, status: str,
                     content: str | None, model_json: str | None, error: str | None,
-                    title: str | None) -> None:
-    """Store the outcome and release the lock; never raises."""
+                    title: str | None, after_store: Any = None) -> None:
+    """Store the outcome and release the lock, then ``after_store()`` once
+    the turn is stored; never raises."""
     if rec is not None:
         rec.close_open_tools()
     parts = rec.parts if rec is not None else []
@@ -720,6 +750,8 @@ async def _finalize(turn: Turn, rec: TurnRecorder | None, *, status: str,
                 parts=parts, model_json=model_json, error=error, title=title,
                 model_usage=turn.usage_collector.rows(), release_lock=lambda: not turn.detached,
             )
+        if after_store is not None:
+            await after_store()
     except Exception as exc:  # noqa: BLE001
         logger.warning("webchat: storing turn %s failed (%s)", turn.assistant_message_id,
                        type(exc).__name__)
@@ -737,7 +769,7 @@ async def _finalize(turn: Turn, rec: TurnRecorder | None, *, status: str,
 
 async def _finish(turn: Turn, rec: TurnRecorder | None, *, status: str,
                   content: str | None, model_json: str | None, error: str | None,
-                  title: str | None) -> None:
+                  title: str | None, after_store: Any = None) -> None:
     """Store the outcome, then send ``title`` / ``done`` and close the turn.
 
     The store runs in its own task and is awaited through ``shield``, as
@@ -748,7 +780,7 @@ async def _finish(turn: Turn, rec: TurnRecorder | None, *, status: str,
     """
     store_task = asyncio.ensure_future(_finalize(
         turn, rec, status=status, content=content, model_json=model_json,
-        error=error, title=title))
+        error=error, title=title, after_store=after_store))
     canceled = False
     while not store_task.done():
         try:
@@ -788,6 +820,7 @@ async def _run(turn: Turn, data: TurnInput) -> None:
     beat = asyncio.create_task(rec.heartbeat())
     status, content, model_json, error = "failed", None, None, None
     counter = None
+    connectors = connector_turn.INACTIVE
     try:
         try:
             runner = await resolve_runner(data)
@@ -805,6 +838,14 @@ async def _run(turn: Turn, data: TurnInput) -> None:
                 wanted=data.memory, principal=data.principal, scope=runner.memory_scope,
                 conversation_id=data.conversation_id, emit=rec.memory,
                 agent=runner.agent, build=build)
+            # The user's connectors (nothing for an admin agent run straight).
+            connectors = await connector_turn.for_turn(
+                wanted=data.connectors, principal=data.principal,
+                conversation_id=data.conversation_id, message_id=data.assistant_message_id,
+                access=data.access, target=runner.target, build=build,
+                emit_confirm=rec.confirm, emit_part=rec.connector, emit_note=rec.message)
+            rec.refused = connectors.failed
+            fresh = lambda: all(p["type"] in ("note", "connector") for p in rec.parts)  # noqa: E731
             # The register's run id: every model call of the turn, delegated
             # agents and sub-agents included, shares it (sync managers, so
             # they bind and reset in this task).
@@ -812,20 +853,21 @@ async def _run(turn: Turn, data: TurnInput) -> None:
                     calling_agent(runner.nexus_agent), \
                     model_usage.collecting(turn.usage_collector):
                 result, memory = await memory_tools.run_turn(
-                    lambda mem: runner.agent.run(
-                        mem.prompt(data.prompt),
+                    lambda mem: connectors.run(lambda conn: runner.agent.run(
+                        conn.prompt(mem.prompt(data.prompt)),
                         message_history=data.history or None,
                         model=runner.model,
-                        instructions=mem.instructions,
-                        toolsets=[docgen_toolset(), *mem.toolsets],
+                        instructions=connector_turn.joined(mem.instructions, conn.instructions),
+                        toolsets=[docgen_toolset(), *mem.toolsets, *conn.toolsets],
                         usage_limits=run_usage_limits(),
                         event_stream_handler=rec.handler,
-                    ), memory, agent=runner.nexus_agent, build=build,
-                    fresh=lambda: all(p["type"] == "note" for p in rec.parts))
+                    ), agent=runner.nexus_agent, fresh=fresh),
+                    memory, agent=runner.nexus_agent, build=build, fresh=fresh)
             output = result.output
             content = output if isinstance(output, str) else str(output)
             model_json = ModelMessagesTypeAdapter.dump_json(
-                without_tool_files(memory.stored(result.new_messages()))).decode("utf-8")
+                without_tool_files(connectors.stored(memory.stored(
+                    result.new_messages())))).decode("utf-8")
             status = "done"
             # Whatever is still open is closed first, so the usage part is
             # the last part and its event comes after every agent frame.
@@ -863,11 +905,15 @@ async def _run(turn: Turn, data: TurnInput) -> None:
         # when the success or cancel path showed them already).
         rec.files_from(ctx.files)
         beat.cancel()
+        # The types' clients of this turn (a no-op when closed already).
+        await connectors.aclose()
         current_access.reset(access_token)
         current_chat_run.reset(ctx_token)
         current_progress.reset(progress_token)
+    # The outcomes the model was shown are reported once the turn is stored.
     await _finish(turn, rec, status=status, content=content, model_json=model_json,
-                  error=error, title=data.title)
+                  error=error, title=data.title,
+                  after_store=connectors.mark_reported if status == "done" else None)
 
 
 def _turn_done(turn: Turn, data: TurnInput, task: asyncio.Task) -> None:

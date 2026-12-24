@@ -64,6 +64,7 @@ MSG_MODEL = "Value error, model: not an offered model"
 MSG_DEEP = "Value error, deep: needs the developer role"
 MSG_TOOLS = f"Value error, {my_store.TOOLS_NOT_SOURCE}"
 MSG_TOOLS_ADVANCED = f"Value error, {my_store.TOOLS_ADVANCED}"
+MSG_CONNECTORS = f"Value error, {my_store.CONNECTORS_NOT_OFFERED}"
 BAD_IDS = "agents and skills must be comma-separated ids"
 IMPORT_NOT_JSON = "The file is not a webchat bundle"
 IMPORT_FORMAT = "The bundle is not of the format webchat-bundle/1"
@@ -143,7 +144,8 @@ async def catalog(
 def _refused(problems: list[tuple[tuple[Any, ...], str]]) -> RequestValidationError:
     messages = {"skills": MSG_REF_SKILL, "consults": MSG_REF_CONSULT, "model": MSG_MODEL,
                 "deep": MSG_DEEP, my_store.PROBLEM_TOOLS: MSG_TOOLS,
-                my_store.PROBLEM_TOOLS_ADVANCED: MSG_TOOLS_ADVANCED}
+                my_store.PROBLEM_TOOLS_ADVANCED: MSG_TOOLS_ADVANCED,
+                my_store.PROBLEM_CONNECTORS: MSG_CONNECTORS}
     return RequestValidationError([
         {"loc": ("body", *loc), "msg": messages[kind], "type": "value_error"}
         for loc, kind in problems

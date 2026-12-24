@@ -431,6 +431,32 @@ async def test_shared_tools_are_attached_and_a_source_that_stops_sharing_is_note
         {"text": "Skipped: 0 consult(s) / 0 skill(s) / 1 tool source(s) no longer available"}]
 
 
+async def test_the_old_tools_are_read_only_while_connectors_json_was_never_written(
+        client, monkeypatch, real_agents_and_mcp):
+    model = Recorder()
+    orchestrator = Agent(FunctionModel(stream_function=model.stream,
+                                       model_name="orchestrator-model"))
+    build = SimpleNamespace(specialists={}, in_flight=RunCounter(),
+                            shared_toolsets={"jira-tools": [shared_toolset("jira_search")]})
+    monkeypatch.setattr(run, "registry",
+                        SimpleNamespace(orchestrator=orchestrator, loaded=True, build=build))
+    await admin_agent("jira-tools")
+    made = (await client.post(f"{API}/my/agents", json=body(tools=["jira-tools"]))).json()
+    cid = (await client.post(f"{API}/conversations", json={"agent_ref": made["ref"]})).json()["id"]
+    await turn(client, cid)
+    assert "jira_search" in model.tools[-1]
+    # The connector library's migration (or a save in the new editor) wrote
+    # connectors_json: the old tools are no longer read.
+    async with SessionLocal() as s:
+        row = await s.get(ChatUserAgent, made["id"])
+        row.connectors_json = "[]"
+        await s.commit()
+    await turn(client, cid)
+    assert "jira_search" not in model.tools[-1]
+    got = (await client.get(f"{API}/my/agents/{made['id']}")).json()
+    assert (got["tools"], got["connectors"]) == ([], [])
+
+
 def test_skipped_note_keeps_the_old_text_without_tools():
     assert user_agents.skipped_note(1, 2) == (
         "Skipped: 1 consult(s) / 2 skill(s) no longer available")

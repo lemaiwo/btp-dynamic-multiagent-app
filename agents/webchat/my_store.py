@@ -32,7 +32,7 @@ from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.access import BASIC, agent_allowed
-from agents.db import ChatConversation, ChatUserAgent, ChatUserSkill
+from agents.db import ChatConversation, ChatUserAgent, ChatUserSkill, Connector
 from agents.ide.models import iso_utc
 from agents.ide.store import _chunks
 from agents.webchat import my_models as m
@@ -63,6 +63,7 @@ def agent_out(row: ChatUserAgent, usable: dict[str, Any] | None = None,
         "skills": ua.skill_refs(row),
         "consults": ua.consult_names(row),
         "tools": ua.tool_names(row),
+        "connectors": ua.connector_ids(row),
         "model": row.model_name,
         "deep": bool(row.deep),
         "tier": ua.personal_tier(row, usable or {}, sources),
@@ -146,6 +147,8 @@ class Refs:
     skills: list[dict[str, str]] = field(default_factory=list)
     consults: list[str] = field(default_factory=list)
     tools: list[str] = field(default_factory=list)
+    # None: every connector the user enabled (connectors_json NULL).
+    connectors: list[str] | None = None
     deep: bool = False
     problems: list[tuple[tuple[Any, ...], str]] = field(default_factory=list)
 
@@ -191,7 +194,28 @@ async def resolve_refs(db: AsyncSession, principal: str, data: m.AgentIn,
             out.tools.append(name)
         else:
             out.problems.append((("tools", index), problem))
+    if data.connectors is not None:
+        offered = await offered_connectors(db, developer)
+        out.connectors = []
+        for index, cid in enumerate(data.connectors):
+            if cid in offered:
+                out.connectors.append(cid)
+            else:
+                out.problems.append((("connectors", index), PROBLEM_CONNECTORS))
     return out
+
+
+CONNECTORS_NOT_OFFERED = "connectors: not a connector you can use"
+PROBLEM_CONNECTORS = "connectors"
+
+
+async def offered_connectors(db: AsyncSession, developer: bool) -> set[str]:
+    """The ids of the connectors the caller may enable (switched on by the
+    admin, of an audience the caller's role allows)."""
+    query = select(Connector.id).where(Connector.enabled == 1)
+    if not developer:
+        query = query.where(Connector.audience == "everyone")
+    return set((await db.execute(query)).scalars().all())
 
 
 TOOLS_NOT_SOURCE = "tools: not a tool source you can use"
@@ -226,6 +250,8 @@ def _apply_agent(row: ChatUserAgent, data: m.AgentIn, refs: Refs) -> None:
     row.skills_json = _dump(refs.skills)
     row.consults_json = _dump(refs.consults)
     row.tools_json = _dump(refs.tools)
+    # Written even when empty: [] is "no connector", NULL "every enabled one".
+    row.connectors_json = None if refs.connectors is None else json.dumps(refs.connectors)
     row.model_name = data.model
     row.deep = 1 if refs.deep else 0
 
@@ -501,6 +527,7 @@ async def import_bundle(db: AsyncSession, principal: str, bundle: dict[str, Any]
     admin_skills = await ua.admin_skill_names(db)
     usable = await ua.chat_agents(db)
     sources = await ua.tool_sources(db)
+    offered = await offered_connectors(db, developer)
     seen = set()
     count = len(agents)
     for index, raw in enumerate(bundle.get("agents") or []):
@@ -534,6 +561,13 @@ async def import_bundle(db: AsyncSession, principal: str, bundle: dict[str, Any]
                 refs.tools.append(name)
             else:
                 state.drop(label, "tools", name, TOOL_RULES[problem])
+        if data.connectors is not None:
+            # Connector ids are this instance's own: one another instance
+            # names is dropped (the agent keeps the rest, or none).
+            refs.connectors = [c for c in data.connectors if c in offered]
+            for cid in data.connectors:
+                if cid not in offered:
+                    state.drop(label, "connectors", None, CONNECTORS_NOT_OFFERED)
         if data.deep:
             if developer:
                 refs.deep = True

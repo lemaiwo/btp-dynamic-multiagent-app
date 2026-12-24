@@ -29,6 +29,7 @@ import hashlib
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
+from agents.connectors import activity as ca
 from agents.connectors import config as cc
 
 KINDS = ("personal", "single_sign_on", "shared", "agent_tools")
@@ -102,6 +103,10 @@ class BaseType:
     # The actions this type can ever ask to confirm (a closed list, part of
     # ``CARD_ACTIONS``); what one entry may do is ``actions(config)``.
     card_actions: tuple[str, ...] = ()
+    # The tools whose returns hold the user's content (mail, calendar
+    # entries): their fixed preview lines and what the stored history keeps
+    # (``agents.connectors.activity``); registered for the previews at import.
+    activity: tuple[ca.ToolActivity, ...] = ()
 
     def check_config(self, config: Any) -> dict[str, Any]:
         return cc.check_config(self.name, config)
@@ -125,6 +130,13 @@ class BaseType:
         return ()
 
     def build_toolset(self, context: Any) -> Any:
+        """The entry's toolset for one web chat turn, its tool names WITHOUT
+        the slug (the turn prefixes them): a pydantic-ai toolset, or an
+        awaitable of one. ``context`` is ``agents.connectors.turn.TurnContext``
+        (the entry, its configuration, the user, ``propose`` for the sending
+        tools, ``secret()`` and ``on_close`` for the clients it opens).
+        ``NotImplementedError`` means the type has no tools yet: the entry is
+        left out of the turn."""
         raise NotImplementedError(_LATER)
 
     def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
@@ -297,6 +309,10 @@ TYPES: dict[str, BaseType] = {
     for kind in (McpType(), OutlookMailType(), OutlookCalendarType(), GmailType(),
                  AgentToolsType())
 }
+
+
+for _kind in TYPES.values():
+    ca.register(*_kind.activity)
 
 
 def get_type(name: Any) -> BaseType:

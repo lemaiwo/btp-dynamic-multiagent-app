@@ -33,6 +33,9 @@ MAX_AGENT_SKILLS = 20
 MAX_CONSULTS = 10
 # Admin agents whose tools a personal agent may use (addendum (g)).
 MAX_TOOLS = 5
+# Connectors a personal agent may be narrowed to (the user's enablement cap).
+MAX_CONNECTORS = 10
+CONNECTOR_ID_MAX = 36
 MODEL_MAX = 128
 BUNDLE_MAX_BYTES = 1024 * 1024
 BUNDLE_FORMAT = "webchat-bundle/1"
@@ -105,6 +108,10 @@ class AgentIn(BaseModel):
     # Admin agents that share their tools (``share_tools``); checked against
     # what the caller may use, not here.
     tools: list[Name] = Field(default_factory=list, max_length=MAX_TOOLS)
+    # The connector ids this agent uses; None: every connector the user
+    # enabled (checked against what the caller may enable, not here).
+    connectors: list[Annotated[str, Field(min_length=1, max_length=CONNECTOR_ID_MAX)]] | None = \
+        Field(default=None, max_length=MAX_CONNECTORS)
     model: Annotated[str, Field(min_length=1, max_length=MODEL_MAX)] | None = None
     # The deep-agent tools (plan, scratchpad, sub-agents); only a developer
     # may switch them on (checked against the caller, not here).
@@ -129,10 +136,10 @@ class AgentIn(BaseModel):
                 out.append(ref)
         return out
 
-    @field_validator("consults", "tools")
+    @field_validator("consults", "tools", "connectors")
     @classmethod
-    def _distinct_names(cls, value: list[str]) -> list[str]:
-        return list(dict.fromkeys(value))
+    def _distinct_names(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else list(dict.fromkeys(value))
 
 
 class SkillIn(BaseModel):
@@ -183,8 +190,8 @@ _RULES = {
     "value_error": RULE_TOO_SHORT,
 }
 _FIELDS = {"name", "description", "instructions", "skills", "consults", "model", "content",
-           "deep", "tools"}
-_LIST_FIELDS = {"skills", "consults", "tools"}
+           "deep", "tools", "connectors"}
+_LIST_FIELDS = {"skills", "consults", "tools", "connectors"}
 UNKNOWN_FIELD = "<unknown field>"
 
 

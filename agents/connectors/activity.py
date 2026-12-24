@@ -1,0 +1,172 @@
+"""What the previews of a run keep of a connector's content tools: standard
+library only and outside the web chat package, like
+``agents/memory_activity.py``, so the registry and ``agents/run_activity.py``
+read it without importing the web chat or a connector type.
+
+A connector type declares, per tool whose results hold the user's content
+(mail, calendar entries), one :class:`ToolActivity`: the raw tool name (without
+the entry's slug), a ``summary`` that turns the tool's return into a fixed line
+of counts and words (never a subject, a sender or a body), and ``ids`` that
+picks the ids a later turn may read the item again by. ``types.py`` registers
+the declarations of every type at import (:func:`register`).
+
+Decided by the tool's name alone: a connector tool is named
+``<slug>_<tool>`` (``agents/connectors/turn.py`` prefixes it), so a name whose
+end is a registered tool and whose head has the form of a slug gets the fixed
+lines (:func:`activity_summary`, :func:`preview_args`). Another server's tool
+of such a name gets them too: the safe direction, as for the memory tools.
+
+* :func:`activity_summary`, hooked into ``registry._short_tool_output``:
+  ``error: <code>`` (a code of :data:`ERROR_CODES` or the type's, else
+  ``error: provider_error``), ``<tool>: awaiting confirmation``, the type's
+  line, or ``<tool>: no result``;
+* :func:`preview_args`, hooked into ``run_activity.redact_args``: each of the
+  tool's ``dropped_args`` (default ``body``, ``comment``, ``query``) as
+  ``"<n chars>"``, every other key as sent.
+
+The stored history (``turn.ConnectorTurn.stored``) uses the same declarations
+through the turn's own map of the tools it attached.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from typing import Any
+
+SLUG_RE = re.compile(r"[a-z][a-z0-9_]{0,23}")
+DROPPED_ARGS = ("body", "comment", "query")
+# The codes every connector tool may answer (the turn's and the confirmation
+# mechanism's); a type adds its own in ``ToolActivity.error_codes``.
+ERROR_CODES = frozenset({
+    "sign_in_required", "forbidden", "invalid_argument", "recipient_not_allowed",
+    "confirmation_limit", "provider_error", "not_found", "throttled",
+})
+AWAITING = "awaiting_confirmation"
+LINE_MAX = 200
+ID_RE = re.compile(r"[A-Za-z0-9._~=+/:@-]{1,512}")
+MAX_IDS = 200
+
+
+def _no_ids(_content: Any) -> list[str]:
+    return []
+
+
+@dataclass(frozen=True)
+class ToolActivity:
+    """One content tool of a connector type (see the module)."""
+
+    tool: str
+    summary: Callable[[Any], str]
+    ids: Callable[[Any], list[Any]] = _no_ids
+    # False: the stored history keeps of a return only the line and the ids.
+    keep_return: bool = False
+    dropped_args: tuple[str, ...] = DROPPED_ARGS
+    error_codes: frozenset[str] = field(default_factory=frozenset)
+
+
+_REGISTRY: dict[str, ToolActivity] = {}
+
+
+def register(*activities: ToolActivity) -> None:
+    """Make these tools known to the previews; a second declaration of the
+    same tool name replaces the first (two types that share a tool name must
+    share its declaration)."""
+    for activity in activities:
+        _REGISTRY[activity.tool] = activity
+
+
+def _lookup(tool_name: Any) -> ToolActivity | None:
+    if not isinstance(tool_name, str):
+        return None
+    for index, char in enumerate(tool_name):
+        if char != "_" or index == 0:
+            continue
+        head, tail = tool_name[:index], tool_name[index + 1:]
+        if tail in _REGISTRY and SLUG_RE.fullmatch(head):
+            return _REGISTRY[tail]
+    return None
+
+
+def is_connector_tool(tool_name: Any) -> bool:
+    return _lookup(tool_name) is not None
+
+
+def is_error(content: Any) -> bool:
+    return isinstance(content, dict) and isinstance(content.get("error"), dict)
+
+
+def summary_line(activity: ToolActivity, content: Any) -> str:
+    """The fixed line of ``activity``'s return ``content``; never raises."""
+    if is_error(content):
+        code = content["error"].get("code")
+        known = ERROR_CODES | activity.error_codes
+        return f"error: {code if code in known else 'provider_error'}"
+    if isinstance(content, dict) and content.get("status") == AWAITING:
+        return f"{activity.tool}: awaiting confirmation"
+    try:
+        line = activity.summary(content)
+    except Exception:  # noqa: BLE001 - a preview never breaks a run
+        line = None
+    if isinstance(line, str):
+        line = " ".join(line.split())
+        if line and len(line) <= LINE_MAX:
+            return line
+    return f"{activity.tool}: no result"
+
+
+def ids_of(activity: ToolActivity, content: Any) -> list[str]:
+    """The ids ``activity`` picks from ``content``, only in the id form."""
+    try:
+        found = activity.ids(content)
+    except Exception:  # noqa: BLE001
+        return []
+    if not isinstance(found, list):
+        return []
+    return [i for i in found if isinstance(i, str) and ID_RE.fullmatch(i)][:MAX_IDS]
+
+
+def activity_summary(tool_name: Any, content: Any) -> str | None:
+    """The fixed preview line of a connector content tool's return; ``None``
+    for any other tool."""
+    activity = _lookup(tool_name)
+    return None if activity is None else summary_line(activity, content)
+
+
+def _length(value: Any) -> str:
+    text = value if isinstance(value, str) else json.dumps(value, default=str)
+    return f"<{len(text)} chars>"
+
+
+def kept_args(activity: ToolActivity, args: Any) -> Any:
+    """``args`` without the text of ``activity.dropped_args`` (each shown as
+    its length); fails closed: text that is no JSON object, or any other
+    shape, is shown as the length of the whole."""
+    if args is None:
+        return None
+    shown = args
+    if isinstance(shown, str):
+        try:
+            shown = json.loads(shown)
+        except ValueError:
+            return f"<{len(args)} chars>"
+    if not isinstance(shown, dict):
+        return _length(args)
+    return {key: _length(value) if key in activity.dropped_args else value
+            for key, value in shown.items()}
+
+
+def preview_args(tool_name: Any, args: Any) -> Any:
+    """What a preview keeps of a connector content tool's arguments; ``args``
+    itself for any other tool."""
+    activity = _lookup(tool_name)
+    return args if activity is None else kept_args(activity, args)
+
+
+__all__ = [
+    "AWAITING", "DROPPED_ARGS", "ERROR_CODES", "ToolActivity", "activity_summary",
+    "ids_of", "is_connector_tool", "is_error", "kept_args", "preview_args", "register",
+    "summary_line",
+]

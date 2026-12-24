@@ -64,6 +64,7 @@ from sqlalchemy import select, update
 
 from agents import model_prices, model_usage_store
 from agents.access import BASIC, agent_allowed, is_admin, tier_of
+from agents.connectors import turn as connector_turn
 from agents.data_catalog.scope import allowed_sources_of
 from agents.data_catalog.tool import TOOL_NAMES as DATA_CATALOG_TOOL_NAMES
 from agents.db import (
@@ -493,6 +494,13 @@ async def describe(conv: ChatConversation, principal: str,
                       if n in sources and agent_allowed(sources[n], access)
                       for label in user_agents.connector_labels(sources[n])]
         memory_texts = await _memory(db, conv, principal, target, tools)
+        # The user's connectors of the next turn (orchestrator, personal agent).
+        if getattr(conv, "kind", store.CHAT) == store.CHAT and not isinstance(target, str):
+            build = (getattr(run.registry, "build", None)
+                     if getattr(run.registry, "loaded", False) else None)
+            items, block = await connector_turn.context_items(principal, access, target, build)
+            tools += items
+            memory_texts += [block] if block else []
         turns = await _stored_turns(db, conv.id)
         files = (await db.execute(
             select(ChatFile.id, ChatFile.message_id, ChatFile.name, ChatFile.media_type,
