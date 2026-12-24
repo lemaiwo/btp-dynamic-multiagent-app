@@ -223,7 +223,7 @@ export default class ConnectorDetail extends BaseController {
         const needsSecret = connectors.needsSecret(form);
         const storedConfig = model.getProperty("/storedConfig") as Record<string, unknown> | null;
         model.setProperty("/fields", connectors.fieldsOf(this.types, form.type));
-        model.setProperty("/scopes", info?.scopes ?? []);
+        model.setProperty("/scopes", connectors.scopesFor(form, info?.scopes ?? []));
         model.setProperty("/needsSecret", needsSecret);
         model.setProperty("/manualOAuth", form.type === "mcp" && form.auth_mode === "oauth2" && form.oauth_mode === "manual");
         model.setProperty("/kindText", form.type === "mcp" ? this.text(`conKind_${connectors.kindOf(form)}`) : "");

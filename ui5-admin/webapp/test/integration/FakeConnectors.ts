@@ -19,6 +19,13 @@ export const PROBLEM_AGENT_TIER = "the agent it offers is of tier advanced; set 
 /** `config.agent_tools_problem` for the entries the journeys reach. */
 const NEVER_URLS = ["builtin:hana", "builtin:ariba", "builtin:reconcile"];
 const SENDING_URLS = ["builtin:outlook", "builtin:gmail", "builtin:teams", "builtin:slack", "builtin:smtp"];
+/** `WRITE_SWITCHES` of config.py: every other built-in write switch. */
+const WRITE_SWITCHES: Record<string, string[]> = {
+    "builtin:git": ["allow_push", "allow_pull_request"],
+    "builtin:jira": ["allow_comment"],
+    "builtin:bitbucket": ["allow_comment"],
+    "builtin:sharepoint": ["allow_upload"]
+};
 
 const SLUG_RE = /^[a-z][a-z0-9_]{0,23}$/;
 const GUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
@@ -50,7 +57,7 @@ export const TYPES: ConnectorTypeInfo[] = [
     { type: "outlook_calendar", label: "Outlook calendar", kind_by_auth: { oauth2: "personal" },
         fields: [field("tenant", "text", true), field("client_id", "guid", true), field("allow_write", "bool"),
             field("attendee_domains", "domains"), field("max_window_days", "int"), field("client_secret", "text", true, true)],
-        scopes: ["offline_access", "openid", "profile", "User.Read", "Calendars.ReadWrite", "Calendars.Read.Shared"] },
+        scopes: ["offline_access", "openid", "profile", "User.Read", "Calendars.Read", "Calendars.Read.Shared"] },
     { type: "gmail", label: "Gmail", kind_by_auth: { oauth2: "personal" },
         fields: [field("client_id", "text", true), field("allow_send", "bool"), field("recipient_domains", "domains"),
             field("client_secret", "text", true, true)],
@@ -83,8 +90,9 @@ function switchOn(oauth: Record<string, unknown> | null | undefined, key: string
     return !!oauth && oauth[key] !== undefined && oauth[key] !== null && oauth[key] !== false;
 }
 
-/** `agent_tools_problem` of config.py, without the further write switches
- *  of `WRITE_SWITCHES` (git, Jira, SharePoint), which no journey reaches. */
+/** `agent_tools_problem` of config.py: the never-connectors, an approving
+ *  Bitbucket entry, OData with allow_write, a sending entry and the
+ *  further write switches of `WRITE_SWITCHES`, in the server's order. */
 export function agentToolsProblem(servers: { url: string; oauth?: Record<string, unknown> | null }[]): string | null {
     for (const server of servers) {
         const url = String(server.url).trim().replace(/\/+$/, "").toLowerCase();
@@ -98,6 +106,11 @@ export function agentToolsProblem(servers: { url: string; oauth?: Record<string,
             rule = `a ${url} entry with allow_write`;
         } else if (SENDING_URLS.indexOf(url) !== -1 && switchOn(oauth, "allow_send")) {
             rule = `a ${url} entry with allow_send`;
+        } else {
+            const switched = (WRITE_SWITCHES[url] ?? []).filter((key) => switchOn(oauth, key))[0];
+            if (switched) {
+                rule = `a ${url} entry with ${switched}`;
+            }
         }
         if (rule) {
             return `an agent offered as a connector may not hold ${rule}`;

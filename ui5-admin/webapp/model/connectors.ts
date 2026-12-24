@@ -589,6 +589,21 @@ export function enableTexts(form: ConnectorForm, typeName: string): ConnectorTex
     return texts;
 }
 
+/** The scopes a sign-in of `form` asks for, from what `GET /types` answers
+ *  for its type (the least set, every switch off): the `scopes()` rule of
+ *  agents/connectors/types.py. Outlook mail adds `Mail.Send` with
+ *  `allow_send`; the calendar asks `Calendars.ReadWrite` in place of
+ *  `Calendars.Read` with `allow_write`; the other types ask the same. */
+export function scopesFor(form: ConnectorForm, described: readonly string[]): string[] {
+    if (form.type === "outlook_mail" && form.allow_send && described.indexOf("Mail.Send") === -1) {
+        return [...described, "Mail.Send"];
+    }
+    if (form.type === "outlook_calendar" && form.allow_write) {
+        return described.map((scope) => (scope === "Calendars.Read" ? "Calendars.ReadWrite" : scope));
+    }
+    return [...described];
+}
+
 function windowDays(value: string): number {
     const days = Number(value);
     return Number.isInteger(days) && value.trim() !== "" ? days : WINDOW_DAYS_DEFAULT;
@@ -675,5 +690,5 @@ export function sameForm(a: ConnectorForm, b: ConnectorForm): boolean {
 
 export default {
     rowsOf, typeLabel, fieldsOf, emptyForm, formOf, toConfig, needsSecret, identityChanged, secretOf, toCreate,
-    toUpdate, validate, fieldOfRefusal, kindOf, enableTexts, wideningTexts, sameForm, listItems
+    toUpdate, validate, fieldOfRefusal, kindOf, enableTexts, wideningTexts, scopesFor, sameForm, listItems
 };

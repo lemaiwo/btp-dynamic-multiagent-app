@@ -1,6 +1,6 @@
 import ResourceBundle from "sap/base/i18n/ResourceBundle";
 import connectors, {
-    emptyForm, enableTexts, fieldOfRefusal, wideningTexts, formOf, identityChanged, kindOf, listItems, needsSecret, rowsOf,
+    emptyForm, enableTexts, fieldOfRefusal, wideningTexts, scopesFor, formOf, identityChanged, kindOf, listItems, needsSecret, rowsOf,
     toConfig, toCreate, toUpdate, validate
 } from "com/agent/admin/model/connectors";
 import type { ConnectorForm, ConnectorErrors } from "com/agent/admin/model/connectors";
@@ -228,6 +228,20 @@ QUnit.test("the question names who, what they can do and what waits for a confir
     assert.strictEqual(kindOf({ ...mcp, user_context: true }), "single_sign_on");
     assert.strictEqual(kindOf({ ...mcp, auth_mode: "oauth2" }), "personal");
     assert.strictEqual(enableTexts({ ...mcp, direct_tools: "search" }, "MCP")[2].key, "conEnableMcpDirect");
+});
+
+QUnit.test("the scopes a sign-in asks follow the switches, as types.py scopes() does", function (assert) {
+    const base = ["offline_access", "openid", "profile", "User.Read"];
+    const calendar = [...base, "Calendars.Read", "Calendars.Read.Shared"];
+    const cal = emptyForm("outlook_calendar");
+    assert.deepEqual(scopesFor({ ...cal, allow_write: false }, calendar), calendar, "read-only without allow_write");
+    assert.deepEqual(scopesFor({ ...cal, allow_write: true }, calendar),
+        [...base, "Calendars.ReadWrite", "Calendars.Read.Shared"], "Calendars.ReadWrite only with allow_write");
+    const mailScopes = [...base, "Mail.ReadWrite"];
+    assert.deepEqual(scopesFor(mail({ allow_send: false }), mailScopes), mailScopes, "no Mail.Send without allow_send");
+    assert.deepEqual(scopesFor(mail({ allow_send: true }), mailScopes), [...mailScopes, "Mail.Send"], "Mail.Send with it");
+    const gmail = ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose"];
+    assert.deepEqual(scopesFor({ ...emptyForm("gmail"), allow_send: true }, gmail), gmail, "Gmail asks the same either way");
 });
 
 QUnit.test("a save that widens an entry names only what is new", function (assert) {

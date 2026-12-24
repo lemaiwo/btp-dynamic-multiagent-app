@@ -554,3 +554,71 @@ opaTest("a refusal of the agent goes to the agent field; the list shows the firs
 
     Then.iStopTheApp();
 });
+
+opaTest("the calendar's scopes follow Allow write, as the server's sign-in asks them", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors/_new");
+
+    iSeeTheConnector(Then, "New connector");
+    When.waitFor({
+        id: "conTypeSelect",
+        viewName: DETAIL,
+        actions: function (element: UI5Element | null) {
+            const select = element as Select;
+            select.setSelectedKey("outlook_calendar");
+            select.fireChange({ selectedItem: select.getSelectedItem() ?? undefined });
+        }
+    });
+    Then.waitFor({
+        id: "conScopes",
+        viewName: DETAIL,
+        check: function (text: UI5Element) { return (text as Text).getText(false).indexOf("Calendars") !== -1; },
+        success: function (text: UI5Element) {
+            const scopes = (text as Text).getText(false).split(" ");
+            Opa5.assert.ok(scopes.indexOf("Calendars.Read") !== -1, "read-only without Allow write");
+            Opa5.assert.ok(scopes.indexOf("Calendars.ReadWrite") === -1, "no write permission asked");
+        }
+    });
+    iFlip(When, "conAllowWrite", true);
+    Then.waitFor({
+        id: "conScopes",
+        viewName: DETAIL,
+        check: function (text: UI5Element) { return (text as Text).getText(false).indexOf("Calendars.ReadWrite") !== -1; },
+        success: function (text: UI5Element) {
+            const scopes = (text as Text).getText(false).split(" ");
+            Opa5.assert.ok(scopes.indexOf("Calendars.Read") === -1, "Calendars.ReadWrite in its place");
+            Opa5.assert.ok(scopes.indexOf("Calendars.Read.Shared") !== -1, "the shared read stays");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("an agent with a further write switch is refused at the agent field", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors/helpdesk_tools");
+
+    iSeeTheConnector(Then, "Helpdesk tools");
+    When.waitFor({
+        id: "connectorDetailPage",
+        viewName: DETAIL,
+        success: function () {
+            const agent = backend.agents.find((a) => a.name === "btp-agent")!;
+            agent.mcp_servers = agent.mcp_servers.concat([{ url: "builtin:git", auth_mode: "destination",
+                oauth: { destination: "git", provider: "github", repositories: ["team/app"], allow_push: true } }]);
+        }
+    });
+    iType(When, "conName", "Helpdesk tools v2");
+    iPress(When, "conSaveButton");
+    Then.waitFor({
+        id: "conAgent",
+        viewName: DETAIL,
+        check: function (select: UI5Element) { return (select as Select).getValueState() === "Error"; },
+        success: function (select: UI5Element) {
+            Opa5.assert.strictEqual((select as Select).getValueStateText(),
+                "config.agent: an agent offered as a connector may not hold a builtin:git entry with allow_push",
+                "the server's rule for a git push switch");
+        },
+        errorMessage: "The write switch was not refused"
+    });
+
+    Then.iStopTheApp();
+});
