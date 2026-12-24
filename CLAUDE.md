@@ -4244,8 +4244,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     description, instructions (≤ 20,000), skills (`{scope: admin|mine,
     name}`, ≤ 20), `consults` (≤ 10 admin agents that are enabled,
     `expose_chat` and not approving: `chat_usable`), an optional model; no
-    MCP servers or built-ins of its own (it may attach an admin agent's shared
-    ones, see "Tools and connectors" below), no destinations, credentials or
+    MCP servers or built-ins of its own (its tools are the connectors its user
+    enabled, see "Tools and connectors" below), no destinations, credentials or
     personal peers, and **never in the registry build, A2A, jobs or the
     invoke API**. Per user 50 agents and 100 skills (skill content ≤
     50,000). A conversation's `agent_ref` (`null` = the orchestrator,
@@ -5098,16 +5098,27 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (`null` = every connector the user enabled, else at most 10 connector ids; the
     editor's "Connectors" field, 422 at `connectors[i]` "connectors: not a
     connector you can use"; the export does not carry it, because ids belong to
-    one instance; an import drops unknown ids and reports them). The old
-    `tools` key still exists as the legacy path for a personal agent whose
-    `connectors_json` was never written (`user_agents.tool_names` answers `[]`
-    once it was): `build_personal_agent` still attaches
-    `build.shared_toolsets[name]` for such a source, skips one whose agent an
-    attached `agent_tools` connector already lends (`lent`), and `GET /catalog`
-    still answers `tool_sources`; the editor never sends `tools`, and an agent
-    that has it opens. A personal-agent turn holds the build's `in_flight`
-    counter so a reload cannot close the shared MCP clients mid-turn.
-    `tests/test_webchat_tools.py`
+    one instance; an import drops unknown ids and reports them). **The legacy
+    `tools` path is removed**: a personal agent's tools are only its turn's
+    connectors, `build_personal_agent` never attaches `build.shared_toolsets` by
+    `tools`, and `tools_json` is not read at run time, in the context view or in
+    the tier (`personal_tier`: deep or an advanced consult; connectors do not
+    count, an `advanced` entry is never attached in a basic turn); the
+    connector migration (`agents/connectors/migration.py`) is the only reader. Create,
+    update and import still ACCEPT a `tools` key in any form (old clients and old
+    bundles keep working) and store nothing: the row's `tools_json` is written
+    NULL, which also clears an old row's value at that row's next save; an import
+    reports the names (the distinct ones in the form of a name, at most 20) under
+    `dropped` with the rule `tools: replaced by connectors; enable a connector
+    instead`, and a value of another form once per agent without its value; every
+    answer and the export say `tools: []`, and `GET /catalog` answers `tool_sources:
+    []` (the key stays for old clients). An old row that was never saved since
+    keeps its `tools_json` untouched in the database, so a rollback to 2.65.0 reads
+    it again (that version does not know `connectors_json`); a row saved on 2.66.0
+    has it NULL, so after a rollback it has no tool sources until edited again. A
+    personal-agent turn holds the build's `in_flight` counter so a reload cannot
+    close the shared MCP clients an `agent_tools` connector lends mid-turn.
+    Removed in 01ea8a72. Tests: `tests/test_webchat_tools.py`.
   - **Dashboards** (`dashboard.py`, design addendum i): the fourth document tool,
     `create_dashboard(filename, title, widgets, description=None)`, stores a
     validated spec (pydantic, `extra="forbid"`: 1..12 widgets of `bar | line |
@@ -5336,8 +5347,21 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     keeps `null` (every connector the user enables, the migration's included),
     at most 10 enablement rows per user. **The dry run**
     (`scripts/connectors_migration_dry_run.py`, writes nothing: the plan is read
-    in a rolled-back transaction; as a CF task `python
-    scripts/connectors_migration_dry_run.py`, locally it reads `DATABASE_URL`):
+    in a rolled-back transaction). **It cannot run as a CF task of the deployed
+    app before the deploy**: `cf run-task` uses the app's current droplet, which
+    is 2.65.0 and has neither the script nor `agents/connectors` (the script's own
+    docstring still says "as a Cloud Foundry task of the app": true only once
+    2.66.0 is deployed, where it reports the database as already migrated). Two
+    options, both **unverified on a landscape**: (a) push the 2.66.0 code as a
+    separate app that is never started and has no route (`cf push <app>-dryrun
+    --no-start --no-route`), bind it to the SAME registry database service, run
+    the script there as a task, read the task's log and delete that app; a
+    never-started app still needs the bindings the import of `agents.db` requires
+    (on Cloud Foundry it refuses to start without a database binding, so the
+    registry service, and for HANA the `hdi-shared` container, must be bound,
+    nothing else); (b) run it from a workstation with `DATABASE_URL` (for HANA
+    also `HANA_HDI_USER` / `HANA_HDI_PASSWORD`) through a tunnel to the instance.
+    The commands are in `docs/CONNECTORS_SETUP.md` (local). Output:
     per sharing agent one line `becomes connector "<slug>", audience <a>, enabled
     | LEFT DISABLED (<rule>)` (or `NOT OFFERED (<rule>)` when no entry can be
     made, or `already offered as connector "<slug>"`) with `named by N personal
@@ -5350,7 +5374,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     the entries by slug without the secret (`has_secret` instead); the HTTP
     import takes at most 100, each through the store like the admin routes, an
     entry that needs a secret and has none is stored disabled with a warning, an
-    unchanged entry is not rewritten, `replace` deletes only absent entries when
+    unchanged entry is not rewritten, a secret the store cannot write is an import
+    error (the store's fixed text in `errors`, so the import answers 422 and writes
+    nothing, never a 500: `bundle.py`, 5a43339e), `replace` deletes only absent entries when
     the section is non-empty (answer keys `imported_/created_/updated_/removed_
     connectors`, `removed_connector_slugs`, `offered_connectors`); an agent that
     would be removed while a kept entry names it is an error; an old bundle's
@@ -5413,7 +5439,16 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `<connector-confirmations>` (the tag neutralised in the text; a tool's result
     text is shown once and then replaced by `Result: shown once, not kept in the
     conversation.`), and `mark_reported` runs after the turn was stored for status
-    `done`. **Sweeps**: `expire_due` in the app's daily retention pass, a startup
+    `done`. The status line follows the OUTCOME CODE for an ended request: an
+    `expired` row whose code is `disconnected` or `connector_removed` is worded
+    from `confirm_outcomes.ENDED_LINES` ("It was ended before the user decided: ...
+    Nothing was sent or changed."), a real expiry keeps its "not confirmed in time"
+    line; a declined request is worded per declared action
+    (`confirm_outcomes.DECLINED_LINES`: the meeting was not created / changed /
+    cancelled, the tool was not run; a mail and an undeclared action keep the plain
+    declined line). The card's own text for a decline follows the action too
+    (`confirm_cards.DECLINED_MESSAGES`, the outcome message "Not created: you chose
+    not to create the meeting.", "Not cancelled: you kept the meeting.", ...). **Sweeps**: `expire_due` in the app's daily retention pass, a startup
     pass turns every `sending` row into `unknown`, and the shutdown drain
     (`confirmations.drain`, 8 s, in the gather with the other drains) lets sends
     in flight finish. Confirmations are deleted with their conversation
@@ -5428,8 +5463,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     IDE never have connectors). The entries are the caller's enablement rows,
     narrowed by the personal agent's `connectors_json`, in slug order, at most
     10; an `advanced` entry is skipped silently in a basic conversation. An
-    entry the admin switched off, with an unreadable type or a slug of the form
-    `delegate` / `delegate_*` is `unavailable`; one that needs a sign-in is
+    entry the admin switched off or with a slug of the form
+    `delegate` / `delegate_*` is `unavailable`; an entry whose stored type is
+    unreadable (`get_type` refuses it) is left out of the turn silently: no
+    part, no note, no tools (`turn.py` `_entries`); one that needs a sign-in is
     reported with a `connector` part (`{connector_id, name, status,
     connector_type}`) and the sign-in button, and ONE stored note names all
     entries "Not available in this answer"; the `## Connectors` block of the
@@ -5489,7 +5526,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     after; `PATCH` with `If-Match` the etag read, 412 is `event_changed`; an
     attendee keeps their type) and `calendar_cancel_event` (the etag is read again
     before the cancel and compared: Graph's cancel takes no `If-Match`); times are
-    ISO 8601 with an offset, converted to UTC; a window longer than
+    ISO 8601 with an offset, converted to UTC (stored and sent as UTC text; the card
+    shows them as "Tue 5 Jan 2027, 09:00 UTC" through `calendar_contract.card_time`,
+    fixed English names, seconds only when there are any, a value of another form as
+    stored; the stored arguments, their digest and what Graph receives are
+    unchanged); a window longer than
     `max_window_days` is `window_too_long`; only the organizer may update or
     cancel (`not_organizer`); `attendee_domains` apply to everyone a request
     reaches (an update notifies the attendee list AFTER the change). *`gmail`*
@@ -5532,9 +5573,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     "No longer available" row with Remove; a card shows account, fields and body
     as text (control and format characters in field values shown as `[U+XXXX]`,
     the body under `unicode-bidi: plaintext`, nothing as markup), Send / "Create
-    meeting" / ... and "Don't send" ("Don't run"), the outcome line from
+    meeting" / ... and a decline button worded per action (`connectors.js`
+    `DECLINES`: "Don't create", "Don't change", "Keep the meeting", "Don't run";
+    a mail and an unknown action keep "Don't send"; a declined card without the
+    server's text falls back to wording that fits the action), the outcome line from
     `outcome.message`, a client-side expiry timer, the focus moved to the status
-    after a decision. UI5 admin (`ui5-admin/`): see its entry. Tests of the front
+    after a decision; below 640 px the web chat's top bar wraps (menu button, title
+    and theme button on the first row, the other controls below, the agent and
+    model pickers shrinking with an ellipsis; the desktop layout is unchanged). UI5 admin (`ui5-admin/`): see its entry. Tests of the front
     end: `tests/webchat_connectors_ui.mjs` (jsdom, run by
     `tests/test_webchat_ui.mjs`; the fake server serves the routes from
     `tests/e2e/webchat_fake_connectors.py`, `--no-connectors` switches them off).
@@ -5559,18 +5605,49 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `test_connectors_confirmations.py` (the exactly-once claim: dropping the
     status, expiry or digest condition makes three of them fail),
     `test_connectors_confirm_routes.py`, `test_connectors_turn.py`,
+    `test_connectors_turn_agents.py`, `test_connectors_turn_history.py` (the turn's
+    tests, split by concern with the helper module `connectors_turn_helpers.py`),
     `test_connectors_mcp.py` (a real FastMCP server over uvicorn per test, about
     36 s), `test_connectors_graph_mail.py`, `test_connectors_graph_calendar.py`
     (`httpx.MockTransport`), `test_connectors_gmail.py`,
     `test_connectors_gmail_send.py` (helpers `connectors_confirm_helpers.py`,
     `connectors_gmail_helpers.py`), `tests/test_hana_hdi.py` (generation 22), the
-    conftest HANA statement compile check, the UI5 admin's `npm test` (1193 of
-    1193 at the last run), the classic admin's `tests/test_admin_ui.py`.
+    conftest HANA statement compile check, the UI5 admin's `npm test` (1196 of
+    1196 at the last run), the classic admin's `tests/test_admin_ui.py`, and the
+    real-backend run for a browser: `tests/e2e/connectors_stream_server.py`
+    (TEST-ONLY, never imported by `agents/` or `app.py`, left out of the MTA
+    archive; `tests/test_connectors_stream_server.py` checks both and proves its
+    script, 12 tests) starts the real `app.py` on 127.0.0.1:7934 on a throw-away
+    SQLite file with an empty registry, a scripted `FunctionModel` in place of
+    every model, an in-memory Graph double (`httpx.MockTransport` handed to the
+    code's own seams `graph_http.HTTP_TRANSPORT` and `signin.HTTP_TRANSPORT`), fake
+    authorize and token endpoints (`signin.MICROSOFT_LOGIN`, which check PKCE, the
+    client id and secret and the redirect URI) and a fake validator that makes the
+    caller the developer `local-dev` or, by the cookie `e2e_user=basic`, a basic
+    user, so the tier rules run as on Cloud Foundry; test-only routes under
+    `/_e2e` read back the Graph calls, the stored `parts_json` / `model_json`, the
+    token rows (never a token) and the confirmation rows, and age a pending card
+    (the 30-minute TTL is a constant).
   - **Accepted limits / not verified.** **Nothing has run against a real MCP
     server, a Microsoft tenant, a Google account or a model**: every Graph and
     Gmail answer is the test double's reading of the API reference, the mcp tests
     use a local FastMCP server, and the one end-to-end test drives the turn's
-    guarded toolset with a `FunctionModel`. Not verified: whether Graph's `/reply`
+    guarded toolset with a `FunctionModel`. **Seen in a browser on the real
+    backend with those doubles** (the stream server above; the run is recorded in
+    the task's local browser report): one admin-created mail and one calendar entry
+    on one app registration, ONE sign-in through the popup for both, a summary
+    turn whose stored rows hold no subject, address or body, a reply card whose
+    recipients come from the message and that sends exactly once (a second click
+    with the same digest is 409), a declined card, an expired card, Disconnect
+    closing a pending card, an `advanced` entry hidden from a basic user, and the
+    cards by keyboard at 390 px in the dark theme. It found four defects, fixed
+    since: the outcome line of a disconnected request, UTC times on the calendar
+    card, the decline wording and the phone top bar. **Not exercised there**: the
+    UI5 admin Connectors area against the real backend (the catalogue was created
+    by `fetch` calls), the refresh-token grant, a pending card on a page that stays
+    open while another tab disconnects, Gmail, `mcp` and `agent_tools` entries,
+    personal agents with connectors, a token Graph refuses mid-turn
+    (`sign_in_required`), the light-theme card at 390 px. Not verified: whether Graph's `/reply`
     honours `message.toRecipients` / `ccRecipients` with a comment, `$search` on
     messages with the window applied here, `findMeetingTimes`' answer shape, that
     cancel has no `If-Match`, `Prefer` with two values, a weak etag in `If-Match`;
@@ -5585,7 +5662,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     reaches pydantic-ai 1.72's private `server._client`, and the split between
     `tool_error` and `provider_error` of a JSON-RPC refusal relies on its
     `ModelRetry.__context__`: re-check both at every pydantic-ai bump (the tests
-    pin them). Accepted: a draft changing between the re-read and the send is
+    pin them). `agents/connectors/turn.py` also imports pydantic-ai's private
+    `_CombinedToolsetTool` (`pydantic_ai.toolsets.combined`, about line 109) and
+    detects a tool-name clash by the TEXT of its `UserError` (`_CONFLICT`, about
+    line 131, read at about line 504): a rename of the class breaks the import of
+    the web chat run path as a whole, and a reworded message turns the retry
+    without connectors into a failed turn. Accepted: a draft changing between the re-read and the send is
     not caught for Gmail (no conditional send) nor for Graph beyond the
     `changeKey` read; httpx reads a 401 body before `PerUserOAuth2Auth` re-sends
     (shared transport code, nothing of it reaches a log or the model);
@@ -5596,11 +5678,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     stays until the next start; `confirmations.py` is 756 lines and `store.py`
     627 (split candidates), `gmail_mail.py` about 900; the UI5 admin's
     `AgentDetail.controller.ts` (1,625 lines) was over the 1,000-line maximum
-    before this release and still is; the bundle import answers 500 on a
-    `ConnectorStoreError`; the dry run reports "not migrated" when the settings
-    row is missing; the where-used answers do not list connectors; the FakeConnectors
-    of the UI5 admin lacks the write switches of `WRITE_SWITCHES` in its
-    `agent_tools` 422. One app instance is assumed (the claim is a database
+    before this release and still is; the dry run reports "not migrated" when the settings
+    row is missing; the where-used answers do not list connectors. One app instance is assumed (the claim is a database
     condition, but the drain, the sweeps and the connection pools are per
     process).
 - `static/chat/` + `templates/webchat.html` — the web chat front end: vanilla
@@ -6858,9 +6937,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `offered_as` (or "Not offered to chat users."). Tests:
     `test/unit/connectors.qunit.ts`, `test/integration/FakeConnectors.ts` (a
     reading of `admin_routes.py` / `store.py`, not a recording; its
-    `agent_tools` 422 lacks the write switches of `WRITE_SWITCHES`),
+    `agent_tools` 422 carries the write switches of `WRITE_SWITCHES` and its
+    type scopes follow the entry's switches, as of f4d17d3d),
     `ConnectorsJourney.ts`, two offered-as tests in `AgentJourney.ts`;
-    `npm test` ran 1193 of 1193 and `ts:check` is clean; seen on the fake
+    `npm test` ran 1196 of 1196 and `ts:check` is clean; seen on the fake
     backend only, never against `app.py`
   - Invoke API panel on the agent page (`model/invokeSettings.ts`, after Job
     settings): the switch "Expose to the invoke API" (disabled without an API
@@ -7661,9 +7741,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   that shared its tools becomes an `agent_tools` connector, except that an agent holding
   a sending built-in, Ariba, OData writes, reconcile, HANA, an approving Bitbucket entry
   or another write switch is stored DISABLED, so its users LOSE those tools; **run
-  `scripts/connectors_migration_dry_run.py` as a CF task on the landscape before the
-  deploy and show its list to the owner** (it runs on a 2.65.0 registry and writes
-  nothing). Personal data: the users' enablement rows, their sign-in tokens and mail
+  `scripts/connectors_migration_dry_run.py` against the landscape's registry before
+  the deploy and show its list to the owner** (it runs on a 2.65.0 registry and writes
+  nothing; NOT as a task of the deployed 2.65.0 app, which lacks the script: push the
+  2.66.0 code as a never-started app bound to the registry service and run it there,
+  or run it from a workstation with `DATABASE_URL`, see the connectors entry; both
+  unverified on a landscape). Personal data: the users' enablement rows, their sign-in tokens and mail
   address (`account_label`) and, in `chat_confirmations`, what was sent on their behalf
   (recipients, subject and body of a mail, a meeting's attendees and text, an MCP tool's
   arguments and result text): kept until the conversation is deleted (the
@@ -7674,8 +7757,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   logged, and `scripts/copy_registry_config.py` copies it. Rollback: an older version
   ignores the three tables and the columns; `share_tools` still holds what the catalogue
   derived (an agent the migration left disabled has it at 0, so its sharing does not come
-  back) and `tools_json` was never changed by the migration, so personal agents read
-  their old tool list again; connector sign-in tokens stay as unused rows. Not run on a
+  back) and `tools_json` was never changed by the migration, so a personal agent that
+  was not saved on 2.66.0 reads its old tool list again (2.66.0 stops reading
+  `tools_json`, writes it NULL at a save of the agent and ignores the key; one saved
+  on 2.66.0 has no tool sources after a rollback until it is edited there); connector sign-in tokens stay as unused rows. Not run on a
   landscape: nothing has run against a real MCP server, Microsoft tenant, Google account
   or model; the opt-in Postgres and HANA suites and the HDI deploy of generation 22 were
   not run, and neither was the dry run's schema inspection on HANA or on Postgres with
