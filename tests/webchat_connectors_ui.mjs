@@ -86,6 +86,9 @@ export async function runConnectorSections({ check, eq, dom }) {
       btn('unknown').confirm === null && btn('unknown').decline === 'Don\u2019t send' && btn('post_message', 'Send mail').confirm === null && btn('', 'Run x').confirm === null);
     check('normalizeCard: connector_type is read, from the card or else its connector',
       C.normalizeCard(mailCard({ connector_type: 'gmail' })).connector_type === 'gmail' && C.normalizeCard(mailCard()).connector_type === 'outlook_mail');
+    check('cardStatusText: tool_error is worded like the server (the tool ran), never "Not sent"',
+      C.cardStatusText({ status: 'failed', outcome: { code: 'tool_error', message: '' } }).text === 'The tool ran and reported an error.'
+      && C.cardStatusText({ status: 'failed', outcome: { code: 'tool_error', message: 'The tool ran and reported an error.' } }).text === 'The tool ran and reported an error.');
     check('cardStatusText: the outcome message is the server\u2019s; a code without one falls back to ours',
       C.cardStatusText({ status: 'done', outcome: { code: 'sent', message: 'Sent to 2 recipients.' } }).text === 'Sent to 2 recipients.'
       && C.cardStatusText({ status: 'failed', outcome: { code: 'draft_changed', message: '' } }).text === 'Not sent: the draft changed since this card was made.'

@@ -284,6 +284,8 @@ const OUTCOME_TEXTS = {
   throttled: 'Not sent: the service is busy. Ask again in a moment.',
   provider_error: 'Not sent: the service refused it.',
   outcome_unknown: TEXTS.card_unknown,
+  // unlike the others it does not mean nothing changed: the tool ran
+  tool_error: 'The tool ran and reported an error.',
 };
 
 /** What the card says under its fields: {text, tone}. The outcome's message is the server's fixed text. */
