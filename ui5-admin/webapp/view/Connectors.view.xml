@@ -1,0 +1,85 @@
+<mvc:View
+    controllerName="com.agent.admin.controller.Connectors"
+    xmlns="sap.m"
+    xmlns:mvc="sap.ui.core.mvc">
+    <Page id="connectorsPage" title="{i18n>navConnectors}">
+        <content>
+            <!-- A failed load is said here, with a retry, so that the empty
+                 table below it cannot be read as an empty catalogue. -->
+            <MessageStrip
+                id="conLoadFailed"
+                visible="{view>/loadFailed}"
+                type="Error"
+                showIcon="true"
+                class="sapUiSmallMargin"
+                text="{view>/loadError}">
+                <link>
+                    <Link id="conRetry" text="{i18n>inaRetry}" press=".onRetry" />
+                </link>
+            </MessageStrip>
+            <Text id="conIntro" text="{i18n>conIntro}" class="sapUiSmallMargin odataHint" />
+            <Table
+                id="connectorsTable"
+                items="{con>/items}"
+                growing="true"
+                growingThreshold="50"
+                sticky="ColumnHeaders"
+                popinLayout="GridSmall"
+                noDataText="{ parts: ['view>/loadFailed', 'view>/query'], formatter: '.formatNoData' }">
+                <headerToolbar>
+                    <OverflowToolbar>
+                        <SearchField
+                            id="conSearch"
+                            placeholder="{i18n>conSearch}"
+                            liveChange=".onSearch"
+                            search=".onSearch">
+                            <layoutData>
+                                <OverflowToolbarLayoutData priority="NeverOverflow" shrinkable="true" minWidth="8rem" maxWidth="18rem" />
+                            </layoutData>
+                        </SearchField>
+                        <ToolbarSpacer />
+                        <Button
+                            id="conCreateButton"
+                            type="Emphasized"
+                            icon="sap-icon://add"
+                            text="{i18n>conCreate}"
+                            press=".onCreate" />
+                    </OverflowToolbar>
+                </headerToolbar>
+                <columns>
+                    <Column><Text text="{i18n>conColName}" /></Column>
+                    <Column width="11rem" minScreenWidth="Tablet" demandPopin="true"><Text text="{i18n>conColType}" /></Column>
+                    <Column width="9rem" minScreenWidth="Tablet" demandPopin="true"><Text text="{i18n>conColAudience}" /></Column>
+                    <Column width="7rem" minScreenWidth="Desktop" demandPopin="true"><Text text="{i18n>conColUsers}" /></Column>
+                    <Column width="6rem" minScreenWidth="Desktop" demandPopin="true"><Text text="{i18n>conColEnabled}" /></Column>
+                    <Column width="12rem" minScreenWidth="Desktop" demandPopin="true"><Text text="{i18n>conColProblems}" /></Column>
+                </columns>
+                <items>
+                    <ColumnListItem type="Navigation" press=".onOpen">
+                        <cells>
+                            <ObjectIdentifier title="{con>name}" text="{con>slug}" />
+                            <Text text="{con>typeLabel}" />
+                            <Text text="{= ${con>audience} === 'advanced' ? ${i18n>conAudienceAdvanced} : ${i18n>conAudienceEveryone} }" />
+                            <Text text="{con>usersEnabled}" />
+                            <ObjectStatus
+                                text="{= ${con>enabled} ? ${i18n>conEnabledYes} : ${i18n>conEnabledNo} }"
+                                icon="{= ${con>enabled} ? 'sap-icon://accept' : '' }" />
+                            <!-- The first problem's text in the cell, so keyboard and touch
+                                 read it too; the rest is one link away on the detail page. -->
+                            <VBox>
+                                <ObjectStatus
+                                    text="{ path: 'con>problems', formatter: '.formatFirstProblem' }"
+                                    state="{= ${con>problems}.length ? 'Warning' : 'None' }"
+                                    icon="{= ${con>problems}.length ? 'sap-icon://alert' : '' }" />
+                                <Link
+                                    text="{ path: 'con>problems', formatter: '.formatMoreProblems' }"
+                                    visible="{= ${con>problems}.length &gt; 1 }"
+                                    press=".onOpenProblems" />
+                            </VBox>
+                        </cells>
+                    </ColumnListItem>
+                </items>
+            </Table>
+        </content>
+    </Page>
+</mvc:View>

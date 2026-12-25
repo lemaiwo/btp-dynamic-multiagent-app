@@ -27,6 +27,8 @@ const NAV_KEY_BY_ROUTE: Record<string, string> = {
     odataServiceDetail: "odataServices",
     inaQueries: "inaQueries",
     inaQueryDetail: "inaQueries",
+    connectors: "connectors",
+    connectorDetail: "connectors",
     dataCatalog: "dataCatalog",
     dataCatalogGraph: "dataCatalog",
     dataCatalogDetail: "dataCatalog",

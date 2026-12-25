@@ -29,6 +29,7 @@ from agents.ariba_tools import activity_summary as ariba_activity_summary
 from agents.bitbucket_config import BUILTIN_BITBUCKET_URL, asks_to_approve
 from agents.bitbucket_tools import activity_summary as bitbucket_activity_summary
 from agents.builtins import build_builtin_toolset, is_builtin_url
+from agents.connectors.activity import activity_summary as connector_activity_summary
 from agents.db import (
     AgentConfig,
     SessionLocal,
@@ -327,6 +328,13 @@ def _short_tool_output(result) -> str:
         # The web chat's memory tools return notes the user may delete later:
         # counts, fixed words and codes only.
         fixed = memory_activity_summary(
+            getattr(result, "tool_name", None), getattr(result, "content", None)
+        )
+        if fixed is not None:
+            return fixed
+        # A web chat connector's mail and calendar tools return the user's
+        # mail: counts, fixed words and codes only.
+        fixed = connector_activity_summary(
             getattr(result, "tool_name", None), getattr(result, "content", None)
         )
         if fixed is not None:

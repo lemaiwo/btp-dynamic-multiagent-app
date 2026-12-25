@@ -1,0 +1,191 @@
+<core:FragmentDefinition
+    xmlns="sap.m"
+    xmlns:core="sap.ui.core"
+    xmlns:f="sap.ui.layout.form">
+    <!-- The configuration of the entry's type. Which fields show is what
+         GET /admin/api/connectors/types lists for the type (`con>/fields`);
+         the MCP server's sub-fields follow its auth mode. -->
+    <Panel
+        id="conConfigPanel"
+        visible="{con>/loaded}"
+        class="sapUiResponsiveMargin"
+        width="auto">
+        <headerToolbar>
+            <Toolbar>
+                <Title text="{i18n>conConfigTitle}" level="H2" />
+            </Toolbar>
+        </headerToolbar>
+        <f:SimpleForm
+            id="conConfigForm"
+            editable="true"
+            layout="ResponsiveGridLayout"
+            columnsM="1"
+            columnsL="1"
+            columnsXL="1"
+            labelSpanS="12"
+            labelSpanM="3"
+            labelSpanL="3"
+            labelSpanXL="3">
+
+            <!-- Microsoft and Google -->
+            <Label text="{i18n>conTenant}" required="true" labelFor="conTenant" visible="{= !!${con>/fields/tenant} }" />
+            <VBox visible="{= !!${con>/fields/tenant} }">
+                <Input id="conTenant" value="{con>/data/tenant}" class="odataTechnical"
+                    valueState="{ path: 'con>/errors/tenant', formatter: '.formatErrorState' }"
+                    valueStateText="{con>/errors/tenant}" ariaDescribedBy="conTenantHint" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                    <customData><core:CustomData key="field" value="tenant" /></customData>
+                </Input>
+                <Text id="conTenantHint" text="{i18n>conTenantHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conClientId}" required="true" labelFor="conClientId" visible="{= !!${con>/fields/client_id} }" />
+            <Input id="conClientId" value="{con>/data/client_id}" class="odataTechnical" visible="{= !!${con>/fields/client_id} }"
+                valueState="{ path: 'con>/errors/client_id', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/client_id}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="client_id" /></customData>
+            </Input>
+
+            <Label text="{i18n>conAllowSend}" labelFor="conAllowSend" visible="{= !!${con>/fields/allow_send} }" />
+            <VBox visible="{= !!${con>/fields/allow_send} }">
+                <Switch id="conAllowSend" state="{con>/data/allow_send}" change=".onEdited" ariaDescribedBy="conAllowSendHint" />
+                <Text id="conAllowSendHint" text="{i18n>conAllowSendHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conRecipientDomains}" labelFor="conRecipientDomains" visible="{= !!${con>/fields/recipient_domains} }" />
+            <VBox visible="{= !!${con>/fields/recipient_domains} }">
+                <Input id="conRecipientDomains" value="{con>/data/recipient_domains}" class="odataTechnical"
+                    valueState="{ path: 'con>/errors/recipient_domains', formatter: '.formatErrorState' }"
+                    valueStateText="{con>/errors/recipient_domains}" ariaDescribedBy="conRecipientDomainsHint" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                    <customData><core:CustomData key="field" value="recipient_domains" /></customData>
+                </Input>
+                <Text id="conRecipientDomainsHint" text="{i18n>conDomainsHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conAllowWrite}" labelFor="conAllowWrite" visible="{= !!${con>/fields/allow_write} }" />
+            <VBox visible="{= !!${con>/fields/allow_write} }">
+                <Switch id="conAllowWrite" state="{con>/data/allow_write}" change=".onEdited" ariaDescribedBy="conAllowWriteHint" />
+                <Text id="conAllowWriteHint" text="{i18n>conAllowWriteHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conAttendeeDomains}" labelFor="conAttendeeDomains" visible="{= !!${con>/fields/attendee_domains} }" />
+            <Input id="conAttendeeDomains" value="{con>/data/attendee_domains}" class="odataTechnical"
+                visible="{= !!${con>/fields/attendee_domains} }"
+                valueState="{ path: 'con>/errors/attendee_domains', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/attendee_domains}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="attendee_domains" /></customData>
+            </Input>
+
+            <Label text="{i18n>conMaxWindowDays}" labelFor="conMaxWindowDays" visible="{= !!${con>/fields/max_window_days} }" />
+            <Input id="conMaxWindowDays" value="{con>/data/max_window_days}" width="8rem"
+                visible="{= !!${con>/fields/max_window_days} }"
+                valueState="{ path: 'con>/errors/max_window_days', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/max_window_days}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="max_window_days" /></customData>
+            </Input>
+
+            <!-- MCP server -->
+            <Label text="{i18n>conUrl}" required="true" labelFor="conUrl" visible="{= !!${con>/fields/url} }" />
+            <Input id="conUrl" value="{con>/data/url}" class="odataTechnical" visible="{= !!${con>/fields/url} }"
+                valueState="{ path: 'con>/errors/url', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/url}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="url" /></customData>
+            </Input>
+
+            <Label id="conAuthModeLabel" text="{i18n>conAuthMode}" labelFor="conAuthMode" visible="{= !!${con>/fields/auth_mode} }" />
+            <VBox visible="{= !!${con>/fields/auth_mode} }">
+                <SegmentedButton id="conAuthMode" selectedKey="{con>/data/auth_mode}" selectionChange=".onEdited"
+                    ariaLabelledBy="conAuthModeLabel">
+                    <items>
+                        <SegmentedButtonItem key="jwt" text="{i18n>conAuthJwt}" />
+                        <SegmentedButtonItem key="oauth2" text="{i18n>conAuthOAuth2}" />
+                        <SegmentedButtonItem key="destination" text="{i18n>conAuthDestination}" />
+                    </items>
+                </SegmentedButton>
+                <Text id="conAuthModeHint" text="{con>/kindText}" class="odataHint" />
+            </VBox>
+
+            <Label id="conOAuthModeLabel" text="{i18n>conOAuthMode}" labelFor="conOAuthMode"
+                visible="{= !!${con>/fields/oauth} &amp;&amp; ${con>/data/auth_mode} === 'oauth2' }" />
+            <SegmentedButton id="conOAuthMode" selectedKey="{con>/data/oauth_mode}" selectionChange=".onEdited"
+                ariaLabelledBy="conOAuthModeLabel"
+                visible="{= !!${con>/fields/oauth} &amp;&amp; ${con>/data/auth_mode} === 'oauth2' }">
+                <items>
+                    <SegmentedButtonItem key="dcr" text="{i18n>conOAuthDcr}" />
+                    <SegmentedButtonItem key="manual" text="{i18n>conOAuthManual}" />
+                </items>
+            </SegmentedButton>
+
+            <Label text="{i18n>conAuthorizeUrl}" required="true" labelFor="conAuthorizeUrl" visible="{con>/manualOAuth}" />
+            <Input id="conAuthorizeUrl" value="{con>/data/authorize_url}" class="odataTechnical" visible="{con>/manualOAuth}"
+                valueState="{ path: 'con>/errors/authorize_url', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/authorize_url}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="authorize_url" /></customData>
+            </Input>
+            <Label text="{i18n>conTokenUrl}" required="true" labelFor="conTokenUrl" visible="{con>/manualOAuth}" />
+            <Input id="conTokenUrl" value="{con>/data/token_url}" class="odataTechnical" visible="{con>/manualOAuth}"
+                valueState="{ path: 'con>/errors/token_url', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/token_url}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="token_url" /></customData>
+            </Input>
+            <Label text="{i18n>conOAuthClientId}" required="true" labelFor="conOAuthClientId" visible="{con>/manualOAuth}" />
+            <Input id="conOAuthClientId" value="{con>/data/oauth_client_id}" class="odataTechnical" visible="{con>/manualOAuth}"
+                valueState="{ path: 'con>/errors/oauth_client_id', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/oauth_client_id}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="oauth_client_id" /></customData>
+            </Input>
+            <Label text="{i18n>conScope}" labelFor="conScope" visible="{con>/manualOAuth}" />
+            <Input id="conScope" value="{con>/data/scope}" class="odataTechnical" visible="{con>/manualOAuth}"
+                valueState="{ path: 'con>/errors/scope', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/scope}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="scope" /></customData>
+            </Input>
+
+            <Label text="{i18n>conDestination}" required="true" labelFor="conDestination"
+                visible="{= !!${con>/fields/destination} &amp;&amp; ${con>/data/auth_mode} === 'destination' }" />
+            <Input id="conDestination" value="{con>/data/destination}" class="odataTechnical"
+                visible="{= !!${con>/fields/destination} &amp;&amp; ${con>/data/auth_mode} === 'destination' }"
+                valueState="{ path: 'con>/errors/destination', formatter: '.formatErrorState' }"
+                valueStateText="{con>/errors/destination}" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                <customData><core:CustomData key="field" value="destination" /></customData>
+            </Input>
+            <Label text="{i18n>conUserContext}" labelFor="conUserContext"
+                visible="{= !!${con>/fields/user_context} &amp;&amp; ${con>/data/auth_mode} === 'destination' }" />
+            <Switch id="conUserContext" state="{con>/data/user_context}" change=".onEdited"
+                visible="{= !!${con>/fields/user_context} &amp;&amp; ${con>/data/auth_mode} === 'destination' }" />
+
+            <Label text="{i18n>conDirectTools}" labelFor="conDirectTools" visible="{= !!${con>/fields/direct_tools} }" />
+            <VBox visible="{= !!${con>/fields/direct_tools} }">
+                <Input id="conDirectTools" value="{con>/data/direct_tools}" class="odataTechnical"
+                    valueState="{ path: 'con>/errors/direct_tools', formatter: '.formatErrorState' }"
+                    valueStateText="{con>/errors/direct_tools}" ariaDescribedBy="conDirectToolsHint" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                    <customData><core:CustomData key="field" value="direct_tools" /></customData>
+                </Input>
+                <Text id="conDirectToolsHint" text="{i18n>conDirectToolsHint}" class="odataHint" />
+            </VBox>
+            <Label text="{i18n>conHiddenTools}" labelFor="conHiddenTools" visible="{= !!${con>/fields/hidden_tools} }" />
+            <VBox visible="{= !!${con>/fields/hidden_tools} }">
+                <Input id="conHiddenTools" value="{con>/data/hidden_tools}" class="odataTechnical"
+                    valueState="{ path: 'con>/errors/hidden_tools', formatter: '.formatErrorState' }"
+                    valueStateText="{con>/errors/hidden_tools}" ariaDescribedBy="conHiddenToolsHint" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                    <customData><core:CustomData key="field" value="hidden_tools" /></customData>
+                </Input>
+                <Text id="conHiddenToolsHint" text="{i18n>conHiddenToolsHint}" class="odataHint" />
+            </VBox>
+
+            <!-- Tools of an admin agent -->
+            <Label text="{i18n>conAgent}" required="true" labelFor="conAgent" visible="{= !!${con>/fields/agent} }" />
+            <VBox visible="{= !!${con>/fields/agent} }">
+                <Select id="conAgent" selectedKey="{con>/data/agent}" forceSelection="false"
+                    items="{ path: 'con>/agents', templateShareable: false }" change=".onEdited"
+                    valueState="{ path: 'con>/errors/agent', formatter: '.formatErrorState' }"
+                    valueStateText="{con>/errors/agent}" ariaDescribedBy="conAgentHint">
+                    <core:Item key="{con>name}" text="{con>label}" />
+                </Select>
+                <Text id="conAgentHint" text="{i18n>conAgentHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conScopes}" labelFor="conScopes" visible="{= ${con>/scopes}.length > 0 }" />
+            <Text id="conScopes" text="{ path: 'con>/scopes', formatter: '.formatScopes' }" visible="{= ${con>/scopes}.length > 0 }" class="odataTechnical" />
+        </f:SimpleForm>
+    </Panel>
+</core:FragmentDefinition>

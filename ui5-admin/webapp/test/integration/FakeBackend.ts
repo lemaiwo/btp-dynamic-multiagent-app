@@ -8,6 +8,7 @@ import FakeCostMonths from "./FakeCostMonths";
 import FakeDataCatalog from "./FakeDataCatalog";
 import FakeEmbeddings from "./FakeEmbeddings";
 import FakeIna from "./FakeIna";
+import FakeConnectors from "./FakeConnectors";
 import FakeModelPrices from "./FakeModelPrices";
 import FakeModelProviders from "./FakeModelProviders";
 import FakeWorkflowApprovals from "./FakeWorkflowApprovals";
@@ -57,6 +58,7 @@ export default class FakeBackend {
     public embeddings = new FakeEmbeddings();
     /** The `ina/...` routes: the analytical queries of `builtin:ina`. */
     public ina = new FakeIna();
+    public connectors = new FakeConnectors();
     /** The `model-providers...` routes: the direct model providers, never a key in an answer. */
     public modelProviders = new FakeModelProviders();
     /** The `model-prices` route: the CU price, the rate per model and the stamp (409 when stale). */
@@ -180,6 +182,7 @@ export default class FakeBackend {
         this.dataCatalog.reset();
         this.embeddings.reset();
         this.ina.reset();
+        this.connectors.reset();
         this.modelProviders.reset();
         this.modelPrices.reset();
         this.costMonths.reset();
@@ -459,6 +462,13 @@ export default class FakeBackend {
     /** How many times "METHOD path" was requested so far. */
     public countRequests(entry: string): number {
         return this.requests.filter((r) => r === entry).length;
+    }
+
+    /** An agent as the server answers it (2.66.0): `share_tools` derived
+     *  and `offered_as`, from the connector catalogue. */
+    private withOffers(agent: Agent): Agent {
+        const offered = this.connectors.offeredAs(agent.name);
+        return { ...agent, share_tools: offered.length > 0, offered_as: offered };
     }
 
     private static queryOf(url: string): URLSearchParams {
@@ -1268,16 +1278,6 @@ export default class FakeBackend {
      * the block in every answer. Returns the refusal, or "" after rewriting
      * the entries in `body` to what is stored.
      */
-    /** Whether the agent being saved has a builtin:bitbucket entry with
-     *  `allow_approve: true` (the body's servers, else the stored ones). */
-    private approvesPullRequests(body: Record<string, unknown>, path: string): boolean {
-        const stored = /^agents\/\d+$/.test(path)
-            ? this.agents.find((a) => a.id === Number(path.split("/")[1]))?.mcp_servers : undefined;
-        const servers = (body.mcp_servers ?? stored ?? []) as { url: string; oauth?: Record<string, unknown> | null }[];
-        return servers.some((server) => String(server.url).trim().toLowerCase() === "builtin:bitbucket"
-            && server.oauth?.allow_approve === true);
-    }
-
     private storeODataEntries(body: Record<string, unknown> | undefined): string {
         const servers = (body?.mcp_servers ?? []) as { url: string; oauth?: Record<string, unknown> }[];
         const entries = servers.filter((server) => String(server.url).trim().toLowerCase() === "builtin:odata");
@@ -1980,6 +1980,14 @@ export default class FakeBackend {
         if (ina) {
             return ina;
         }
+        const connectors = this.connectors.handle(path, method, body, (b, s, h) => this.json(b, s, h), (name) => {
+            const agent = this.agents.find((a) => a.name === name);
+            return agent ? { tier: agent.tier ?? "basic", enabled: agent.enabled, servers: agent.mcp_servers ?? [] }
+                : undefined;
+        }, this.saveReloadKeys());
+        if (connectors) {
+            return connectors;
+        }
         if (path === "whoami") {
             return this.json({ principal: "uuid-1234", label: "tester@example.com" });
         }
@@ -1999,7 +2007,7 @@ export default class FakeBackend {
             return this.json({ public_base_url: "https://backend.example.test" });
         }
         if (path === "agents" && method === "GET") {
-            return this.json(this.agents);
+            return this.json(this.agents.map((agent) => this.withOffers(agent)));
         }
         if ((path === "agents" && method === "POST") || (/^agents\/\d+$/.test(path) && method === "PUT")) {
             // `AgentPayload.tier` (agents/admin.py): absent keeps what is
@@ -2008,12 +2016,10 @@ export default class FakeBackend {
                 return this.json({ detail: [{ loc: ["body", "tier"], msg: "Input should be 'basic' or 'advanced'",
                     type: "literal_error" }] }, 422);
             }
-            // `AgentPayload.share_tools` (addendum g of the web chat design):
-            // an agent whose builtin:bitbucket entry approves never shares.
-            if (body && body.share_tools === true && this.approvesPullRequests(body, path)) {
-                return this.json({ detail: [{ loc: ["body", "share_tools"],
-                    msg: "Value error, share_tools: an agent that approves pull requests cannot share its tools",
-                    type: "value_error" }] }, 422);
+            // `AgentPayload.share_tools` (2.66.0): accepted and ignored; the
+            // answer carries the derived column and `offered_as`.
+            if (body) {
+                delete body.share_tools;
             }
             // `builtin:git` (addendum h of the web chat design): at most one
             // entry per agent, refused at `mcp_servers` like the server's gate.
@@ -2052,17 +2058,17 @@ export default class FakeBackend {
         if (path === "agents" && method === "POST") {
             const created = { ...this.makeAgent(String(body?.name)), ...body, id: this.nextId++ } as Agent;
             this.agents.push(created);
-            return this.json({ ...created, ...this.saveReloadKeys() }, 201);
+            return this.json({ ...this.withOffers(created), ...this.saveReloadKeys() }, 201);
         }
         if (/^agents\/\d+$/.test(path)) {
             const id = Number(path.split("/")[1]);
             const index = this.agents.findIndex((a) => a.id === id);
             if (method === "GET") {
-                return this.json(this.agents[index]);
+                return this.json(this.withOffers(this.agents[index]));
             }
             if (method === "PUT") {
                 this.agents[index] = { ...this.agents[index], ...body } as Agent;
-                return this.json({ ...this.agents[index], ...this.saveReloadKeys() });
+                return this.json({ ...this.withOffers(this.agents[index]), ...this.saveReloadKeys() });
             }
             if (method === "DELETE") {
                 this.agents.splice(index, 1);

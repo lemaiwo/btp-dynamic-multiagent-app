@@ -345,77 +345,85 @@ async def test_update_without_the_switch_refuses_an_approving_entry_when_stored_
     assert after.expose_chat == before.expose_chat
 
 
-# --- share_tools (web chat addendum (g)) ---------------------------------------
-# The same "absent keeps" rule as the invoke switch; an approving agent never
-# shares; the imports store 1 only for the JSON boolean true.
+# --- share_tools (web chat addendum (g), replaced by the connector library) -----
+# Since 2.66.0 the payload's key is accepted and ignored: the column is derived
+# from the agent_tools entries of the connector catalogue
+# (tests/test_connectors_admin_routes.py, tests/test_connectors_bundle.py).
 
-async def test_share_tools_is_stored_kept_and_cleared(client):
+def _offer(name: str) -> dict[str, Any]:
+    return {"slug": name.replace("-", "_"), "type": "agent_tools", "name": name,
+            "description": "", "enabled": True, "audience": "everyone",
+            "config": {"agent": PREFIX + name}}
+
+
+async def _drop_offers(client) -> None:
+    for entry in (await client.get("/admin/api/connectors")).json():
+        await client.delete(f"/admin/api/connectors/{entry['id']}")
+
+
+async def test_share_tools_is_accepted_ignored_and_derived(client):
     r = await client.post("/admin/api/agents", json=agent("share", share_tools=True))
     assert r.status_code == 201, r.text
-    assert r.json()["share_tools"] is True
+    assert r.json()["share_tools"] is False
     agent_id = r.json()["id"]
-    assert (await _row("share")).share_tools == 1
-    # The admin payload's bool is lax, like expose_chat: "false" is false.
-    r = await client.put(f"/admin/api/agents/{agent_id}",
-                         json=agent("share", share_tools="false"))
-    assert r.status_code == 200 and r.json()["share_tools"] is False
-    r = await client.put(f"/admin/api/agents/{agent_id}", json=agent("share", share_tools=True))
-    assert r.json()["share_tools"] is True
-    # Absent (or null) keeps what is stored.
-    r = await client.put(f"/admin/api/agents/{agent_id}", json=agent("share", description="e"))
-    assert r.status_code == 200 and r.json()["share_tools"] is True
-    r = await client.put(f"/admin/api/agents/{agent_id}", json=agent("share", share_tools=None))
-    assert r.json()["share_tools"] is True
+    r = await client.post("/admin/api/connectors", json=_offer("share"))
+    assert r.status_code == 201, r.text
+    for patch in ({"share_tools": "false"}, {"share_tools": False}, {"description": "e"},
+                  {"share_tools": None}):
+        r = await client.put(f"/admin/api/agents/{agent_id}", json=agent("share", **patch))
+        assert r.status_code == 200 and r.json()["share_tools"] is True
     listed = {a["name"]: a for a in (await client.get("/admin/api/agents")).json()}
     assert listed[PREFIX + "share"]["share_tools"] is True
-    r = await client.post("/admin/api/agents", json=agent("noshare"))
-    assert r.json()["share_tools"] is False
+    await _drop_offers(client)
+    assert (await _row("share")).share_tools == 0
 
 
-async def test_an_approving_agent_cannot_share_its_tools(client):
-    from agents.db import BITBUCKET_APPROVER_SHARE_MESSAGE
-
+async def test_an_approving_agent_may_send_share_tools_and_shares_nothing(client):
     body = agent("bb-share", mcp_servers=APPROVING, expose_chat=False, share_tools=True)
     r = await client.post("/admin/api/agents", json=body)
-    assert r.status_code == 422, r.text
-    detail = r.json()["detail"]
-    assert [d["loc"] for d in detail] == [["body", "share_tools"]]
-    assert BITBUCKET_APPROVER_SHARE_MESSAGE in detail[0]["msg"]
-    # Stored without it; an update that keeps the stored switch on while
-    # adding an approving entry is refused by storage.
-    r = await client.post("/admin/api/agents", json=agent("plain-share", share_tools=True))
+    assert r.status_code == 201, r.text
+    assert r.json()["share_tools"] is False
+    r = await client.post("/admin/api/connectors", json=_offer("bb-share"))
+    assert r.status_code == 422 and "builtin:bitbucket entry that approves" in r.text
+    # An offered agent that is given an approving entry is refused by the
+    # connector rule.
+    r = await client.post("/admin/api/agents", json=agent("plain-share"))
     agent_id = r.json()["id"]
+    assert (await client.post("/admin/api/connectors",
+                              json=_offer("plain-share"))).status_code == 201
     r = await client.put(f"/admin/api/agents/{agent_id}", json=agent(
         "plain-share", mcp_servers=APPROVING, expose_chat=False))
     assert r.status_code == 422, r.text
-    assert r.json()["detail"] == BITBUCKET_APPROVER_SHARE_MESSAGE
+    assert "builtin:bitbucket entry that approves" in r.json()["detail"]
+    assert r.json()["detail"].startswith("mcp_servers: this agent's tools are offered")
     assert (await _row("plain-share")).share_tools == 1
-    r = await client.post("/admin/api/import", json={"agents": [body]})
-    assert r.status_code == 422 and "share_tools" in r.text
+    await _drop_offers(client)
 
 
 async def test_share_tools_export_import_round_trip(client):
-    r = await client.post("/admin/api/agents", json=agent("exp-share", share_tools=True))
+    r = await client.post("/admin/api/agents", json=agent("exp-share"))
     assert r.status_code == 201, r.text
-    exported = next(a for a in (await client.get("/admin/api/export")).json()["agents"]
-                    if a["name"] == PREFIX + "exp-share")
-    assert exported["share_tools"] is True
+    await client.post("/admin/api/connectors", json=_offer("exp-share"))
+    exported = (await client.get("/admin/api/export")).json()
+    (mine,) = [a for a in exported["agents"] if a["name"] == PREFIX + "exp-share"]
+    assert mine["share_tools"] is True
+    await _drop_offers(client)
     await client.delete(f"/admin/api/agents/{r.json()['id']}?force=true")
-    r = await client.post("/admin/api/import", json={"agents": [exported]})
+    # An old bundle (no connectors section): the agent is offered again.
+    r = await client.post("/admin/api/import", json={"agents": [mine]})
     assert r.status_code == 200, r.text
+    assert r.json()["offered_connectors"] == ["inv_adm_exp_share"]
     assert (await _row("exp-share")).share_tools == 1
-    # Without the key: kept.
-    legacy = {k: v for k, v in exported.items() if k != "share_tools"}
-    r = await client.post("/admin/api/import", json={"agents": [legacy]})
-    assert r.status_code == 200 and (await _row("exp-share")).share_tools == 1
-    # Only the JSON boolean true shares: the string "true" switches it off.
+    await _drop_offers(client)
+    # Only the JSON boolean true counts: the string "true" offers nothing.
     r = await client.post("/admin/api/import", json={"agents": [
-        {**exported, "share_tools": "true"}]})
-    assert r.status_code == 200, r.text
+        {**mine, "share_tools": "true"}]})
+    assert r.status_code == 200 and r.json()["offered_connectors"] == []
     assert (await _row("exp-share")).share_tools == 0
 
 
-async def test_the_import_script_applies_share_tools_and_refuses_a_non_boolean(client, capsys):
+async def test_the_import_script_offers_an_old_sharer_and_refuses_a_non_boolean(
+        client, capsys):
     script = _script()
     failed = await script.import_bundle({"agents": [agent("scr-share", share_tools=True)]})
     assert failed == [] and (await _row("scr-share")).share_tools == 1
@@ -427,5 +435,7 @@ async def test_the_import_script_applies_share_tools_and_refuses_a_non_boolean(c
         assert failed == [PREFIX + "scr-share"]
         assert script.SHARE_TOOLS_NOT_BOOLEAN in capsys.readouterr().out
     assert (await _row("scr-share")).share_tools == 1
+    # `false` changes nothing: the connector decides.
     failed = await script.import_bundle({"agents": [agent("scr-share", share_tools=False)]})
-    assert failed == [] and (await _row("scr-share")).share_tools == 0
+    assert failed == [] and (await _row("scr-share")).share_tools == 1
+    await _drop_offers(client)

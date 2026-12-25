@@ -61,7 +61,8 @@ conversation and not sent again with a later turn's history. The user's own
 uploads (identifier = the ``chat_files`` id) are kept as before.
 
 The live turns and their SSE body are ``turn_stream.py``, the prompt and
-the stored history ``turn_prompt.py``; this module re-exports their names.
+the stored history ``turn_prompt.py``, the parts and events of a turn
+(``TurnRecorder``) ``turn_recorder.py``; this module re-exports their names.
 
 Exception text reaches the stream and the row only through
 ``agents.errors.describe_exception``. The turns are per process (one app
@@ -74,34 +75,24 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import AsyncIterator
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
-from uuid import uuid4
 
 from pydantic_ai.messages import (
-    FunctionToolCallEvent,
-    FunctionToolResultEvent,
     ModelMessage,
     ModelMessagesTypeAdapter,
-    PartDeltaEvent,
-    PartStartEvent,
-    RetryPromptPart,
-    TextPart,
-    TextPartDelta,
 )
 
 from agents import model_usage
 from agents.access import BASIC, current_access
+from agents.connectors import turn as connector_turn
 from agents.db import SessionLocal
-from agents.errors import describe_exception, mask_text
-from agents.memory_activity import is_error as memory_error
-from agents.memory_activity import is_memory_tool
+from agents.errors import describe_exception
 from agents.nexus.context import ORCHESTRATOR, PERSONAL_AGENT, calling_agent, nexus_run
 from agents.oauth2 import OAuthAuthorizationRequired
 from agents.progress import ProgressUpdate, current_progress
-from agents.registry import _short_tool_output, registry
-from agents.run_activity import _clip, _detail_for
+from agents.registry import registry
 from agents.shared import (
     available_models,
     default_model_name,
@@ -111,7 +102,6 @@ from agents.shared import (
 )
 from agents.webchat import memory_tools, store, user_agents
 from agents.webchat.docgen import (
-    TOOL_NAMES,
     ChatRunContext,
     current_chat_run,
     docgen_toolset,
@@ -128,6 +118,20 @@ from agents.webchat.turn_prompt import (  # noqa: F401
     load_history,
     without_tool_files,
 )
+from agents.webchat.turn_recorder import (  # noqa: F401
+    COMPOSING,
+    DELEGATE_PREFIX,
+    ORCHESTRATOR_AGENT,
+    OUTPUT_CHARS,
+    WORKING,
+    TurnRecorder,
+    _count,
+    _docgen_output,
+    _ms,
+    _preview_args,
+    _preview_output,
+    _usage_numbers,
+)
 from agents.webchat.turn_stream import (  # noqa: F401
     _END,
     PING_SECONDS,
@@ -143,13 +147,8 @@ from agents.webchat.uploads import Upload
 
 logger = logging.getLogger(__name__)
 
-DELEGATE_PREFIX = "delegate_"
-ORCHESTRATOR_AGENT = "orchestrator"
 HEARTBEAT_QUIET_SECONDS = float(os.environ.get("CHAT_HEARTBEAT_QUIET_SECONDS", "1.5"))
 HEARTBEAT_POLL_SECONDS = 0.5
-WORKING = "Working…"
-COMPOSING = "Composing the answer…"
-OUTPUT_CHARS = 400
 MODEL_CACHE_SECONDS = 60.0
 
 # Fixed texts of the `error` event; only run_failed carries the exception,
@@ -238,307 +237,6 @@ class ModelCatalog:
 catalog = ModelCatalog()
 
 
-# ---------------------------------------------------------------------------
-# What the run did: parts and events
-# ---------------------------------------------------------------------------
-def _preview_args(name: Any, args: Any) -> str:
-    try:
-        return mask_text(_detail_for(name, args))
-    except Exception:  # noqa: BLE001 - a preview never breaks a run
-        return ""
-
-
-def _preview_output(text: str | None) -> str:
-    return _clip(mask_text(text or ""), OUTPUT_CHARS) if text else ""
-
-
-def _ms(since: float) -> int:
-    return int((time.monotonic() - since) * 1000)
-
-
-def _count(value: Any) -> int:
-    """A token count as an int; anything else is 0 (usage holds numbers only)."""
-    return value if isinstance(value, int) and not isinstance(value, bool) else 0
-
-
-def _usage_numbers(usage: Any) -> dict[str, int] | None:
-    """The numbers of a delegation's ``usage`` dict, ``None`` without one."""
-    if not isinstance(usage, dict):
-        return None
-    out = {k: _count(usage.get(k)) for k in
-           ("input_tokens", "output_tokens", "cache_read_tokens", "requests")}
-    model = usage.get("model")
-    out["model"] = model if isinstance(model, str) else None
-    return out
-
-
-def _docgen_output(content: Any) -> str:
-    if isinstance(content, dict):
-        if isinstance(content.get("error"), dict):
-            return f"error: {content['error'].get('code', 'error')}"
-        if content.get("file_id"):
-            return f"{content.get('name')} ({content.get('size')} bytes)"
-    return ""
-
-
-class TurnRecorder:
-    """Builds the assistant message's parts and publishes the events.
-
-    The progress sink and the event stream handler both run on the event
-    loop and mutate this in synchronous bursts only, so no lock is needed.
-    """
-
-    def __init__(self, turn: Turn, agent_label: str = ORCHESTRATOR_AGENT) -> None:
-        self.turn = turn
-        # The name on the running agent's own tool cards.
-        self.agent_label = agent_label
-        self.parts: list[dict[str, Any]] = []
-        self._tools: dict[str, dict[str, Any]] = {}
-        self._tool_started: dict[str, float] = {}
-        self._agents: dict[str, dict[str, Any]] = {}
-        self._agent_started: dict[str, float] = {}
-        self._card_ids: dict[str, str] = {}
-        self._suppressed: set[str] = set()
-        # The files that have a card, so no file is shown twice.
-        self._file_ids: set[str] = set()
-        self.note = WORKING
-        self.delegations = 0
-        self.last_activity = time.monotonic()
-        self._noted = False
-        self.finished = False
-
-    # -- events --------------------------------------------------------------
-    def _touch(self) -> None:
-        self.last_activity = time.monotonic()
-        self._noted = False
-
-    def text(self, delta: str) -> None:
-        if not delta:
-            return
-        last = self.parts[-1] if self.parts else None
-        if last is not None and last["type"] == "text":
-            last["text"] += delta
-        else:
-            self.parts.append({"type": "text", "text": delta})
-        self.turn.publish("text", {"delta": delta})
-        self._touch()
-
-    def tool_start(self, card_id: str, agent: str, name: str, args: Any,
-                   agent_id: str | None = None) -> None:
-        part = {"type": "tool", "id": card_id, "agent": agent, "agent_id": agent_id,
-                "name": name, "status": "running", "args": _preview_args(name, args),
-                "output": "", "duration_ms": None}
-        self.parts.append(part)
-        self._tools[card_id] = part
-        self._tool_started[card_id] = time.monotonic()
-        self.turn.publish("tool", {k: part[k] for k in ("id", "agent", "agent_id", "name",
-                                                         "status", "args")})
-        self._touch()
-
-    def tool_end(self, card_id: str, ok: bool, output: str) -> None:
-        part = self._tools.pop(card_id, None)
-        if part is None:
-            return
-        part["status"] = "done" if ok else "error"
-        part["output"] = output
-        part["duration_ms"] = _ms(self._tool_started.pop(card_id, time.monotonic()))
-        self.turn.publish("tool", {k: part[k] for k in ("id", "agent", "agent_id", "name",
-                                                         "status", "output", "duration_ms")})
-        self._touch()
-
-    def agent_start(self, delegation_id: str, agent: str, parent: str | None,
-                    prompt: str | None) -> None:
-        if delegation_id in self._agents:
-            return
-        part = {"type": "agent", "id": delegation_id, "agent": agent, "parent": parent,
-                "status": "running", "prompt": _preview_output(prompt), "output": "",
-                "duration_ms": None, "usage": None}
-        self.parts.append(part)
-        self._agents[delegation_id] = part
-        self._agent_started[delegation_id] = time.monotonic()
-        self.turn.publish("agent", {k: part[k] for k in ("id", "agent", "parent", "status",
-                                                          "prompt")})
-        self._touch()
-
-    def agent_end(self, delegation_id: str, ok: bool, output: str | None,
-                  usage: Any) -> None:
-        part = self._agents.pop(delegation_id, None)
-        if part is None:
-            return
-        part["status"] = "done" if ok else "error"
-        part["output"] = _preview_output(output)
-        part["duration_ms"] = _ms(self._agent_started.pop(delegation_id, time.monotonic()))
-        part["usage"] = _usage_numbers(usage) if ok else None
-        self.turn.publish("agent", {k: part[k] for k in ("id", "agent", "parent", "status",
-                                                          "output", "duration_ms", "usage")})
-        self._touch()
-
-    def usage(self, run_usage: Any, model: str | None) -> None:
-        """The turn's ``usage`` part and event (once, before ``done``)."""
-        input_tokens = _count(getattr(run_usage, "input_tokens", 0))
-        output_tokens = _count(getattr(run_usage, "output_tokens", 0))
-        agents = [
-            {"id": p["id"], "agent": p["agent"],
-             "input_tokens": p["usage"]["input_tokens"],
-             "output_tokens": p["usage"]["output_tokens"],
-             "requests": p["usage"]["requests"], "model": p["usage"]["model"]}
-            for p in self.parts if p["type"] == "agent" and p.get("usage")
-        ]
-        data = {
-            "input_tokens": input_tokens,
-            "output_tokens": output_tokens,
-            "cache_read_tokens": _count(getattr(run_usage, "cache_read_tokens", 0)),
-            "total_tokens": input_tokens + output_tokens,
-            "requests": _count(getattr(run_usage, "requests", 0)),
-            "tool_calls": _count(getattr(run_usage, "tool_calls", 0)),
-            "model": model,
-            "duration_ms": self.turn.elapsed_ms(),
-            "agents": agents,
-        }
-        self.parts.append({"type": "usage", **data})
-        self.turn.publish("usage", data)
-
-    def file(self, info: dict[str, Any]) -> None:
-        file_id = info.get("file_id")
-        if file_id in self._file_ids:
-            return
-        if file_id:
-            self._file_ids.add(file_id)
-        data = {k: info.get(k) for k in ("file_id", "name", "media_type", "size")}
-        # A dashboard's card reads "Dashboard · <title> · n widgets".
-        data.update({k: info[k] for k in ("title", "widgets") if k in info})
-        self.parts.append({"type": "file", **data})
-        self.turn.publish("file", data)
-        self._touch()
-
-    def files_from(self, stored: list[dict[str, Any]]) -> None:
-        """A card for each file of the run that has none yet.
-
-        The document tools emit theirs from the event stream; a file another
-        tool stored through ``docgen.store_file`` (a specialist's or an admin
-        agent's own tool) is only in the run context's list, and would
-        otherwise never reach the viewer, which reads ``file`` parts.
-        """
-        for info in stored:
-            if info.get("file_id"):
-                self.file(info)
-
-    def set_note(self, text: str) -> None:
-        self.note = text
-        self.turn.publish("note", {"text": text})
-        self._noted = True
-
-    def memory(self, data: dict[str, Any]) -> None:
-        """A note the agent saved or deleted (``memory_tools``)."""
-        self.parts.append({"type": "memory", **data})
-        self.turn.publish("memory", data)
-        self._touch()
-
-    def message(self, text: str) -> None:
-        self.parts.append({"type": "note", "text": text})
-        self.turn.publish("message", {"text": text})
-        self._touch()
-
-    def close_open_tools(self) -> None:
-        """Close what is still running: tool cards, then delegations (both
-        ``error``, output "not finished"). Idempotent."""
-        for card_id in list(self._tools):
-            self.tool_end(card_id, False, "not finished")
-        for delegation_id in reversed(list(self._agents)):
-            self.agent_end(delegation_id, False, "not finished", None)
-
-    @property
-    def text_so_far(self) -> str:
-        return "".join(p["text"] for p in self.parts if p["type"] == "text")
-
-    # -- the progress sink (specialists) ------------------------------------
-    def sink(self, update: ProgressUpdate) -> None:
-        if update.kind == "note":
-            if update.text:
-                self.set_note(update.text)
-        elif update.kind == "message":
-            if update.text:
-                self.message(update.text)
-        elif update.kind == "delegation_start":
-            self.delegations += 1
-            if update.delegation_id:
-                self.agent_start(update.delegation_id, update.agent, update.parent,
-                                 update.prompt)
-            if update.text:
-                self.set_note(update.text)
-        elif update.kind == "delegation_end":
-            self.delegations = max(0, self.delegations - 1)
-            if update.delegation_id:
-                self.agent_end(update.delegation_id, update.ok, update.output, update.usage)
-            if self.delegations == 0:
-                self.set_note(COMPOSING)
-        elif update.kind == "tool_start":
-            # A specialist consulting a peer: its own `delegate_*` call is an
-            # `agent` card already (the peer's delegation_start), as the
-            # orchestrator's delegate calls are suppressed in `handler`.
-            if (update.tool_name or "").startswith(DELEGATE_PREFIX):
-                return
-            raw = update.tool_call_id or uuid4().hex
-            card_id = f"spec:{uuid4().hex}"
-            self._card_ids[raw] = card_id
-            self.tool_start(card_id, update.agent, update.tool_name or "tool", update.args,
-                            agent_id=update.delegation_id)
-        elif update.kind == "tool_end":
-            raw = update.tool_call_id or ""
-            card_id = self._card_ids.pop(raw, None)
-            if card_id is not None:
-                self.tool_end(card_id, update.ok, _preview_output(update.output))
-
-    # -- the orchestrator's event stream ------------------------------------
-    async def handler(self, _ctx: Any, events: AsyncIterator[Any]) -> None:
-        async for event in events:
-            if isinstance(event, PartStartEvent) and isinstance(event.part, TextPart):
-                self.text(event.part.content)
-            elif isinstance(event, PartDeltaEvent) and isinstance(event.delta, TextPartDelta):
-                self.text(event.delta.content_delta)
-            elif isinstance(event, FunctionToolCallEvent):
-                part = event.part
-                if part.tool_name.startswith(DELEGATE_PREFIX):
-                    self._suppressed.add(part.tool_call_id)
-                    continue
-                try:
-                    args = part.args_as_dict()
-                except Exception:  # noqa: BLE001
-                    args = None
-                self.tool_start(f"own:{part.tool_call_id}", self.agent_label,
-                                part.tool_name, args)
-            elif isinstance(event, FunctionToolResultEvent):
-                result = event.result
-                if result.tool_call_id in self._suppressed:
-                    continue
-                failed = isinstance(result, RetryPromptPart)
-                content = getattr(result, "content", None)
-                if result.tool_name in TOOL_NAMES:
-                    output = _docgen_output(content)
-                    if isinstance(content, dict) and "error" in content:
-                        failed = True
-                else:
-                    # An admin specialist run straight has its own tools here:
-                    # the registry's preview keeps the fixed-form lines of the
-                    # tools whose results are never stored (SharePoint,
-                    # Bitbucket).
-                    output = _preview_output(_short_tool_output(result))
-                    # A memory tool's refusal is its return value, not a raise.
-                    failed = failed or (is_memory_tool(result.tool_name)
-                                        and memory_error(content))
-                self.tool_end(f"own:{result.tool_call_id}", not failed, output)
-                if (not failed and result.tool_name in TOOL_NAMES
-                        and isinstance(content, dict) and content.get("file_id")):
-                    self.file(content)
-
-    # -- the heartbeat -------------------------------------------------------
-    async def heartbeat(self) -> None:
-        while not self.finished:
-            await asyncio.sleep(HEARTBEAT_POLL_SECONDS)
-            if self.finished or self._noted or self._tools:
-                continue
-            if time.monotonic() - self.last_activity >= HEARTBEAT_QUIET_SECONDS:
-                self.set_note(self.note or WORKING)
 
 
 
@@ -572,6 +270,9 @@ class TurnInput:
     # prepare_turn, for a regular conversation or a routine; a team channel
     # builds its TurnInput itself and stays without.
     memory: bool = False
+    # Connectors may be attached (connector_turn.for_turn decides): set only
+    # by prepare_turn, for a regular conversation somebody watches.
+    connectors: bool = False
 
 
 class _Unattended:
@@ -612,6 +313,7 @@ async def prepare_turn(db: Any, conv: Any, *, principal: str, text: str,
         title=title,
         interactive=interactive,
         memory=getattr(conv, "kind", store.CHAT) == store.CHAT,
+        connectors=getattr(conv, "kind", store.CHAT) == store.CHAT and interactive,
     )
     return data, {
         "user_message_id": rows.user_message_id,
@@ -638,6 +340,8 @@ class Runner:
     nexus_agent: str = ORCHESTRATOR
     # The agent's memory scope (memory_tools.scope_of); None: no memory.
     memory_scope: str | None = None
+    # The resolved agent_ref (user_agents.RefTarget): who gets connectors.
+    target: Any = None
 
 
 def _model_id(model: Any) -> str | None:
@@ -667,34 +371,48 @@ async def _personal_model(stored: str | None, picked: str | None) -> tuple[Any, 
     return registry.orchestrator.model, catalog.default_name()
 
 
-async def resolve_runner(data: TurnInput) -> Runner:
+ConnectorsFor = Callable[[Any], Awaitable["connector_turn.ConnectorTurn"]]
+
+
+async def resolve_runner(data: TurnInput, connectors: ConnectorsFor | None = None) -> Runner:
     """The runner of ``data.agent_ref`` (re-read every turn);
-    ``AgentUnavailable`` when it names nothing usable now."""
+    ``AgentUnavailable`` when it names nothing usable now. ``connectors``,
+    when given, makes the turn's connectors once the agent is known and
+    before a personal agent is built (its sub-agents and old sources depend
+    on them)."""
     target = await user_agents.resolve_agent_ref(data.principal, data.agent_ref,
                                                  data.access)
     if isinstance(target, str):
         raise AgentUnavailable(target)
     if target.kind == "orchestrator":
+        if connectors is not None:
+            await connectors(target)
         return Runner(registry.orchestrator, ORCHESTRATOR_AGENT, catalog.build(data.model_name),
                       data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR,
-                      memory_scope=memory_tools.scope_of(target))
+                      memory_scope=memory_tools.scope_of(target), target=target)
     build = registry.build
     if target.kind == "admin":
         specialist = build.specialists.get(target.name)
         if specialist is None:
             raise AgentUnavailable(user_agents.AGENT_UNAVAILABLE)
+        if connectors is not None:
+            await connectors(target)
         return Runner(specialist, target.name, None, _model_id(specialist.model),
                       counter=getattr(build, "in_flight", None), nexus_agent=target.name,
-                      memory_scope=memory_tools.scope_of(target))
+                      memory_scope=memory_tools.scope_of(target), target=target)
     model, model_name = await _personal_model(target.user_row.model_name, data.model_name)
+    extra: dict[str, Any] = {}
+    if connectors is not None:
+        conn = await connectors(target)
+        extra = {"sub_toolsets": conn.sub_toolsets}
     agent, note = await user_agents.build_personal_agent(target.user_row, model=model,
-                                                         build=build)
-    # Held like a specialist run straight: the shared tool sets of the build
-    # (addendum (g)) use its MCP clients, which a reload must not close
+                                                         build=build, **extra)
+    # Held like a specialist run straight: an agent_tools connector lends the
+    # build's shared tool sets, whose MCP clients a reload must not close
     # mid-turn.
     return Runner(agent, target.name, None, _model_id(model) or model_name, note=note,
                   counter=getattr(build, "in_flight", None), nexus_agent=PERSONAL_AGENT,
-                  memory_scope=memory_tools.scope_of(target))
+                  memory_scope=memory_tools.scope_of(target), target=target)
 
 
 async def _save_generated(turn: Turn, name: str, media_type: str, data: bytes) -> dict[str, Any]:
@@ -707,8 +425,9 @@ async def _save_generated(turn: Turn, name: str, media_type: str, data: bytes) -
 
 async def _finalize(turn: Turn, rec: TurnRecorder | None, *, status: str,
                     content: str | None, model_json: str | None, error: str | None,
-                    title: str | None) -> None:
-    """Store the outcome and release the lock; never raises."""
+                    title: str | None, after_store: Any = None) -> None:
+    """Store the outcome and release the lock, then ``after_store()`` once
+    the turn is stored; never raises."""
     if rec is not None:
         rec.close_open_tools()
     parts = rec.parts if rec is not None else []
@@ -720,6 +439,8 @@ async def _finalize(turn: Turn, rec: TurnRecorder | None, *, status: str,
                 parts=parts, model_json=model_json, error=error, title=title,
                 model_usage=turn.usage_collector.rows(), release_lock=lambda: not turn.detached,
             )
+        if after_store is not None:
+            await after_store()
     except Exception as exc:  # noqa: BLE001
         logger.warning("webchat: storing turn %s failed (%s)", turn.assistant_message_id,
                        type(exc).__name__)
@@ -737,7 +458,7 @@ async def _finalize(turn: Turn, rec: TurnRecorder | None, *, status: str,
 
 async def _finish(turn: Turn, rec: TurnRecorder | None, *, status: str,
                   content: str | None, model_json: str | None, error: str | None,
-                  title: str | None) -> None:
+                  title: str | None, after_store: Any = None) -> None:
     """Store the outcome, then send ``title`` / ``done`` and close the turn.
 
     The store runs in its own task and is awaited through ``shield``, as
@@ -748,7 +469,7 @@ async def _finish(turn: Turn, rec: TurnRecorder | None, *, status: str,
     """
     store_task = asyncio.ensure_future(_finalize(
         turn, rec, status=status, content=content, model_json=model_json,
-        error=error, title=title))
+        error=error, title=title, after_store=after_store))
     canceled = False
     while not store_task.done():
         try:
@@ -785,26 +506,55 @@ async def _run(turn: Turn, data: TurnInput) -> None:
     # are gated on this (agents/access.py): the conversation decides, not
     # the caller's role alone, so a developer's basic conversation stays basic.
     access_token = current_access.set(data.access)
-    beat = asyncio.create_task(rec.heartbeat())
+    beat = asyncio.create_task(
+        rec.heartbeat(HEARTBEAT_QUIET_SECONDS, HEARTBEAT_POLL_SECONDS))
     status, content, model_json, error = "failed", None, None, None
     counter = None
+    connectors = connector_turn.INACTIVE
+    # What the connectors emit while the runner is resolved waits until the
+    # runner's own note is out, so the parts keep their order.
+    held: list[tuple[Any, Any]] | None = []
+    made = False
+
+    def hold(emit: Any) -> Any:
+        return lambda item: held.append((emit, item)) if held is not None else emit(item)
+
+    async def connectors_for(target: Any) -> connector_turn.ConnectorTurn:
+        # The user's connectors (nothing for an admin agent run straight).
+        nonlocal connectors, made
+        made = True
+        connectors = await connector_turn.for_turn(
+            wanted=data.connectors, principal=data.principal,
+            conversation_id=data.conversation_id, message_id=data.assistant_message_id,
+            access=data.access, target=target, build=build,
+            emit_confirm=hold(rec.confirm), emit_part=hold(rec.connector),
+            emit_note=hold(rec.message))
+        return connectors
+
     try:
         try:
-            runner = await resolve_runner(data)
+            # The build, when there is one (an unloaded registry raises on it).
+            build = getattr(registry, "build", None) if getattr(
+                registry, "loaded", False) else None
+            runner = await resolve_runner(data, connectors_for)
+            if not made:
+                await connectors_for(runner.target)
             rec.agent_label = runner.label
             if runner.note:
                 rec.message(runner.note)
+            pending, held = held, None
+            for emit, item in pending:
+                emit(item)
             counter = runner.counter
             if counter is not None:
                 counter.value += 1
             # The answering agent's memory (nothing when it is off).
-            # The build, when there is one (an unloaded registry raises on it).
-            build = getattr(registry, "build", None) if getattr(
-                registry, "loaded", False) else None
             memory = await memory_tools.for_turn(
                 wanted=data.memory, principal=data.principal, scope=runner.memory_scope,
                 conversation_id=data.conversation_id, emit=rec.memory,
                 agent=runner.agent, build=build)
+            rec.refused = connectors.failed
+            fresh = lambda: all(p["type"] in ("note", "connector") for p in rec.parts)  # noqa: E731
             # The register's run id: every model call of the turn, delegated
             # agents and sub-agents included, shares it (sync managers, so
             # they bind and reset in this task).
@@ -812,20 +562,21 @@ async def _run(turn: Turn, data: TurnInput) -> None:
                     calling_agent(runner.nexus_agent), \
                     model_usage.collecting(turn.usage_collector):
                 result, memory = await memory_tools.run_turn(
-                    lambda mem: runner.agent.run(
-                        mem.prompt(data.prompt),
+                    lambda mem: connectors.run(lambda conn: runner.agent.run(
+                        conn.prompt(mem.prompt(data.prompt)),
                         message_history=data.history or None,
                         model=runner.model,
-                        instructions=mem.instructions,
-                        toolsets=[docgen_toolset(), *mem.toolsets],
+                        instructions=connector_turn.joined(mem.instructions, conn.instructions),
+                        toolsets=[docgen_toolset(), *mem.toolsets, *conn.toolsets],
                         usage_limits=run_usage_limits(),
                         event_stream_handler=rec.handler,
-                    ), memory, agent=runner.nexus_agent, build=build,
-                    fresh=lambda: all(p["type"] == "note" for p in rec.parts))
+                    ), agent=runner.nexus_agent, fresh=fresh),
+                    memory, agent=runner.nexus_agent, build=build, fresh=fresh)
             output = result.output
             content = output if isinstance(output, str) else str(output)
             model_json = ModelMessagesTypeAdapter.dump_json(
-                without_tool_files(memory.stored(result.new_messages()))).decode("utf-8")
+                without_tool_files(connectors.stored(memory.stored(
+                    result.new_messages())))).decode("utf-8")
             status = "done"
             # Whatever is still open is closed first, so the usage part is
             # the last part and its event comes after every agent frame.
@@ -863,11 +614,15 @@ async def _run(turn: Turn, data: TurnInput) -> None:
         # when the success or cancel path showed them already).
         rec.files_from(ctx.files)
         beat.cancel()
+        # The types' clients of this turn (a no-op when closed already).
+        await connectors.aclose()
         current_access.reset(access_token)
         current_chat_run.reset(ctx_token)
         current_progress.reset(progress_token)
+    # The outcomes the model was shown are reported once the turn is stored.
     await _finish(turn, rec, status=status, content=content, model_json=model_json,
-                  error=error, title=data.title)
+                  error=error, title=data.title,
+                  after_store=connectors.mark_reported if status == "done" else None)
 
 
 def _turn_done(turn: Turn, data: TurnInput, task: asyncio.Task) -> None:

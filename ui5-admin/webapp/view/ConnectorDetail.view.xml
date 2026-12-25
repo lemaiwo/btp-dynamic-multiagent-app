@@ -1,0 +1,208 @@
+<mvc:View
+    controllerName="com.agent.admin.controller.ConnectorDetail"
+    xmlns="sap.m"
+    xmlns:mvc="sap.ui.core.mvc"
+    xmlns:core="sap.ui.core"
+    xmlns:f="sap.ui.layout.form">
+    <Page
+        id="connectorDetailPage"
+        title="{con>/title}"
+        showNavButton="true"
+        class="odataDetailPage"
+        navButtonPress=".onBack">
+        <subHeader>
+            <OverflowToolbar id="conDetailToolbar">
+                <!-- The tags describe the entry as it is SAVED. -->
+                <ObjectStatus
+                    id="conTagEnabled"
+                    visible="{con>/exists}"
+                    text="{= ${con>/stored/enabled} ? ${i18n>conEnabledTag} : ${i18n>odataTagDisabled} }"
+                    state="{= ${con>/stored/enabled} ? 'Success' : 'Error' }"
+                    inverted="true" />
+                <ObjectStatus
+                    id="conTagAdvanced"
+                    visible="{= ${con>/exists} &amp;&amp; ${con>/stored/audience} === 'advanced' }"
+                    text="{i18n>conAudienceAdvanced}"
+                    state="Information"
+                    inverted="true" />
+                <ToolbarSpacer />
+                <Button
+                    id="conDeleteButton"
+                    icon="sap-icon://delete"
+                    text="{i18n>delete}"
+                    visible="{con>/exists}"
+                    enabled="{= !${con>/busy} &amp;&amp; !${con>/asking} }"
+                    press=".onDelete">
+                    <layoutData>
+                        <OverflowToolbarLayoutData priority="Low" />
+                    </layoutData>
+                </Button>
+                <Button
+                    id="conSaveButton"
+                    text="{= ${con>/creating} ? ${i18n>conCreateSave} : ${i18n>save} }"
+                    type="Emphasized"
+                    enabled="{= ${con>/loaded} &amp;&amp; !${con>/busy} &amp;&amp; !${con>/asking} }"
+                    press=".onSave">
+                    <layoutData>
+                        <OverflowToolbarLayoutData priority="NeverOverflow" />
+                    </layoutData>
+                </Button>
+            </OverflowToolbar>
+        </subHeader>
+        <content>
+            <MessageStrip
+                id="conDetailLoadFailed"
+                visible="{con>/loadFailed}"
+                type="Error"
+                showIcon="true"
+                class="sapUiSmallMargin"
+                text="{con>/loadError}">
+                <link>
+                    <Link id="conDetailRetry" text="{i18n>inaRetry}" press=".onRetry" />
+                </link>
+            </MessageStrip>
+            <MessageStrip
+                id="conChangedElsewhere"
+                visible="{con>/changedElsewhere}"
+                type="Warning"
+                showIcon="true"
+                class="sapUiSmallMarginBeginEnd sapUiSmallMarginTop"
+                text="{i18n>conChangedElsewhere}">
+                <link>
+                    <Link id="conReload" text="{i18n>odataReload}" press=".onReload" />
+                </link>
+            </MessageStrip>
+            <MessageStrip
+                id="conDeletedElsewhere"
+                visible="{con>/deletedElsewhere}"
+                type="Warning"
+                showIcon="true"
+                class="sapUiSmallMarginBeginEnd sapUiSmallMarginTop"
+                text="{i18n>conDeletedElsewhere}" />
+            <MessageStrip
+                id="conSaveError"
+                visible="{= !!${con>/saveError} }"
+                type="Error"
+                showIcon="true"
+                class="sapUiSmallMarginBeginEnd sapUiSmallMarginTop"
+                text="{con>/saveError}" />
+            <!-- Why the entry does not work as stored: the server's fixed texts. -->
+            <MessageStrip
+                id="conProblems"
+                visible="{= ${con>/problems}.length > 0 }"
+                type="Warning"
+                showIcon="true"
+                class="sapUiSmallMarginBeginEnd sapUiSmallMarginTop"
+                text="{ path: 'con>/problems', formatter: '.formatProblems' }" />
+            <Panel
+                id="conGeneralPanel"
+                visible="{con>/loaded}"
+                class="sapUiResponsiveMargin"
+                width="auto">
+                <headerToolbar>
+                    <Toolbar>
+                        <Title text="{i18n>odataGeneral}" level="H2" />
+                        <ToolbarSpacer />
+                        <Label id="conEnabledLabel" text="{i18n>conEnabled}" labelFor="conEnabledSwitch" />
+                        <Switch
+                            id="conEnabledSwitch"
+                            state="{con>/data/enabled}"
+                            enabled="{= !${con>/asking} }"
+                            change=".onEnabledChange"
+                            ariaLabelledBy="conEnabledLabel"
+                            ariaDescribedBy="conEnabledHint" />
+                    </Toolbar>
+                </headerToolbar>
+                <Text id="conEnabledHint" text="{i18n>conEnabledHint}" class="odataHint sapUiSmallMarginBottom" />
+                <f:SimpleForm
+                    id="conGeneralForm"
+                    editable="true"
+                    layout="ResponsiveGridLayout"
+                    columnsM="1"
+                    columnsL="2"
+                    columnsXL="2"
+                    labelSpanS="12"
+                    labelSpanM="12"
+                    labelSpanL="12"
+                    labelSpanXL="12"
+                    singleContainerFullSize="false">
+                    <core:Title text="{i18n>conGroupEntry}" level="H3" />
+
+                    <Label text="{i18n>conType}" required="true" labelFor="conTypeSelect" />
+                    <VBox>
+                        <Select
+                            id="conTypeSelect"
+                            visible="{con>/creating}"
+                            selectedKey="{con>/data/type}"
+                            items="{ path: 'con>/typeOptions', templateShareable: false }"
+                            change=".onTypeChange">
+                            <core:Item key="{con>key}" text="{con>text}" />
+                        </Select>
+                        <Text id="conTypeText" visible="{con>/exists}" text="{con>/typeLabel}" />
+                    </VBox>
+
+                    <Label text="{i18n>conSlug}" required="true" labelFor="conSlug" />
+                    <VBox>
+                        <Input
+                            id="conSlug"
+                            value="{con>/data/slug}"
+                            editable="{con>/creating}"
+                            class="odataTechnical"
+                            valueState="{ path: 'con>/errors/slug', formatter: '.formatErrorState' }"
+                            valueStateText="{con>/errors/slug}"
+                            ariaDescribedBy="conSlugHint"
+                            valueLiveUpdate="true" liveChange=".onFieldEdit">
+                            <customData><core:CustomData key="field" value="slug" /></customData>
+                        </Input>
+                        <Text id="conSlugHint" text="{i18n>conSlugHint}" class="odataHint" />
+                    </VBox>
+
+                    <Label text="{i18n>conName}" required="true" labelFor="conName" />
+                    <Input
+                        id="conName"
+                        value="{con>/data/name}"
+                        valueState="{ path: 'con>/errors/name', formatter: '.formatErrorState' }"
+                        valueStateText="{con>/errors/name}"
+                        valueLiveUpdate="true" liveChange=".onFieldEdit">
+                        <customData><core:CustomData key="field" value="name" /></customData>
+                    </Input>
+
+                    <Label text="{i18n>conDescription}" labelFor="conDescription" />
+                    <TextArea
+                        id="conDescription"
+                        value="{con>/data/description}"
+                        rows="3"
+                        width="100%"
+                        valueState="{ path: 'con>/errors/description', formatter: '.formatErrorState' }"
+                        valueStateText="{con>/errors/description}"
+                        valueLiveUpdate="true" liveChange=".onFieldEdit">
+                        <customData><core:CustomData key="field" value="description" /></customData>
+                    </TextArea>
+
+                    <core:Title text="{i18n>conGroupWho}" level="H3" />
+
+                    <Label id="conAudienceLabel" text="{i18n>conAudience}" labelFor="conAudience" />
+                    <VBox>
+                        <SegmentedButton
+                            id="conAudience"
+                            selectedKey="{con>/data/audience}"
+                            selectionChange=".onAudienceChange"
+                            ariaLabelledBy="conAudienceLabel">
+                            <items>
+                                <SegmentedButtonItem key="everyone" text="{i18n>conAudienceEveryone}" />
+                                <SegmentedButtonItem key="advanced" text="{i18n>conAudienceAdvanced}" />
+                            </items>
+                        </SegmentedButton>
+                        <MessageStrip id="conAudienceError" type="Error" showIcon="true"
+                            text="{con>/errors/audience}" visible="{= !!${con>/errors/audience} }" />
+                    </VBox>
+
+                    <Label text="{i18n>conUsersEnabled}" labelFor="conUsersEnabled" visible="{con>/exists}" />
+                    <Text id="conUsersEnabled" text="{con>/usersEnabled}" visible="{con>/exists}" />
+                </f:SimpleForm>
+            </Panel>
+            <core:Fragment fragmentName="com.agent.admin.fragment.ConnectorConfigForm" type="XML" />
+            <core:Fragment fragmentName="com.agent.admin.fragment.ConnectorSignIn" type="XML" />
+        </content>
+    </Page>
+</mvc:View>

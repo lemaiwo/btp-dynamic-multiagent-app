@@ -5,14 +5,16 @@
 // summary), Export selected / Export all. For a developer (addendum d) the
 // catalogue is loaded with access=advanced, so the advanced admin agents are
 // listed too, and every advanced agent (admin or personal) carries the
-// Developer badge. Addendum (g): a personal agent with tool sources carries
-// an "n tools" badge, an admin agent that is also a tool source of the
+// Developer badge. A personal agent with a pick of connectors carries an
+// "n connectors" badge (an agent of an older server, with tool sources and no
+// `connectors`, an "n tools" badge), an admin agent that is also a tool source of the
 // catalogue a "Shares tools" tag. Everything of the server is inserted as
 // text nodes.
 
 import * as api from '../api.js';
 import { exportQuery, formatImportResult, LIMITS, TEXTS, isAdvanced, toolSourceNames } from '../myagents.js';
 import { lock, developerBadge } from './agentEditor.js';
+import { normalizeConnectors } from '../connectors.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -28,12 +30,13 @@ function button(label, className, onClick) {
 }
 
 /**
- * createAgentsPage(root, {editor, notify, onChat(ref, name, agent), onChanged(data), getModels, isDeveloper, memoryOn})
+ * createAgentsPage(root, {editor, notify, onChat(ref, name, agent), onChanged(data), getModels, isDeveloper, memoryOn, connectorsOn})
  * -> {load(), show(), hide(), data()}
  * `isDeveloper()` decides the catalogue's access and what the editor offers.
  */
-export function createAgentsPage(root, { editor, notify, onChat, onChanged, getModels, isDeveloper, memoryOn }) {
-  const data = { catalog: null, agents: [], skills: [], loaded: false, error: null, catalogAccess: 'basic' };
+export function createAgentsPage(root, { editor, notify, onChat, onChanged, getModels, isDeveloper, memoryOn, connectorsOn }) {
+  // `connectors`: the user's list for the editor's field; null when the page offers none (or it could not be read)
+  const data = { catalog: null, agents: [], skills: [], connectors: null, loaded: false, error: null, catalogAccess: 'basic' };
   const developer = () => isDeveloper?.() === true;
   let tab = 'agents';
   const selected = { agents: new Set(), skills: new Set() };
@@ -154,6 +157,10 @@ export function createAgentsPage(root, { editor, notify, onChat, onChanged, getM
       data.agents = Array.isArray(agents) ? agents : [];
       data.skills = Array.isArray(skills) ? skills : [];
       data.loaded = true;
+      data.connectors = null;
+      if (connectorsOn?.() === true) {
+        try { data.connectors = normalizeConnectors(await api.listConnectors()).items; } catch { /* the editor shows no field */ }
+      }
       for (const k of ['agents', 'skills']) {
         const ids = new Set(data[k].map((x) => x.id));
         for (const id of [...selected[k]]) if (!ids.has(id)) selected[k].delete(id);
@@ -256,8 +263,13 @@ export function createAgentsPage(root, { editor, notify, onChat, onChanged, getM
     const main = el('div', 'row-main');
     const name = el('span', 'row-name', it.name);
     if (kind === 'agents' && isAdvanced(it)) name.appendChild(developerBadge());
-    const tools = kind === 'agents' && Array.isArray(it.tools) ? it.tools.length : 0;
-    if (tools > 0) {
+    const conns = kind === 'agents' && Array.isArray(it.connectors) ? it.connectors.length : 0;
+    const tools = kind === 'agents' && !('connectors' in it) && Array.isArray(it.tools) ? it.tools.length : 0;
+    if (conns > 0) {
+      const b = el('span', 'badge tools', `${conns} ${conns === 1 ? 'connector' : 'connectors'}`);
+      b.title = 'Picked connectors';
+      name.appendChild(b);
+    } else if (tools > 0) {
       const b = el('span', 'badge tools', `${tools} ${tools === 1 ? 'tool' : 'tools'}`);
       b.title = 'Tool sources from admin agents';
       name.appendChild(b);
@@ -345,7 +357,7 @@ export function createAgentsPage(root, { editor, notify, onChat, onChanged, getM
   function openNew() { if (tab === 'agents') openAgent(null, false); else openSkill(null, false); }
   function openAgent(agent, duplicate) {
     const src = agent && duplicate ? { ...agent, name: copyNameOf(agent.name, data.agents) } : agent;
-    editor.openAgent({ agent: src, duplicate, catalog: data.catalog, mine: { agents: data.agents, skills: mineSkillsSeen() }, models: getModels?.() || [], developer: developer() });
+    editor.openAgent({ agent: src, duplicate, catalog: data.catalog, mine: { agents: data.agents, skills: mineSkillsSeen() }, models: getModels?.() || [], developer: developer(), connectors: data.connectors });
   }
   function openSkill(skill, duplicate) {
     const src = skill && duplicate ? { ...skill, name: copyNameOf(skill.name, data.skills) } : skill;

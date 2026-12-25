@@ -1563,111 +1563,96 @@ opaTest("the agent list tags the advanced agent", function (Given: Common, When:
     Then.iStopTheApp();
 });
 
-// --- share_tools ----------------------------------------------------------------
-// "Tools usable by personal agents" (addendum g of the web chat design).
+// --- offered as connector (2.66.0) -------------------------------------------
+// The "Tools usable by personal agents" switch is gone: the Connectors area
+// offers an agent's tools, and the agent page links to those connectors.
 
-opaTest("switching on Tools usable by personal agents is saved, read back and tagged in the list", function (Given: Common, When: Common, Then: Common) {
-    Given.iStartTheApp("agents/100");
-
-    Then.waitFor({
-        id: "agentShareToolsHint",
-        viewName: "AgentDetail",
-        success: function (element: UI5Element) {
-            Opa5.assert.strictEqual((element as Text).getText(false),
-                "A personal agent in the web chat may attach this agent's MCP servers and built-ins; not for an agent that approves pull requests",
-                "the hint explains what sharing means");
-        }
-    });
-    When.waitFor({
-        id: "agentShareTools",
-        viewName: "AgentDetail",
-        actions: function (element: UI5Element | null) {
-            const toggle = element as Switch;
-            Opa5.assert.strictEqual(toggle.getState(), false, "an agent loaded without share_tools shows it off");
-            toggle.setState(true);
-        }
-    });
-    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
+opaTest("the agent page links the connectors that offer its tools, and a link opens one", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents");
 
     Then.waitFor({
         controlType: "sap.m.ObjectStatus",
         viewName: "Agents",
         matchers: function (element: UI5Element) {
-            return (element as ObjectStatus).getText() === "Shared tools";
+            return (element as ObjectStatus).getText() === "Connector";
         },
         visible: false,
         success: function (tags: UI5Element[]) {
-            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).share_tools, true, "share_tools is sent");
             const shown = tags.filter((tag) => (tag as ObjectStatus).getVisible())
                 .map((tag) => ((tag.getBindingContext("agents")?.getObject() ?? {}) as { name?: string }).name);
-            Opa5.assert.deepEqual(shown, ["btp-agent"], "only btp-agent carries the tag");
+            Opa5.assert.deepEqual(shown, ["btp-agent"], "only the agent a connector offers carries the tag");
             HashChanger.getInstance().setHash("agents/100");
         }
     });
-
     Then.waitFor({
-        id: "agentShareTools",
+        id: "agentOfferedAs",
         viewName: "AgentDetail",
         matchers: function (element: UI5Element) {
-            return (element as Switch).getState() === true;
+            return (element as HBox).getItems().length === 1;
         },
-        success: function () {
-            Opa5.assert.ok(true, "the stored value is read back on the detail page");
+        success: function (element: UI5Element) {
+            const links = ((element as HBox).getItems() as Link[]);
+            Opa5.assert.strictEqual(links[0].getText(), "helpdesk_tools", "the connector is named by its slug");
         },
-        errorMessage: "share_tools was not read back"
+        errorMessage: "The connector that offers btp-agent is not linked"
     });
-    When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
     Then.waitFor({
-        id: "agentsTable",
-        viewName: "Agents",
-        success: function () {
-            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).share_tools, true,
-                "an untouched save sends it back");
+        controlType: "sap.m.Switch",
+        viewName: "AgentDetail",
+        visible: false,
+        success: function (switches: UI5Element[]) {
+            Opa5.assert.notOk(switches.some((s) => s.getId().indexOf("agentShareTools") !== -1),
+                "there is no share-tools switch any more");
         }
+    });
+    When.waitFor({
+        id: "agentOfferedAs",
+        viewName: "AgentDetail",
+        actions: function (element: UI5Element | null) {
+            new Press().executeOn(((element as HBox).getItems() as Link[])[0]);
+        }
+    });
+    Then.waitFor({
+        id: "connectorDetailPage",
+        viewName: "ConnectorDetail",
+        check: function (page: UI5Element) { return (page as unknown as { getTitle(): string }).getTitle() === "Helpdesk tools"; },
+        success: function () {
+            Opa5.assert.strictEqual(HashChanger.getInstance().getHash(), "connectors/helpdesk_tools",
+                "the link opened the connector by its slug");
+        },
+        errorMessage: "The link did not open the connector"
     });
 
     Then.iStopTheApp();
 });
 
-opaTest("the server's refusal of share_tools for an approving agent is shown under the switch", function (Given: Common, When: Common, Then: Common) {
-    Given.iStartTheApp("agents");
-    // reset() runs when the app starts, so give the stored agent an approving
-    // Bitbucket entry after it, then open it.
-    When.waitFor({
-        id: "agentsTable",
-        viewName: "Agents",
-        success: function () {
-            const agent = backend.agents.find((a) => a.id === 100)!;
-            agent.mcp_servers = agent.mcp_servers.concat([{
-                url: "builtin:bitbucket", auth_mode: "destination",
-                oauth: { destination: "bitbucket", workspace: "acme", allow_comment: true, allow_approve: true }
-            }]);
-            agent.expose_chat = false;
-            HashChanger.getInstance().setHash("agents/100");
+opaTest("an agent no connector offers says so, and a save sends no share_tools", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("agents/101");
+
+    Then.waitFor({
+        id: "agentOfferedAsNone",
+        viewName: "AgentDetail",
+        success: function (element: UI5Element) {
+            Opa5.assert.strictEqual((element as Text).getText(false), "Not offered to chat users.", "nothing is linked");
         }
     });
-    When.waitFor({
-        id: "agentShareTools",
+    Then.waitFor({
+        id: "agentOfferedAsHint",
         viewName: "AgentDetail",
-        actions: function (element: UI5Element | null) {
-            (element as Switch).setState(true);
+        success: function (element: UI5Element) {
+            Opa5.assert.ok((element as Text).getText(false).indexOf("Connectors") !== -1, "the hint points to Connectors");
         }
     });
     When.waitFor({ id: "saveAgentButton", viewName: "AgentDetail", actions: new Press() });
-
     Then.waitFor({
-        id: "agentShareToolsError",
-        viewName: "AgentDetail",
-        matchers: function (element: UI5Element) {
-            return (element as MessageStrip).getVisible();
-        },
-        success: function (element: UI5Element) {
-            Opa5.assert.ok((element as MessageStrip).getText().indexOf("approves pull requests") !== -1,
-                "the server's rule is shown at the field");
-            Opa5.assert.strictEqual((backend.bodies["PUT agents/100"] ?? {}).share_tools, true, "share_tools was sent");
-            Opa5.assert.ok(backend.agents.find((a) => a.id === 100)!.share_tools !== true, "nothing was stored");
-        },
-        errorMessage: "The refusal of share_tools was not shown"
+        id: "agentsTable",
+        viewName: "Agents",
+        success: function () {
+            const sent = backend.bodies["PUT agents/101"] ?? {};
+            Opa5.assert.ok(Object.keys(sent).length > 0, "the agent was saved");
+            Opa5.assert.notOk("share_tools" in sent, "share_tools is not sent");
+            Opa5.assert.notOk("offered_as" in sent, "offered_as is not sent");
+        }
     });
 
     Then.iStopTheApp();

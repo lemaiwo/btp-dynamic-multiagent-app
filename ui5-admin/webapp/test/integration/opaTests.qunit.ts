@@ -24,6 +24,7 @@ import "./ODataEntityJourney";
 import "./ODataImportJourney";
 import "./ODataDestinationJourney";
 import "./InaJourney";
+import "./ConnectorsJourney";
 import "./DataCatalogJourney";
 import "./DataCatalogLinkJourney";
 import "./DataCatalogGraph3dJourney";

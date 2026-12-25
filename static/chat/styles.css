@@ -935,6 +935,20 @@ dialog.panel.context { width: min(560px, 100vw); }
   .composer-wrap { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
 }
 
+/* Phones: the controls of the top bar no longer fit beside the title (about
+   520 px of them at 390 px), so the bar wraps. Row one keeps the menu button,
+   the title and the theme button; the other controls flow onto the rows below,
+   and the two pickers share what is left, shrinking with an ellipsis. */
+@media (max-width: 639px) {
+  .topbar { flex-wrap: wrap; row-gap: 8px; }
+  .topbar-right { display: contents; }
+  .topbar .title { flex: 1 0 calc(100% - 96px); }
+  .topbar .icon-btn.theme { order: 1; }
+  .topbar :is(.usage-chip, .context-btn, .access-switch, .model-pick) { order: 2; }
+  .topbar .model-pick { flex: 1 1 100px; min-width: 0; }
+  .topbar .model-pick select { width: 100%; max-width: none; min-width: 0; text-overflow: ellipsis; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .dot.running, .body.streaming > :last-child::after, .toast { animation: none; }
   .sidebar, .chev { transition: none; }

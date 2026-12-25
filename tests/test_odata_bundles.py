@@ -168,6 +168,8 @@ async def test_export_carries_the_full_service_payloads(client):
         "odata_services",
         # The InA queries travel the same way (tests/test_ina_bundles.py).
         "ina_queries",
+        # And the connector catalogue (tests/test_connectors_bundle.py).
+        "connectors",
     }
 
 

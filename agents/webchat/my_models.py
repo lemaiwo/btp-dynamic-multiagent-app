@@ -31,8 +31,11 @@ INSTRUCTIONS_MAX = 20_000
 CONTENT_MAX = 50_000
 MAX_AGENT_SKILLS = 20
 MAX_CONSULTS = 10
-# Admin agents whose tools a personal agent may use (addendum (g)).
-MAX_TOOLS = 5
+# The old ``tools`` names an import reports under ``dropped`` per agent.
+MAX_REPORTED_TOOLS = 20
+# Connectors a personal agent may be narrowed to (the user's enablement cap).
+MAX_CONNECTORS = 10
+CONNECTOR_ID_MAX = 36
 MODEL_MAX = 128
 BUNDLE_MAX_BYTES = 1024 * 1024
 BUNDLE_FORMAT = "webchat-bundle/1"
@@ -102,9 +105,14 @@ class AgentIn(BaseModel):
                             Field(min_length=1, max_length=INSTRUCTIONS_MAX)]
     skills: list[SkillRef] = Field(default_factory=list, max_length=MAX_AGENT_SKILLS)
     consults: list[Name] = Field(default_factory=list, max_length=MAX_CONSULTS)
-    # Admin agents that share their tools (``share_tools``); checked against
-    # what the caller may use, not here.
-    tools: list[Name] = Field(default_factory=list, max_length=MAX_TOOLS)
+    # The old tool sources of addendum (g), replaced by connectors: accepted
+    # in any form so old clients and old bundles keep working, never stored
+    # (``legacy_tool_names`` reads what an import reports).
+    tools: Any = None
+    # The connector ids this agent uses; None: every connector the user
+    # enabled (checked against what the caller may enable, not here).
+    connectors: list[Annotated[str, Field(min_length=1, max_length=CONNECTOR_ID_MAX)]] | None = \
+        Field(default=None, max_length=MAX_CONNECTORS)
     model: Annotated[str, Field(min_length=1, max_length=MODEL_MAX)] | None = None
     # The deep-agent tools (plan, scratchpad, sub-agents); only a developer
     # may switch them on (checked against the caller, not here).
@@ -129,10 +137,31 @@ class AgentIn(BaseModel):
                 out.append(ref)
         return out
 
-    @field_validator("consults", "tools")
+    @field_validator("consults", "connectors")
     @classmethod
-    def _distinct_names(cls, value: list[str]) -> list[str]:
-        return list(dict.fromkeys(value))
+    def _distinct_names(cls, value: list[str] | None) -> list[str] | None:
+        return None if value is None else list(dict.fromkeys(value))
+
+
+def legacy_tool_names(value: Any) -> tuple[list[str], bool]:
+    """What an import reports of an agent's old ``tools``: the distinct
+    entries that have the form of a name (at most
+    :data:`MAX_REPORTED_TOOLS`), and whether anything else was there (a
+    value of another form, or more names), which is reported without its
+    value."""
+    if value is None:
+        return [], False
+    if not isinstance(value, list):
+        return [], True
+    names: list[str] = []
+    other = False
+    for item in value:
+        if isinstance(item, str) and NAME_RE.fullmatch(item) and len(names) < MAX_REPORTED_TOOLS:
+            if item not in names:
+                names.append(item)
+        elif not (isinstance(item, str) and item in names):
+            other = True
+    return names, other
 
 
 class SkillIn(BaseModel):
@@ -183,8 +212,8 @@ _RULES = {
     "value_error": RULE_TOO_SHORT,
 }
 _FIELDS = {"name", "description", "instructions", "skills", "consults", "model", "content",
-           "deep", "tools"}
-_LIST_FIELDS = {"skills", "consults", "tools"}
+           "deep", "tools", "connectors"}
+_LIST_FIELDS = {"skills", "consults", "tools", "connectors"}
 UNKNOWN_FIELD = "<unknown field>"
 
 

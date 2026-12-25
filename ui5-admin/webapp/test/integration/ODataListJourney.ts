@@ -134,8 +134,9 @@ opaTest("the side navigation item sits between Skills and Analytical queries and
             const index = keys.indexOf("odataServices");
             Opa5.assert.strictEqual(keys[index - 1], "skills", "it follows Skills");
             Opa5.assert.strictEqual(keys[index + 1], "inaQueries", "and precedes the analytical queries");
-            Opa5.assert.strictEqual(keys[index + 2], "dataCatalog", "which precede the data catalogue");
-            Opa5.assert.strictEqual(keys[index + 3], "runs", "which precedes Job Runs");
+            Opa5.assert.strictEqual(keys[index + 2], "connectors", "which precede Connectors");
+            Opa5.assert.strictEqual(keys[index + 3], "dataCatalog", "which precede the data catalogue");
+            Opa5.assert.strictEqual(keys[index + 4], "runs", "which precedes Job Runs");
             Opa5.assert.strictEqual(navigation.getSelectedKey(), "odataServices", "it is the selected item");
         }
     });

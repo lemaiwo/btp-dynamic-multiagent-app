@@ -328,11 +328,6 @@ export interface AgentInput {
      * key keeps what is stored, an older server neither sends nor reads it);
      * the form always sends it. */
     tier?: AgentTier;
-    /** "Tools usable by personal agents": a personal agent in the web chat
-     * may attach this agent's MCP servers and built-ins. Refused (422 at
-     * `share_tools`) for an agent whose Bitbucket entry approves. Optional on
-     * the wire (an absent key keeps what is stored); the form always sends it. */
-    share_tools?: boolean;
     /** "Safe for channels" (team channels): the agent answers in a web chat
      * channel without first asking the person who mentioned it to confirm
      * (its answer is visible to every channel member). Optional on the wire
@@ -416,6 +411,13 @@ export interface Agent extends AgentInput {
     auth_mode: AuthMode;
     created_at: string | null;
     updated_at: string | null;
+    /** Derived (2.66.0): true while an enabled connector of type
+     *  `agent_tools` names the agent. Read-only: the server ignores it on
+     *  input, and the form no longer sends it. */
+    share_tools?: boolean;
+    /** The slugs of the enabled connectors that offer this agent's tools to
+     *  web chat users (`offered_as`). */
+    offered_as?: string[];
 }
 
 /** What POST /admin/api/agents and PUT /admin/api/agents/{id} answer. */

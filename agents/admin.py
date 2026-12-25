@@ -46,7 +46,6 @@ from pydantic import (
     StrictBool,
     StrictStr,
     ValidationError,
-    ValidationInfo,
     field_validator,
     model_validator,
 )
@@ -61,6 +60,14 @@ from agents.bitbucket_config import clean_entry as clean_bitbucket_entry
 from agents.builtins import BUILTIN_URLS, is_builtin_url
 from agents.chat_app import dynamic_chat_app
 from agents.confluence_tools import BUILTIN_CONFLUENCE_URL, normalize_spaces
+from agents.connectors.agent_links import (
+    connectors_naming,
+    naming_refusal,
+    offered_as_map,
+    rename_agent_in_connectors,
+)
+from agents.connectors.bundle import export_connectors, import_connectors, offer_old_sharers
+from agents.connectors.store import check_connector_reach
 from agents.db import (
     ARIBA_MODE_MESSAGE,
     ARIBA_SINGLE_ENTRY_MESSAGE,
@@ -73,14 +80,12 @@ from agents.db import (
     BITBUCKET_APPROVER_CHAT_MESSAGE,
     BITBUCKET_APPROVER_INVOKE_MESSAGE,
     BITBUCKET_APPROVER_JOULE_MESSAGE,
-    BITBUCKET_APPROVER_SHARE_MESSAGE,
     BITBUCKET_SINGLE_ENTRY_MESSAGE,
     BUILTIN_PUBLIC_KEYS,
     GIT_SINGLE_ENTRY_MESSAGE,
     HANA_CHAT_MESSAGE,
     HANA_INVOKE_MESSAGE,
     HANA_JOULE_MESSAGE,
-    HANA_SHARE_MESSAGE,
     INA_ENTRY_KEYS,
     INA_SINGLE_ENTRY_MESSAGE,
     KEEP,
@@ -1274,9 +1279,9 @@ class AgentPayload(BaseModel):
     # --- access tier (agents/access.py) --- None (absent) keeps the stored
     # value; a new row is "basic". Any other string is a 422 at the field.
     tier: Literal["basic", "advanced"] | None = None
-    # --- tools usable by personal agents (web chat addendum (g)) --- lax
-    # boolean like expose_chat; None (absent or null) keeps the stored value,
-    # a new row is off. Declared after mcp_servers: its validator reads them.
+    # --- tools usable by personal agents --- since the connector library
+    # (2.66.0) accepted and ignored: the column is derived from the
+    # catalogue's agent_tools entries (`share_tools_kwargs`).
     share_tools: bool | None = None
     # Whether the body held the JSON boolean true itself (the import's rule:
     # the string "true" of a hand-written bundle must not share anything).
@@ -1304,22 +1309,6 @@ class AgentPayload(BaseModel):
             model._channel_safe_json_true = data.get("channel_safe") is True
             model._chat_memory_json_true = data.get("chat_memory") is True
         return model
-
-    @field_validator("share_tools")
-    @classmethod
-    def _approver_shares_nothing(cls, v: bool | None, info: ValidationInfo) -> bool | None:
-        """An approving ``builtin:bitbucket`` agent never shares its tools: a
-        personal agent would approve with a chat user's prompt. At the field,
-        so the 422 names ``share_tools``; storage checks again
-        (`agents.db.check_bitbucket_approver_reach`)."""
-        servers = _servers_list(info.data.get("mcp_servers") or [])
-        if v is True and bitbucket_approves(servers):
-            raise ValueError(BITBUCKET_APPROVER_SHARE_MESSAGE)
-        # Rule R1: a builtin:hana entry connects as a destination's technical
-        # user; no personal agent borrows it (`agents.db.check_hana_reach`).
-        if v is True and has_hana_entry(servers):
-            raise ValueError(HANA_SHARE_MESSAGE)
-        return v
 
     @field_validator("result_schema")
     @classmethod
@@ -1519,14 +1508,18 @@ class AgentPayload(BaseModel):
         return {"tier": self.tier} if self.tier is not None else {}
 
     def share_tools_kwargs(self, *, strict: bool = False) -> dict[str, Any]:
-        """``upsert_agent``'s ``share_tools`` when the client sent one;
-        nothing (KEEP) otherwise. ``strict`` (the import): on only for the
-        JSON boolean true of the body, not for what the lax bool accepts."""
-        if self.share_tools is None:
-            return {}
-        if strict:
-            return {"share_tools": self._share_tools_json_true}
-        return {"share_tools": self.share_tools is True}
+        """Nothing, always (KEEP): since the connector library (2.66.0) the
+        column is derived from the ``agent_tools`` entries of the catalogue
+        (`agents.connectors.store.sync_share_tools`), and the key a client
+        or a bundle sends is accepted and ignored. An old bundle's ``true``
+        is read by the import (`shares_in_old_bundle`)."""
+        return {}
+
+    def shares_in_old_bundle(self) -> bool:
+        """The body held ``share_tools`` as the JSON boolean ``true``: an
+        import offers such an agent as a connector when no entry does
+        (`agents.connectors.bundle.offer_old_sharers`)."""
+        return self._share_tools_json_true
 
     def channel_safe_kwargs(self, *, strict: bool = False) -> dict[str, Any]:
         """``upsert_agent``'s ``channel_safe`` when the client sent one;
@@ -1679,8 +1672,11 @@ class ImportPayload(BaseModel):
     # The InA queries, one `InaQuery.to_export()` each; untyped for the same
     # reason (`_import_ina_queries`). None / absent / [] carry none.
     ina_queries: Any = None
-    # if true, delete agents/skills/workflows/OData services/InA queries not
-    # in the import
+    # The connector catalogue, one `agents.connectors.store.to_export` each;
+    # untyped for the same reason (`agents.connectors.bundle`).
+    connectors: Any = None
+    # if true, delete agents/skills/workflows/OData services/InA queries/
+    # connectors not in the import
     replace: bool = False
 
 
@@ -1748,7 +1744,16 @@ def _unknown_model_note(agent_name: str, model_name: str | None) -> str | None:
 async def api_list_agents() -> list[dict[str, Any]]:
     async with SessionLocal() as session:
         rows = await list_agents(session)
-        return [r.to_dict() for r in rows]
+        # `share_tools` is the derived column; `offered_as` names the enabled
+        # agent_tools entries behind it (agents/connectors/agent_links.py).
+        offered = await offered_as_map(session)
+        return [{**r.to_dict(), "offered_as": offered.get(r.name, [])} for r in rows]
+
+
+async def _agent_answer(session: Any, row: Any) -> dict[str, Any]:
+    """An agent as the admin API answers it: ``to_dict`` plus ``offered_as``."""
+    offered = await offered_as_map(session)
+    return {**row.to_dict(), "offered_as": offered.get(row.name, [])}
 
 
 @router.post(
@@ -1797,7 +1802,7 @@ async def api_create_agent(payload: AgentPayload) -> dict[str, Any]:
         except ValueError as e:
             raise HTTPException(status_code=422, detail=str(e)) from e
         _unknown_model_note(payload.name, payload.model_name)
-        answer = row.to_dict()
+        answer = await _agent_answer(session, row)
         after = _entry_signature(row.mcp_servers, row.enabled)
     _push_agents_to_register()
     answer.update(await _reload_after_agent_change(before, after, f"agent '{payload.name}' saved"))
@@ -2033,7 +2038,7 @@ async def api_get_agent(agent_id: int) -> dict[str, Any]:
         row = await get_agent(session, agent_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Agent not found")
-        return row.to_dict()
+        return await _agent_answer(session, row)
 
 
 @router.put("/api/agents/{agent_id}", dependencies=[Depends(require_admin)])
@@ -2075,6 +2080,16 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
             prepared = prepared_server_list(primary, extras, primary_oauth_json)
             await check_odata_services(session, prepared)
             await check_ina_queries(session, prepared)
+            # First for an agent the connector catalogue offers, so the
+            # refusal names the connector (the share_tools column the checks
+            # below read is its mirror).
+            await check_connector_reach(
+                session,
+                name=payload.name,
+                stored_name=old_name,
+                servers=prepared,
+                tier=payload.tier if payload.tier is not None else (row.tier or "basic"),
+            )
             # As `upsert_agent` does. The other agents' peer lists still hold
             # the old name here: the rename below rewrites them.
             await check_bitbucket_approver_reach(
@@ -2137,6 +2152,9 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
         if renamed:
             # Keep peer lists and workflow steps pointing at the renamed agent
             await rename_agent_references(session, old_name, payload.name)
+            # ... and the connector catalogue's agent_tools entries.
+            await rename_agent_in_connectors(
+                session, old_name, payload.name, principal=current_principal.get(None))
         row.name = payload.name
         row.description = payload.description
         row.instructions = payload.instructions
@@ -2190,7 +2208,7 @@ async def api_update_agent(agent_id: int, payload: AgentPayload) -> dict[str, An
         await session.commit()
         await session.refresh(row)
         _unknown_model_note(payload.name, payload.model_name)
-        answer = row.to_dict()
+        answer = await _agent_answer(session, row)
         odata_after = _entry_signature(row.mcp_servers, row.enabled)
     _push_agents_to_register()
     # `reloaded` / `reload_failed`, always present: `_reload_after_agent_change`.
@@ -2234,6 +2252,11 @@ async def api_delete_agent(
         row = await get_agent(session, agent_id)
         if row is None:
             raise HTTPException(status_code=404, detail="Agent not found")
+        # An agent_tools entry is never changed behind the admin's back,
+        # `?force=true` or not (agents/connectors/agent_links.py).
+        offering = await connectors_naming(session, row.name)
+        if offering:
+            raise HTTPException(status_code=409, detail=naming_refusal(row.name, offering))
         peers, wfs = await agent_referrers(session, row.name)
         if wfs or (peers and not force):
             hint = (
@@ -2966,6 +2989,8 @@ async def api_export() -> dict[str, Any]:
         # The InA queries likewise: a destination NAME and an identity flag,
         # the described names, no credential (`InaQuery.to_export`).
         queries = await list_ina_queries(session)
+        # The connector catalogue by slug: never a secret, `has_secret` instead.
+        connectors = await export_connectors(session)
         return {
             "version": 1,
             "orchestrator_instructions": orch,
@@ -2974,6 +2999,7 @@ async def api_export() -> dict[str, Any]:
             "workflows": workflows,
             "odata_services": [s.to_export() for s in services],
             "ina_queries": [q.to_export() for q in queries],
+            "connectors": connectors,
         }
 
 
@@ -3462,6 +3488,19 @@ async def api_import(payload: ImportPayload = Body(...)) -> dict[str, Any]:
                 if note:
                     warnings.append(note)
 
+            # The connector catalogue after the agents: an agent_tools entry
+            # names an agent the bundle may bring (agents/connectors/bundle.py).
+            connector_import = await import_connectors(
+                session, payload.connectors, replace=payload.replace,
+                principal=current_principal.get(None), errors=errors, warnings=warnings,
+            )
+            # An old bundle's `share_tools: true` (before 2.66.0) becomes an
+            # agent_tools entry by the migration's rules.
+            offered_slugs = await offer_old_sharers(
+                session, [a.name for a in payload.agents if a.shares_in_old_bundle()],
+                principal=current_principal.get(None), warnings=warnings,
+            )
+
             # Workflows last: validate_workflow_parts resolves every step's
             # agent by name against the enabled agents in this session, so
             # the agents above must already be in place.
@@ -3513,6 +3552,11 @@ async def api_import(payload: ImportPayload = Body(...)) -> dict[str, Any]:
                             f"Agent '{name}' cannot be removed by replace: it is "
                             f"{describe_referrers(peers, wfs)}"
                         )
+                        continue
+                    # An entry the import kept (or brought) still names it.
+                    offering = await connectors_naming(session, name)
+                    if offering:
+                        errors.append(naming_refusal(name, offering))
                         continue
                     await session.delete(existing_agents[name])
                     removed += 1
@@ -3580,6 +3624,8 @@ async def api_import(payload: ImportPayload = Body(...)) -> dict[str, Any]:
     build_read = bool(
         payload.agents or payload.skills or payload.orchestrator_instructions
         or removed or removed_skills
+        # An agent_tools entry moves the share_tools mirror the build reads.
+        or connector_import.agent_tools_changed or offered_slugs
     )
     if build_read and not (reload_outcome["reloaded"] or reload_outcome["reload_failed"]):
         # Agents, skills and the orchestrator instructions are what the
@@ -3623,6 +3669,14 @@ async def api_import(payload: ImportPayload = Body(...)) -> dict[str, Any]:
         "removed_ina_queries": len(removed_queries),
         "removed_ina_query_names": removed_queries,
         "ina_identity_changes": ina_identity_changes,
+        # The connector catalogue (agents/connectors/bundle.py), and the
+        # agent_tools entries made for an old bundle's `share_tools: true`.
+        "imported_connectors": len(connector_import.named),
+        "created_connectors": connector_import.created,
+        "updated_connectors": connector_import.updated,
+        "removed_connectors": len(connector_import.removed),
+        "removed_connector_slugs": connector_import.removed,
+        "offered_connectors": offered_slugs,
         # Model overrides this landscape cannot currently serve are imported
         # rather than rejected, so the operator is told about them here; so
         # is every entry of `odata_identity_changes`, as a line of text.
@@ -4523,6 +4577,11 @@ from agents.ina.admin_routes import reload_if_in_use as reload_ina_if_in_use  # 
 from agents.ina.admin_routes import router as _ina_router  # noqa: E402
 
 router.include_router(_ina_router)
+
+# The connector catalogue (/admin/api/connectors), included the same way.
+from agents.connectors.admin_routes import router as _connectors_router  # noqa: E402
+
+router.include_router(_connectors_router)
 
 from agents.model_provider_routes import router as _model_providers_router  # noqa: E402
 

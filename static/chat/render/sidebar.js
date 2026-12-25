@@ -78,6 +78,14 @@ export function createSidebar(root, handlers) {
   memoryLink.appendChild(svg('M6 3h12v18l-6-4-6 4V3z', 16));
   memoryLink.appendChild(document.createTextNode('Memory'));
   memoryLink.addEventListener('click', () => handlers.onMemory?.());
+  // Connectors: shown only when /me says `connectors: true`
+  const connectorsLink = document.createElement('a');
+  connectorsLink.className = 'sb-link sb-connectors';
+  connectorsLink.href = '#/connectors';
+  connectorsLink.hidden = true;
+  connectorsLink.appendChild(svg('M9 7V3M15 7V3M7 7h10v4a5 5 0 01-10 0V7zM12 16v5', 16));
+  connectorsLink.appendChild(document.createTextNode('Connectors'));
+  connectorsLink.addEventListener('click', () => handlers.onConnectors?.());
   // Inbox: a page of its own (/inbox), shown only when /me says `approver: true`,
   // with the number of waiting items when it is known and not zero
   const inboxLink = document.createElement('a');
@@ -92,7 +100,7 @@ export function createSidebar(root, handlers) {
   inboxLink.appendChild(inboxCount);
   const who = document.createElement('span');
   who.className = 'sb-who';
-  foot.append(agentsLink, routinesLink, memoryLink, inboxLink, who);
+  foot.append(agentsLink, routinesLink, memoryLink, connectorsLink, inboxLink, who);
 
   root.append(top, newBtn, search, list, foot);
 
@@ -361,13 +369,14 @@ export function createSidebar(root, handlers) {
     inboxCount.hidden = !waiting;
     inboxLink.setAttribute('aria-label', waiting ? `Inbox, ${waiting} waiting` : 'Inbox');
     who.textContent = state.principal || '';
-    for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines'], [memoryLink, 'memory']]) {
+    for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines'], [memoryLink, 'memory'], [connectorsLink, 'connectors']]) {
       const on = state.view === view;
       link.classList.toggle('active', on);
       if (on) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
     }
     routinesLink.hidden = state.routines !== true;
     memoryLink.hidden = state.memory !== true;
+    connectorsLink.hidden = state.connectors !== true;
     if (search.value !== state.query) search.value = state.query;
     const groups = groupConversations(filterConversations(state.conversations, state.query));
     list.replaceChildren();

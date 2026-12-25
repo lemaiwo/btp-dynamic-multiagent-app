@@ -153,6 +153,7 @@ async def test_the_default_is_a_dry_run_that_names_and_counts(dbs, capsys, caplo
         "  odata_services: insert 1 (stock), replace 0, unchanged 0, only in target 0",
         "  ina_queries: insert 0, replace 0, unchanged 0, only in target 0",
         "  model_prices: insert 0, replace 0, unchanged 0, only in target 0",
+        "  connectors: insert 0, replace 0, unchanged 0, only in target 0",
         "  ide_conventions: insert 1 (DEV), replace 0, unchanged 0, only in target 0, "
         "audited 1 (DEV)",
         "  mcp_oauth_clients: insert 1, replace 0, unchanged 0, only in target 0",
@@ -172,13 +173,13 @@ def test_what_is_copied_and_what_is_not():
     assert set(copy_script.COPIED) == {
         "agent_configs", "skill_configs", "orchestrator_config", "workflows",
         "workflow_branches", "workflow_steps", "odata_services", "ina_queries",
-        "model_prices",
+        "model_prices", "connectors",
         "ide_conventions", "mcp_oauth_clients", "mcp_oauth_tokens",
     }
     assert set(copy_script.NOT_COPIED) == set(Base.metadata.tables) - set(copy_script.COPIED)
     for name in ("job_runs", "workflow_runs", "workflow_item_runs", "workflow_step_runs",
                  "odata_audit_log", "ide_audit_log", "ide_sessions", "ide_comments",
-                 "mcp_oauth_states"):
+                 "mcp_oauth_states", "chat_user_connectors", "chat_confirmations"):
         assert name in copy_script.NOT_COPIED
 
 
@@ -290,6 +291,44 @@ async def test_the_model_price_table_goes_with_a_database_switch(dbs, capsys):
     assert (await run(capsys))[1].count("model_prices: insert 0, replace 0, unchanged 2") == 1
 
 
+async def test_the_connector_catalogue_goes_with_its_secrets_by_slug(dbs, capsys, caplog):
+    """``connectors`` is configuration (2.66.0): by slug, WITH the stored
+    client secret (this script is the one way to carry it), the id the
+    target's own (its enablement rows point at its ids); never printed."""
+    from agents.connectors import store as cs
+
+    source, target = dbs
+    secret = "MARKER-connector-secret"
+    body = {"slug": "work_mail", "type": "outlook_mail", "name": "Work mail",
+            "description": "", "enabled": True, "audience": "everyone",
+            "config": {"tenant": "00000000-0000-0000-0000-000000000000",
+                       "client_id": "11111111-2222-3333-4444-555555555555",
+                       "allow_send": False},
+            "secret": {"client_secret": secret}}
+    async with source.sessions() as s:
+        original = await cs.create_connector(s, body, principal="admin")
+    async with target.sessions() as s:
+        await cs.create_connector(s, {**body, "slug": "local_mail", "secret": None,
+                                      "enabled": False}, principal="admin")
+    with caplog.at_level(logging.DEBUG):
+        code, out, err = await run(capsys)
+    assert code == 0
+    assert ("  connectors: insert 1 (work_mail), replace 0, unchanged 0, "
+            "only in target 1 (local_mail)") in out.splitlines()
+    with caplog.at_level(logging.DEBUG):
+        code, out, err = await run(capsys, "--apply")
+    assert code == 0
+    for text in (out, err, caplog.text):
+        assert secret not in text
+    async with target.sessions() as s:
+        copied = await cs.get_connector_by_slug(s, "work_mail")
+        assert copied.id != original.id
+        assert cs.to_export(copied) == cs.to_export(original)
+        assert await cs.secret_of(s, copied.id) == {"client_secret": secret}
+        assert await cs.get_connector_by_slug(s, "local_mail") is not None
+    assert (await run(capsys))[1].count("connectors: insert 0, replace 0, unchanged 1") == 1
+
+
 async def test_ids_are_the_targets_and_children_follow_their_workflow(dbs, capsys):
     source, target = dbs
     assert (await run(capsys, "--apply"))[0] == 0
@@ -318,7 +357,7 @@ async def test_a_second_run_changes_nothing(dbs, capsys):
         code, out, _ = await run(capsys, *extra)
         assert code == 0
         lines = [line for line in out.splitlines() if ": insert " in line]
-        assert len(lines) == len(copy_script.SPECS) + len(copy_script.CHILDREN) == 12
+        assert len(lines) == len(copy_script.SPECS) + len(copy_script.CHILDREN) == 13
         assert all("insert 0, replace 0" in line for line in lines), out
     assert {a.name: a.updated_at for a in await target.all(AgentConfig)} == stamps
 

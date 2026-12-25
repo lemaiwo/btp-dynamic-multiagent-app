@@ -180,7 +180,7 @@ def _service_name(name: str) -> str:
     return name
 
 
-async def _bounded_body(request: Request, limit: int = MAX_BODY_BYTES) -> bytes:
+async def bounded_body(request: Request, limit: int = MAX_BODY_BYTES) -> bytes:
     """The raw body, at most ``limit`` bytes; 413 beyond that.
 
     The declared length is refused before a byte is read. The stream is
@@ -201,12 +201,16 @@ async def _bounded_body(request: Request, limit: int = MAX_BODY_BYTES) -> bytes:
     return b"".join(chunks)
 
 
+# The old private name, still imported by the data catalogue routes.
+_bounded_body = bounded_body
+
+
 async def _json_object(
     request: Request, limit: int = MAX_BODY_BYTES, *, empty_ok: bool = False
 ) -> dict[str, Any]:
     """The request body as a JSON object, or a 422 that says only that.
     ``empty_ok``: no body at all is ``{}`` (a route whose body is optional)."""
-    raw = await _bounded_body(request, limit)
+    raw = await bounded_body(request, limit)
     if empty_ok and not raw.strip():
         return {}
     try:

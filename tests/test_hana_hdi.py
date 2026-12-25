@@ -160,8 +160,10 @@ def test_generation_14_adds_the_cost_tables_and_appends_two_orchestrator_columns
     assert "src/model_prices.hdbtable" in FILES
     lines = [line.strip().rstrip(",")
              for line in FILES["src/orchestrator_config.hdbtable"].splitlines()[1:-1]]
-    assert lines[-3:] == ["capacity_unit_price BIGINT", "prices_updated_at TIMESTAMP",
-                          "PRIMARY KEY (id)"]
+    # Generation 22 appends connectors_migrated_at after these two.
+    at = lines.index("capacity_unit_price BIGINT")
+    assert lines[at + 1] == "prices_updated_at TIMESTAMP"
+    assert lines[-1] == "PRIMARY KEY (id)"
 
 
 def test_generation_18_appends_kind_and_answer_to_workflow_approvals():
@@ -222,7 +224,7 @@ def test_generation_21_adds_agent_memory():
     """Agent memory (2.65.0): ``agent_configs.chat_memory`` appended (HDI
     alters the table in place, on for the rows already there) and two new
     tables; nothing undeployed."""
-    assert GEN == 21
+    assert GEN >= 21
     assert 21 in hana_hdi.load_history()
     assert _columns("agent_configs")[-3:] == [
         "channel_safe INTEGER DEFAULT '0' NOT NULL",
@@ -237,6 +239,34 @@ def test_generation_21_adds_agent_memory():
     assert FILES["src/ix_chat_memory_notes_scope.hdbindex"] == (
         "INDEX ix_chat_memory_notes_scope ON chat_memory_notes (principal, scope)\n")
 
+
+def test_generation_22_adds_the_connector_library():
+    """Connector library (2.66.0): three new tables (the admin's catalogue,
+    the users' enablement, the confirmations) and three nullable columns
+    appended (HDI alters those tables in place); nothing undeployed."""
+    assert GEN == 22
+    assert 22 in hana_hdi.load_history()
+    connectors = _columns("connectors")
+    for line in ("id NVARCHAR(36) NOT NULL", "slug NVARCHAR(32) NOT NULL",
+                 "type NVARCHAR(32) NOT NULL", "name NVARCHAR(120) NOT NULL",
+                 "description NVARCHAR(500) DEFAULT '' NOT NULL", "config_json NCLOB NOT NULL",
+                 "secret_json NCLOB", "enabled INTEGER DEFAULT '0' NOT NULL",
+                 "audience NVARCHAR(16) DEFAULT 'everyone' NOT NULL"):
+        assert line in connectors, line
+    assert FILES["src/uq_connectors_slug.hdbindex"] == (
+        "UNIQUE INDEX uq_connectors_slug ON connectors (slug)\n")
+    assert FILES["src/uq_chat_user_connectors.hdbindex"] == (
+        "UNIQUE INDEX uq_chat_user_connectors ON chat_user_connectors "
+        "(principal, connector_id)\n")
+    confirmations = _columns("chat_confirmations")
+    for line in ("args_json NCLOB NOT NULL", "digest NVARCHAR(64) NOT NULL",
+                 "status NVARCHAR(16) DEFAULT 'pending' NOT NULL",
+                 "expires_at TIMESTAMP NOT NULL", "reported INTEGER DEFAULT '0' NOT NULL"):
+        assert line in confirmations, line
+    assert _columns("mcp_oauth_tokens")[-2:] == ["account_label NVARCHAR(255)", "PRIMARY KEY (id)"]
+    assert _columns("chat_user_agents")[-2:] == ["connectors_json NCLOB", "PRIMARY KEY (id)"]
+    assert _columns("orchestrator_config")[-2:] == [
+        "connectors_migrated_at TIMESTAMP", "PRIMARY KEY (id)"]
 
 def test_a_unique_constraint_and_a_partial_index_are_plain_unique_indexes():
     assert FILES["src/uq_agent_configs_name.hdbindex"] == (

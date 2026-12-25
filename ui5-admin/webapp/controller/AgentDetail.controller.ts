@@ -45,7 +45,6 @@ const EMPTY_AGENT: AgentInput = {
     enabled: true,
     expose_chat: true,
     tier: "basic",
-    share_tools: false,
     channel_safe: false,
     chat_memory: true,
     expose_api: false,
@@ -122,6 +121,8 @@ export default class AgentDetail extends BaseController {
             availableAgents: [],
             availableModels: [],
             errors: {},
+            // The connectors that offer this agent's tools (`offered_as`), read-only.
+            offeredAs: [],
             // --- invoke API --- The panel's text fields; /data carries
             // expose_invoke, Save builds result_schema and invoke_limits.
             invoke: invokeSettings.toForm(null, null),
@@ -207,6 +208,7 @@ export default class AgentDetail extends BaseController {
                 model.setProperty("/runs", []);
                 model.setProperty("/runsCount", runsCountLabel(0));
                 model.setProperty("/data", JSON.parse(JSON.stringify(EMPTY_AGENT)) as AgentInput);
+                model.setProperty("/offeredAs", []);
                 this.setInvokeForm(null, null);
                 model.setProperty("/title", this.text("newAgent"));
                 // Otherwise a credential table left over from whichever agent was
@@ -254,8 +256,6 @@ export default class AgentDetail extends BaseController {
                 expose_chat: agent.expose_chat,
                 // An older server sends no tier: basic.
                 tier: agent.tier === "advanced" ? "advanced" : "basic",
-                // An older server sends no share_tools: off.
-                share_tools: agent.share_tools === true,
                 // An older server sends no channel_safe: off.
                 channel_safe: agent.channel_safe === true,
                 // An older server sends no chat_memory: on (the default).
@@ -278,6 +278,9 @@ export default class AgentDetail extends BaseController {
             } as AgentInput);
             this.setInvokeForm(agent.result_schema, agent.invoke_limits);
             model.setProperty("/title", agent.name);
+            // Read-only: the server derives it, and the form never sends it.
+            model.setProperty("/offeredAs", (agent.offered_as ?? [])
+                .filter((slug) => typeof slug === "string").map((slug) => ({ slug })));
             // A copy: the form edits its own list, never this one.
             this.storedServers = JSON.parse(JSON.stringify(agent.mcp_servers ?? [])) as McpServer[];
             this.storedName = agent.name;
@@ -1145,7 +1148,6 @@ export default class AgentDetail extends BaseController {
         toSave.expose_joule = data.expose_joule === true;
         // Always sent: an absent key keeps what is stored on the server.
         toSave.tier = data.tier === "advanced" ? "advanced" : "basic";
-        toSave.share_tools = data.share_tools === true;
         toSave.channel_safe = data.channel_safe === true;
         toSave.chat_memory = data.chat_memory !== false;
         toSave.result_schema = invoke.result_schema;
@@ -1251,12 +1253,6 @@ export default class AgentDetail extends BaseController {
             }
         });
 
-        // --- share_tools --- refused for an agent that approves pull
-        // requests: the Switch has no value state, so the message is shown
-        // in a strip under it.
-        if (fieldErrors.share_tools) {
-            errors.share_tools = fieldErrors.share_tools;
-        }
         // --- expose_joule --- same: a Switch has no value state, the
         // server's text shows in a strip under it.
         if (fieldErrors.expose_joule) {
@@ -1477,6 +1473,15 @@ export default class AgentDetail extends BaseController {
             .getBindingContext("agent")?.getObject() as WhereUsedWorkflow | undefined;
         if (workflow) {
             this.getRouter().navTo("workflowDetail", { workflowId: String(workflow.id) });
+        }
+    }
+
+    /** A connector that offers this agent's tools, by its slug. */
+    public onOpenConnector(event: Event): void {
+        const entry = (event.getSource() as Control)
+            .getBindingContext("agent")?.getObject() as { slug: string } | undefined;
+        if (entry) {
+            this.getRouter().navTo("connectorDetail", { slug: entry.slug });
         }
     }
 

@@ -12,10 +12,14 @@ It copies configuration, not history:
 * copied -- ``agent_configs`` (every column), ``skill_configs``, the
   orchestrator row, ``workflows`` with their branches and steps,
   ``odata_services``, ``ina_queries``, ``model_prices`` (the admin's rates;
-  the CU price is a column of the orchestrator row), ``ide_conventions``,
+  the CU price is a column of the orchestrator row), ``connectors`` (the
+  connector catalogue by slug, WITH its stored client secrets, as the
+  agents' secrets; the id is the target's own), ``ide_conventions``,
   ``mcp_oauth_clients``, ``mcp_oauth_tokens``;
 * not copied -- job and workflow runs, the OData and IDE audit logs, IDE
-  sessions and everything below them, pending OAuth flow states.
+  sessions and everything below them, pending OAuth flow states, the web
+  chat's tables (users' connector enablement and confirmations among them:
+  users enable their connectors again on the target).
 
 Rows are matched by their natural key (an agent by name, a token by user and
 server, ...), never by integer id: ids are assigned by the target, and the
@@ -172,6 +176,7 @@ SPECS = (
     Spec("odata_services", ("name",)),
     Spec("ina_queries", ("name",)),
     Spec("model_prices", ("model",)),
+    Spec("connectors", ("slug",)),
     Spec("ide_conventions", ("target",)),
     Spec("mcp_oauth_clients", ("server_key",), named=False),
     Spec("mcp_oauth_tokens", ("user_id", "server_key"), named=False),
@@ -181,6 +186,9 @@ CHILDREN = (
     ("workflow_branches", ("key",)),
     ("workflow_steps", ("branch_key", "position")),
 )
+# Ids that are not integers but still the target's own: a connector's uuid
+# (the target's enablement rows and confirmations point at its own ids).
+OWN_IDS = {"connectors": ("id",)}
 COPIED = tuple(spec.table for spec in SPECS) + tuple(name for name, _ in CHILDREN)
 NOT_COPIED = tuple(sorted(set(TABLES) - set(COPIED)))
 
@@ -275,7 +283,7 @@ async def _copy_table(
     source: AsyncConnection, target: AsyncConnection, spec: Spec, *, apply: bool
 ) -> TablePlan:
     table = TABLES[spec.table]
-    skip = _generated_id(table)
+    skip = _generated_id(table) + OWN_IDS.get(spec.table, ())
     plan = TablePlan(spec.table, spec.named, only_in_target=[])
     existing = {
         tuple(row[name] for name in spec.key): row for row in await _rows(target, table, skip)

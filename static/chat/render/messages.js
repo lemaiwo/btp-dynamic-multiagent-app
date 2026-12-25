@@ -6,6 +6,7 @@
 import { renderMarkdown } from './markdown.js';
 import { fileCards } from './files.js';
 import { activityStrip, memoryLines } from './activity.js';
+import { updateConnectSlot } from './confirmCard.js';
 import { usagePart } from '../state.js';
 import { countText, formatElapsed, formatTokens } from '../util.js';
 
@@ -80,13 +81,16 @@ function buildAssistant() {
   activity.className = 'activity-slot';
   const body = document.createElement('div');
   body.className = 'md body';
+  const connect = document.createElement('div');
+  connect.className = 'connect-slot';
+  connect.hidden = true;
   const files = document.createElement('div');
   files.className = 'files-slot';
   const error = document.createElement('div');
   error.className = 'error-slot';
   const usage = document.createElement('div');
   usage.className = 'usage-slot';
-  art.append(activity, body, files, error, usage);
+  art.append(activity, body, connect, files, error, usage);
   return art;
 }
 
@@ -139,7 +143,7 @@ export function updateAnswer(el, message, live, agentName = 'Agents', opts = {})
   updateAssistant(el, message, live, agentName, opts);
 }
 
-function updateAssistant(el, message, live, agentName = 'Agents', { onOpenFile = null, onOpenCode = null } = {}) {
+function updateAssistant(el, message, live, agentName = 'Agents', { onOpenFile = null, onOpenCode = null, conversationId = null } = {}) {
   el.dataset.id = message.id;
   const running = message.status === 'running';
   el.classList.toggle('running', running);
@@ -170,6 +174,10 @@ function updateAssistant(el, message, live, agentName = 'Agents', { onOpenFile =
     body.classList.toggle('streaming', running && !!text);
     body.hidden = !text;
   }
+
+  // connectors: a sign-in notice per connector, a confirmation card per request (a channel's answer has no slot)
+  const connect = el.querySelector('.connect-slot');
+  if (connect) updateConnectSlot(connect, message, { conversationId });
 
   const files = generatedFiles(message);
   const fsig = files.map((f) => f.id).join(',');
@@ -262,7 +270,7 @@ export function createMessageList(container, { onOpenFile = null, onOpenCode = n
         el = m.role === 'user' ? buildUser(m) : buildAssistant();
         nodes.set(m.id, el);
       }
-      if (m.role === 'assistant') updateAssistant(el, m, live, agentName || 'Agents', { onOpenFile, onOpenCode: openCode });
+      if (m.role === 'assistant') updateAssistant(el, m, live, agentName || 'Agents', { onOpenFile, onOpenCode: openCode, conversationId: conversation?.id ?? null });
       else updateUser(el, m, excluded, onOpenFile);
       const next = cursor ? cursor.nextSibling : container.firstChild;
       if (next !== el) container.insertBefore(el, next);

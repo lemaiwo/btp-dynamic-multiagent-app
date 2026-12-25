@@ -61,6 +61,9 @@ AGENTS = "/admin/api/agents"
 READ_TOOLS = {"list_systems", "list_checks", "run_check", "export_result"}
 
 SHARE_RULE = "share_tools: an agent with a builtin:hana entry cannot share its tools"
+# Since the connector library (2.66.0) sharing is an agent_tools connector,
+# which refuses an agent with a builtin:hana entry.
+CONNECTOR_RULE = "an agent offered as a connector may not hold a builtin:hana entry"
 INVOKE_RULE = "expose_invoke: must be false for an agent with a builtin:hana entry"
 CHAT_RULE = "tier: must be advanced for a chat-exposed agent with a builtin:hana entry"
 PEER_RULE = "an agent with a builtin:hana entry may not be a peer"
@@ -82,10 +85,19 @@ def _said(exc: ValidationError) -> str:
 
 
 async def _wipe() -> None:
-    from agents.db import AgentConfig, SessionLocal, SkillConfig, init_db
+    from agents.db import (
+        AgentConfig,
+        ChatUserConnector,
+        Connector,
+        SessionLocal,
+        SkillConfig,
+        init_db,
+    )
 
     await init_db()
     async with SessionLocal() as s:
+        await s.execute(delete(ChatUserConnector))
+        await s.execute(delete(Connector))
         await s.execute(delete(AgentConfig))
         await s.execute(delete(SkillConfig))
         await s.commit()
@@ -127,14 +139,14 @@ def test_the_messages_name_the_entry_not_allow_select():
 
 @pytest.mark.parametrize("block", BLOCKS)
 @pytest.mark.parametrize("url", [URL, "Builtin:HANA", " builtin:hana/ "])
-def test_r1_the_gate_refuses_sharing_for_any_hana_entry(block, url):
+def test_r1_the_gate_ignores_share_tools_for_any_hana_entry(block, url):
+    """``share_tools`` is accepted and ignored since 2.66.0: what shares is an
+    ``agent_tools`` connector, which refuses such an agent (below)."""
     from agents.admin import AgentPayload
 
-    with pytest.raises(ValidationError) as refused:
-        AgentPayload.model_validate(body("dba", entry(block, url), expose_chat=False,
-                                         share_tools=True))
-    said = _said(refused.value)
-    assert SHARE_RULE in said and '"share_tools"' in said and DEST not in said
+    payload = AgentPayload.model_validate(body("dba", entry(block, url), expose_chat=False,
+                                               share_tools=True))
+    assert payload.share_tools_kwargs() == {}
 
 
 @pytest.mark.parametrize("block", BLOCKS)
@@ -192,28 +204,30 @@ def test_the_seed_hana_monitor_still_passes():
 
 # --- the API -------------------------------------------------------------------
 
-async def test_r1_the_api_refuses_sharing_on_create_and_update(client):
+async def test_r1_the_api_never_shares_a_hana_agent(client):
+    """The payload's ``share_tools`` is ignored; offering the agent as a
+    connector is refused, and an offered agent cannot get a hana entry."""
     r = await client.post(AGENTS, json=body("dba", entry(READING), expose_chat=False,
                                             share_tools=True))
-    assert r.status_code == 422 and SHARE_RULE in r.text and DEST not in r.text
-    assert await _names() == []
-    r = await client.post(AGENTS, json=body("dba", entry(READING), expose_chat=False))
+    assert r.status_code == 201 and r.json()["share_tools"] is False
+    offer = {"slug": "dba", "type": "agent_tools", "name": "DBA", "description": "",
+             "enabled": True, "audience": "everyone", "config": {"agent": "dba"}}
+    r = await client.post("/admin/api/connectors", json=offer)
+    assert r.status_code == 422 and CONNECTOR_RULE in r.text and DEST not in r.text
+    r = await client.post(AGENTS, json=body("lender", NOTES, expose_chat=False))
     assert r.status_code == 201, r.text
-    dba_id = r.json()["id"]
-    r = await client.put(f"{AGENTS}/{dba_id}",
-                         json=body("dba", entry(READING), expose_chat=False,
-                                   share_tools=True))
-    assert r.status_code == 422 and SHARE_RULE in r.text
-    # A sharing agent that is given a hana entry.
-    r = await client.post(AGENTS, json=body("lender", NOTES, expose_chat=False,
-                                            share_tools=True))
+    lender_id = r.json()["id"]
+    r = await client.post("/admin/api/connectors", json={
+        **offer, "slug": "lender", "config": {"agent": "lender"}})
     assert r.status_code == 201, r.text
-    r = await client.put(f"{AGENTS}/{r.json()['id']}",
+    connector_id = r.json()["id"]
+    r = await client.put(f"{AGENTS}/{lender_id}",
                          json=body("lender", NOTES, entry(READING), expose_chat=False))
-    assert r.status_code == 422 and SHARE_RULE in r.text
+    assert r.status_code == 422 and CONNECTOR_RULE in r.text and DEST not in r.text
     listed = {a["name"]: a for a in (await client.get(AGENTS)).json()}
-    assert listed["dba"]["share_tools"] is False
+    assert listed["dba"]["share_tools"] is False and listed["lender"]["share_tools"] is True
     assert len(listed["lender"]["mcp_servers"]) == 1
+    assert (await client.delete(f"/admin/api/connectors/{connector_id}")).status_code == 204
 
 
 @pytest.mark.parametrize("block", BLOCKS)
@@ -360,8 +374,6 @@ async def test_an_import_is_held_to_the_rules_whatever_the_order(client, block):
         assert PEER_RULE in r.text
         assert await _names() == []
     for bad, rule in ((body("dba", entry(block)), CHAT_RULE),
-                      (body("dba", entry(block), expose_chat=False, share_tools=True),
-                       SHARE_RULE),
                       (body("dba", entry(block), expose_chat=False,
                             expose_invoke=True, api_slug="dba"), INVOKE_RULE)):
         r = await client.post("/admin/api/import", json={"agents": [bad]})
@@ -369,6 +381,13 @@ async def test_an_import_is_held_to_the_rules_whatever_the_order(client, block):
     r = await client.post("/admin/api/import", json={"agents": [dba, body("helper", NOTES)]})
     assert r.status_code == 200, r.text
     assert await _names() == ["dba", "helper"]
+    # An old bundle's share_tools makes a connector that stays switched off.
+    r = await client.post("/admin/api/import", json={"agents": [
+        body("dba", entry(block), expose_chat=False, share_tools=True)]})
+    assert r.status_code == 200, r.text
+    assert any(CONNECTOR_RULE in w for w in r.json()["warnings"])
+    listed = {a["name"]: a for a in (await client.get(AGENTS)).json()}
+    assert listed["dba"]["share_tools"] is False
 
 
 async def test_an_import_may_drop_the_peer_and_add_the_entry_in_one_bundle(client):
@@ -625,8 +644,7 @@ async def test_the_reach_rules_hold_with_allow_select_all(client):
 
     for patch, rule in (({"expose_invoke": True, "api_slug": "dba", "expose_chat": False},
                          INVOKE_RULE),
-                        ({"tier": "basic"}, CHAT_RULE),
-                        ({"expose_chat": False, "share_tools": True}, SHARE_RULE)):
+                        ({"tier": "basic"}, CHAT_RULE)):
         refusals = []
         for block in (SELECTING, WIDE):
             with pytest.raises(ValidationError) as refused:

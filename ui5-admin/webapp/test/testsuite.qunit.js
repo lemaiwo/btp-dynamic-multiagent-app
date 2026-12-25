@@ -29,6 +29,7 @@ sap.ui.define(function () {
             "unit/modelPrices": { title: "Unit: modelPrices, the model prices of the Settings page" },
             "unit/costMonths": { title: "Unit: costMonths, the AI Core cost per month of the Settings page" },
             "unit/inaQueries": { title: "Unit: inaQueries, the analytical queries pages" },
+            "unit/connectors": { title: "Unit: connectors, the connector catalogue pages" },
             "unit/odataEntry": { title: "Unit: odataEntry, the agent's OData services entry" },
             "unit/inaEntry": { title: "Unit: inaEntry, the agent's analytical queries entry" },
             "unit/reconcileEntry": { title: "Unit: reconcileEntry, the migration reconciliation entry" },

@@ -102,6 +102,12 @@ What it serves:
   text, a tool and a hand-off to ``@entitlement-analyst``, whose mention waits
   for the requesting person's confirmation)
 
+- connectors (``docs/plans/2026-12-23-connector-library.md``, "API contract"):
+  ``GET /me`` carries ``connectors`` (false with ``--no-connectors``, which also
+  answers 404 on the routes); ``/my/connectors``, the sign-in window and
+  ``/conversations/{id}/confirmations`` are served by
+  ``webchat_fake_connectors.py``; a turn whose text holds "mail", "meeting" or
+  "expired" answers with a sign-in notice or a confirmation card.
 - agent memory (``docs/plans/2026-12-22-agent-memory.md``, "API contract"):
   ``GET /me`` carries ``memory`` (false with ``--no-memory``, which also answers
   404 on the routes); every ``/my/memory`` route is served by
@@ -146,6 +152,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from webchat_fake_channels import ChannelFake  # noqa: E402
+from webchat_fake_connectors import ConnectorFake  # noqa: E402
 from webchat_fake_memory import MemoryFake  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -620,7 +627,7 @@ class Store:
         row = self.my_agents.get(aid) if aid else None
         new = {"id": row["id"] if row else str(uuid.uuid4()), "name": body["name"], "description": body.get("description") or "",
                "instructions": body["instructions"], "skills": list(body.get("skills") or []), "consults": list(body.get("consults") or []),
-               "tools": list(body.get("tools") or []),
+               "tools": list(body.get("tools") or []), "connectors": body.get("connectors"),
                "model": body.get("model"), "deep": body.get("deep") is True,
                "created_at": row["created_at"] if row else t, "updated_at": t}
         self.my_agents[new["id"]] = new
@@ -644,6 +651,7 @@ class Store:
     def agent_out(self, a: dict) -> dict:
         return {"id": a["id"], "ref": f"mine:{a['id']}", "name": a["name"], "description": a["description"], "instructions": a["instructions"],
                 "skills": a["skills"], "consults": a["consults"], "tools": list(a.get("tools") or []),
+                "connectors": a.get("connectors"),
                 "model": a["model"], "deep": a.get("deep") is True,
                 "tier": self.tier_of(a), "created_at": utc(a["created_at"]),
                 "updated_at": utc(a["updated_at"]), "source": "mine", "readonly": False}
@@ -847,6 +855,8 @@ class Store:
         tools += [{"kind": "delegate", "name": f"delegate_to_{t.replace('-', '_')}", "agent": t} for t in targets]
         if MEMORY_ON and MEMORY.enabled:
             tools += [{"kind": "memory", "name": n} for n in ("memory_list", "memory_read", "memory_save", "memory_delete")]
+        if CONNECTORS.on and agent["kind"] != "admin":
+            tools += CONNECTORS.context_tools()
         return {
             "agent": agent,
             "access": access,
@@ -979,7 +989,7 @@ def text_ok(v, *, min_len: int, max_len: int, one_line: bool = False) -> str | N
     return None
 
 
-AGENT_KEYS = {"name", "description", "instructions", "skills", "consults", "tools", "model", "deep"}
+AGENT_KEYS = {"name", "description", "instructions", "skills", "consults", "tools", "model", "deep", "connectors"}
 SKILL_KEYS = {"name", "description", "content"}
 
 
@@ -1065,6 +1075,7 @@ def check_agent(body: dict, *, my_skill_names: set[str], dropping: bool = False)
             else:
                 errors.append(("tools", "not_a_tool_source", i))
         body["tools"] = kept
+    CONNECTORS.check_agent(body, errors)
     model = body.get("model")
     if model is not None and model not in {m["id"] for m in MODELS}:
         if dropping:
@@ -1237,6 +1248,9 @@ class Handler(BaseHTTPRequestHandler):
         # /files/{id} is a plain navigation (a Download link): no AJAX header required there.
         if parts[:1] == ["files"] and method == "GET" and len(parts) == 2:
             return self.get_file(parts[1], query)
+        # a connector's sign-in is a window (a navigation), not an AJAX call
+        if parts[:2] == ["my", "connectors"] and len(parts) == 4 and parts[3] == "sign-in" and method == "GET":
+            return CONNECTORS.sign_in_page(self, parts[2])
         if not self.ajax():
             return
         if parts[:1] == ["files"] and len(parts) == 3 and parts[2] == "preview" and method == "GET":
@@ -1250,7 +1264,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"principal": PRINCIPAL, "models": MODELS, "app_name": APP_NAME,
                                         "developer": DEVELOPER, "access_default": "basic", "tiers": list(TIERS),
                                         "routines": ROUTINES, "max_routines": 5, "approver": APPROVER,
-                                        "channels": CHANNELS_ON, "memory": MEMORY_ON,
+                                        "channels": CHANNELS_ON, "memory": MEMORY_ON, "connectors": CONNECTORS.on,
                                         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_files": MAX_FILES,
                                                    "media_types": MEDIA_TYPES}})
         if parts == ["catalog"] and method == "GET":
@@ -1312,7 +1326,8 @@ class Handler(BaseHTTPRequestHandler):
             if len(parts) == 2:
                 if method == "GET":
                     with STORE.lock:
-                        return self.send_json(200, STORE.conv_detail(conv))
+                        detail = STORE.conv_detail(conv)
+                    return self.send_json(200, CONNECTORS.resolve_parts(detail))
                 if method == "PATCH":
                     data = self.json_body()
                     with STORE.lock:
@@ -1362,6 +1377,8 @@ class Handler(BaseHTTPRequestHandler):
             action = parts[2]
             if action == "messages" and method == "POST":
                 return self.post_message(conv)
+            if action == "confirmations":
+                return CONNECTORS.handle_confirm(self, method, cid, parts[3:])
             if action == "cancel" and method == "POST":
                 with STORE.lock:
                     running = conv["status"] == "running"
@@ -1405,6 +1422,8 @@ class Handler(BaseHTTPRequestHandler):
                 "Cache-Control": "private, no-store"})
         if parts == ["import"] and method == "POST":
             return self.import_bundle()
+        if parts[:1] == ["connectors"]:
+            return CONNECTORS.handle_my(self, method, parts[1:])
         if parts[:1] == ["memory"]:
             if not MEMORY_ON:
                 return self.detail(404, "Not Found")
@@ -1731,6 +1750,19 @@ class Handler(BaseHTTPRequestHandler):
             nap(0.9)
             if canceled():
                 return
+            if CONNECTORS.on and CONNECTORS.wants(text):
+                # connectors: a sign-in notice, or a confirmation card (stored as {type, id})
+                for ev, data in CONNECTORS.turn(text, cid):
+                    if ev == "text":
+                        text_part(data)
+                    elif ev == "note":
+                        note(data)
+                    else:
+                        parts.append({"type": "confirm", "id": data["id"]} if ev == "confirm" else {"type": ev, **data})
+                        emit(ev, data)
+                    nap(0.4)
+                finish("done")
+                return
             if "remember" in text.lower() and MEMORY_ON and MEMORY.enabled:
                 # agent memory: the agent saves a note and the turn shows it
                 scope = "shared" if "about me" in text.lower() else memory_scope_of(conv)
@@ -1907,6 +1939,7 @@ def memory_resolve(scope: str) -> tuple[str, str | None, bool, bool]:
 
 
 MEMORY = MemoryFake(resolve=memory_resolve)
+CONNECTORS = ConnectorFake(developer=DEVELOPER)
 
 
 def make_channels() -> ChannelFake:
@@ -1915,7 +1948,7 @@ def make_channels() -> ChannelFake:
 
 
 def main(argv=None) -> int:
-    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER, CHANNELS_ON, CHANNELS, MEMORY_ON
+    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER, CHANNELS_ON, CHANNELS, MEMORY_ON, CONNECTORS
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=7935)
     ap.add_argument("--host", default="127.0.0.1")
@@ -1927,6 +1960,7 @@ def main(argv=None) -> int:
     ap.add_argument("--not-approver", action="store_true", help="no Agent Approver role: /me says approver false, the inbox count answers 403")
     ap.add_argument("--no-channels", action="store_true", help="team channels off: /me says channels false, the routes answer 404")
     ap.add_argument("--no-memory", action="store_true", help="agent memory off: /me says memory false, the routes answer 404")
+    ap.add_argument("--no-connectors", action="store_true", help="CHAT_CONNECTORS=0: /me says connectors false, the routes answer 404")
     args = ap.parse_args(argv)
     MEMORY_ON = not args.no_memory
     CHANNELS_ON = not args.no_channels
@@ -1939,6 +1973,7 @@ def main(argv=None) -> int:
         DEVELOPER = False
         STORE.__init__()  # re-seed without the developer-only rows
     CHANNELS = make_channels()
+    CONNECTORS = ConnectorFake(developer=DEVELOPER, on=not args.no_connectors)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"webchat fake server on http://{args.host}:{args.port}/chat", flush=True)

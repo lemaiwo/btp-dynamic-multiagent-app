@@ -64,6 +64,7 @@ from sqlalchemy import select, update
 
 from agents import model_prices, model_usage_store
 from agents.access import BASIC, agent_allowed, is_admin, tier_of
+from agents.connectors import turn as connector_turn
 from agents.data_catalog.scope import allowed_sources_of
 from agents.data_catalog.tool import TOOL_NAMES as DATA_CATALOG_TOOL_NAMES
 from agents.db import (
@@ -457,9 +458,8 @@ async def describe(conv: ChatConversation, principal: str,
                           for n in DATA_CATALOG_TOOL_NAMES]
         else:
             mine = target.user_row
-            sources = {r.name: r for r in rows if user_agents.shares_tools(r)}
             agent = {"ref": conv.agent_ref, "name": mine.name, "kind": "mine",
-                     "tier": user_agents.personal_tier(mine, usable, sources)}
+                     "tier": user_agents.personal_tier(mine, usable)}
             text, visible = mine.instructions or "", True
             checked = await run.personal_model_name(mine.model_name, conv.model_name)
             model_id = checked or run.catalog.default_name()
@@ -486,13 +486,16 @@ async def describe(conv: ChatConversation, principal: str,
             tools += [{"kind": "delegate", "name": delegation_tool_name(n), "agent": n}
                       for n in user_agents.consult_names(mine)
                       if n in usable and agent_allowed(usable[n], access)]
-            # The shared tool sets of the next turn (addendum (g)): one entry
-            # per connector label of each source that still shares.
-            tools += [{"kind": "connector", "name": label, "agent": n}
-                      for n in user_agents.tool_names(mine)
-                      if n in sources and agent_allowed(sources[n], access)
-                      for label in user_agents.connector_labels(sources[n])]
+            # Its tools are the turn's connectors (listed below), never the
+            # old tool sources of addendum (g).
         memory_texts = await _memory(db, conv, principal, target, tools)
+        # The user's connectors of the next turn (orchestrator, personal agent).
+        if getattr(conv, "kind", store.CHAT) == store.CHAT and not isinstance(target, str):
+            build = (getattr(run.registry, "build", None)
+                     if getattr(run.registry, "loaded", False) else None)
+            items, block = await connector_turn.context_items(principal, access, target, build)
+            tools += items
+            memory_texts += [block] if block else []
         turns = await _stored_turns(db, conv.id)
         files = (await db.execute(
             select(ChatFile.id, ChatFile.message_id, ChatFile.name, ChatFile.media_type,

@@ -170,8 +170,8 @@ async def test_agent_crud_and_shape(client):
                 {"scope": "mine", "name": "TONE"}],
         consults=["btp-admin", "btp-admin"])
     assert set(made) == {"id", "ref", "name", "description", "instructions", "skills", "consults",
-                         "tools", "model", "deep", "tier", "created_at", "updated_at", "source",
-                         "readonly"}
+                         "tools", "connectors", "model", "deep", "tier", "created_at",
+                         "updated_at", "source", "readonly"}
     assert made["ref"] == f"mine:{made['id']}"
     assert made["description"] == "Writes things"
     assert made["instructions"] == "Write.\nWell.\tOK"

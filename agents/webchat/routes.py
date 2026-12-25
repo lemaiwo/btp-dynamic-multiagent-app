@@ -27,6 +27,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from agents.access import BASIC, TIERS, caller_is_developer, is_approver
 from agents.auth import current_claims, current_principal, require_user
+from agents.connectors import signin as connector_signin
+from agents.connectors import user_routes as connector_routes
 from agents.db import SessionLocal
 from agents.multipart_form import FormRefused
 from agents.webchat import (
@@ -163,6 +165,8 @@ async def me() -> dict[str, Any]:
         "channels": True,
         # Agent memory (agents/webchat/memory_routes.py).
         "memory": memory_store.memory_enabled_feature(),
+        # The connector library (agents/connectors/user_routes.py).
+        "connectors": connector_signin.connectors_enabled(),
     }
 
 
@@ -406,3 +410,7 @@ async def preview_response(row: Any, inline_url: str | None = None) -> JSONRespo
     if inline_url is not None and body.get("kind") == "inline":
         body = {**body, "url": inline_url}
     return JSONResponse(content=body, headers=no_store)
+
+
+# /chat/api/my/connectors (the connector library).
+router.include_router(connector_routes.router)

@@ -35,6 +35,7 @@ from agents.db import (
     ChatChannelInvite,
     ChatChannelMember,
     ChatChannelMention,
+    ChatConfirmation,
     ChatConversation,
     ChatFile,
     ChatMessage,
@@ -206,9 +207,12 @@ async def update_conversation(
 
 async def delete_children(db: AsyncSession, ids: list[str]) -> None:
     """The rows of every child table of these conversations, the team
-    channels' included (the retention purge reaches channels too)."""
+    channels' included (the retention purge reaches channels too), and the
+    connector confirmations: their record of what was sent goes with the
+    conversation."""
     for model in (ReconcileRun, ChatFile, ChatMessage, ChatChannelMention,
-                  ChatChannelInvite, ChatChannelAgent, ChatChannelMember):
+                  ChatChannelInvite, ChatChannelAgent, ChatChannelMember,
+                  ChatConfirmation):
         await db.execute(
             delete(model).where(model.conversation_id.in_(ids))
             .execution_options(synchronize_session=False)
@@ -327,8 +331,28 @@ async def conversation_detail(db: AsyncSession, conv: ChatConversation,
         by_message.setdefault(row.message_id, []).append(file_out(row))
     out = conversation_out(conv, agent_name)
     out["messages"] = [message_out(m, by_message.get(m.id, [])) for m in messages]
+    await _resolve_confirm_parts(db, conv, out["messages"])
     out["usage"] = conversation_usage(out["messages"])
     return out
+
+
+async def _resolve_confirm_parts(db: AsyncSession, conv: ChatConversation,
+                                 messages: list[dict[str, Any]]) -> None:
+    """Each stored ``confirm`` part (``{type, id}``) is answered with the
+    current card of its request, ``card: null`` when there is none: one
+    query for the conversation, and only when it holds such a part."""
+    confirm_parts = [part for msg in messages for part in msg["parts"]
+                     if isinstance(part, dict) and part.get("type") == "confirm"]
+    if not confirm_parts:
+        return
+    from agents.connectors import confirmations
+
+    cards = await confirmations.cards_for(db, conv.id, conv.principal)
+    for part in confirm_parts:
+        ref = part.get("id")
+        part.clear()
+        part.update({"type": "confirm", "id": ref,
+                     "card": cards.get(ref) if isinstance(ref, str) else None})
 
 
 _USAGE_KEYS = ("input_tokens", "output_tokens", "total_tokens", "requests")
