@@ -31,8 +31,21 @@ read in a transaction that is rolled back (``agents.connectors.migration.
 plan_migration`` sends no writing statement). The same text is what the
 migration logs as one WARNING per disabled entry when it runs.
 
-A failure prints its class, never the driver's text. Exit code 0, or 1 on a
-failure.
+On SAP HANA the tables are looked for in the connection's CURRENT_SCHEMA
+(the HDI container's schema), not in the runtime user's own schema, which is
+where sqlalchemy-hana's inspector looks by default.
+
+A failure prints the step it failed in (a fixed text such as "while reading
+the schema") and the error's class, never the driver's text, a table, a
+schema, a user or a host. Exit code 0, or 1 on a failure.
+
+Running it as a task of a copy of the app (the steps that worked on a
+landscape): push the copy from a clean ``git archive`` of the commit, never
+from a working folder (which has no ``.cfignore`` and would upload local
+files); ``cf push --no-start`` builds no droplet, so stage the package and
+set the droplet (``cf stage-package``, ``cf set-droplet``) before
+``cf run-task``; and give the task more disk than the default
+(``-k 2G`` was enough).
 """
 
 from __future__ import annotations
@@ -125,7 +138,15 @@ def main() -> int:
     try:
         lines = asyncio.run(report())
     except Exception as exc:  # noqa: BLE001 - the class only, never the text
-        print(f"the dry run failed ({type(exc).__name__}); nothing was written")
+        # A step of plan_migration names itself (migration.PlanFailed: a fixed
+        # step name and the class of the error, read here without importing
+        # agents, whose import needs the database binding).
+        step = getattr(exc, "step", None)
+        error_class = getattr(exc, "error_class", None)
+        if isinstance(step, str) and isinstance(error_class, str):
+            print(f"the dry run failed {step} ({error_class}); nothing was written")
+        else:
+            print(f"the dry run failed ({type(exc).__name__}); nothing was written")
         return 1
     for line in lines:
         print(line)

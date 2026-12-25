@@ -5353,15 +5353,31 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     is 2.65.0 and has neither the script nor `agents/connectors` (a task of the
     deployed app works only once 2.66.0 is deployed, where the script reports the
     database as already migrated). Two
-    options, both **unverified on a landscape**: (a) push the 2.66.0 code as a
+    options: (a) push the 2.66.0 code as a
     separate app that is never started and has no route (`cf push <app>-dryrun
     --no-start --no-route`), bind it to the SAME registry database service, run
     the script there as a task, read the task's log and delete that app; a
     never-started app still needs the bindings the import of `agents.db` requires
     (on Cloud Foundry it refuses to start without a database binding, so the
     registry service, and for HANA the `hdi-shared` container, must be bound,
-    nothing else); (b) run it from a workstation with `DATABASE_URL` (for HANA
-    also `HANA_HDI_USER` / `HANA_HDI_PASSWORD`) through a tunnel to the instance.
+    nothing else). Learned on the first landscape run of (a): push the copy from
+    a clean `git archive` of the commit, never from a working folder (it has no
+    `.cfignore` and would upload local files); `cf push --no-start` builds no
+    droplet, so run `cf stage-package` and `cf set-droplet` before `cf run-task`;
+    the task needs more disk than the default (it ran with `-k 2G`). (b) run it
+    from a workstation with `DATABASE_URL` (for HANA
+    also `HANA_HDI_USER` / `HANA_HDI_PASSWORD`) through a tunnel to the instance
+    (unverified on a landscape). **On SAP HANA** the script inspects the
+    connection's CURRENT_SCHEMA (the HDI container's schema): sqlalchemy-hana's
+    inspector looks in `CURRENT_USER`'s own schema when given none, so the first
+    landscape run on a HANA HDI registry ended `the dry run failed
+    (NoSuchTableError)` at that read (fixed after 2.66.0: `migration._schema`
+    reads `SELECT CURRENT_SCHEMA FROM DUMMY` and passes it to both inspector
+    calls; only the dry run inspects, `migrate_once` does not). Postgres has no
+    such gap (with no schema its inspector filters on `pg_table_is_visible`,
+    i.e. the `search_path`, which is `PG_SCHEMA` alone when that is set). A
+    failure line names the step (`the dry run failed while reading the schema
+    (<Class>)`), never a table, schema, user or host.
     The commands are in `docs/CONNECTORS_SETUP.md` (local). Output:
     per sharing agent one line `becomes connector "<slug>", audience <a>, enabled
     | LEFT DISABLED (<rule>)` (or `NOT OFFERED (<rule>)` when no entry can be
@@ -5657,9 +5673,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     every edit, the archive query, and Google's unbalanced-`q` answer; for `mcp`
     how the streamable-HTTP client wraps a 401 during `tools/call`, a real DCR
     registration, the BTP destination service (tests use
-    `LOCAL_DESTINATIONS_FILE`); the dry run's schema inspection on SAP HANA (an
-    HDI container) and on Postgres under `PG_SCHEMA` (tests cover SQLite only;
-    the first dry run on a landscape is the check); the opt-in Postgres and HANA
+    `LOCAL_DESTINATIONS_FILE`); the dry run on SAP HANA (an HDI container) is
+    not yet seen to succeed: its first landscape run failed at the schema read
+    (the inspector looked in the runtime user's schema), fixed by inspecting
+    CURRENT_SCHEMA and tested with a stand-in inspector only; on Postgres under
+    `PG_SCHEMA` it is unverified (tests cover SQLite); the opt-in Postgres and HANA
     suites and the HDI deploy of generation 22 were not run. `mcp_type._call`
     reaches pydantic-ai 1.72's private `server._client`, and the split between
     `tool_error` and `provider_error` of a JSON-RPC refusal relies on its
@@ -7747,8 +7765,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   the deploy and show its list to the owner** (it runs on a 2.65.0 registry and writes
   nothing; NOT as a task of the deployed 2.65.0 app, which lacks the script: push the
   2.66.0 code as a never-started app bound to the registry service and run it there,
-  or run it from a workstation with `DATABASE_URL`, see the connectors entry; both
-  unverified on a landscape). Personal data: the users' enablement rows, their sign-in tokens and mail
+  or run it from a workstation with `DATABASE_URL`, see the connectors entry; the
+  first landscape run of the copy, on a HANA HDI registry, failed at the schema read,
+  fixed after 2.66.0, see the connectors entry). Personal data: the users' enablement rows, their sign-in tokens and mail
   address (`account_label`) and, in `chat_confirmations`, what was sent on their behalf
   (recipients, subject and body of a mail, a meeting's attendees and text, an MCP tool's
   arguments and result text): kept until the conversation is deleted (the
@@ -7765,8 +7784,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   on 2.66.0 has no tool sources after a rollback until it is edited there); connector sign-in tokens stay as unused rows. Not run on a
   landscape: nothing has run against a real MCP server, Microsoft tenant, Google account
   or model; the opt-in Postgres and HANA suites and the HDI deploy of generation 22 were
-  not run, and neither was the dry run's schema inspection on HANA or on Postgres with
-  `PG_SCHEMA`
+  not run; the dry run on HANA is not yet seen to succeed (its first run failed at the
+  schema read, since fixed) and on Postgres with `PG_SCHEMA` it was not run
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
