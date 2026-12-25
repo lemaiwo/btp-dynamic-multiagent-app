@@ -36,11 +36,13 @@ import json
 import logging
 import re
 import unicodedata
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
 
-from sqlalchemy import inspect, select
+from sqlalchemy import inspect, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from agents.connectors import config as cc
@@ -230,15 +232,60 @@ _AGENT_COLUMNS = ("name", "description", "tier", "mcp_url", "auth_mode", "oauth_
                   "extra_servers_json")
 
 
+# The schema the connection's unqualified names resolve to on SAP HANA: in an
+# HDI registry that is the container's schema.
+CURRENT_SCHEMA = text("SELECT CURRENT_SCHEMA FROM DUMMY")
+
+
+class PlanFailed(Exception):
+    """A step of :func:`plan_migration` failed. Carries the fixed name of the
+    step and the class name of the error, never its text (a driver's text can
+    name tables, schemas, users and hosts); the error itself is the cause."""
+
+    def __init__(self, step: str, error_class: str) -> None:
+        super().__init__(f"{step} ({error_class})")
+        self.step = step
+        self.error_class = error_class
+
+
+@contextmanager
+def _step(name: str) -> Iterator[None]:
+    try:
+        yield
+    except PlanFailed:
+        raise
+    except Exception as exc:
+        raise PlanFailed(name, type(exc).__name__) from exc
+
+
+def _current_schema(sync_conn: Any) -> str | None:
+    """The schema to inspect: on SAP HANA the connection's CURRENT_SCHEMA,
+    because sqlalchemy-hana's inspector looks in ``CURRENT_USER``'s schema
+    when it is given none, and an HDI registry's tables live in the
+    container's schema, not the runtime user's. ``None`` on every other
+    dialect (Postgres resolves an unqualified name through ``search_path``,
+    which is ``PG_SCHEMA`` alone when that is set; SQLite has one schema)."""
+    if sync_conn.dialect.name != "hana":
+        return None
+    raw = sync_conn.execute(CURRENT_SCHEMA).scalar()
+    if not isinstance(raw, str) or not raw:
+        return None
+    # The inspector denormalises what it is given, as it does its own default.
+    return sync_conn.dialect.normalize_name(raw)
+
+
 async def _schema(session: AsyncSession) -> tuple[bool, bool]:
     """``(connectors table, migration marker column)`` of this database: a
-    registry of 2.65.0 has neither. Read through the dialect's inspector."""
+    registry of 2.65.0 has neither. Read through the dialect's inspector, in
+    the schema the app's own unqualified statements use."""
     conn = await session.connection()
 
     def look(sync_conn: Any) -> tuple[bool, bool]:
+        schema = _current_schema(sync_conn)
         found = inspect(sync_conn)
-        columns = {str(c["name"]).lower() for c in found.get_columns("orchestrator_config")}
-        return found.has_table("connectors"), "connectors_migrated_at" in columns
+        columns = {str(c["name"]).lower()
+                   for c in found.get_columns("orchestrator_config", schema=schema)}
+        return found.has_table("connectors", schema=schema), "connectors_migrated_at" in columns
 
     return await conn.run_sync(look)
 
@@ -276,38 +323,48 @@ async def plan_migration(session: AsyncSession) -> MigrationPlan:
     """What :func:`migrate_once` would do now. Writes nothing. Works on a
     registry of 2.65.0 (no connectors table, no marker column: not migrated
     yet, no entry) and of 2.66.0; on a migrated one it answers the entries
-    there are instead."""
+    there are instead. A failure is :class:`PlanFailed`, naming the step."""
     from agents.db import ChatUserAgent, Connector, OrchestratorConfig
 
-    has_connectors, has_marker = await _schema(session)
+    with _step("while reading the schema"):
+        has_connectors, has_marker = await _schema(session)
     migrated_at = None
     if has_marker:
-        migrated_at = (await session.execute(
-            select(OrchestratorConfig.connectors_migrated_at)
-            .where(OrchestratorConfig.id == 1))).scalar_one_or_none()
+        with _step("while reading the migration marker"):
+            migrated_at = (await session.execute(
+                select(OrchestratorConfig.connectors_migrated_at)
+                .where(OrchestratorConfig.id == 1))).scalar_one_or_none()
     plan = MigrationPlan(migrated_at=migrated_at)
     if migrated_at is not None:
-        plan.existing_entries = await _entries(session) if has_connectors else []
-        rows = await session.execute(select(ChatUserAgent.principal)
-                                     .where(ChatUserAgent.connectors_json.is_(None)))
-        _count_without_list(plan, [principal for (principal,) in rows.all()])
+        with _step("while reading the connectors"):
+            plan.existing_entries = await _entries(session) if has_connectors else []
+        with _step("while reading the personal agents"):
+            rows = await session.execute(select(ChatUserAgent.principal)
+                                         .where(ChatUserAgent.connectors_json.is_(None)))
+            principals = [principal for (principal,) in rows.all()]
+        _count_without_list(plan, principals)
         return plan
-    existing = await _entries(session) if has_connectors else []
+    with _step("while reading the connectors"):
+        existing = await _entries(session) if has_connectors else []
+        taken = set()
+        if has_connectors:
+            taken = {slug for (slug,) in (await session.execute(select(Connector.slug))).all()}
     named: dict[str, str] = {}
     for entry in existing:
         if entry.agent is not None:
             named.setdefault(entry.agent, entry.slug)
-    taken = set()
-    if has_connectors:
-        taken = {slug for (slug,) in (await session.execute(select(Connector.slug))).all()}
-    for _agent, planned, _body in decide(await _sharing_agents(session), named, taken):
+    with _step("while reading the sharing agents"):
+        sharing = await _sharing_agents(session)
+    for _agent, planned, _body in decide(sharing, named, taken):
         plan.entries.append(planned)
     by_agent = {entry.agent: entry for entry in plan.entries}
     users: dict[str, set[str]] = {}
     stale: set[str] = set()
     without: list[str] = []
-    rows = await session.execute(select(ChatUserAgent.principal, ChatUserAgent.tools_json))
-    for principal, raw in rows.all():
+    with _step("while reading the personal agents"):
+        personal = (await session.execute(
+            select(ChatUserAgent.principal, ChatUserAgent.tools_json))).all()
+    for principal, raw in personal:
         names = _names_in(raw)
         if not names:
             without.append(principal)
@@ -446,6 +503,7 @@ async def migrate_once(session_factory: Any = None) -> dict[str, int] | None:
 
 
 __all__ = [
-    "ExistingEntry", "MigrationPlan", "PlannedEntry", "decide", "description_for", "entry_for",
+    "CURRENT_SCHEMA", "ExistingEntry", "MigrationPlan", "PlanFailed", "PlannedEntry", "decide",
+    "description_for", "entry_for",
     "migrate_once", "named_agents", "offer_agent", "plan_migration", "slug_for",
 ]
