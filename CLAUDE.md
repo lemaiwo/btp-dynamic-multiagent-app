@@ -5350,9 +5350,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (`scripts/connectors_migration_dry_run.py`, writes nothing: the plan is read
     in a rolled-back transaction). **It cannot run as a CF task of the deployed
     app before the deploy**: `cf run-task` uses the app's current droplet, which
-    is 2.65.0 and has neither the script nor `agents/connectors` (the script's own
-    docstring still says "as a Cloud Foundry task of the app": true only once
-    2.66.0 is deployed, where it reports the database as already migrated). Two
+    is 2.65.0 and has neither the script nor `agents/connectors` (a task of the
+    deployed app works only once 2.66.0 is deployed, where the script reports the
+    database as already migrated). Two
     options, both **unverified on a landscape**: (a) push the 2.66.0 code as a
     separate app that is never started and has no route (`cf push <app>-dryrun
     --no-start --no-route`), bind it to the SAME registry database service, run
@@ -5618,7 +5618,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     real-backend run for a browser: `tests/e2e/connectors_stream_server.py`
     (TEST-ONLY, never imported by `agents/` or `app.py`, left out of the MTA
     archive; `tests/test_connectors_stream_server.py` checks both and proves its
-    script) starts the real `app.py` on 127.0.0.1:7934 on a throw-away
+    script; 13 tests, green in the full run since 62cb7c66, which gives the file its
+    own environment) starts the real `app.py` on 127.0.0.1:7934 on a throw-away
     SQLite file with an empty registry, a scripted `FunctionModel` in place of
     every model, an in-memory Graph double (`httpx.MockTransport` handed to the
     code's own seams `graph_http.HTTP_TRANSPORT` and `signin.HTTP_TRANSPORT`), fake
