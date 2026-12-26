@@ -75,7 +75,8 @@ LIMIT_MAX = 50
 TEXT_MAX = 8_000
 SHOWN_TEXT_MAX = 4_000
 DESCRIPTION_MAX = 200
-PARENT_PREVIEW_MAX = 200
+PARENT_PREVIEW_MAX = 200   # stored parent preview
+NAME_MAX = 200             # team, channel, chat topic, sender names on a card
 MAX_TEAMS_PINS = 50
 LIST_MEMBERS_MAX = 10      # names a teams_list_chats item shows
 CARD_MEMBERS_MAX = 20      # names a chat card shows
@@ -95,7 +96,7 @@ ArgumentError = mc.ArgumentError
 EXTRA_ERROR_CODES = mc.EXTRA_ERROR_CODES | frozenset({"team_not_allowed"})
 ERROR_MESSAGES: dict[str, str] = {
     **mc.ERROR_MESSAGES,
-    "team_not_allowed": "This team is not available through this connector.",
+    "team_not_allowed": ca.ERROR_MESSAGES["team_not_allowed"],
 }
 
 
@@ -151,8 +152,15 @@ def tools_for(config: Any) -> tuple[str, ...]:
 # ---------------------------------------------------------------------------
 # Argument rules
 # ---------------------------------------------------------------------------
+def is_teams_id(value: Any) -> bool:
+    """:data:`TEAMS_ID_RE` and not made of dots only (``.`` / ``..`` would be
+    a dot segment in the path the id goes into)."""
+    return (isinstance(value, str) and TEAMS_ID_RE.fullmatch(value) is not None
+            and value.strip(".") != "")
+
+
 def _check_id(value: Any, argument: str, what: str) -> str:
-    if not isinstance(value, str) or not TEAMS_ID_RE.fullmatch(value):
+    if not is_teams_id(value):
         raise ArgumentError(argument, f"must be a {what} id")
     return value
 
@@ -227,9 +235,9 @@ def cut_text(text: str, limit: int) -> str:
 TITLES = {POST: "Post in channel", REPLY: "Reply in channel", SEND_CHAT: "Send chat message"}
 
 
-def _str(args: dict[str, Any], key: str) -> str:
+def _str(args: dict[str, Any], key: str, limit: int | None = None) -> str:
     value = args[key]
-    if not isinstance(value, str):
+    if not isinstance(value, str) or (limit is not None and len(value) > limit):
         raise ValueError(key)
     return value
 
@@ -258,7 +266,7 @@ def card(action: str, args: dict[str, Any]) -> dict[str, Any]:
 def _card(action: str, args: dict[str, Any]) -> dict[str, Any]:
     if action == SEND_CHAT:
         names, count = _members(args)
-        topic = _str(args, "chat_topic")
+        topic = _str(args, "chat_topic", NAME_MAX)
         _str(args, "chat_type")
         if not topic.strip():
             topic = ("Chat with " + ", ".join(names[:CHAT_TITLE_MEMBERS]) if names
@@ -269,12 +277,12 @@ def _card(action: str, args: dict[str, Any]) -> dict[str, Any]:
             members += ": " + ", ".join(names)
         fields = [{"label": "Chat", "value": topic}, {"label": "Members", "value": members}]
     else:
-        fields = [{"label": "Team", "value": _str(args, "team_name")},
-                  {"label": "Channel", "value": _str(args, "channel_name")}]
+        fields = [{"label": "Team", "value": _str(args, "team_name", NAME_MAX)},
+                  {"label": "Channel", "value": _str(args, "channel_name", NAME_MAX)}]
         if action == REPLY:
             fields.append({"label": "In reply to", "value": (
-                f"{_str(args, 'parent_from')}, {_str(args, 'parent_created')}: "
-                f"{_str(args, 'parent_preview')}")})
+                f"{_str(args, 'parent_from', NAME_MAX)}, {_str(args, 'parent_created')}: "
+                f"{_str(args, 'parent_preview', PARENT_PREVIEW_MAX)}")})
     account = args.get("account", "")
     if not isinstance(account, str):
         raise ValueError("account")
@@ -315,7 +323,7 @@ DROPPED_ARGS = ("text", "query", "file_name")
 
 
 def _ids(values: list[Any]) -> list[str]:
-    return [v for v in values if isinstance(v, str) and TEAMS_ID_RE.fullmatch(v)]
+    return [v for v in values if is_teams_id(v)]
 
 
 def _item_ids(key: str) -> Any:
@@ -366,5 +374,5 @@ __all__ = [
     "SHOWN_TEXT_MAX", "TEAMS_ID_RE", "TEXT_MAX", "TITLES", "actions_for", "card",
     "channel_reads", "check_channel_id", "check_chat_id", "check_cursor", "check_limit",
     "check_message_id", "check_team_id", "check_text", "cut_text", "error", "recheck",
-    "team_allowed", "tools_for",
+    "team_allowed", "tools_for", "is_teams_id", "NAME_MAX",
 ]

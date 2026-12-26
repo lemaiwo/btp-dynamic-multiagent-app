@@ -141,14 +141,14 @@ def test_id_rules(check: Any, argument: str) -> None:
     for good in (TEAM, CHANNEL, MESSAGE, CHAT, "a:b@unq.gbl.spaces", "x=y_z.1-2"):
         assert check(good) == good
     for bad in ("", "a/b", "a b", "a?b", "a#b", "a%2Fb", "é", "x" * 257, LONG, 5, None,
-                ["a"]):
+                ["a"], ".", "..", "....."):
         with pytest.raises(mc.ArgumentError) as info:
             check(bad)
         assert info.value.argument == argument
         assert info.value.rule == f"must be a {argument.replace('_id', '')} id"
         error = info.value.as_error()
         assert error["error"]["code"] == "invalid_argument"
-        if isinstance(bad, str) and bad:
+        if isinstance(bad, str) and len(bad) > 3:  # shorter ones occur in the fixed text
             assert not _echoes(error, bad)
 
 
@@ -164,6 +164,7 @@ def test_text_rule() -> None:
         ("a\u200bb", "no control characters other than line feed and tab"),
         ("a\u2028b", "no control characters other than line feed and tab"),
         ("a\u202eb", "no control characters other than line feed and tab"),
+        ("a\ud800b", "no control characters other than line feed and tab"),  # lone surrogate
     ]
     for value, rule in cases:
         with pytest.raises(mc.ArgumentError) as info:
@@ -296,6 +297,12 @@ def test_card_members_at_the_cap() -> None:
     (tc.SEND_CHAT, _chat_args(members_count=101)),
     (tc.SEND_CHAT, _chat_args(members_count=2)),  # fewer than the names listed
     (tc.SEND_CHAT, _chat_args(chat_topic=None)),
+    # Server-completed fields over their size.
+    (tc.POST, _post_args(team_name="t" * 201)),
+    (tc.POST, _post_args(channel_name="c" * 201)),
+    (tc.REPLY, _reply_args(parent_from="f" * 201)),
+    (tc.REPLY, _reply_args(parent_preview="p" * 201)),
+    (tc.SEND_CHAT, _chat_args(chat_topic="t" * 201)),
 ])
 def test_card_refuses_other_actions_and_shapes(action: str, args: Any) -> None:
     with pytest.raises(ValueError):
@@ -345,6 +352,11 @@ def test_recheck_switch_turned_off() -> None:
     (tc.REPLY, _reply_args(message_id="1 2")),
     (tc.SEND_CHAT, _chat_args(chat_id="x?y")),
     (tc.SEND_CHAT, _chat_args(text=5)),
+    (tc.POST, _post_args(team_id="..")),
+    (tc.REPLY, _reply_args(message_id=".")),
+    (tc.POST, _post_args(team_name="t" * 201)),
+    (tc.REPLY, _reply_args(parent_preview="p" * 201)),
+    (tc.SEND_CHAT, _chat_args(chat_topic="t" * 201)),
     (tc.POST, "nope"),
     (tc.LIST_TEAMS, _post_args()),
     ("mail_send", _post_args()),
@@ -370,18 +382,19 @@ def test_activity_declares_every_tool() -> None:
 
 def test_activity_lines_and_ids() -> None:
     messages = {"messages": [{"id": "1", "text": "secret words"}, {"id": "a b"},
-                             {"id": 7}, {"id": "2"}], "skipped": 1, "next_cursor": "c1"}
+                             {"id": 7}, {"id": ".."}, {"id": "2"}],
+                "skipped": 1, "next_cursor": "c1"}
     cases = [
         (tc.LIST_TEAMS, {"teams": [{"id": TEAM, "name": "Contoso"}, {"id": "a/b"}],
                          "filtered_out": 0},
          "teams_list_teams: 2 teams", [TEAM]),
         (tc.LIST_CHANNELS, {"team_id": TEAM, "channels": [{"id": CHANNEL, "name": "General"}]},
          "teams_list_channels: 1 channels", [TEAM, CHANNEL]),
-        (tc.READ_CHANNEL, messages, "teams_read_channel: 4 messages", ["1", "2"]),
-        (tc.READ_REPLIES, messages, "teams_read_replies: 4 replies", ["1", "2"]),
+        (tc.READ_CHANNEL, messages, "teams_read_channel: 5 messages", ["1", "2"]),
+        (tc.READ_REPLIES, messages, "teams_read_replies: 5 replies", ["1", "2"]),
         (tc.LIST_CHATS, {"chats": [{"id": CHAT, "topic": "Release"}]},
          "teams_list_chats: 1 chats", [CHAT]),
-        (tc.READ_CHAT, messages, "teams_read_chat: 4 messages", ["1", "2"]),
+        (tc.READ_CHAT, messages, "teams_read_chat: 5 messages", ["1", "2"]),
     ]
     for tool, content, line, ids in cases:
         activity = _activity(tool)

@@ -72,11 +72,23 @@ ERROR_MESSAGES = {
     "provider_error": "The service answered with an error.",
     "not_found": "The item was not found.",
     "throttled": "The service is busy. Try again later.",
+    # Teams and SharePoint (2.67.0); the contracts answer the same texts
+    # (teams_contract, files_contract read them from here).
+    "team_not_allowed": "This team is not available through this connector.",
+    "site_not_allowed": "This site is not available through this connector.",
+    "unsupported_type": "This file type cannot be read here.",
+    "file_too_large": "The file is larger than this connector handles.",
+    "not_a_file": "This is not a file.",
+    "not_a_folder": "This is not a folder.",
+    "document_budget": "This run has read as many documents as one run may.",
+    "name_taken": "Not uploaded: a file of this name is already in the folder.",
+    "file_unavailable": "Not uploaded: the file is no longer in this conversation.",
 }
 GENERIC_ERROR_MESSAGE = "The tool answered with an error."
 AWAITING = "awaiting_confirmation"
 LINE_MAX = 200
-ID_RE = re.compile(r"[A-Za-z0-9._~=+/:@-]{1,512}")
+# "!" for SharePoint drive ids (b!...), kept in compound file ids.
+ID_RE = re.compile(r"[A-Za-z0-9._~=+/:@!-]{1,512}")
 MAX_IDS = 200
 MAX_TURN_NAMES = 1000
 _TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,128}")

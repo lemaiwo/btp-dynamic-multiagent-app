@@ -209,6 +209,39 @@ def test_site_allowed() -> None:
     assert not fc.site_allowed(SITE, "https://contoso.sharepoint.com")  # type: ignore[arg-type]
 
 
+def test_site_allowed_reads_the_authority_raw() -> None:
+    root = ["https://contoso.sharepoint.com"]
+    assert fc.site_allowed("https://contoso.sharepoint.com/sites/x/a.docx", root)
+    # An encoded slash cannot move the real host into the path.
+    assert not fc.site_allowed("https://contoso.sharepoint.com%2F@evil.example/x", root)
+    assert not fc.site_allowed("https://contoso.sharepoint.com%2F@evil.example/x", [SITE])
+    assert not fc.site_allowed("https://user@contoso.sharepoint.com/sites/finance/a", [SITE])
+    assert not fc.site_allowed("https://contoso.sharepoint.com:443/sites/finance/a", [SITE])
+    assert not fc.site_allowed("https://contoso.sharepoint.com:8443/sites/finance/a", [SITE])
+    assert not fc.site_allowed("http://contoso.sharepoint.com/sites/finance/a", [SITE])
+    assert not fc.site_allowed("//contoso.sharepoint.com/sites/finance/a", [SITE])
+    assert not fc.site_allowed("https://contoso.sharepoint.com.evil.example/sites/finance", root)
+    # Office documents' webUrl carries a query: the path decides.
+    assert fc.site_allowed(SITE + "/_layouts/15/Doc.aspx?sourcedoc=%7B1%7D&file=a.docx", [SITE])
+    assert not fc.site_allowed(
+        "https://contoso.sharepoint.com/_layouts/15/Doc.aspx?x=/sites/finance/a", [SITE])
+
+
+def test_site_allowed_refuses_non_ascii() -> None:
+    pins = ["https://contoso.sharepoint.com/sites/kb"]
+    # A Kelvin sign (U+212A) lower-cases to "k": it must not match the pin.
+    assert not fc.site_allowed("https://contoso.sharepoint.com/sites/%E2%84%AAb/a", pins)
+    assert not fc.site_allowed("https://contoso.sharepoint.com/sites/\u212ab/a", pins)
+    assert not fc.site_allowed("https://\u212aontoso.sharepoint.com/sites/kb/a", [
+        "https://kontoso.sharepoint.com/sites/kb"])
+    # Only ASCII letters are folded: a non-ASCII character never equals a pin's
+    # letter, while an accented file name below the pinned site stays allowed.
+    assert fc.site_allowed("https://contoso.sharepoint.com/sites/kb/r%C3%A9sum%C3%A9.docx",
+                           pins)
+    assert fc.site_allowed("https://contoso.sharepoint.com/sites/KB/a", pins)
+    assert not fc.site_allowed("https://contoso.sharepoint.com/sites/kb%00/a", pins)
+
+
 def test_file_name_rule() -> None:
     assert fc.check_file_name("Quarter report (v2).xlsx", ".xlsx") == "Quarter report (v2).xlsx"
     assert fc.check_file_name("report.XLSX", ".xlsx") == "report.XLSX"
@@ -285,6 +318,12 @@ def test_upload_card() -> None:
         "body": ""}
 
 
+def test_upload_card_onedrive() -> None:
+    shown = fc.card(fc.UPLOAD, _upload_args(site_url="", folder_path="Documents/Reports"))
+    assert shown["fields"][0] == {"label": "Site", "value": "OneDrive"}
+    assert shown["fields"][1] == {"label": "Folder", "value": "Documents/Reports"}
+
+
 @pytest.mark.parametrize("action,args", [
     ("teams_post_message", _upload_args()),
     (fc.READ, _upload_args()),
@@ -317,6 +356,29 @@ def test_recheck() -> None:
     onedrive = _upload_args(site_url="")
     assert fc.recheck(fc.UPLOAD, onedrive, UPLOADING) is None
     assert fc.recheck(fc.UPLOAD, onedrive, {**UPLOADING, "sites": [SITE]}) == "not_allowed"
+
+
+def test_recheck_subsites_and_look_alikes() -> None:
+    subsite = _upload_args(site_url=SITE + "/projects")
+    assert fc.recheck(fc.UPLOAD, subsite, UPLOADING) is None
+    assert fc.recheck(fc.UPLOAD, subsite, {**UPLOADING, "sites": [SITE]}) is None
+    assert fc.recheck(fc.UPLOAD, _upload_args(site_url=SITE + "/a/b"),
+                      {**UPLOADING, "sites": [SITE]}) is None
+    look_alike = _upload_args(site_url="https://contoso.sharepoint.com/sites/finance2")
+    assert fc.recheck(fc.UPLOAD, look_alike, UPLOADING) is None
+    assert fc.recheck(fc.UPLOAD, look_alike, {**UPLOADING, "sites": [SITE]}) == "not_allowed"
+    # A OneDrive site URL is a SharePoint host: fine without pins.
+    assert fc.recheck(fc.UPLOAD, _upload_args(
+        site_url="https://contoso-my.sharepoint.com/personal/user_example_com"),
+        UPLOADING) is None
+    # Not a SharePoint URL at all, with or without pins.
+    for bad in ("https://evil.example/sites/finance", "http://contoso.sharepoint.com/sites/x",
+                "https://contoso.sharepoint.com%2F@evil.example/x",
+                "https://user@contoso.sharepoint.com/sites/x",
+                "https://contoso.sharepoint.com:8443/sites/x", "not a url"):
+        assert fc.recheck(fc.UPLOAD, _upload_args(site_url=bad), UPLOADING) == "not_allowed"
+        assert fc.recheck(fc.UPLOAD, _upload_args(site_url=bad),
+                          {**UPLOADING, "sites": [SITE]}) == "not_allowed"
 
 
 @pytest.mark.parametrize("args", [
@@ -392,12 +454,31 @@ def test_activity_lines_and_ids() -> None:
     assert search == {"query": "<11 chars>", "kind": "all"}
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "activity.ID_RE has no '!', so a drive id (b!...) is dropped from the stored history; "
-    "needs '!' added in agents/connectors/activity.py (outside Task 1)"))
 def test_stored_history_keeps_file_ids() -> None:
+    # Drive ids start "b!": activity.ID_RE must keep them.
     activity = _activity(fc.READ)
     assert ca.ids_of(activity, {"id": FILE_ID, "text_chars": 1}) == [FILE_ID]
+
+
+def test_stored_history_texts_of_the_new_codes() -> None:
+    expected = {
+        "site_not_allowed": "This site is not available through this connector.",
+        "unsupported_type": "This file type cannot be read here.",
+        "file_too_large": "The file is larger than this connector handles.",
+        "not_a_file": "This is not a file.",
+        "not_a_folder": "This is not a folder.",
+        "document_budget": "This run has read as many documents as one run may.",
+        "team_not_allowed": "This team is not available through this connector.",
+        "name_taken": "Not uploaded: a file of this name is already in the folder.",
+        "file_unavailable": "Not uploaded: the file is no longer in this conversation.",
+    }
+    for code, text in expected.items():
+        assert ca.ERROR_MESSAGES[code] == text
+    for code in ("site_not_allowed", "unsupported_type", "file_too_large", "not_a_file",
+                 "not_a_folder", "document_budget"):
+        assert fc.ERROR_MESSAGES[code] == ca.ERROR_MESSAGES[code]
+        assert ca.stored_error(_activity(fc.READ), fc.error(code)) == {
+            "error": {"code": code, "message": expected[code]}}
 
 
 def test_notes() -> None:

@@ -20,10 +20,13 @@ part of the alphabet: drive ids start ``b!``), parsed by :func:`parse_file_id`;
 each part goes out as one percent-encoded path segment.
 
 **The site rule** (:func:`site_allowed`): with ``sites`` set, an item is
-allowed only when its Graph ``webUrl``, percent-decoded and lower-cased,
-equals a listed site URL or starts with it plus ``/`` (a site and its
-subsites); a URL with a dot segment or a backslash fails closed. With no list,
-everything the user can open, OneDrive included.
+allowed only when its Graph ``webUrl``, read raw with ``urlsplit`` (https, no
+userinfo, no port, the host equal to a listed site's host), has a path that,
+percent-decoded and ASCII-lower-cased, equals the listed site's path or starts
+with it plus ``/`` (a site and its subsites). Only ASCII letters are folded, so
+a non-ASCII character (a Kelvin sign) never matches a pin's letter; a decoded
+path with a dot segment, a backslash or a control character fails closed. With
+no list, everything the user can open, OneDrive included.
 
 **Stored arguments of ``files_upload``** (no bytes): ``{account,
 chat_file_id, file_name, size, media_type, sha256, drive_id, folder_id,
@@ -37,7 +40,7 @@ from __future__ import annotations
 
 import re
 from typing import Any
-from urllib.parse import unquote
+from urllib.parse import unquote, urlsplit
 
 from agents.connectors import activity as ca
 from agents.connectors import mail_contract as mc
@@ -92,12 +95,10 @@ EXTRA_ERROR_CODES = mc.EXTRA_ERROR_CODES | frozenset({
 })
 ERROR_MESSAGES: dict[str, str] = {
     **mc.ERROR_MESSAGES,
-    "site_not_allowed": "This site is not available through this connector.",
-    "unsupported_type": "This file type cannot be read here.",
-    "file_too_large": "The file is larger than this connector handles.",
-    "not_a_file": "This is not a file.",
-    "not_a_folder": "This is not a folder.",
-    "document_budget": "This run has read as many documents as one run may.",
+    # The texts live in activity.ERROR_MESSAGES (the stored history's), one source.
+    **{code: ca.ERROR_MESSAGES[code] for code in (
+        "site_not_allowed", "unsupported_type", "file_too_large", "not_a_file", "not_a_folder",
+        "document_budget")},
 }
 BUDGET_HINT = "report what you have, or ask in a new message"
 PAGE_HINT = "read a page with files_read_page"
@@ -213,21 +214,55 @@ def site_allowed(web_url: Any, sites: Any) -> bool:
     closed."""
     if sites is None or sites == []:
         return True
-    if not isinstance(sites, list) or not isinstance(web_url, str) or not web_url:
+    if not isinstance(sites, list):
         return False
-    url = unquote(web_url).lower()
-    if "\\" in url:
+    item = split_sharepoint_url(web_url)
+    if item is None:
         return False
-    path = url.split("://", 1)[-1]
-    if any(segment in (".", "..") for segment in path.split("/")[1:]):
-        return False
+    host, path = item
     for site in sites:
-        if not isinstance(site, str):
+        pin = split_sharepoint_url(site)
+        if pin is None or pin[0] != host:
             continue
-        site = site.lower()
-        if url == site or url.startswith(site + "/"):
+        prefix = _ascii_lower(pin[1])
+        if path == prefix or path.startswith(prefix + "/"):
             return True
     return False
+
+
+_ASCII_UPPER = {ord(c): ord(c) + 32 for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
+
+
+def _ascii_lower(text: str) -> str:
+    """Lower-case ASCII letters only: a non-ASCII character (a Kelvin sign)
+    stays itself and so never equals a letter of a pin."""
+    return text.translate(_ASCII_UPPER)
+
+
+def split_sharepoint_url(url: Any) -> tuple[str, str] | None:
+    """``(host, path)`` of an https URL on a ``*.sharepoint.com`` host, read
+    from the RAW string (``urlsplit``): no userinfo, no port, the host compared
+    as a whole; then the path alone percent-decoded and ASCII-lower-cased.
+    ``None`` for anything else, and for a decoded path with a backslash, a
+    control character or a ``.`` / ``..`` segment. Query and fragment are not
+    part of the compare (an Office document's ``webUrl`` carries a query)."""
+    if not isinstance(url, str) or not url:
+        return None
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return None
+    netloc = _ascii_lower(parts.netloc)
+    if parts.scheme != "https" or "@" in netloc or ":" in netloc:
+        return None
+    if not re.fullmatch(_HOST, netloc):
+        return None
+    path = unquote(parts.path)
+    if "\\" in path or mc.has_control(path):
+        return None
+    if any(segment in (".", "..") for segment in path.split("/")[1:]):
+        return None
+    return netloc, _ascii_lower(path)
 
 
 def _extension(name: str) -> str:
@@ -263,6 +298,8 @@ def human_size(n: int) -> str:
 # The upload card
 # ---------------------------------------------------------------------------
 TITLES = {UPLOAD: "Upload file"}
+# The card's Site for a folder outside SharePoint sites (stored site_url "").
+ONEDRIVE_LABEL = "OneDrive"
 _UPLOAD_TEXT_KEYS = ("chat_file_id", "file_name", "media_type", "sha256", "drive_id",
                      "folder_id", "folder_name", "folder_path", "site_url")
 
@@ -295,7 +332,7 @@ def card(action: str, args: dict[str, Any]) -> dict[str, Any]:
     account = args.get("account", "")
     if not isinstance(account, str):
         raise ValueError("account")
-    fields = [{"label": "Site", "value": args["site_url"]},
+    fields = [{"label": "Site", "value": args["site_url"] or ONEDRIVE_LABEL},
               {"label": "Folder", "value": args["folder_path"]},
               {"label": "File name", "value": args["file_name"]},
               {"label": "Size", "value": human_size(size)},
@@ -322,7 +359,8 @@ def recheck(action: str, args: dict[str, Any], config: dict[str, Any]) -> str | 
     sites = config.get("sites")
     if site == "":
         return None if sites is None or sites == [] else "not_allowed"
-    if not is_site_url(site) or not site_allowed(site, sites):
+    # Any https SharePoint URL (a subsite included), then the pins.
+    if split_sharepoint_url(site) is None or not site_allowed(site, sites):
         return "not_allowed"
     return None
 
@@ -390,4 +428,5 @@ __all__ = [
     "actions_for", "budget_error", "card", "check_chat_file_id", "check_file_name", "check_kind",
     "check_limit", "check_query", "check_site_url", "check_start", "error", "human_size",
     "is_site_url", "page_error", "parse_file_id", "recheck", "site_allowed",
+    "split_sharepoint_url", "ONEDRIVE_LABEL",
 ]
