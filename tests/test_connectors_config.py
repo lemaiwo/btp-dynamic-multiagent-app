@@ -709,14 +709,43 @@ def test_teams_and_sharepoint_card_recheck_and_activity_are_the_contracts() -> N
     assert sp.recheck("files_upload", {}, {"allow_upload": True}) == "not_allowed"
 
 
+@pytest.mark.parametrize("switches", [
+    {}, {"allow_channel_read": False}, {"allow_channel_post": True},
+    {"allow_channel_post": True, "allow_channel_read": False},
+    {"allow_chats": True}, {"allow_chats": True, "allow_chat_send": True},
+    {"allow_channel_post": True, "allow_chats": True, "allow_chat_send": True},
+])
+async def test_the_teams_toolset_builds_and_lists_its_tools_per_switch(switches) -> None:
+    """The registered ``teams`` type builds its Graph toolset (reads and the
+    proposals the switches allow) without a call, and its executor answers
+    ``not_allowed`` for an action the configuration no longer allows."""
+    from types import SimpleNamespace
+
+    from agents.connectors import teams_contract as tcon
+
+    kind = ct.get_type("teams")
+    config = kind.check_config({"tenant": TENANT, "client_id": CLIENT, **switches})
+    closers: list[Any] = []
+    context = SimpleNamespace(config=config, sign_in_key="connector:microsoft:x",
+                              owner="alice@example.com", on_close=closers.append)
+    toolset = kind.build_toolset(context)
+    assert tuple(toolset.tools) == tcon.tools_for(config)
+    assert set(toolset.tools) & set(tcon.SEND_TOOLS) == set(kind.actions(config))
+    for close in closers:
+        await close()
+    for action in set(tcon.SEND_TOOLS) - set(kind.actions(config)):
+        assert await kind.execute(action, {}, SimpleNamespace(config=config)) == {
+            "outcome": "not_allowed"}
+
+
 def test_teams_and_sharepoint_tools_are_later_tasks() -> None:
-    """Until the Graph modules land the two types have no toolset and no
-    executor: ``NotImplementedError``, which the turn reads as "left out"."""
+    """Until its Graph modules land the ``sharepoint`` type has no toolset and
+    no executor: ``NotImplementedError``, which the turn reads as "left out".
+    (The ``teams`` half is the test above since its modules exist.)"""
     import asyncio
     import importlib.util
 
-    for name, modules in (("teams", ("graph_teams", "graph_teams_send")),
-                          ("sharepoint", ("graph_files", "graph_files_upload"))):
+    for name, modules in (("sharepoint", ("graph_files", "graph_files_upload")),):
         if any(importlib.util.find_spec(f"agents.connectors.{m}") for m in modules):
             continue  # a later task delivered its module
         kind = ct.get_type(name)

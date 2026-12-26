@@ -435,9 +435,14 @@ def toolset_for(client: GraphClient, ctx: Any) -> FunctionToolset:
 def build_toolset(ctx: Any) -> FunctionToolset:
     """The entry's toolset for one turn; its Graph client closes with the
     turn."""
+    from agents.connectors.graph_teams_send import proposal_tools  # it imports this module
+
     client = GraphClient.for_user(ctx.sign_in_key, ctx.owner)
     ctx.on_close(client.aclose)
-    return toolset_for(client, ctx)
+    toolset = toolset_for(client, ctx)
+    for tool in proposal_tools(client, ctx):  # the posts, by switch
+        toolset.add_tool(tool)
+    return toolset
 
 
 __all__ = [

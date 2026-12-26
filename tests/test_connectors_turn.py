@@ -448,7 +448,49 @@ async def test_the_context_view_lists_the_connectors(client, monkeypatch, kind):
                       "status": "needs_sign_in"}]
 
 
-@pytest.mark.parametrize("type_name", ["teams", "sharepoint"])
+@pytest.mark.parametrize("switches,posts", [
+    ({}, set()),
+    ({"allow_channel_post": True}, {"teams_post_message", "teams_reply_message"}),
+    ({"allow_channel_post": True, "allow_channel_read": False}, {"teams_post_message"}),
+    ({"allow_chats": True, "allow_chat_send": True}, {"teams_send_chat_message"}),
+])
+async def test_a_teams_entry_gives_its_tools_per_switch_in_the_turn(
+        client, monkeypatch, kind, switches, posts, caplog):
+    """2.67.0: a connected ``teams`` entry builds its Graph toolset (no call
+    to Graph) and the turn offers the reads and the posts its switches allow,
+    prefixed with the slug; the other entries keep their tools."""
+    from datetime import datetime, timedelta, timezone
+
+    from agents.connectors import store as cs
+    from agents.connectors import teams_contract as tcon
+    from agents.connectors import types as ctypes
+    from agents.db import upsert_user_token
+
+    mail = await h.make_connector()
+    await connect(ALICE, mail)
+    config = {"tenant": h.TENANT, "client_id": h.CLIENT, **switches}
+    entry = {**h.mail_entry(slug="ms_entry"), "type": "teams", "name": "Microsoft entry",
+             "config": config}
+    row = await h.make_connector(entry)
+    await connect(ALICE, row)
+    async with SessionLocal() as s:  # an empty stored scope is not judged
+        await upsert_user_token(s, user_id=ALICE, server_key=cs.sign_in_key_of(row),
+                                access_token="at", refresh_token="rt", scope="",
+                                expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    script = Script()
+    orchestrator(monkeypatch, script)
+    with caplog.at_level(logging.WARNING):
+        _, events = await turn(client)
+    assert "could not be built" not in caplog.text
+    assert events[-1][1]["status"] == "done"
+    assert TOOLS <= script.tools[0]
+    offered = {t.removeprefix("ms_entry_") for t in script.tools[0] if t.startswith("ms_entry_")}
+    stored = ctypes.TYPES["teams"].check_config(config)
+    assert offered == set(tcon.tools_for(stored))
+    assert offered & set(tcon.SEND_TOOLS) == posts
+
+
+@pytest.mark.parametrize("type_name", ["sharepoint"])
 async def test_a_type_without_tools_yet_is_left_out_and_the_turn_is_done(
         client, monkeypatch, kind, type_name, caplog):
     """2.67.0: until its Graph module exists a teams or sharepoint entry has
