@@ -589,6 +589,7 @@ def toolset_for(client: GraphClient, ctx: Any) -> FunctionToolset:
              _tool(files.files_list_folder, fc.LIST_FOLDER),
              _tool(files.files_read, fc.READ, takes_ctx=True)]
     # Task 8 registers files_read_page here; Task 9 files_upload (allow_upload).
+    tools.append(importlib.import_module("agents.connectors.graph_files_page").page_tool(files))
     return FunctionToolset(tools)
 
 

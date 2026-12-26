@@ -204,7 +204,8 @@ def serve(graph: FakeGraph, dl: FakeDownload, data: bytes, **kw: Any) -> None:
 def test_toolset_registers_the_four_read_tools():
     c = ctx()
     toolset = gf.build_toolset(c)
-    assert set(toolset.tools) == {fc.SEARCH, fc.LIST_SITES, fc.LIST_FOLDER, fc.READ}
+    assert set(toolset.tools) == {fc.SEARCH, fc.LIST_SITES, fc.LIST_FOLDER, fc.READ,
+                                  fc.READ_PAGE}
     for tool in toolset.tools.values():
         assert tool.description.endswith(fc.DATA_NOTE)
     assert toolset.tools[fc.READ].takes_ctx is True
