@@ -401,7 +401,30 @@ export async function runConnectorSections({ check, eq, dom }) {
     state = { limits: { enabled: 10 }, connectors: [] };
     await page.load();
     check('page: none offered says so', host.querySelector('.connectors-empty').textContent === C.TEXTS.empty);
+    // a sign-in that timed out here but finished in another tab: the page re-reads on focus and drops the stale message
+    const stale = items().connectors;
+    state = { limits: { enabled: 10 }, connectors: [stale[0], stale[4]] };
+    await page.load();
+    page.__end = null;
+    row('k1').querySelector('.connector-signin').click();
+    page.__end('timeout', null);
+    check('refocus: the timeout message is shown', row('k1').querySelector('.connector-message')?.textContent === C.TEXTS.signin_timeout);
+    state = { limits: { enabled: 10 }, connectors: [{ ...stale[0], status: 'connected', account: 'alice@example.test' }, stale[4]] };
+    const nGets = () => calls.filter((c) => c.method === 'GET' && c.path === '/my/connectors').length;
+    const before = nGets();
+    window.dispatchEvent(new dom.window.Event('focus'));
+    await tick();
+    check('refocus: focus re-reads; connected shows and the message is gone', nGets() === before + 1 && row('k1').querySelector('.connector-status').textContent === 'Connected as alice@example.test' && !row('k1').querySelector('.connector-message'));
+    row('k5').querySelector('.connector-signin').click();
+    page.__end('timeout', null);
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    await tick();
+    check('refocus: visibilitychange re-reads; a still-unsigned item keeps its message', nGets() === before + 2 && row('k5').querySelector('.connector-message')?.textContent === C.TEXTS.signin_timeout);
     page.hide();
+    window.dispatchEvent(new dom.window.Event('focus'));
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    await tick();
+    check('refocus: a hidden page does not re-read', nGets() === before + 2);
     host.remove();
   }
 

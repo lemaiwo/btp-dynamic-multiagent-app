@@ -9,7 +9,7 @@
 
 import * as api from '../api.js';
 import {
-  TEXTS, normalizeConnectors, normalizeItem, enabledCount, statusText, needsSignIn, signInLabel, canDisconnect, isUnavailable,
+  TEXTS, SIGN_IN_STATUSES, normalizeConnectors, normalizeItem, enabledCount, statusText, needsSignIn, signInLabel, canDisconnect, isUnavailable,
   showsNotice, sharedNames, sharesText, disconnectText, typeLabel,
 } from '../connectors.js';
 import { startSignIn, signingIn } from '../connectorSignin.js';
@@ -66,6 +66,8 @@ export function createConnectorsPage(root, { notify, begin = startSignIn }) {
   function apply(list) {
     data.limit = list.limit;
     data.items = list.items;
+    // a sign-in finished elsewhere: a stale waiting/timeout line must not outlive the status that needed it
+    for (const i of list.items) if (!SIGN_IN_STATUSES.has(i.status)) messages.delete(i.id);
     data.loaded = true;
     data.error = null;
   }
@@ -260,11 +262,23 @@ export function createConnectorsPage(root, { notify, begin = startSignIn }) {
     dCancel.focus();
   }
 
+  // coming back to the tab or window re-reads the list (a sign-in may have finished in another tab)
+  const refresh = () => { if (shown && document.visibilityState !== 'hidden') load(); };
+  let listening = false;
+  function listen(on) {
+    if (on === listening) return;
+    listening = on;
+    const f = on ? 'addEventListener' : 'removeEventListener';
+    document[f]('visibilitychange', refresh);
+    window[f]('focus', refresh);
+  }
+
   return {
     load,
-    async show() { shown = true; page.hidden = false; render(); await load(); },
+    async show() { shown = true; listen(true); page.hidden = false; render(); await load(); },
     hide() {
       shown = false;
+      listen(false);
       page.hidden = true;
       if (dlg.open) { pending = null; dlg.close(); }
     },
