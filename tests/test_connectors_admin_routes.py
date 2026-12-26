@@ -119,11 +119,52 @@ def no_value(text: str) -> None:
 # --- types and CRUD --------------------------------------------------------------------
 
 
-async def test_the_types_route_lists_the_five_types(client):
+async def test_the_types_route_lists_the_seven_types(client):
     r = await client.get("/admin/api/connectors/types")
     assert r.status_code == 200
     assert [t["type"] for t in r.json()] == [
-        "mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools"]
+        "mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools", "teams", "sharepoint"]
+    by_type = {t["type"]: t for t in r.json()}
+    teams, files = by_type["teams"], by_type["sharepoint"]
+    assert teams["label"] == "Microsoft Teams" and files["label"] == "SharePoint"
+    assert [(f["key"], f["kind"]) for f in teams["fields"]] == [
+        ("tenant", "text"), ("client_id", "guid"), ("allow_channel_read", "bool"),
+        ("allow_channel_post", "bool"), ("allow_chats", "bool"), ("allow_chat_send", "bool"),
+        ("teams", "guids"), ("client_secret", "text")]
+    assert [(f["key"], f["kind"]) for f in files["fields"]] == [
+        ("tenant", "text"), ("client_id", "guid"), ("allow_upload", "bool"), ("sites", "urls"),
+        ("client_secret", "text")]
+    assert teams["fields"][-1]["secret"] and files["fields"][-1]["required"]
+    base = ["offline_access", "openid", "profile", "User.Read"]
+    assert teams["scopes"] == [*base, "Team.ReadBasic.All", "Channel.ReadBasic.All"]
+    assert files["scopes"] == [*base, "Sites.Read.All", "Files.Read.All"]
+    assert teams["kind_by_auth"] == files["kind_by_auth"] == {"oauth2": "personal"}
+
+
+async def test_a_teams_entry_is_stored_with_channel_reads_written_out(client):
+    body = {**mail(slug="team_chat"), "type": "teams", "name": "Teams",
+            "config": {"tenant": TENANT, "client_id": CLIENT, "allow_channel_post": True,
+                       "teams": ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]}}
+    r = await client.post("/admin/api/connectors", json=body)
+    assert r.status_code == 201, r.text
+    no_secret(r.text)
+    assert r.json()["config"] == {
+        "tenant": TENANT, "client_id": CLIENT, "allow_channel_read": True,
+        "allow_channel_post": True, "allow_chats": False, "allow_chat_send": False,
+        "teams": ["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"]}
+    bad = {**body, "slug": "team_two",
+           "config": {"tenant": TENANT, "client_id": CLIENT, "allow_chat_send": True}}
+    r = await client.post("/admin/api/connectors", json=bad)
+    assert r.status_code == 422
+    assert r.json()["detail"] == "config.allow_chat_send: requires config.allow_chats"
+    files = {**mail(slug="files"), "type": "sharepoint", "name": "Files",
+             "config": {"tenant": TENANT, "client_id": CLIENT,
+                        "sites": [f"https://contoso.sharepoint.com/sites/{MARKER}/"]}}
+    r = await client.post("/admin/api/connectors", json=files)
+    assert r.status_code == 422
+    no_value(r.text)
+    assert r.json()["detail"] == ("config.sites[0]: must be a SharePoint site URL "
+                                  "(https://<tenant>.sharepoint.com/sites/<name>)")
 
 
 async def test_create_answers_the_detail_without_the_secret(client, monkeypatch):

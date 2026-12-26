@@ -1,7 +1,8 @@
 """The connector type registry.
 
 One :class:`ConnectorType` per type of the catalogue (2.66.0: ``mcp``,
-``outlook_mail``, ``outlook_calendar``, ``gmail``, ``agent_tools``). A type
+``outlook_mail``, ``outlook_calendar``, ``gmail``, ``agent_tools``; 2.67.0:
+``teams``, ``sharepoint``). A type
 knows how to read its configuration (``check_config``, through
 ``agents.connectors.config``), what a sign-in asks for (``scopes``) and under
 which key its token is kept (``sign_in_key``), what kind of identity it uses
@@ -26,11 +27,12 @@ layer) is imported inside ``mcp``'s ``sign_in_key``.
 from __future__ import annotations
 
 import hashlib
+import importlib
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 from agents.connectors import activity as ca
-from agents.connectors import calendar_contract, mail_contract
+from agents.connectors import calendar_contract, files_contract, mail_contract, teams_contract
 from agents.connectors import config as cc
 
 KINDS = ("personal", "single_sign_on", "shared", "agent_tools")
@@ -50,7 +52,10 @@ MCP_RUN_ACTION = "run_tool"
 # Every action a confirmation card can carry: the closed list the web chat
 # chooses its button label from. Each type declares its part in
 # ``card_actions``; ``actions(config)`` is always a subset of it.
-CARD_ACTIONS = (*MAIL_SEND_ACTIONS, *CALENDAR_WRITE_ACTIONS, MCP_RUN_ACTION)
+TEAMS_SEND_ACTIONS = teams_contract.SEND_TOOLS
+FILES_SEND_ACTIONS = files_contract.SEND_TOOLS
+CARD_ACTIONS = (*MAIL_SEND_ACTIONS, *CALENDAR_WRITE_ACTIONS, MCP_RUN_ACTION,
+                *TEAMS_SEND_ACTIONS, *FILES_SEND_ACTIONS)
 
 _LATER = "filled by a later task of the connector library plan"
 
@@ -61,7 +66,9 @@ class FieldSpec:
     /admin/api/connectors/types`` lists it for the admin UIs."""
 
     key: str
-    kind: str  # text | guid | bool | int | domains | names | url | select | object
+    # text | guid | bool | int | domains | names | url | select | object |
+    # guids (one lower-case GUID per line, teams) | urls (one site URL per line)
+    kind: str
     required: bool = False
     secret: bool = False
 
@@ -108,6 +115,9 @@ class BaseType:
     # entries): their fixed preview lines and what the stored history keeps
     # (``agents.connectors.activity``); registered for the previews at import.
     activity: tuple[ca.ToolActivity, ...] = ()
+    # The configuration ``describe`` lists the scopes of: the least a sign-in
+    # asks for (a type whose absent switch reads as on names it off here).
+    least_config: dict[str, Any] = {}
 
     def check_config(self, config: Any) -> dict[str, Any]:
         return cc.check_config(self.name, config)
@@ -159,13 +169,14 @@ class BaseType:
         """The item of ``GET /admin/api/connectors/types``: the fields and the
         scopes a sign-in asks for at the least (``allow_send`` adds
         ``Mail.Send``, ``allow_write`` turns ``Calendars.Read`` into
-        ``Calendars.ReadWrite``)."""
+        ``Calendars.ReadWrite``; a ``teams`` entry without channel reads asks
+        for no ``ChannelMessage.Read.All``)."""
         return {
             "type": self.name,
             "label": self.label,
             "kind_by_auth": dict(self.kind_by_auth),
             "fields": [f.as_dict() for f in self.fields],
-            "scopes": list(self.scopes({})),
+            "scopes": list(self.scopes(self.least_config)),
         }
 
 
@@ -397,10 +408,128 @@ class AgentToolsType(BaseType):
         return "agent_tools"
 
 
+def _graph_module(name: str) -> Any:
+    """``agents.connectors.<name>``, imported at the call (it loads the HTTP
+    and model layers). While that module does not exist yet (the Teams and
+    SharePoint Graph sides come with later tasks of the 2.67.0 plan) the
+    import is ``NotImplementedError``, which the turn reads as "no tools yet"
+    and leaves the entry out; any other import failure, a missing dependency
+    of the module included, is raised as it is."""
+    full = f"agents.connectors.{name}"
+    try:
+        return importlib.import_module(full)
+    except ModuleNotFoundError as exc:
+        if exc.name == full:
+            raise NotImplementedError(_LATER) from None
+        raise
+
+
+_MICROSOFT_IDENTITY = (
+    FieldSpec("tenant", "text", required=True),
+    FieldSpec("client_id", "guid", required=True),
+)
+
+
+class TeamsType(_MicrosoftType):
+    """Microsoft Teams as the signed-in user: teams and channels, channel
+    messages (``allow_channel_read``, absent reads as on), chats
+    (``allow_chats``), and posts that wait for a card (``allow_channel_post``,
+    ``allow_chat_send``). The rules are ``teams_contract``'s."""
+
+    name = "teams"
+    label = "Microsoft Teams"
+    card_actions = TEAMS_SEND_ACTIONS
+    fields = (
+        *_MICROSOFT_IDENTITY,
+        FieldSpec("allow_channel_read", "bool"),
+        FieldSpec("allow_channel_post", "bool"),
+        FieldSpec("allow_chats", "bool"),
+        FieldSpec("allow_chat_send", "bool"),
+        FieldSpec("teams", "guids"),
+        _SECRET_FIELD,
+    )
+    least_config = {"allow_channel_read": False}
+
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        # Least privilege per switch (each counts only as the JSON boolean
+        # true; allow_channel_read absent reads as on, as the gate writes it
+        # out). ChannelMessage.Read.All is the one that needs the tenant
+        # administrator's consent.
+        out = [*MICROSOFT_BASE_SCOPES, "Team.ReadBasic.All", "Channel.ReadBasic.All"]
+        if teams_contract.channel_reads(config):
+            out.append("ChannelMessage.Read.All")
+        if config.get("allow_channel_post") is True:
+            out.append("ChannelMessage.Send")
+        if config.get("allow_chats") is True:
+            out.append("Chat.Read")
+            if config.get("allow_chat_send") is True:
+                out.append("ChatMessage.Send")
+        return tuple(out)
+
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return teams_contract.actions_for(config)
+
+    activity = teams_contract.ACTIVITY
+
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        return teams_contract.card(action, args)
+
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None:
+        return teams_contract.recheck(action, args, config)
+
+    def build_toolset(self, context: Any) -> Any:
+        return _graph_module("graph_teams").build_toolset(context)
+
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
+        return await _graph_module("graph_teams_send").execute(action, args, context)
+
+
+class SharePointType(_MicrosoftType):
+    """SharePoint and OneDrive files as the signed-in user: search, sites,
+    folders, reading files, and uploads that wait for a card
+    (``allow_upload``); ``sites`` narrows to listed sites (OneDrive then
+    out). The rules are ``files_contract``'s."""
+
+    name = "sharepoint"
+    label = "SharePoint"
+    card_actions = FILES_SEND_ACTIONS
+    fields = (
+        *_MICROSOFT_IDENTITY,
+        FieldSpec("allow_upload", "bool"),
+        FieldSpec("sites", "urls"),
+        _SECRET_FIELD,
+    )
+
+    def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
+        # Files.ReadWrite.All in place of Files.Read.All only while uploads
+        # are allowed (signin.lacks_consent lets the wider grant serve reads).
+        files = "Files.ReadWrite.All" if config.get("allow_upload") is True else "Files.Read.All"
+        return (*MICROSOFT_BASE_SCOPES, "Sites.Read.All", files)
+
+    def actions(self, config: dict[str, Any]) -> tuple[str, ...]:
+        return files_contract.actions_for(config)
+
+    activity = files_contract.ACTIVITY
+
+    def card(self, action: str, args: dict[str, Any]) -> dict[str, Any]:
+        return files_contract.card(action, args)
+
+    def recheck(self, action: str, args: dict[str, Any],
+                config: dict[str, Any]) -> str | None:
+        return files_contract.recheck(action, args, config)
+
+    def build_toolset(self, context: Any) -> Any:
+        return _graph_module("graph_files").build_toolset(context)
+
+    async def execute(self, action: str, args: dict[str, Any], context: Any) -> dict[str, Any]:
+        return await _graph_module("graph_files_upload").execute(action, args, context)
+
+
 TYPES: dict[str, BaseType] = {
     kind.name: kind
     for kind in (McpType(), OutlookMailType(), OutlookCalendarType(), GmailType(),
-                 AgentToolsType())
+                 AgentToolsType(), TeamsType(), SharePointType())
 }
 
 

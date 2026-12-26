@@ -57,7 +57,8 @@ def test_slug() -> None:
 def test_type_audience_enabled() -> None:
     assert cc.check_type("gmail") == "gmail"
     assert refusal(cc.check_type, LEAK) == (
-        "type: must be one of mcp, outlook_mail, outlook_calendar, gmail, agent_tools")
+        "type: must be one of mcp, outlook_mail, outlook_calendar, gmail, agent_tools, teams, "
+        "sharepoint")
     assert cc.check_audience("advanced") == "advanced"
     assert refusal(cc.check_audience, LEAK) == "audience: must be everyone or advanced"
     assert cc.check_enabled(False) is False
@@ -391,6 +392,7 @@ def test_needs_secret() -> None:
     assert not cc.needs_secret("mcp", {"auth_mode": "oauth2", "oauth": {"dcr": True}})
     assert not cc.needs_secret("mcp", {"auth_mode": "jwt"})
     assert not cc.needs_secret("agent_tools", {"agent": "a"})
+    assert cc.needs_secret("teams", {}) and cc.needs_secret("sharepoint", {})
 
 
 def test_check_secret() -> None:
@@ -413,7 +415,8 @@ def test_check_secret() -> None:
 # The type registry
 # ---------------------------------------------------------------------------
 def test_registered_types() -> None:
-    assert tuple(ct.TYPES) == ("mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools")
+    assert tuple(ct.TYPES) == ("mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools",
+                               "teams", "sharepoint")
     assert tuple(ct.TYPES) == cc.CONNECTOR_TYPES
     for name, kind in ct.TYPES.items():
         assert kind.name == name
@@ -422,7 +425,7 @@ def test_registered_types() -> None:
         assert described["type"] == name and described["label"]
         assert all(set(f) == {"key", "kind", "required", "secret"} for f in described["fields"])
     with pytest.raises(cc.ConnectorConfigError):
-        ct.get_type("teams")
+        ct.get_type("slack")
 
 
 def test_scopes() -> None:
@@ -503,6 +506,224 @@ def test_later_tasks_fill_the_toolset_card_and_executor() -> None:
         kind.card("mail_send", {})
     with pytest.raises(NotImplementedError):
         asyncio.run(kind.execute("mail_send", {}, None))
+
+
+# ---------------------------------------------------------------------------
+# teams and sharepoint (2.67.0)
+# ---------------------------------------------------------------------------
+TEAM = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+TEAM2 = "12345678-9abc-def0-1234-56789abcdef0"
+MS_BASE = ("offline_access", "openid", "profile", "User.Read")
+BOTH = {"tenant": TENANT, "client_id": CLIENT}
+
+
+def test_teams_clean_and_defaults() -> None:
+    # allow_channel_read is written out, absent -> true; the others default false.
+    assert cc.check_config("teams", dict(BOTH)) == {
+        **BOTH, "allow_channel_read": True, "allow_channel_post": False,
+        "allow_chats": False, "allow_chat_send": False}
+    full = cc.check_config("teams", {
+        **BOTH, "allow_channel_read": False, "allow_channel_post": True, "allow_chats": True,
+        "allow_chat_send": True, "teams": [TEAM, TEAM2]})
+    assert full == {**BOTH, "allow_channel_read": False, "allow_channel_post": True,
+                    "allow_chats": True, "allow_chat_send": True, "teams": [TEAM, TEAM2]}
+    # An empty or absent pin list is stored without the key.
+    for empty in ([], None):
+        assert "teams" not in cc.check_config("teams", {**BOTH, "teams": empty})
+    # tenant and client id are outlook_mail's rules.
+    assert refusal(cc.check_config, "teams", {**BOTH, "tenant": "common"}).startswith(
+        "config.tenant: ")
+    assert refusal(cc.check_config, "teams", {**BOTH, "client_id": LEAK}) == (
+        "config.client_id: must be the application (client) id, a GUID")
+    assert refusal(cc.check_config, "teams", {**BOTH, LEAK: 1}) == (
+        "config: holds a key this type does not know")
+    assert refusal(cc.check_config, "teams", {**BOTH, "allow_send": True}) == (
+        "config: holds a key this type does not know")
+
+
+def test_teams_switches_and_pins() -> None:
+    for key in ("allow_channel_read", "allow_channel_post", "allow_chats", "allow_chat_send"):
+        assert refusal(cc.check_config, "teams", {**BOTH, key: LEAK}) == (
+            f"config.{key}: must be true or false")
+        assert refusal(cc.check_config, "teams", {**BOTH, key: 1}) == (
+            f"config.{key}: must be true or false")
+    for chats in (False, None):
+        cfg = {**BOTH, "allow_chat_send": True}
+        if chats is not None:
+            cfg["allow_chats"] = chats
+        assert refusal(cc.check_config, "teams", cfg) == (
+            "config.allow_chat_send: requires config.allow_chats")
+    rule = "config.teams[1]: must be a team id (a lower-case GUID)"
+    for bad in (TEAM2.upper(), f"{LEAK}", "19:abc@thread.tacv2", TEAM + " ", 7, None, ""):
+        assert refusal(cc.check_config, "teams", {**BOTH, "teams": [TEAM, bad]}) == rule
+    assert refusal(cc.check_config, "teams", {**BOTH, "teams": [TEAM, TEAM]}) == (
+        "config.teams[1]: listed twice")
+    assert refusal(cc.check_config, "teams", {**BOTH, "teams": LEAK}) == (
+        "config.teams: must be a list of team ids")
+    many = [f"{i:08x}-0000-0000-0000-000000000000" for i in range(51)]
+    assert cc.check_config("teams", {**BOTH, "teams": many[:50]})["teams"] == many[:50]
+    assert refusal(cc.check_config, "teams", {**BOTH, "teams": many}) == (
+        "config.teams: at most 50 teams")
+
+
+SITE = "https://contoso.sharepoint.com/sites/Finance"
+
+
+def test_sharepoint_clean_and_defaults() -> None:
+    assert cc.check_config("sharepoint", dict(BOTH)) == {**BOTH, "allow_upload": False}
+    sites = [SITE, "https://contoso.sharepoint.com", "https://contoso.sharepoint.com/teams/a.b_c-1"]
+    assert cc.check_config("sharepoint", {**BOTH, "allow_upload": True, "sites": sites}) == {
+        **BOTH, "allow_upload": True, "sites": sites}
+    for empty in ([], None):
+        assert "sites" not in cc.check_config("sharepoint", {**BOTH, "sites": empty})
+    assert refusal(cc.check_config, "sharepoint", {**BOTH, "allow_upload": "yes"}) == (
+        "config.allow_upload: must be true or false")
+    assert refusal(cc.check_config, "sharepoint", {**BOTH, "teams": []}) == (
+        "config: holds a key this type does not know")
+    assert refusal(cc.check_config, "sharepoint", {**BOTH, "tenant": None}).startswith(
+        "config.tenant: ")
+
+
+def test_sharepoint_site_rule_is_the_contracts() -> None:
+    from agents.connectors import files_contract as fc
+
+    rule = ("config.sites[1]: must be a SharePoint site URL "
+            "(https://<tenant>.sharepoint.com/sites/<name>)")
+    for bad in (
+            f"https://{LEAK.lower()}.sharepoint.com/sites/{LEAK}/",  # trailing slash
+            "https://Contoso.sharepoint.com/sites/a",                  # upper-case host
+            "https://contoso-my.sharepoint.com",                       # OneDrive host
+            "https://contoso-my.sharepoint.com/sites/a",
+            "http://contoso.sharepoint.com/sites/a",
+            "https://contoso.sharepoint.com:443/sites/a",
+            "https://user@contoso.sharepoint.com/sites/a",
+            "https://contoso.sharepoint.com/sites/a?x=1",
+            "https://contoso.sharepoint.com/sites/a#f",
+            "https://contoso.sharepoint.com/sites/..",
+            "https://contoso.sharepoint.com/sites/.",
+            "https://contoso.sharepoint.com/drives/a",
+            "https://contoso.sharepoint.com/sites/a/b",
+            "https://contoso.example.com/sites/a",
+            "https://contoso.sharepoint.com/sites/" + "a" * 129,
+            "", 5, None):
+        assert not fc.is_site_url(bad), bad
+        assert refusal(cc.check_config, "sharepoint", {**BOTH, "sites": [SITE, bad]}) == rule
+    # Distinct case-insensitively.
+    assert refusal(cc.check_config, "sharepoint",
+                   {**BOTH, "sites": [SITE, SITE.replace("Finance", "FINANCE")]}) == (
+        "config.sites[1]: listed twice")
+    assert refusal(cc.check_config, "sharepoint", {**BOTH, "sites": SITE}) == (
+        "config.sites: must be a list of site URLs")
+    many = [f"https://contoso.sharepoint.com/sites/s{i}" for i in range(21)]
+    assert cc.check_config("sharepoint", {**BOTH, "sites": many[:20]})["sites"] == many[:20]
+    assert refusal(cc.check_config, "sharepoint", {**BOTH, "sites": many}) == (
+        "config.sites: at most 20 sites")
+
+
+def test_teams_and_sharepoint_secrets() -> None:
+    for name in ("teams", "sharepoint"):
+        assert cc.check_secret(name, BOTH, {"client_secret": "abc"}) == {"client_secret": "abc"}
+        assert cc.check_secret(name, BOTH, None) is None
+
+
+def test_teams_scopes_follow_the_switches() -> None:
+    teams = ct.get_type("teams")
+    base = (*MS_BASE, "Team.ReadBasic.All", "Channel.ReadBasic.All")
+    off = {"allow_channel_read": False}
+    assert teams.scopes(off) == base
+    assert teams.scopes({"allow_channel_read": True}) == (*base, "ChannelMessage.Read.All")
+    # A stored config without the key reads as channel reads on.
+    assert teams.scopes({}) == (*base, "ChannelMessage.Read.All")
+    assert teams.scopes({**off, "allow_channel_post": True}) == (*base, "ChannelMessage.Send")
+    assert teams.scopes({**off, "allow_chats": True}) == (*base, "Chat.Read")
+    assert teams.scopes({**off, "allow_chats": True, "allow_chat_send": True}) == (
+        *base, "Chat.Read", "ChatMessage.Send")
+    every = cc.check_config("teams", {**BOTH, "allow_channel_post": True, "allow_chats": True,
+                                      "allow_chat_send": True})
+    assert teams.scopes(every) == (*base, "ChannelMessage.Read.All", "ChannelMessage.Send",
+                                   "Chat.Read", "ChatMessage.Send")
+    # A switch counts only as the JSON boolean true.
+    assert "ChannelMessage.Send" not in teams.scopes({**off, "allow_channel_post": "true"})
+    for config in ({}, every, off):
+        assert ("ChannelMessage.Read.All" in teams.scopes(config)) == (
+            config.get("allow_channel_read", True) is True)
+    # The admin types route lists the scopes a sign-in asks for at the least.
+    assert teams.describe()["scopes"] == list(base)
+
+
+def test_sharepoint_scopes() -> None:
+    sp = ct.get_type("sharepoint")
+    base = (*MS_BASE, "Sites.Read.All")
+    assert sp.scopes({}) == (*base, "Files.Read.All")
+    assert sp.scopes({"allow_upload": False}) == (*base, "Files.Read.All")
+    assert sp.scopes({"allow_upload": True}) == (*base, "Files.ReadWrite.All")
+    assert sp.describe()["scopes"] == [*base, "Files.Read.All"]
+
+
+def test_teams_and_sharepoint_sign_in_kind_actions_and_fields() -> None:
+    teams, sp = ct.get_type("teams"), ct.get_type("sharepoint")
+    key = ct.get_type("outlook_mail").sign_in_key(BOTH)
+    assert teams.sign_in_key(BOTH) == key == sp.sign_in_key(
+        {"tenant": TENANT.upper(), "client_id": CLIENT})
+    assert teams.kind(BOTH) == sp.kind(BOTH) == "personal"
+    assert teams.card_actions == (
+        "teams_post_message", "teams_reply_message", "teams_send_chat_message")
+    assert sp.card_actions == ("files_upload",)
+    assert set(teams.card_actions) | set(sp.card_actions) <= set(ct.CARD_ACTIONS)
+    assert teams.actions({}) == ()
+    assert teams.actions({"allow_channel_post": True}) == (
+        "teams_post_message", "teams_reply_message")
+    # No reply without channel reads: its card needs the parent message.
+    assert teams.actions({"allow_channel_post": True, "allow_channel_read": False}) == (
+        "teams_post_message",)
+    assert teams.actions({"allow_chats": True}) == ()
+    assert teams.actions({"allow_chats": True, "allow_chat_send": True}) == (
+        "teams_send_chat_message",)
+    assert sp.actions({}) == () and sp.actions({"allow_upload": True}) == ("files_upload",)
+    assert sp.actions({"allow_upload": "true"}) == ()
+    fields = {f["key"]: f for f in teams.describe()["fields"]}
+    assert list(fields) == ["tenant", "client_id", "allow_channel_read", "allow_channel_post",
+                            "allow_chats", "allow_chat_send", "teams", "client_secret"]
+    assert fields["teams"]["kind"] == "guids" and fields["client_secret"]["secret"]
+    assert fields["tenant"]["required"] and fields["client_id"]["kind"] == "guid"
+    fields = {f["key"]: f for f in sp.describe()["fields"]}
+    assert list(fields) == ["tenant", "client_id", "allow_upload", "sites", "client_secret"]
+    assert fields["sites"]["kind"] == "urls"
+    assert teams.describe()["kind_by_auth"] == {"oauth2": "personal"}
+
+
+def test_teams_and_sharepoint_card_recheck_and_activity_are_the_contracts() -> None:
+    from agents.connectors import activity as ca
+    from agents.connectors import files_contract as fc
+    from agents.connectors import teams_contract as tc
+
+    teams, sp = ct.get_type("teams"), ct.get_type("sharepoint")
+    assert teams.activity == tc.ACTIVITY and sp.activity == fc.ACTIVITY
+    for activity in (*tc.ACTIVITY, *fc.ACTIVITY):
+        assert ca._REGISTRY[activity.tool] is activity
+    with pytest.raises(ValueError):
+        teams.card("mail_send", {})
+    with pytest.raises(ValueError):
+        sp.card("teams_post_message", {})
+    assert teams.recheck("teams_post_message", {}, {}) == "not_allowed"
+    assert sp.recheck("files_upload", {}, {"allow_upload": True}) == "not_allowed"
+
+
+def test_teams_and_sharepoint_tools_are_later_tasks() -> None:
+    """Until the Graph modules land the two types have no toolset and no
+    executor: ``NotImplementedError``, which the turn reads as "left out"."""
+    import asyncio
+    import importlib.util
+
+    for name, modules in (("teams", ("graph_teams", "graph_teams_send")),
+                          ("sharepoint", ("graph_files", "graph_files_upload"))):
+        if any(importlib.util.find_spec(f"agents.connectors.{m}") for m in modules):
+            continue  # a later task delivered its module
+        kind = ct.get_type(name)
+        with pytest.raises(NotImplementedError):
+            kind.build_toolset(None)
+        with pytest.raises(NotImplementedError):
+            asyncio.run(kind.execute(kind.card_actions[0], {}, None))
 
 
 def test_no_heavy_imports_at_module_level() -> None:

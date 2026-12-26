@@ -21,6 +21,8 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from agents.connectors import activity as ca
+from agents.connectors import files_contract, teams_contract
 from agents.connectors.store import config_of, sign_in_key_of
 from agents.connectors.types import CARD_ACTIONS, KINDS, MCP_RUN_ACTION, TYPES
 from agents.db import ChatConfirmation, Connector, McpOAuthToken, as_utc
@@ -33,8 +35,11 @@ STATUSES = (PENDING, SENDING, DONE, DECLINED, EXPIRED, FAILED, UNKNOWN)
 DECIDED_STATUSES = (DONE, DECLINED, EXPIRED, FAILED, UNKNOWN)
 DECISIONS = ("confirm", "decline")
 
-# The closed outcome codes of an execution (the plan's list).
-SUCCESS_OUTCOMES = frozenset({"sent", "created", "updated", "cancelled", "done"})
+# The closed outcome codes of an execution (the plan's list; 2.67.0 adds
+# ``posted`` (Teams) and ``uploaded`` (SharePoint), ``name_taken`` and
+# ``file_unavailable`` (an upload)).
+SUCCESS_OUTCOMES = frozenset({"sent", "created", "updated", "cancelled", "done", "posted",
+                              "uploaded"})
 FAILURE_OUTCOMES = frozenset({
     "not_allowed", "connector_unavailable", "disconnected", "sign_in_required",
     "recipient_not_allowed", "draft_changed", "event_changed", "not_found", "forbidden",
@@ -42,6 +47,7 @@ FAILURE_OUTCOMES = frozenset({
     # the tool ran and itself reported an error (an MCP result with isError):
     # final, never repeated; it may have done part of its work
     "tool_error",
+    "name_taken", "file_unavailable",
 })
 UNKNOWN_OUTCOME = "outcome_unknown"
 
@@ -67,6 +73,11 @@ OUTCOME_MESSAGES: dict[str, str] = {
     "throttled": "Not sent: the service is busy. Ask again in a moment.",
     "provider_error": "Not sent: the service refused it.",
     "tool_error": "The tool ran and reported an error.",
+    "posted": "Posted.",
+    "uploaded": "Uploaded.",
+    # One source with the tools' refusals and the stored history.
+    "name_taken": ca.ERROR_MESSAGES["name_taken"],
+    "file_unavailable": ca.ERROR_MESSAGES["file_unavailable"],
     UNKNOWN_OUTCOME: "The outcome is unknown: check before you try again.",
 }
 # A declined request in the words of its action ("declined" above is the
@@ -76,6 +87,10 @@ DECLINED_MESSAGES: dict[str, str] = {
     "calendar_update_event": "Not changed: you chose not to change the meeting.",
     "calendar_cancel_event": "Not cancelled: you kept the meeting.",
     MCP_RUN_ACTION: "Not run: you chose not to run it.",
+    teams_contract.POST: "Not posted: you chose not to post it.",
+    teams_contract.REPLY: "Not posted: you chose not to post it.",
+    # teams_contract.SEND_CHAT keeps the mail's "Not sent" text.
+    files_contract.UPLOAD: "Not uploaded: you chose not to upload it.",
 }
 
 # The card title by action (a type may give its own; this is the fallback).
@@ -86,6 +101,8 @@ TITLES = {
     "calendar_create_event": "Create meeting",
     "calendar_update_event": "Change meeting",
     "calendar_cancel_event": "Cancel meeting",
+    **teams_contract.TITLES,
+    **files_contract.TITLES,
 }
 REMOVED_CONNECTOR_NAME = "Removed connector"
 # The card's ``action`` is one of ``CARD_ACTIONS`` (each type declares its

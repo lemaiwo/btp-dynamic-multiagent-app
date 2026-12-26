@@ -121,6 +121,10 @@ CHANGES = [
     ("mcp", mcp(), mcp(token_url="https://attacker.example.com/t")),
     ("mcp", mcp(), mcp(authorize_url="https://attacker.example.com/a")),
     ("mcp", mcp(), mcp(client_id="other-app")),
+    ("teams", calendar(), calendar(tenant=OTHER_TENANT)),
+    ("teams", calendar(), calendar(client_id=OTHER_CLIENT)),
+    ("sharepoint", calendar(), calendar(tenant="contoso.example.com")),
+    ("sharepoint", calendar(), calendar(client_id=OTHER_CLIENT)),
 ]
 
 
@@ -153,6 +157,10 @@ async def test_a_new_sign_in_needs_a_new_secret(type_: str, before: dict, after:
      {"client_id": "app.apps.example", "allow_send": True}),
     ("mcp", mcp(), mcp(scope="openid")),
     ("mcp", mcp(), {**mcp(), "direct_tools": ["SAPRead"]}),
+    ("teams", calendar(), calendar(allow_channel_read=False, allow_channel_post=True,
+                                   teams=["aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"])),
+    ("sharepoint", calendar(), calendar(allow_upload=True,
+                                        sites=["https://contoso.sharepoint.com/sites/a"])),
 ])
 async def test_other_changes_keep_the_secret(type_: str, before: dict, after: dict) -> None:
     row = await create(entry("e1", type_, before))

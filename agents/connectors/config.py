@@ -8,8 +8,9 @@ named either). Values are stored exactly as checked: nothing is trimmed,
 lower-cased or converted; a default is written out (``allow_send: false``,
 ``max_window_days: 31``) so the stored block says what applies.
 
-Standard library only at import (``agents.bitbucket_config`` and
-``agents.text_units`` are standard library modules themselves): the ``mcp``
+Standard library only at import (``agents.bitbucket_config``,
+``agents.text_units`` and the Teams and SharePoint contracts, whose pin and
+site-URL rules this module applies, are standard library modules themselves): the ``mcp``
 check reaches the admin agent gate (``agents.admin.McpServerPayload``) inside
 the call, so ``MCP_URL_ALLOWLIST`` and every URL rule of an admin agent's MCP
 server apply unchanged without loading the admin module at import.
@@ -22,6 +23,7 @@ import unicodedata
 from typing import Any
 
 from agents.bitbucket_config import asks_to_approve
+from agents.connectors import files_contract, teams_contract
 from agents.text_units import utf16_units
 
 
@@ -29,7 +31,10 @@ class ConnectorConfigError(ValueError):
     """A refused connector field: ``<field>: <rule>``, never a value."""
 
 
-CONNECTOR_TYPES = ("mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools")
+CONNECTOR_TYPES = ("mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools", "teams",
+                   "sharepoint")
+# The types that sign in with an OAuth client of their own (a secret each).
+OAUTH_CLIENT_TYPES = ("outlook_mail", "outlook_calendar", "gmail", "teams", "sharepoint")
 AUDIENCES = ("everyone", "advanced")
 MCP_AUTH_MODES = ("jwt", "oauth2", "destination")
 
@@ -43,6 +48,9 @@ DESTINATION_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,200}")
 TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 MAX_TOOL_NAMES = 100
 GUID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
+# A team pin: the team's id, a GUID written lower-case (teams_contract.team_allowed
+# compares the lower-cased id with the pins).
+TEAM_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 GOOGLE_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DOMAIN_RE = re.compile(rf"{_LABEL}(?:\.{_LABEL})+")
@@ -274,6 +282,69 @@ def _check_gmail(config: dict[str, Any]) -> dict[str, Any]:
     return cleaned
 
 
+def _pin_list(config: dict[str, Any], key: str, what: str, limit: int) -> list[Any] | None:
+    """An optional pin list: absent, ``None`` or ``[]`` is none; else a list
+    of at most ``limit`` items (each checked by the caller)."""
+    value = config.get(key)
+    if value is None or value == []:
+        return None
+    if not isinstance(value, list):
+        raise _refuse(f"config.{key}: must be a list of {what}")
+    if len(value) > limit:
+        raise _refuse(f"config.{key}: at most {limit} {key}")
+    return value
+
+
+def _check_teams(config: dict[str, Any]) -> dict[str, Any]:
+    """``allow_channel_read`` is written out (absent: ``true``, the default
+    ``teams_contract.channel_reads`` reads); ``teams`` pins are lower-case
+    GUIDs, as ``teams_contract.team_allowed`` compares them."""
+    _only_keys(config, ("tenant", "client_id", "allow_channel_read", "allow_channel_post",
+                        "allow_chats", "allow_chat_send", "teams"))
+    cleaned: dict[str, Any] = {
+        "tenant": _tenant(config.get("tenant")),
+        "client_id": _microsoft_client_id(config.get("client_id")),
+    }
+    for key, default in (("allow_channel_read", True), ("allow_channel_post", False),
+                         ("allow_chats", False), ("allow_chat_send", False)):
+        cleaned[key] = _strict_bool(config.get(key, default), f"config.{key}")
+    if cleaned["allow_chat_send"] and not cleaned["allow_chats"]:
+        raise _refuse("config.allow_chat_send: requires config.allow_chats")
+    pins = _pin_list(config, "teams", "team ids", teams_contract.MAX_TEAMS_PINS)
+    if pins:
+        seen: set[str] = set()
+        for i, item in enumerate(pins):
+            if not isinstance(item, str) or TEAM_ID_RE.fullmatch(item) is None:
+                raise _refuse(f"config.teams[{i}]: must be a team id (a lower-case GUID)")
+            if item in seen:
+                raise _refuse(f"config.teams[{i}]: listed twice")
+            seen.add(item)
+        cleaned["teams"] = list(pins)
+    return cleaned
+
+
+def _check_sharepoint(config: dict[str, Any]) -> dict[str, Any]:
+    """A site is checked by ``files_contract.is_site_url`` (the rule the tools
+    apply), distinct case-insensitively."""
+    _only_keys(config, ("tenant", "client_id", "allow_upload", "sites"))
+    cleaned: dict[str, Any] = {
+        "tenant": _tenant(config.get("tenant")),
+        "client_id": _microsoft_client_id(config.get("client_id")),
+        "allow_upload": _strict_bool(config.get("allow_upload", False), "config.allow_upload"),
+    }
+    sites = _pin_list(config, "sites", "site URLs", files_contract.MAX_SITE_PINS)
+    if sites:
+        seen: set[str] = set()
+        for i, item in enumerate(sites):
+            if not files_contract.is_site_url(item):
+                raise _refuse(f"config.sites[{i}]: {files_contract.SITE_URL_RULE}")
+            if item.lower() in seen:
+                raise _refuse(f"config.sites[{i}]: listed twice")
+            seen.add(item.lower())
+        cleaned["sites"] = list(sites)
+    return cleaned
+
+
 def _check_agent_tools(config: dict[str, Any]) -> dict[str, Any]:
     _only_keys(config, ("agent",))
     agent = config.get("agent")
@@ -414,6 +485,8 @@ _CHECKS = {
     "outlook_calendar": _check_outlook_calendar,
     "gmail": _check_gmail,
     "agent_tools": _check_agent_tools,
+    "teams": _check_teams,
+    "sharepoint": _check_sharepoint,
 }
 
 
@@ -422,9 +495,9 @@ _CHECKS = {
 # ---------------------------------------------------------------------------
 def needs_secret(type_: str, config: dict[str, Any]) -> bool:
     """Whether an entry of this (cleaned) configuration signs in with a client
-    secret of its own: the three OAuth client types, and an ``mcp`` entry on
-    a manually registered oauth2 client."""
-    if type_ in ("outlook_mail", "outlook_calendar", "gmail"):
+    secret of its own: the OAuth client types (``OAUTH_CLIENT_TYPES``), and an
+    ``mcp`` entry on a manually registered oauth2 client."""
+    if type_ in OAUTH_CLIENT_TYPES:
         return True
     if type_ == "mcp" and config.get("auth_mode") == "oauth2":
         oauth = config.get("oauth")

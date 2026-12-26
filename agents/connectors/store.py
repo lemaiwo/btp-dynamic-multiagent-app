@@ -94,6 +94,8 @@ _IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "outlook_mail": ("tenant", "client_id"),
     "outlook_calendar": ("tenant", "client_id"),
     "gmail": ("client_id",),
+    "teams": ("tenant", "client_id"),
+    "sharepoint": ("tenant", "client_id"),
 }
 
 

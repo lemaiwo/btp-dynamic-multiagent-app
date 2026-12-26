@@ -236,8 +236,10 @@ def _scope_name(scope: str) -> str:
 
 
 # Microsoft Graph names a permission's write form by replacing ``Read`` with
-# ``ReadWrite``; the write form includes the read. Only these two suffixes.
-_GRAPH_WIDER = ((".read", ".readwrite"), (".read.shared", ".readwrite.shared"))
+# ``ReadWrite``; the write form includes the read. Only these three suffixes
+# (2.67.0: ``Files.ReadWrite.All`` serves ``Files.Read.All``).
+_GRAPH_WIDER = ((".read", ".readwrite"), (".read.shared", ".readwrite.shared"),
+                (".read.all", ".readwrite.all"))
 
 
 def _served(name: str, granted: set[str], *, graph: bool) -> bool:
@@ -255,8 +257,9 @@ def lacks_consent(stored_scope: str | None, needed: tuple[str, ...], *,
     """True when a stored scope is non-empty and lacks one of ``needed``.
 
     For a Microsoft sign-in key (``server_key``) a granted ``<X>.ReadWrite``
-    serves a wanted ``<X>.Read`` and ``<X>.ReadWrite.Shared`` a wanted
-    ``<X>.Read.Shared`` (Graph's naming), so switching an entry's writes off
+    serves a wanted ``<X>.Read``, ``<X>.ReadWrite.Shared`` a wanted
+    ``<X>.Read.Shared`` and ``<X>.ReadWrite.All`` a wanted ``<X>.Read.All``
+    (Graph's naming), so switching an entry's writes off
     asks no new sign-in for the narrower permission. Nothing else is inferred,
     and never for another key (the names are compared as stored)."""
     granted = {_scope_name(s) for s in (stored_scope or "").split()}

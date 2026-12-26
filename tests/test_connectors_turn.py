@@ -446,3 +446,46 @@ async def test_the_context_view_lists_the_connectors(client, monkeypatch, kind):
     items = [t for t in r.json()["tools"] if t["kind"] == "connector"]
     assert items == [{"kind": "connector", "name": "work_mail", "connector": "Work mail",
                       "status": "needs_sign_in"}]
+
+
+@pytest.mark.parametrize("type_name", ["teams", "sharepoint"])
+async def test_a_type_without_tools_yet_is_left_out_and_the_turn_is_done(
+        client, monkeypatch, kind, type_name, caplog):
+    """2.67.0: until its Graph module exists a teams or sharepoint entry has
+    no toolset (``NotImplementedError``); the turn leaves it out with a note
+    and answers, while the other entries keep their tools."""
+    import importlib.util
+    from datetime import datetime, timedelta, timezone
+
+    from agents.connectors import store as cs
+    from agents.connectors import types as ctypes
+    from agents.db import upsert_user_token
+
+    real = ctypes.TYPES[type_name]
+    module = "graph_teams" if type_name == "teams" else "graph_files"
+    if importlib.util.find_spec(f"agents.connectors.{module}"):
+        pytest.skip("a later task delivered the Graph module")
+    mail = await h.make_connector()
+    await connect(ALICE, mail)
+    entry = {**h.mail_entry(slug="ms_entry"), "type": type_name, "name": "Microsoft entry",
+             "config": {"tenant": h.TENANT, "client_id": h.CLIENT}}
+    row = await h.make_connector(entry)
+    await connect(ALICE, row)
+    # One sign-in key with the mail entry; an empty stored scope is not judged.
+    assert cs.sign_in_key_of(row) == cs.sign_in_key_of(mail)
+    async with SessionLocal() as s:
+        await upsert_user_token(s, user_id=ALICE, server_key=cs.sign_in_key_of(row),
+                                access_token="at", refresh_token="rt", scope="",
+                                expires_at=datetime.now(timezone.utc) + timedelta(hours=1))
+    assert ctypes.TYPES[type_name] is real
+    script = Script()
+    orchestrator(monkeypatch, script)
+    with caplog.at_level(logging.WARNING):
+        _, events = await turn(client)
+    # Left out as "no tools yet", not as a failure to build.
+    assert "could not be built" not in caplog.text
+    assert events[-1][1]["status"] == "done"
+    assert TOOLS <= script.tools[0]
+    assert not any(t.startswith("ms_entry_") for t in script.tools[0])
+    assert ("message", {"text": "Not available in this answer: Microsoft entry "
+                                "(not available)."}) in events
