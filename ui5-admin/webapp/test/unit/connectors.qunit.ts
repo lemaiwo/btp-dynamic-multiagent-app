@@ -1,7 +1,7 @@
 import ResourceBundle from "sap/base/i18n/ResourceBundle";
 import connectors, {
     emptyForm, enableTexts, fieldOfRefusal, wideningTexts, scopesFor, formOf, identityChanged, kindOf, listItems, needsSecret, rowsOf,
-    toConfig, toCreate, toUpdate, validate
+    toConfig, toCreate, toUpdate, validate, TYPE_ORDER
 } from "com/agent/admin/model/connectors";
 import type { ConnectorForm, ConnectorErrors } from "com/agent/admin/model/connectors";
 import type { ConnectorDetail, ConnectorTypeInfo } from "com/agent/admin/service/connectorTypes";
@@ -313,4 +313,209 @@ QUnit.test("every text the model names is in the bundle", async function (assert
     keys.forEach((key) => assert.ok(bundle.hasText(key), `${key} is in the bundle`));
     assert.ok(keys.size > 30, `${keys.size} keys checked`);
     assert.ok(connectors.sameForm(mail(), mail()) && !connectors.sameForm(mail(), mail({ secret: "" })));
+});
+
+QUnit.module("connectors: Microsoft Teams and SharePoint");
+
+const TEAM_A = "aaaaaaaa-1111-2222-3333-444444444444";
+const TEAM_B = "bbbbbbbb-1111-2222-3333-444444444444";
+const SITE_A = "https://contoso.sharepoint.com/sites/finance";
+const SITE_B = "https://contoso.sharepoint.com/teams/hr";
+
+function teams(extra: Partial<ConnectorForm> = {}): ConnectorForm {
+    return { ...emptyForm("teams"), slug: "teams", name: "Teams", tenant: TENANT, client_id: CLIENT, secret: "s", ...extra };
+}
+
+function files(extra: Partial<ConnectorForm> = {}): ConnectorForm {
+    return { ...emptyForm("sharepoint"), slug: "files", name: "Files", tenant: TENANT, client_id: CLIENT, secret: "s", ...extra };
+}
+
+QUnit.test("both types are offered and sign in with a client secret of their own", function (assert) {
+    assert.ok(TYPE_ORDER.indexOf("teams") !== -1 && TYPE_ORDER.indexOf("sharepoint") !== -1);
+    assert.notOk(errorsOf(teams()).type);
+    assert.ok(needsSecret(emptyForm("teams")));
+    assert.ok(needsSecret(emptyForm("sharepoint")));
+    assert.strictEqual(kindOf(emptyForm("teams")), "personal");
+    assert.strictEqual(errorsOf(teams({ secret: "", enabled: true })).secret?.key, "conErrSecretRequired");
+});
+
+QUnit.test("channel reads are on for a new Teams entry and for a stored one without the key; always sent", function (assert) {
+    assert.strictEqual(emptyForm("teams").allow_channel_read, true, "a new entry reads channels");
+    assert.strictEqual(formOf(detail({ type: "teams", config: { tenant: TENANT, client_id: CLIENT } })).allow_channel_read,
+        true, "absent reads as on");
+    assert.strictEqual(formOf(detail({ type: "teams", config: { tenant: TENANT, client_id: CLIENT, allow_channel_read: false } }))
+        .allow_channel_read, false);
+    assert.deepEqual(toConfig(teams()), {
+        tenant: TENANT, client_id: CLIENT, allow_channel_read: true, allow_channel_post: false, allow_chats: false,
+        allow_chat_send: false
+    }, "every switch written out, no pin list when empty");
+    assert.strictEqual(toConfig(teams({ allow_channel_read: false })).allow_channel_read, false, "off is sent as false");
+});
+
+QUnit.test("a stored Teams or SharePoint entry reads back one item per line and out again unchanged", function (assert) {
+    const teamsConfig = { tenant: TENANT, client_id: CLIENT, allow_channel_read: true, allow_channel_post: true,
+        allow_chats: true, allow_chat_send: true, teams: [TEAM_A, TEAM_B] };
+    const form = formOf(detail({ type: "teams", config: teamsConfig }));
+    assert.strictEqual(form.teams, `${TEAM_A}\n${TEAM_B}`, "one team id per line");
+    assert.deepEqual(toConfig(form), teamsConfig);
+    const filesConfig = { tenant: TENANT, client_id: CLIENT, allow_upload: true, sites: [SITE_A, SITE_B] };
+    const sp = formOf(detail({ type: "sharepoint", config: filesConfig }));
+    assert.strictEqual(sp.sites, `${SITE_A}\n${SITE_B}`, "one site per line");
+    assert.deepEqual(toConfig(sp), filesConfig);
+    assert.deepEqual(toConfig(files()), { tenant: TENANT, client_id: CLIENT, allow_upload: false }, "no site list when empty");
+});
+
+QUnit.test("the pin lists are split at line breaks only; each line is sent as typed", function (assert) {
+    assert.deepEqual(toConfig(teams({ teams: `${TEAM_A}\r\n\n  \n${TEAM_B.toUpperCase()} ` })).teams,
+        [TEAM_A, `${TEAM_B.toUpperCase()} `], "blank lines dropped, nothing trimmed or lower-cased");
+    assert.deepEqual(toConfig(files({ sites: `${SITE_A}/\nHTTPS://Contoso.sharepoint.com` })).sites,
+        [`${SITE_A}/`, "HTTPS://Contoso.sharepoint.com"]);
+});
+
+QUnit.test("the Teams rules of config.py: tenant, client id, chat sending, team ids", function (assert) {
+    assert.deepEqual(errorsOf(teams()), {});
+    assert.strictEqual(errorsOf(teams({ tenant: "common" })).tenant?.key, "conErrTenant");
+    assert.strictEqual(errorsOf(teams({ client_id: "x" })).client_id?.key, "conErrMicrosoftClientId");
+    assert.strictEqual(errorsOf(teams({ allow_chat_send: true })).allow_chat_send?.key, "conErrChatSendNeedsChats");
+    assert.notOk(errorsOf(teams({ allow_chat_send: true, allow_chats: true })).allow_chat_send);
+    assert.notOk(errorsOf(teams({ teams: `${TEAM_A}\n${TEAM_B}` })).teams);
+    assert.deepEqual(errorsOf(teams({ teams: `${TEAM_A}\n${TEAM_B.toUpperCase()}` })).teams,
+        { key: "conErrTeamId", args: ["2"] }, "a lower-case GUID only, named by position");
+    assert.deepEqual(errorsOf(teams({ teams: `${TEAM_A} ` })).teams, { key: "conErrTeamId", args: ["1"] }, "not trimmed");
+    assert.deepEqual(errorsOf(teams({ teams: "not-a-guid" })).teams, { key: "conErrTeamId", args: ["1"] });
+    assert.deepEqual(errorsOf(teams({ teams: `${TEAM_A}\n${TEAM_A}` })).teams, { key: "conErrTeamTwice", args: ["2"] });
+    const many = Array.from({ length: 51 }, (_, i) => `aaaaaaaa-1111-2222-3333-${String(i).padStart(12, "0")}`).join("\n");
+    assert.deepEqual(errorsOf(teams({ teams: many })).teams, { key: "conErrTeamsTooMany", args: ["50"] });
+});
+
+QUnit.test("the SharePoint rules of config.py: the site URL form and distinct sites", function (assert) {
+    assert.deepEqual(errorsOf(files({ sites: `${SITE_A}\n${SITE_B}\nhttps://contoso.sharepoint.com` })), {});
+    assert.notOk(errorsOf(files({ sites: "https://a-b.sharepoint.com/sites/x.y_z-1" })).sites);
+    [
+        "http://contoso.sharepoint.com/sites/a", "https://contoso.sharepoint.com/sites/a/", "https://Contoso.sharepoint.com",
+        "https://contoso-my.sharepoint.com", "https://contoso.sharepoint.com:443/sites/a", "https://u@contoso.sharepoint.com",
+        "https://contoso.sharepoint.com/sites/a?x=1", "https://contoso.sharepoint.com/sites/a#x",
+        "https://contoso.sharepoint.com/pages/a", "https://contoso.sharepoint.com/sites/..", "https://contoso.example.com",
+        "https://-contoso.sharepoint.com", `https://contoso.sharepoint.com/sites/${"a".repeat(129)}`,
+        "https://contoso.sharepoint.com/sites/a b"
+    ].forEach((site) => {
+        assert.deepEqual(errorsOf(files({ sites: site })).sites, { key: "conErrSiteInvalid", args: ["1"] }, `refused: ${site}`);
+    });
+    assert.deepEqual(errorsOf(files({ sites: `${SITE_A}\nhttps://contoso.sharepoint.com/sites/FINANCE` })).sites,
+        { key: "conErrSiteTwice", args: ["2"] }, "distinct case-insensitively");
+    const many = Array.from({ length: 21 }, (_, i) => `https://contoso.sharepoint.com/sites/s${i}`).join("\n");
+    assert.deepEqual(errorsOf(files({ sites: many })).sites, { key: "conErrSitesTooMany", args: ["20"] });
+    assert.strictEqual(errorsOf(files({ tenant: "organizations" })).tenant?.key, "conErrTenant");
+});
+
+QUnit.test("a new tenant or client id needs a new secret; the switches and pins do not", function (assert) {
+    const stored = { tenant: TENANT, client_id: CLIENT, allow_channel_read: true, allow_channel_post: false,
+        allow_chats: false, allow_chat_send: false };
+    const form = formOf(detail({ type: "teams", config: stored }));
+    assert.notOk(identityChanged(stored, form));
+    assert.ok(identityChanged(stored, { ...form, tenant: "contoso.example" }));
+    assert.ok(identityChanged(stored, { ...form, client_id: "99999999-2222-3333-4444-555555555555" }));
+    assert.notOk(identityChanged(stored, { ...form, allow_chats: true, teams: TEAM_A }));
+    const spStored = { tenant: TENANT, client_id: CLIENT, allow_upload: false };
+    const sp = formOf(detail({ type: "sharepoint", config: spStored }));
+    assert.ok(identityChanged(spStored, { ...sp, client_id: "99999999-2222-3333-4444-555555555555" }));
+    assert.notOk(identityChanged(spStored, { ...sp, allow_upload: true, sites: SITE_A }));
+});
+
+QUnit.test("a server refusal of a Teams or SharePoint key goes to its field", function (assert) {
+    assert.strictEqual(fieldOfRefusal("config.sites[0]: must be a SharePoint site URL (https://<tenant>.sharepoint.com/sites/<name>)"), "sites");
+    assert.strictEqual(fieldOfRefusal("config.teams[3]: listed twice"), "teams");
+    assert.strictEqual(fieldOfRefusal("config.allow_chat_send: requires config.allow_chats"), "allow_chat_send");
+    assert.strictEqual(fieldOfRefusal("config.allow_upload: must be true or false"), "allow_upload");
+});
+
+QUnit.test("the Teams question: what users see, read and post, and the admin consent only with channel reads", function (assert) {
+    const keys = (form: ConnectorForm) => enableTexts(form, "Microsoft Teams").map((t) => t.key);
+    assert.deepEqual(keys(teams()), ["conEnableWhoEveryone", "conEnableTeamsList", "conEnableTeamsChannelRead",
+        "conEnableTeamsNoChats", "conEnableTeamsNoPost", "conEnableAdminConsent"], "the defaults");
+    assert.deepEqual(keys(teams({ allow_channel_read: false })), ["conEnableWhoEveryone", "conEnableTeamsList",
+        "conEnableTeamsNoChannelRead", "conEnableTeamsNoChats", "conEnableTeamsNoPost"], "no consent without channel reads");
+    assert.deepEqual(keys(teams({ allow_channel_post: true, allow_chats: true, allow_chat_send: true })),
+        ["conEnableWhoEveryone", "conEnableTeamsList", "conEnableTeamsChannelRead", "conEnableTeamsChats",
+            "conEnableTeamsChatSend", "conEnableTeamsPost", "conEnableAdminConsent"], "everything on");
+    assert.deepEqual(keys(teams({ allow_chats: true })).slice(3, 5), ["conEnableTeamsChats", "conEnableTeamsNoChatSend"]);
+    assert.ok(keys(teams({ allow_channel_read: false, allow_channel_post: true })).indexOf("conEnableTeamsPostNoReplies") !== -1,
+        "posting without channel reads offers no replies");
+    assert.deepEqual(enableTexts(teams({ teams: `${TEAM_A}\n${TEAM_B}` }), "Microsoft Teams")[1],
+        { key: "conEnableTeamsListOnly", args: ["2"] }, "only the listed teams");
+});
+
+QUnit.test("the SharePoint question: OneDrive with no site list, PDFs to the model, uploads", function (assert) {
+    const keys = (form: ConnectorForm) => enableTexts(form, "SharePoint").map((t) => t.key);
+    assert.deepEqual(keys(files()), ["conEnableWhoEveryone", "conEnableFilesRead", "conEnableFilesPdf", "conEnableFilesNoUpload"]);
+    assert.deepEqual(enableTexts(files({ sites: SITE_A, allow_upload: true }), "SharePoint").slice(1),
+        [{ key: "conEnableFilesReadSites", args: ["1"] }, { key: "conEnableFilesPdf" }, { key: "conEnableFilesUpload" }],
+        "only the listed sites, OneDrive out");
+});
+
+QUnit.test("the scopes follow each switch; ChannelMessage.Read.All only with channel reads", function (assert) {
+    const base = ["offline_access", "openid", "profile", "User.Read"];
+    const leastTeams = [...base, "Team.ReadBasic.All", "Channel.ReadBasic.All"];
+    assert.deepEqual(scopesFor(teams({ allow_channel_read: false }), leastTeams), leastTeams, "the least set");
+    assert.deepEqual(scopesFor(teams(), leastTeams), [...leastTeams, "ChannelMessage.Read.All"]);
+    assert.deepEqual(scopesFor(teams({ allow_channel_read: false, allow_channel_post: true }), leastTeams),
+        [...leastTeams, "ChannelMessage.Send"]);
+    assert.deepEqual(scopesFor(teams({ allow_chats: true, allow_chat_send: true }), leastTeams),
+        [...leastTeams, "ChannelMessage.Read.All", "Chat.Read", "ChatMessage.Send"]);
+    assert.deepEqual(scopesFor(teams({ allow_chat_send: true }), leastTeams), [...leastTeams, "ChannelMessage.Read.All"],
+        "no chat sending without chats");
+    const leastFiles = [...base, "Sites.Read.All", "Files.Read.All"];
+    assert.deepEqual(scopesFor(files(), leastFiles), leastFiles);
+    assert.deepEqual(scopesFor(files({ allow_upload: true }), leastFiles), [...base, "Sites.Read.All", "Files.ReadWrite.All"]);
+});
+
+QUnit.test("a Teams or SharePoint save that widens an entry names what is new", function (assert) {
+    const keys = (before: ConnectorForm, after: ConnectorForm) => wideningTexts(before, after).map((t) => t.key);
+    const off = teams({ allow_channel_read: false, teams: TEAM_A });
+    assert.deepEqual(keys(off, { ...off }), []);
+    assert.deepEqual(keys(off, { ...off, allow_channel_read: true }), ["conEnableTeamsChannelRead", "conEnableAdminConsent"],
+        "channel reads turned on, with the consent they need");
+    assert.deepEqual(keys(teams(), { ...teams(), allow_channel_read: false }), [], "channel reads off narrows");
+    assert.deepEqual(keys(off, { ...off, allow_channel_post: true }), ["conEnableTeamsPostNoReplies"]);
+    assert.deepEqual(keys(teams(), teams({ allow_channel_post: true })), ["conEnableTeamsPost"]);
+    assert.deepEqual(keys(teams(), teams({ allow_chats: true })), ["conEnableTeamsChats"]);
+    assert.deepEqual(keys(teams({ allow_chats: true }), teams({ allow_chats: true, allow_chat_send: true })),
+        ["conEnableTeamsChatSend"]);
+    assert.deepEqual(keys(off, { ...off, teams: "" }), ["conWidenTeamsAny"], "an emptied pin list reaches every team");
+    assert.deepEqual(wideningTexts(off, { ...off, teams: `${TEAM_A}\n${TEAM_B}` })[0],
+        { key: "conWidenTeamsAdded", args: [TEAM_B] }, "a team added");
+    assert.deepEqual(keys({ ...off, teams: "" }, off), [], "a pin list where there was none narrows");
+    const sp = files({ sites: SITE_A });
+    assert.deepEqual(keys(sp, { ...sp, allow_upload: true }), ["conEnableFilesUpload"]);
+    assert.deepEqual(keys(sp, { ...sp, sites: "" }), ["conWidenSitesAny"], "every site and OneDrive");
+    assert.deepEqual(wideningTexts(sp, { ...sp, sites: `${SITE_A.toUpperCase()}\n${SITE_B}` })[0],
+        { key: "conWidenSitesAdded", args: [SITE_B] }, "a site added, compared case-insensitively");
+    assert.deepEqual(keys({ ...sp, sites: `${SITE_A}\n${SITE_B}` }, sp), [], "a site removed narrows");
+});
+
+QUnit.test("every Teams and SharePoint text is in the bundle", async function (assert) {
+    const bundle = await ResourceBundle.create({
+        url: sap.ui.require.toUrl("com/agent/admin/i18n/i18n.properties"), async: true
+    }) as ResourceBundle;
+    const keys = new Set<string>();
+    const add = (errors: ConnectorErrors) => Object.values(errors).forEach((text) => text && keys.add(text.key));
+    add(errorsOf(teams({ allow_chat_send: true, teams: "x" })));
+    add(errorsOf(teams({ teams: `${TEAM_A}\n${TEAM_A}` })));
+    add(errorsOf(teams({ teams: Array.from({ length: 51 }, () => TEAM_A).join("\n") })));
+    add(errorsOf(files({ sites: "x" })));
+    add(errorsOf(files({ sites: `${SITE_A}\n${SITE_A}` })));
+    add(errorsOf(files({ sites: Array.from({ length: 21 }, () => SITE_A).join("\n") })));
+    [false, true].forEach((a) => [false, true].forEach((b) => {
+        enableTexts(teams({ allow_channel_read: a, allow_channel_post: b, allow_chats: b, allow_chat_send: a && b,
+            teams: a ? TEAM_A : "" }), "Teams").forEach((t) => keys.add(t.key));
+        enableTexts(teams({ allow_channel_read: a, allow_channel_post: b, allow_chats: true }), "Teams")
+            .forEach((t) => keys.add(t.key));
+        enableTexts(files({ allow_upload: a, sites: b ? SITE_A : "" }), "SharePoint").forEach((t) => keys.add(t.key));
+    }));
+    ["conWidenTeamsAny", "conWidenTeamsAdded", "conWidenSitesAny", "conWidenSitesAdded", "conAllowChannelRead",
+        "conAllowChannelReadHint", "conAllowChannelPost", "conAllowChannelPostHint", "conAllowChats", "conAllowChatsHint",
+        "conAllowChatSend", "conAllowChatSendHint", "conTeams", "conTeamsHint", "conAllowUpload", "conAllowUploadHint",
+        "conSites", "conSitesHint", "conAdminConsentNotice"].forEach((key) => keys.add(key));
+    keys.forEach((key) => assert.ok(bundle.hasText(key), `${key} is in the bundle`));
+    assert.ok(keys.size > 35, `${keys.size} keys checked`);
 });

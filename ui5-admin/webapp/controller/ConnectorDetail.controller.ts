@@ -26,7 +26,8 @@ const SLUG_TAKEN = "a connector of this slug exists";
 const FIELD_IDS: readonly [ConnectorField, string][] = [
     ["slug", "conSlug"], ["name", "conName"], ["description", "conDescription"], ["tenant", "conTenant"],
     ["client_id", "conClientId"], ["recipient_domains", "conRecipientDomains"], ["attendee_domains", "conAttendeeDomains"],
-    ["max_window_days", "conMaxWindowDays"], ["url", "conUrl"], ["authorize_url", "conAuthorizeUrl"],
+    ["max_window_days", "conMaxWindowDays"], ["allow_chat_send", "conAllowChatSend"], ["teams", "conTeams"],
+    ["sites", "conSites"], ["url", "conUrl"], ["authorize_url", "conAuthorizeUrl"],
     ["token_url", "conTokenUrl"], ["oauth_client_id", "conOAuthClientId"], ["scope", "conScope"],
     ["destination", "conDestination"], ["direct_tools", "conDirectTools"], ["hidden_tools", "conHiddenTools"],
     ["agent", "conAgent"], ["secret", "conSecret"]
@@ -40,7 +41,7 @@ function blank(): Record<string, unknown> {
         data: connectors.emptyForm(), stored: connectors.emptyForm(), storedConfig: null, hasSecret: false,
         updated_at: null, usersEnabled: 0, problems: [], redirectUri: "", typeLabel: "", typeOptions: [],
         agents: [], errors: {}, fields: {}, scopes: [], needsSecret: false, manualOAuth: false, kindText: "",
-        identityNotice: false,
+        identityNotice: false, adminConsent: false,
         secretRequired: false
     };
 }
@@ -227,6 +228,9 @@ export default class ConnectorDetail extends BaseController {
         model.setProperty("/needsSecret", needsSecret);
         model.setProperty("/manualOAuth", form.type === "mcp" && form.auth_mode === "oauth2" && form.oauth_mode === "manual");
         model.setProperty("/kindText", form.type === "mcp" ? this.text(`conKind_${connectors.kindOf(form)}`) : "");
+        // ChannelMessage.Read.All, the one scope that needs the tenant
+        // administrator's consent.
+        model.setProperty("/adminConsent", form.type === "teams" && form.allow_channel_read === true);
         const identityNotice = needsSecret && model.getProperty("/hasSecret") === true
             && !!storedConfig && connectors.identityChanged(storedConfig, form);
         model.setProperty("/identityNotice", identityNotice && !form.replaceSecret);
@@ -307,6 +311,16 @@ export default class ConnectorDetail extends BaseController {
 
     public onEdited(): void {
         this.con().setProperty("/saveError", "");
+        this.refresh();
+    }
+
+    /** Chats switched off take chat sending along: it needs them, and its
+     *  switch is not editable without them. */
+    public onChatsChange(): void {
+        if (this.data().allow_chats !== true) {
+            this.con().setProperty("/data/allow_chat_send", false);
+        }
+        this.clearError("allow_chat_send");
         this.refresh();
     }
 

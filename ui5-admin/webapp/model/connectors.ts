@@ -1,6 +1,9 @@
 import type {
     ConnectorCreate, ConnectorDetail, ConnectorSecret, ConnectorSummary, ConnectorTypeInfo, ConnectorUpdate
 } from "../service/connectorTypes";
+import {
+    microsoftConfig, microsoftEnableTexts, microsoftScopes, microsoftWidening, readMicrosoftConfig, sitesProblem, teamsProblem
+} from "./connectorsMicrosoft";
 
 /**
  * The logic of the "Connectors" pages (`/admin/api/connectors`), without a
@@ -46,7 +49,9 @@ const ANY_SPACE_RE = /[\s\u0085\u001c-\u001f]/;
  *  starts with a lower-case letter. */
 export const NEW_SLUG = "_new";
 
-export const TYPE_ORDER = ["mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools"];
+export const TYPE_ORDER = ["mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools", "teams", "sharepoint"];
+/** The types that sign in at Microsoft Entra with a tenant and a client id. */
+const MICROSOFT_TYPES = ["outlook_mail", "outlook_calendar", "teams", "sharepoint"];
 export const MCP_AUTH_MODES = ["jwt", "oauth2", "destination"];
 
 /** What the detail page edits: every field of every type, flat. Only the
@@ -66,6 +71,15 @@ export interface ConnectorForm {
     allow_write: boolean;
     attendee_domains: string;
     max_window_days: string;
+    // teams (pins: one lower-case team id per line)
+    allow_channel_read: boolean;
+    allow_channel_post: boolean;
+    allow_chats: boolean;
+    allow_chat_send: boolean;
+    teams: string;
+    // sharepoint (pins: one site URL per line)
+    allow_upload: boolean;
+    sites: string;
     // mcp
     url: string;
     auth_mode: string;
@@ -152,12 +166,15 @@ export function rowsOf(summaries: readonly ConnectorSummary[] | null | undefined
     }));
 }
 
-/** A new entry's form: switched off (switching it on asks), for everyone. */
+/** A new entry's form: switched off (switching it on asks), for everyone; a
+ *  Teams entry reads channel messages unless switched off. */
 export function emptyForm(type = "outlook_mail"): ConnectorForm {
     return {
         type, slug: "", name: "", description: "", enabled: false, audience: "everyone",
         tenant: "", client_id: "", allow_send: false, recipient_domains: "", allow_write: false,
         attendee_domains: "", max_window_days: String(WINDOW_DAYS_DEFAULT),
+        allow_channel_read: type === "teams", allow_channel_post: false, allow_chats: false, allow_chat_send: false,
+        teams: "", allow_upload: false, sites: "",
         url: "", auth_mode: "jwt", oauth_mode: "dcr", authorize_url: "", token_url: "", oauth_client_id: "",
         scope: "", destination: "", user_context: false, direct_tools: "", hidden_tools: "",
         agent: "", secret: "", replaceSecret: false
@@ -188,6 +205,10 @@ export function formOf(detail: ConnectorDetail): ConnectorForm {
         form.hidden_tools = listText(config.hidden_tools);
     } else if (form.type === "agent_tools") {
         form.agent = textOf(config.agent);
+    } else if (form.type === "teams" || form.type === "sharepoint") {
+        form.tenant = textOf(config.tenant);
+        form.client_id = textOf(config.client_id);
+        readMicrosoftConfig(form, config);
     } else {
         form.tenant = textOf(config.tenant);
         form.client_id = textOf(config.client_id);
@@ -230,6 +251,9 @@ export function toConfig(form: ConnectorForm): Record<string, unknown> {
         }
         case "agent_tools":
             return { agent: form.agent };
+        case "teams":
+        case "sharepoint":
+            return microsoftConfig(form);
         case "mcp": {
             const config: Record<string, unknown> = { url: form.url, auth_mode: form.auth_mode };
             if (form.auth_mode === "oauth2") {
@@ -266,7 +290,7 @@ export function toConfig(form: ConnectorForm): Record<string, unknown> {
 /** `needs_secret`: whether an entry of this configuration signs in with a
  *  client secret of its own. */
 export function needsSecret(form: ConnectorForm): boolean {
-    if (form.type === "outlook_mail" || form.type === "outlook_calendar" || form.type === "gmail") {
+    if (MICROSOFT_TYPES.indexOf(form.type) !== -1 || form.type === "gmail") {
         return true;
     }
     return form.type === "mcp" && form.auth_mode === "oauth2" && form.oauth_mode === "manual";
@@ -279,6 +303,8 @@ function signInIdentity(type: string, config: Record<string, unknown>): string {
         mcp: ["url", "auth_mode", "oauth", "destination"],
         outlook_mail: ["tenant", "client_id"],
         outlook_calendar: ["tenant", "client_id"],
+        teams: ["tenant", "client_id"],
+        sharepoint: ["tenant", "client_id"],
         gmail: ["client_id"]
     };
     const identity: Record<string, unknown> = {};
@@ -407,7 +433,7 @@ function configProblems(form: ConnectorForm, errors: ConnectorErrors): void {
             errors[field] = typeof text === "string" ? { key: text } : text;
         }
     };
-    if (form.type === "outlook_mail" || form.type === "outlook_calendar") {
+    if (MICROSOFT_TYPES.indexOf(form.type) !== -1) {
         const tenant = textOf(form.tenant);
         const tenantOk = RESERVED_TENANTS.indexOf(tenant.toLowerCase()) === -1
             && (GUID_RE.test(tenant) || isDomain(tenant, TENANT_DOMAIN_MAX));
@@ -426,6 +452,13 @@ function configProblems(form: ConnectorForm, errors: ConnectorErrors): void {
         set("max_window_days", number >= 1 && number <= WINDOW_DAYS_MAX
             ? "" : { key: "conErrWindowDays", args: [String(WINDOW_DAYS_MAX)] });
         set("attendee_domains", domainsProblem(form.attendee_domains));
+    }
+    if (form.type === "teams") {
+        set("allow_chat_send", form.allow_chat_send && !form.allow_chats ? "conErrChatSendNeedsChats" : "");
+        set("teams", teamsProblem(form.teams));
+    }
+    if (form.type === "sharepoint") {
+        set("sites", sitesProblem(form.sites));
     }
     if (form.type === "agent_tools") {
         const agent = textOf(form.agent);
@@ -532,7 +565,8 @@ export function fieldOfRefusal(detail: string): ConnectorField | "" {
     }
     const known: ConnectorField[] = [
         "tenant", "client_id", "allow_send", "recipient_domains", "allow_write", "attendee_domains",
-        "max_window_days", "url", "auth_mode", "destination", "user_context", "direct_tools", "hidden_tools", "agent"
+        "max_window_days", "url", "auth_mode", "destination", "user_context", "direct_tools", "hidden_tools", "agent",
+        "allow_channel_read", "allow_channel_post", "allow_chats", "allow_chat_send", "teams", "allow_upload", "sites"
     ];
     return sub && known.indexOf(sub as ConnectorField) !== -1 ? sub as ConnectorField : "";
 }
@@ -583,6 +617,10 @@ export function enableTexts(form: ConnectorForm, typeName: string): ConnectorTex
             texts.push({ key: `conEnableMcpKind_${kindOf(form)}` });
             texts.push({ key: listItems(form.direct_tools).length ? "conEnableMcpDirect" : "conEnableMcpConfirm" });
             break;
+        case "teams":
+        case "sharepoint":
+            texts.push(...microsoftEnableTexts(form));
+            break;
         default:
             break;
     }
@@ -593,8 +631,14 @@ export function enableTexts(form: ConnectorForm, typeName: string): ConnectorTex
  *  for its type (the least set, every switch off): the `scopes()` rule of
  *  agents/connectors/types.py. Outlook mail adds `Mail.Send` with
  *  `allow_send`; the calendar asks `Calendars.ReadWrite` in place of
- *  `Calendars.Read` with `allow_write`; the other types ask the same. */
+ *  `Calendars.Read` with `allow_write`; Teams adds one scope per switch
+ *  (`ChannelMessage.Read.All` only with channel reads), SharePoint asks
+ *  `Files.ReadWrite.All` in place of `Files.Read.All` with `allow_upload`;
+ *  the other types ask the same. */
 export function scopesFor(form: ConnectorForm, described: readonly string[]): string[] {
+    if (form.type === "teams" || form.type === "sharepoint") {
+        return microsoftScopes(form, described);
+    }
     if (form.type === "outlook_mail" && form.allow_send && described.indexOf("Mail.Send") === -1) {
         return [...described, "Mail.Send"];
     }
@@ -613,7 +657,8 @@ function windowDays(value: string): number {
  *  a wider audience, sending or calendar writes allowed, a domain list that
  *  gains a domain or is emptied (an empty list restricts nothing), a longer
  *  calendar window, another MCP server or identity, a tool that runs without
- *  a confirmation or is no longer hidden, another agent's tools. Empty when
+ *  a confirmation or is no longer hidden, another agent's tools, a Teams or
+ *  SharePoint switch turned on or pin list emptied or extended. Empty when
  *  the save only narrows or changes texts. */
 export function wideningTexts(before: ConnectorForm, after: ConnectorForm): ConnectorText[] {
     const texts: ConnectorText[] = [];
@@ -658,6 +703,10 @@ export function wideningTexts(before: ConnectorForm, after: ConnectorForm): Conn
             if (before.agent !== after.agent) {
                 texts.push({ key: "conEnableAgentTools", args: [after.agent] });
             }
+            break;
+        case "teams":
+        case "sharepoint":
+            texts.push(...microsoftWidening(before, after));
             break;
         case "mcp": {
             if (before.url.trim() !== after.url.trim()) {

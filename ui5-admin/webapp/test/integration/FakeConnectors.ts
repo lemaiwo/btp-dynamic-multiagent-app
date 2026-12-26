@@ -29,13 +29,21 @@ const WRITE_SWITCHES: Record<string, string[]> = {
 
 const SLUG_RE = /^[a-z][a-z0-9_]{0,23}$/;
 const GUID_RE = /^[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}$/;
-const TYPES_ORDER = ["mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools"];
+const TYPES_ORDER = ["mcp", "outlook_mail", "outlook_calendar", "gmail", "agent_tools", "teams", "sharepoint"];
+const MICROSOFT = ["outlook_mail", "outlook_calendar", "teams", "sharepoint"];
+/** `TEAM_ID_RE` of config.py and `SITE_URL_RE` / `SITE_URL_RULE` of files_contract.py. */
+const TEAM_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+const SITE_URL_RE = /^https:\/\/([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.sharepoint\.com(?:\/(?:sites|teams)\/([A-Za-z0-9_.-]{1,128}))?$/;
+export const SITE_URL_RULE = "must be a SharePoint site URL (https://<tenant>.sharepoint.com/sites/<name>)";
+const MICROSOFT_BASE = ["offline_access", "openid", "profile", "User.Read"];
 const CREATE_KEYS = ["slug", "type", "name", "description", "enabled", "audience", "config", "secret"];
 const UPDATE_KEYS = ["name", "description", "enabled", "audience", "config", "secret"];
 const IDENTITY: Record<string, string[]> = {
     mcp: ["url", "auth_mode", "oauth", "destination"],
     outlook_mail: ["tenant", "client_id"],
     outlook_calendar: ["tenant", "client_id"],
+    teams: ["tenant", "client_id"],
+    sharepoint: ["tenant", "client_id"],
     gmail: ["client_id"]
 };
 
@@ -63,8 +71,74 @@ export const TYPES: ConnectorTypeInfo[] = [
             field("client_secret", "text", true, true)],
         scopes: ["https://www.googleapis.com/auth/gmail.readonly", "https://www.googleapis.com/auth/gmail.compose"] },
     { type: "agent_tools", label: "Tools of an admin agent", kind_by_auth: { agent: "agent_tools" },
-        fields: [field("agent", "select", true)], scopes: [] }
+        fields: [field("agent", "select", true)], scopes: [] },
+    // `least_config` of TeamsType: channel reads off, so no ChannelMessage.Read.All.
+    { type: "teams", label: "Microsoft Teams", kind_by_auth: { oauth2: "personal" },
+        fields: [field("tenant", "text", true), field("client_id", "guid", true), field("allow_channel_read", "bool"),
+            field("allow_channel_post", "bool"), field("allow_chats", "bool"), field("allow_chat_send", "bool"),
+            field("teams", "guids"), field("client_secret", "text", true, true)],
+        scopes: [...MICROSOFT_BASE, "Team.ReadBasic.All", "Channel.ReadBasic.All"] },
+    { type: "sharepoint", label: "SharePoint", kind_by_auth: { oauth2: "personal" },
+        fields: [field("tenant", "text", true), field("client_id", "guid", true), field("allow_upload", "bool"),
+            field("sites", "urls"), field("client_secret", "text", true, true)],
+        scopes: [...MICROSOFT_BASE, "Sites.Read.All", "Files.Read.All"] }
 ];
+
+/** `files_contract.is_site_url`. */
+function isSiteUrl(value: unknown): boolean {
+    const match = typeof value === "string" ? SITE_URL_RE.exec(value) : null;
+    return !!match && !match[1].endsWith("-my") && (match[2] === undefined || match[2].replace(/^\.+|\.+$/g, "") !== "");
+}
+
+/** `_pin_list`: absent or [] is none; else a list of at most `limit`. */
+function pinList(c: Body, key: string, what: string, limit: number): { items: unknown[] } | string | null {
+    const value = c[key];
+    if (value === undefined || value === null || (Array.isArray(value) && !value.length)) {
+        return null;
+    }
+    if (!Array.isArray(value)) {
+        return `config.${key}: must be a list of ${what}`;
+    }
+    return value.length > limit ? `config.${key}: at most ${limit} ${key}` : { items: value };
+}
+
+/** `_check_teams` and `_check_sharepoint` after the tenant and client id. */
+function microsoftProblem(type: string, c: Body): string | null {
+    const keys = type === "teams"
+        ? ["tenant", "client_id", "allow_channel_read", "allow_channel_post", "allow_chats", "allow_chat_send", "teams"]
+        : ["tenant", "client_id", "allow_upload", "sites"];
+    if (Object.keys(c).some((key) => keys.indexOf(key) === -1)) {
+        return "config: holds a key this type does not have";
+    }
+    const bools = keys.filter((key) => key.startsWith("allow_"));
+    const bad = bools.filter((key) => key in c && typeof c[key] !== "boolean")[0];
+    if (bad) {
+        return `config.${bad}: must be true or false`;
+    }
+    if (type === "teams" && c.allow_chat_send === true && c.allow_chats !== true) {
+        return "config.allow_chat_send: requires config.allow_chats";
+    }
+    const pins = type === "teams" ? pinList(c, "teams", "team ids", 50) : pinList(c, "sites", "site URLs", 20);
+    if (pins === null || typeof pins === "string") {
+        return pins;
+    }
+    const seen = new Set<string>();
+    for (let i = 0; i < pins.items.length; i++) {
+        const item = pins.items[i];
+        if (type === "teams" && (typeof item !== "string" || !TEAM_ID_RE.test(item))) {
+            return `config.teams[${i}]: must be a team id (a lower-case GUID)`;
+        }
+        if (type === "sharepoint" && !isSiteUrl(item)) {
+            return `config.sites[${i}]: ${SITE_URL_RULE}`;
+        }
+        const same = type === "teams" ? String(item) : String(item).toLowerCase();
+        if (seen.has(same)) {
+            return `config.${type === "teams" ? "teams" : "sites"}[${i}]: listed twice`;
+        }
+        seen.add(same);
+    }
+    return null;
+}
 
 interface Entry {
     id: string;
@@ -120,7 +194,7 @@ export function agentToolsProblem(servers: { url: string; oauth?: Record<string,
 }
 
 function needsSecret(type: string, config: Body): boolean {
-    if (type === "outlook_mail" || type === "outlook_calendar" || type === "gmail") {
+    if (MICROSOFT.indexOf(type) !== -1 || type === "gmail") {
         return true;
     }
     const oauth = config.oauth as Body | undefined;
@@ -147,7 +221,8 @@ function identityOf(type: string, config: Body): string {
  * order of the checks, `expected_updated_at`, the kept / replaced / dropped
  * secret and `has_secret`. Of the type rules (agents/connectors/config.py)
  * it holds the ones the journeys reach: the tenant, a Microsoft client id,
- * an MCP URL, an `agent_tools` agent and its tier; the rest is the server's.
+ * an MCP URL, an `agent_tools` agent and its tier, and the switches and pin
+ * lists of `teams` and `sharepoint` with their texts; the rest is the server's.
  *
  * Three entries: `work_mail` (Outlook mail, on, a stored secret, 4 users),
  * `helpdesk_tools` (the tools of btp-agent, on) and `team_tools` (an MCP
@@ -247,7 +322,7 @@ export default class FakeConnectors {
             return "config: must be an object";
         }
         const c = config as Body;
-        if (type === "outlook_mail" || type === "outlook_calendar") {
+        if (MICROSOFT.indexOf(type) !== -1) {
             const tenant = String(c.tenant ?? "");
             if (["common", "consumers", "organizations"].indexOf(tenant.toLowerCase()) !== -1
                 || !(GUID_RE.test(tenant) || /^[a-z0-9-]+(\.[a-z0-9-]+)+$/.test(tenant))) {
@@ -256,6 +331,9 @@ export default class FakeConnectors {
             if (!GUID_RE.test(String(c.client_id ?? ""))) {
                 return "config.client_id: must be the application (client) id, a GUID";
             }
+        }
+        if (type === "teams" || type === "sharepoint") {
+            return microsoftProblem(type, c);
         }
         if (type === "mcp" && !/^https:\/\/[^/]/.test(String(c.url ?? ""))) {
             return "config: URL must use https";

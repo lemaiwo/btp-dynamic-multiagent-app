@@ -23,6 +23,15 @@
             showIcon="true"
             class="sapUiSmallMarginBottom"
             text="{i18n>conNewSignInNotice}" />
+        <!-- A Teams entry that reads channel messages asks for
+             ChannelMessage.Read.All, which needs the tenant administrator. -->
+        <MessageStrip
+            id="conAdminConsent"
+            visible="{con>/adminConsent}"
+            type="Warning"
+            showIcon="true"
+            class="sapUiSmallMarginBottom"
+            text="{i18n>conAdminConsentNotice}" />
         <f:SimpleForm
             id="conSignInForm"
             editable="true"

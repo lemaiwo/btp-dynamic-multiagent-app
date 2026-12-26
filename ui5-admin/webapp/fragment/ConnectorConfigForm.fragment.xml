@@ -83,6 +83,61 @@
                 <customData><core:CustomData key="field" value="max_window_days" /></customData>
             </Input>
 
+            <!-- Microsoft Teams -->
+            <Label text="{i18n>conAllowChannelRead}" labelFor="conAllowChannelRead" visible="{= !!${con>/fields/allow_channel_read} }" />
+            <VBox visible="{= !!${con>/fields/allow_channel_read} }">
+                <Switch id="conAllowChannelRead" state="{con>/data/allow_channel_read}" change=".onEdited" ariaDescribedBy="conAllowChannelReadHint" />
+                <Text id="conAllowChannelReadHint" text="{i18n>conAllowChannelReadHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conAllowChannelPost}" labelFor="conAllowChannelPost" visible="{= !!${con>/fields/allow_channel_post} }" />
+            <VBox visible="{= !!${con>/fields/allow_channel_post} }">
+                <Switch id="conAllowChannelPost" state="{con>/data/allow_channel_post}" change=".onEdited" ariaDescribedBy="conAllowChannelPostHint" />
+                <Text id="conAllowChannelPostHint" text="{i18n>conAllowChannelPostHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conAllowChats}" labelFor="conAllowChats" visible="{= !!${con>/fields/allow_chats} }" />
+            <VBox visible="{= !!${con>/fields/allow_chats} }">
+                <Switch id="conAllowChats" state="{con>/data/allow_chats}" change=".onChatsChange" ariaDescribedBy="conAllowChatsHint" />
+                <Text id="conAllowChatsHint" text="{i18n>conAllowChatsHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conAllowChatSend}" labelFor="conAllowChatSend" visible="{= !!${con>/fields/allow_chat_send} }" />
+            <VBox visible="{= !!${con>/fields/allow_chat_send} }">
+                <Switch id="conAllowChatSend" state="{con>/data/allow_chat_send}" enabled="{= ${con>/data/allow_chats} === true }"
+                    change=".onEdited" ariaDescribedBy="conAllowChatSendHint" />
+                <Text id="conAllowChatSendHint" text="{i18n>conAllowChatSendHint}" class="odataHint" />
+                <ObjectStatus id="conAllowChatSendError" text="{con>/errors/allow_chat_send}" state="Error"
+                    visible="{= !!${con>/errors/allow_chat_send} }" />
+            </VBox>
+
+            <Label text="{i18n>conTeams}" labelFor="conTeams" visible="{= !!${con>/fields/teams} }" />
+            <VBox visible="{= !!${con>/fields/teams} }">
+                <TextArea id="conTeams" value="{con>/data/teams}" class="odataTechnical" rows="3" growing="true" width="100%"
+                    valueState="{ path: 'con>/errors/teams', formatter: '.formatErrorState' }"
+                    valueStateText="{con>/errors/teams}" ariaDescribedBy="conTeamsHint" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                    <customData><core:CustomData key="field" value="teams" /></customData>
+                </TextArea>
+                <Text id="conTeamsHint" text="{i18n>conTeamsHint}" class="odataHint" />
+            </VBox>
+
+            <!-- SharePoint -->
+            <Label text="{i18n>conAllowUpload}" labelFor="conAllowUpload" visible="{= !!${con>/fields/allow_upload} }" />
+            <VBox visible="{= !!${con>/fields/allow_upload} }">
+                <Switch id="conAllowUpload" state="{con>/data/allow_upload}" change=".onEdited" ariaDescribedBy="conAllowUploadHint" />
+                <Text id="conAllowUploadHint" text="{i18n>conAllowUploadHint}" class="odataHint" />
+            </VBox>
+
+            <Label text="{i18n>conSites}" labelFor="conSites" visible="{= !!${con>/fields/sites} }" />
+            <VBox visible="{= !!${con>/fields/sites} }">
+                <TextArea id="conSites" value="{con>/data/sites}" class="odataTechnical" rows="3" growing="true" width="100%"
+                    valueState="{ path: 'con>/errors/sites', formatter: '.formatErrorState' }"
+                    valueStateText="{con>/errors/sites}" ariaDescribedBy="conSitesHint" valueLiveUpdate="true" liveChange=".onFieldEdit">
+                    <customData><core:CustomData key="field" value="sites" /></customData>
+                </TextArea>
+                <Text id="conSitesHint" text="{i18n>conSitesHint}" class="odataHint" />
+            </VBox>
+
             <!-- MCP server -->
             <Label text="{i18n>conUrl}" required="true" labelFor="conUrl" visible="{= !!${con>/fields/url} }" />
             <Input id="conUrl" value="{con>/data/url}" class="odataTechnical" visible="{= !!${con>/fields/url} }"
