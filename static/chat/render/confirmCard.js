@@ -1,12 +1,13 @@
-// The confirmation card of a connector request (a mail, a meeting, a run of
-// an MCP tool) and the "Sign in" notice of a connector, in an answer. The card
-// is TEXT ONLY: title, account, every field and the whole body exactly as the
-// server stored what will be sent, never markdown and never HTML. Two buttons
-// named by the action and "Don't send"; neither has the focus by default and
-// neither is a default action (they are plain type="button" buttons outside
-// any form). Both are disabled while a decision is on its way. The card
-// updates from the decision's answer; a 409 shows the server's fixed text and
-// the card is read again.
+// The confirmation card of a connector request (a mail, a meeting, a Teams
+// message, a file upload, a run of an MCP tool) and the "Sign in" notice of a
+// connector, in an answer. The card is TEXT ONLY: title, account, every field
+// and the whole body exactly as the server stored what will be sent, never
+// markdown and never HTML. Two buttons, both named by the action ("Send" /
+// "Don't send", "Upload" / "Don't upload", ...); neither has the focus by
+// default and neither is a default action (they are plain type="button"
+// buttons outside any form). Both are disabled while a decision is on its way.
+// The card updates from the decision's answer; a 409 shows the server's fixed
+// text and the card is read again.
 
 import * as api from '../api.js';
 import {

@@ -25,6 +25,13 @@ in-memory state and demo data only:
   answered as ``{type, id, card: Card | null}`` by ``resolve_parts``. A confirm
   of a connector the user switched off meanwhile is 409 ``This request can no
   longer be sent.`` and the card ``failed``.
+- Microsoft Teams and SharePoint (2.67.0): a turn whose text holds "teams"
+  is a Teams card (``teams_post_message``; with "reply" ``teams_reply_message``,
+  with "chat" ``teams_send_chat_message``), one holding "upload" a SharePoint
+  ``files_upload`` card (no body). A confirmed post or reply is ``posted``, a
+  chat message ``sent``, an upload ``uploaded``; a second upload of the same
+  file name into the same folder fails ``name_taken``. Both entries share one
+  sign-in and need it first, so their rows show the notice.
 - personal agents: ``connectors`` (``null`` or at most 10 ids of entries the
   user may enable, else 422 at ``connectors[i]``).
 """
@@ -58,20 +65,37 @@ ENTRIES = [
     {"id": "c-gmail", "slug": "old_mail", "type": "gmail", "name": "Old mailbox", "description": "A Gmail mailbox of acme-example", "audience": "everyone", "kind": "personal", "key": "google"},
     {"id": "c-tickets", "slug": "tickets", "type": "mcp", "name": "Tickets", "description": "The ticket system of acme-example (one technical user)", "audience": "everyone", "kind": "shared", "key": None},
     {"id": "c-docs", "slug": "docs", "type": "agent_tools", "name": "Example docs", "description": "The tools of the docs agent", "audience": "everyone", "kind": "agent_tools", "key": None},
+    {"id": "c-teams", "slug": "team_chat", "type": "teams", "name": "Team chat", "description": "Your Microsoft Teams at Example", "audience": "everyone", "kind": "personal", "key": "ms-collab"},
+    {"id": "c-files", "slug": "team_files", "type": "sharepoint", "name": "Team files", "description": "SharePoint sites and OneDrive at Example", "audience": "everyone", "kind": "personal", "key": "ms-collab"},
     {"id": "c-dev", "slug": "dev_system", "type": "mcp", "name": "Dev system", "description": "An example development system", "audience": "advanced", "kind": "personal", "key": "https://mcp.example.com/dev"},
     # enabled once, no longer offered (the admin switched it off): listed only while enabled, status unavailable
     {"id": "c-retired", "slug": "retired_tools", "type": "mcp", "name": "Retired tools", "description": "A tool server of acme-example that was switched off", "audience": "everyone", "kind": "personal", "key": "https://mcp.example.com/retired", "offered": False},
 ]
 # the server's closed list of card actions (CARD_ACTIONS); "unknown" is a stored action its type does not declare
 CARD_ACTIONS = {"mail_send", "mail_send_reply", "mail_send_draft", "calendar_create_event", "calendar_update_event",
-                "calendar_cancel_event", "run_tool"}
+                "calendar_cancel_event", "run_tool", "teams_post_message", "teams_reply_message",
+                "teams_send_chat_message", "files_upload"}
 # a declined card's outcome text per action (mail and anything else: "Not sent")
 DECLINED_TEXTS = {
     "calendar_create_event": "Not created: you chose not to create the meeting.",
     "calendar_update_event": "Not changed: you chose not to change the meeting.",
     "calendar_cancel_event": "Not cancelled: you kept the meeting.",
     "run_tool": "Not run: you chose not to run it.",
+    "teams_post_message": "Not posted: you chose not to post it.",
+    "teams_reply_message": "Not posted: you chose not to post it.",
+    "files_upload": "Not uploaded: you chose not to upload it.",
 }
+# a confirmed card's outcome per action (anything else: "sent")
+DONE_OUTCOMES = {
+    "calendar_create_event": ("created", "Meeting created."),
+    "run_tool": ("done", "Done."),
+    "teams_post_message": ("posted", "Posted."),
+    "teams_reply_message": ("posted", "Posted."),
+    "files_upload": ("uploaded", "Uploaded."),
+}
+NAME_TAKEN = "Not uploaded: a file of this name is already in the folder."
+# the types whose card names the user's own account
+OWN_ACCOUNT_TYPES = ("outlook_mail", "outlook_calendar", "gmail", "teams", "sharepoint")
 KIND_STATUS = {"shared": "shared", "agent_tools": "agent_tools", "single_sign_on": "single_sign_on"}
 
 LONG_BODY = (
@@ -95,9 +119,10 @@ class ConnectorFake:
         self.on = on
         self.developer = developer
         self.lock = threading.Lock()
-        self.enabled = {"c-mail", "c-cal", "c-gmail", "c-tickets", "c-retired"}
+        self.enabled = {"c-mail", "c-cal", "c-gmail", "c-tickets", "c-retired", "c-teams", "c-files"}
         self.tokens: dict[str, dict] = {"google": {"account": "alice.old@example.test", "expired": True}}
         self.cards: dict[str, dict] = {}
+        self.uploaded: set[tuple[str, str]] = set()  # (folder, file name) already uploaded
 
     # ---- the list ----
     def entries(self) -> list[dict]:
@@ -253,7 +278,14 @@ class ConnectorFake:
             c.update(status="sending")
         threading.Event().wait(0.6)  # the one send
         with self.lock:
-            code, message = {"calendar_create_event": ("created", "Meeting created."), "run_tool": ("done", "Done.")}.get(c["action"], ("sent", "Sent."))
+            if c["action"] == "files_upload":
+                values = {f["label"]: f["value"] for f in c["fields"]}
+                target = (values.get("Folder"), values.get("File name"))
+                if target in self.uploaded:
+                    c.update(status="failed", decided_at=iso(now()), outcome={"code": "name_taken", "message": NAME_TAKEN})
+                    return h.send_json(200, self.card(c))
+                self.uploaded.add(target)
+            code, message = DONE_OUTCOMES.get(c["action"], ("sent", "Sent."))
             c.update(status="done", decided_at=iso(now()), outcome={"code": code, "message": message})
             return h.send_json(200, self.card(c))
 
@@ -271,7 +303,7 @@ class ConnectorFake:
         e = next(x for x in ENTRIES if x["id"] == entry_id)
         # the user's mailbox for personal mail and calendar; null otherwise: a shared or agent_tools
         # entry has no account that could honestly be shown (the card says "Shared access")
-        account = ACCOUNT if e["type"] in ("outlook_mail", "outlook_calendar", "gmail") and e["kind"] == "personal" else None
+        account = ACCOUNT if e["type"] in OWN_ACCOUNT_TYPES and e["kind"] == "personal" else None
         t = now()
         cid = str(uuid.uuid4())
         canon = json.dumps([action, entry_id, fields, body], sort_keys=True)
@@ -288,7 +320,7 @@ class ConnectorFake:
     @staticmethod
     def wants(text: str) -> bool:
         t = text.lower()
-        return any(w in t for w in ("mail", "meeting", "expired", "ticket", "legacy"))
+        return any(w in t for w in ("mail", "meeting", "expired", "ticket", "legacy", "teams", "upload"))
 
     def turn(self, text: str, conv_id: str) -> list[tuple[str, object]]:
         """-> [(event, data)]: text deltas, a connector part or a confirm card."""
@@ -297,6 +329,29 @@ class ConnectorFake:
             card = self.propose(conv_id, "run_tool", "Run create_ticket", "c-tickets",
                                 [{"label": "Title", "value": "Printer on floor 2"}, {"label": "Priority", "value": 3}], "")
             return [("text", "I prepared the ticket. Check it on the card: nothing runs until you confirm."), ("confirm", card)]
+        if "upload" in t:
+            card = self.propose(conv_id, "files_upload", "Upload file", "c-files",
+                                [{"label": "Site", "value": "https://contoso.sharepoint.com/sites/example"},
+                                 {"label": "Folder", "value": "Shared Documents/Reports"}, {"label": "File name", "value": "report.xlsx"},
+                                 {"label": "Size", "value": "1.2 MB"},
+                                 {"label": "Type", "value": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"}], "")
+            return [("text", "I prepared the upload. Check it on the card: nothing is uploaded until you confirm."), ("confirm", card)]
+        if "teams" in t:
+            if "chat" in t:
+                card = self.propose(conv_id, "teams_send_chat_message", "Send chat message", "c-teams",
+                                    [{"label": "Chat", "value": "Chat with Bob Example, Carol Example"},
+                                     {"label": "Members", "value": "3 people: Alice Example, Bob Example, Carol Example"}],
+                                    "See you at nine.")
+            elif "reply" in t:
+                card = self.propose(conv_id, "teams_reply_message", "Reply in channel", "c-teams",
+                                    [{"label": "Team", "value": "Example team"}, {"label": "Channel", "value": "General"},
+                                     {"label": "In reply to", "value": "Bob Example, Thu 24 Dec 2026, 09:00 UTC: Who has the numbers of the quarter?"}],
+                                    "I do: they are in the report on the team site.")
+            else:
+                card = self.propose(conv_id, "teams_post_message", "Post in channel", "c-teams",
+                                    [{"label": "Team", "value": "Example team"}, {"label": "Channel", "value": "General"}],
+                                    "The numbers of the quarter are in.\n\n<b>This is not bold</b> and **this is not markdown**: the card shows what is posted.")
+            return [("text", "I wrote the message. Check it on the card: nothing is posted until you confirm."), ("confirm", card)]
         if "legacy" in t:
             card = self.propose(conv_id, "unknown", "Request", "c-mail", [{"label": "Subject", "value": "An older request"}], "")
             return [("text", "This request cannot be sent any more."), ("confirm", card)]

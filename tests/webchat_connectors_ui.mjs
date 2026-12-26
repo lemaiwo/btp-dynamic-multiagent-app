@@ -52,7 +52,7 @@ export async function runConnectorSections({ check, eq, dom }) {
     check('canDisconnect: a personal connector with a token only', C.canDisconnect(list.items[1]) && C.canDisconnect(list.items[4]) && !C.canDisconnect(list.items[0]) && !C.canDisconnect(list.items[2]));
     check('showsNotice: the first sign-in of a mail or calendar connector only',
       C.showsNotice(list.items[0]) && !C.showsNotice(list.items[4]) && !C.showsNotice({ ...list.items[0], type: 'mcp' }));
-    check('the notice is the fixed text of the plan', C.TEXTS.notice === 'What you connect is read by the AI model: mail and calendar content can appear in answers and in this conversation\u2019s history. Nothing is sent or changed until you confirm it on a card.');
+    check('the notice is the fixed text of the plan', C.TEXTS.notice === 'What you connect is read by the AI model: its content (mail, calendar entries, messages, files) can appear in answers and in this conversation\u2019s history. Nothing is sent, posted or uploaded until you confirm it on a card.');
     check('sharedNames / sharesText: the other connectors of one sign-in', eq(C.sharedNames(list.items[0], list.items), ['Calendar']) && C.sharesText(['Calendar']) === 'Same sign-in as Calendar' && C.sharesText([]) === '');
     const una = C.normalizeItem({ id: 'u1', name: 'Gone', kind: 'personal', enabled: true, status: 'unavailable', account: 'x', shares_sign_in: ['k1'] });
     check('unavailable: kept as a status, no account, no sign-in, no disconnect, still counted as enabled',
