@@ -738,21 +738,31 @@ async def test_the_teams_toolset_builds_and_lists_its_tools_per_switch(switches)
             "outcome": "not_allowed"}
 
 
-def test_teams_and_sharepoint_tools_are_later_tasks() -> None:
-    """Until its Graph modules land the ``sharepoint`` type has no toolset and
-    no executor: ``NotImplementedError``, which the turn reads as "left out".
-    (The ``teams`` half is the test above since its modules exist.)"""
-    import asyncio
-    import importlib.util
+@pytest.mark.parametrize("switches", [
+    {}, {"allow_upload": True}, {"allow_upload": False, "sites": ["https://a.sharepoint.com"]},
+    {"allow_upload": True, "sites": ["https://a.sharepoint.com/sites/finance"]},
+])
+async def test_the_sharepoint_toolset_builds_and_lists_its_tools_per_switch(switches) -> None:
+    """The registered ``sharepoint`` type builds its Graph toolset (the reads,
+    and ``files_upload`` only with ``allow_upload``) without a call, and its
+    executor answers ``not_allowed`` for an upload the configuration does not
+    allow."""
+    from types import SimpleNamespace
 
-    for name, modules in (("sharepoint", ("graph_files", "graph_files_upload")),):
-        if any(importlib.util.find_spec(f"agents.connectors.{m}") for m in modules):
-            continue  # a later task delivered its module
-        kind = ct.get_type(name)
-        with pytest.raises(NotImplementedError):
-            kind.build_toolset(None)
-        with pytest.raises(NotImplementedError):
-            asyncio.run(kind.execute(kind.card_actions[0], {}, None))
+    from agents.connectors import files_contract as fcon
+
+    kind = ct.get_type("sharepoint")
+    config = kind.check_config({"tenant": TENANT, "client_id": CLIENT, **switches})
+    closers: list[Any] = []
+    context = SimpleNamespace(config=config, sign_in_key="connector:microsoft:x",
+                              owner="alice@example.com", on_close=closers.append)
+    toolset = kind.build_toolset(context)
+    assert tuple(toolset.tools) == fcon.READ_TOOLS + kind.actions(config)
+    for close in closers:
+        await close()
+    for action in set(fcon.SEND_TOOLS) - set(kind.actions(config)):
+        assert await kind.execute(action, {}, SimpleNamespace(config=config)) == {
+            "outcome": "not_allowed"}
 
 
 def test_no_heavy_imports_at_module_level() -> None:
