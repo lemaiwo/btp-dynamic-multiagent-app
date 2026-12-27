@@ -139,6 +139,23 @@ export const forgetMemory = (scope = null) =>
 /** PUT /my/memory/settings {enabled} -> {enabled}. */
 export const setMemoryEnabled = (enabled) => request('/my/memory/settings', { method: 'PUT', body: { enabled: enabled === true } });
 
+// ---- saved dashboards (owner-scoped: another user's dashboard answers 404) ----
+const dash = (id, rest = '') => `/my/dashboards/${encodeURIComponent(id)}${rest}`;
+/** GET /my/dashboards -> [Summary], newest first. */
+export const listDashboards = () => request('/my/dashboards');
+export const getDashboard = (id) => request(dash(id));
+/** GET /my/dashboards/agents -> [{ref, name, kind, tier}]: the agents that may refresh a dashboard. */
+export const dashboardAgents = () => request('/my/dashboards/agents');
+/** POST /my/dashboards/from-file {file_id, title?, agent_ref, refresh_prompt, refresh_mode?, stale_after_minutes?} -> 201 Dashboard. */
+export const saveDashboardFromFile = (body) => request('/my/dashboards/from-file', { method: 'POST', body });
+/** PATCH with `expected_updated_at` (dashboards.js patchBody); 409 when it changed meanwhile. */
+export const patchDashboard = (id, body) => request(dash(id), { method: 'PATCH', body });
+export const deleteDashboard = (id) => request(dash(id), { method: 'DELETE' });
+/** POST .../refresh -> 202 {refreshing: true}; 409 while one runs, 429 when too many run. */
+export const refreshDashboard = (id) => request(dash(id, '/refresh'), { method: 'POST' });
+/** GET .../status -> {refreshing, last_refreshed_at, last_refresh_status, last_refresh_error, snapshot_id}. */
+export const dashboardStatus = (id) => request(dash(id, '/status'));
+
 // ---- connectors (owner-scoped; the sign-in itself is a window on GET .../sign-in) ----
 /** GET /my/connectors -> {limits: {enabled}, connectors: [Item]}. */
 export const listConnectors = () => request('/my/connectors');

@@ -1408,6 +1408,7 @@ await (await import('./webchat_memory_ui.mjs')).runMemorySections({ check, eq, d
 // connectors: their own file (tests/webchat_connectors_ui.mjs), run here
 await (await import('./webchat_connectors_ui.mjs')).runConnectorSections({ check, eq, dom });
 await (await import('./webchat_connectors_ms_ui.mjs')).runConnectorMsSections({ check, eq, dom });
+await (await import('./webchat_dashboards_ui.mjs')).runDashboardSections({ check, eq, dom });
 
 console.log(failed ? `\n${failed} FAILED` : '\nall passed');
 process.exit(failed ? 1 : 0);
