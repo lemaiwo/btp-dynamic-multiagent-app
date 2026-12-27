@@ -46,6 +46,7 @@ from agents.access import ADVANCED, BASIC, agent_allowed, caller_is_developer, t
 from agents.db import ChatUserAgent, SessionLocal, stamp_moved
 from agents.ide.models import iso_utc
 from agents.json_schema_subset import SchemaError
+from agents.loc_fields import UNKNOWN_FIELD
 from agents.text_units import utf16_units
 from agents.webchat import dashboard_layout as dl
 from agents.webchat import dashboard_store as ds
@@ -157,10 +158,23 @@ async def _read(request: Request, model: type[Body]) -> Body:
         return model.model_validate_json(bytes(raw))
     except ValidationError as exc:
         raise RequestValidationError([
-            {"loc": ("body", *err["loc"]), "msg": err["msg"], "type": err["type"]}
+            {"loc": ("body", *(_loc_part(p) for p in err["loc"])), "msg": err["msg"],
+             "type": err["type"]}
             for err in exc.errors(include_url=False, include_context=False,
                                   include_input=False)
         ]) from None
+
+
+# Every field name a body may hold: any other key in a ``loc`` is the
+# client's own text (an unknown key) and is never repeated.
+_KNOWN_FIELDS = frozenset(FromFileIn.model_fields) | frozenset(PatchIn.model_fields) \
+    | frozenset(WidgetIn.model_fields)
+
+
+def _loc_part(part: Any) -> Any:
+    if isinstance(part, int) and not isinstance(part, bool):
+        return part
+    return part if part in _KNOWN_FIELDS else UNKNOWN_FIELD
 
 
 # ---------------------------------------------------------------------------
@@ -435,15 +449,20 @@ async def get_dashboard(did: str) -> dict[str, Any]:
         return await _dashboard(db, principal, row, _Agents(principal))
 
 
-def _reordered(row: Any, widgets: list[WidgetIn]) -> dict[str, Any]:
-    """The stored layout with its widgets in the order sent and ``hidden`` as
-    sent; 422 unless ``widgets`` names every stored widget exactly once (the
-    ids the page was given, ``read_layout``'s, which keep the stored order)."""
-    try:
-        stored = json.loads(row.layout_json)
-        ids = [w["id"] for w in dl.read_layout(stored)["widgets"]]
-    except (ValueError, RecursionError, TypeError):
-        raise _refuse(WIDGETS_RULE) from None
+def _stored_layout(row: Any) -> dict[str, Any]:
+    """The stored layout as it is stored, for an edit: 422 :data:`UNREADABLE`
+    (nothing written) when this version cannot read it, so an edit never
+    replaces it with an empty one."""
+    _layout(row)
+    return json.loads(row.layout_json)
+
+
+def _reordered(stored: dict[str, Any], widgets: list[WidgetIn]) -> dict[str, Any]:
+    """``stored`` (a readable layout) with its widgets in the order sent and
+    ``hidden`` as sent; 422 unless ``widgets`` names every stored widget
+    exactly once (the ids the page was given, ``read_layout``'s, which keep
+    the stored order)."""
+    ids = [w["id"] for w in dl.read_layout(stored)["widgets"]]
     sent = [w.id for w in widgets]
     if len(sent) != len(ids) or set(sent) != set(ids):
         raise _refuse(WIDGETS_RULE)
@@ -465,10 +484,10 @@ async def patch_dashboard(did: str, request: Request) -> dict[str, Any]:
         row = await ds.get_owned(db, principal, did)
     if row is None:
         raise _refuse(NOT_FOUND, 404)
-    _layout(row)  # a layout this version cannot read is not edited: 422
+    stored = _stored_layout(row)  # one this version cannot read is not edited: 422
     if stamp_moved(row.updated_at, body.expected_updated_at):
         raise _refuse(CHANGED, 409)
-    layout = _reordered(row, body.widgets) if "widgets" in sent else None
+    layout = _reordered(stored, body.widgets) if "widgets" in sent else None
     changes: dict[str, Any] = {}
     if "title" in sent:
         changes["title"] = checked_title(body.title)
@@ -485,10 +504,7 @@ async def patch_dashboard(did: str, request: Request) -> dict[str, Any]:
         changes["agent_ref"] = body.agent_ref
     if layout is not None or "title" in changes or "description" in changes:
         if layout is None:
-            try:
-                layout = json.loads(row.layout_json)
-            except (ValueError, RecursionError):
-                layout = {"version": dl.VERSION, "widgets": []}
+            layout = stored
         _shell(layout, changes.get("title", row.title),
                changes["description"] if "description" in changes else row.description)
         changes["layout"] = _compact(layout)

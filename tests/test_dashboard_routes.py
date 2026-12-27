@@ -345,6 +345,27 @@ async def test_from_file_shape_422_before_the_file(client, payload) -> None:
     shape(await client.post(f"{URL}/from-file", json=payload))
 
 
+@pytest.mark.parametrize("key", ["<img src=x onerror=alert(1)>", "secret_key_xyz", "title "])
+async def test_a_refused_body_never_names_a_key_the_client_sent(client, reader, key) -> None:
+    out = await saved(client)
+    for res in (
+        await client.post(f"{URL}/from-file", json={**body("f"), key: 1}),
+        await client.patch(f"{URL}/{out['id']}", json={
+            "expected_updated_at": out["updated_at"], key: 1}),
+        await client.patch(f"{URL}/{out['id']}", json={
+            "expected_updated_at": out["updated_at"], "widgets": [{"id": "w0", key: True}]}),
+    ):
+        detail = shape(res)
+        assert key not in res.text
+        locs = [item["loc"] for item in detail]
+        assert ["body", "<unknown field>"] in locs or ["body", "widgets", 0,
+                                                       "<unknown field>"] in locs
+    # Known field names are kept.
+    detail = shape(await client.post(f"{URL}/from-file", json={"file_id": 7}))
+    assert {tuple(item["loc"]) for item in detail} == {
+        ("body", "file_id"), ("body", "agent_ref"), ("body", "refresh_prompt")}
+
+
 async def test_from_file_invalid_json_is_a_shape_422(client) -> None:
     shape(await client.post(f"{URL}/from-file", content=b'{"file_id": "' + SECRET.encode()))
     shape(await client.post(f"{URL}/from-file", content=b""))
@@ -572,13 +593,18 @@ async def test_an_unreadable_stored_layout_is_422_never_500(client, reader, capl
         refused(await client.patch(url, json=patch), 422, UNREADABLE)
     # Another user still gets the usual 404 first.
     refused(await client.get(url, **as_user(BOB)), 404, NOT_FOUND)
+    # Nothing was written: the stored layout is not replaced by an empty one.
+    async with SessionLocal() as s:
+        row = await s.get(ChatDashboard, out["id"])
+        assert row.layout_json == stored and row.revision == 1
     # The list shows it from its row; the others are unaffected; it can be deleted.
     listing = {d["id"]: d for d in (await client.get(URL)).json()}
     assert listing[out["id"]]["title"] == "Q1 sales"
+    assert listing[out["id"]]["updated_at"] == stamp
     assert (await client.get(f"{URL}/{other['id']}")).status_code == 200
-    async with SessionLocal() as s:
-        assert (await s.get(ChatDashboard, out["id"])).revision == 1
     assert (await client.delete(url)).status_code == 204
+    refused(await client.get(url), 404, NOT_FOUND)
+    assert out["id"] not in {d["id"] for d in (await client.get(URL)).json()}
     assert SECRET not in "\n".join(r.getMessage() for r in caplog.records
                                    if not r.name.startswith(("aiosqlite", "sqlalchemy")))
 
