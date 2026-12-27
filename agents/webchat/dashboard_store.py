@@ -43,8 +43,8 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy import delete as sql_delete
-from sqlalchemy import func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -162,7 +162,7 @@ def _check(field: str, value: Any) -> Any:
     if field == "description":
         return _one_line(value, field, DESCRIPTION_MAX, required=False)
     if field == "agent_ref":
-        if not isinstance(value, str) or not 0 < len(value) <= AGENT_REF_MAX:
+        if not isinstance(value, str) or not value or utf16_units(value) > AGENT_REF_MAX:
             raise _refuse(field)
         return value
     if field == "access":
@@ -354,49 +354,82 @@ async def delete(db: AsyncSession, principal: str, dashboard_id: Any) -> bool:
     return (result.rowcount or 0) == 1
 
 
+async def _write(db: AsyncSession, statement: Any) -> int:
+    """Run one UPDATE / DELETE and commit; roll back when either raises.
+    Answers the rowcount."""
+    try:
+        result = await db.execute(statement.execution_options(synchronize_session=False))
+        await db.commit()
+    except BaseException:
+        await db.rollback()
+        raise
+    return result.rowcount or 0
+
+
 async def claim_refresh(db: AsyncSession, principal: str, dashboard_id: Any, *,
-                        now: datetime | None = None) -> bool:
+                        now: datetime | None = None) -> datetime | None:
     """Take the refresh lock of the principal's dashboard: ONE conditional
     UPDATE that sets ``refresh_status`` ``running``, ``refresh_started_at`` and
-    ``updated_at`` WHERE the row is the principal's and idle, or its lock is
-    older than :data:`STALE_LOCK_SECONDS` (a run that died). True only for the
-    claimer whose UPDATE reached the row."""
+    ``updated_at`` to the claim stamp ``now``. It reaches the row when the row
+    is the principal's and either has no start stamp, or its lock is older
+    than :data:`STALE_LOCK_SECONDS` (a run that died), or it is idle with a
+    stamp before ``now``.
+
+    Answers the claim stamp (aware UTC, what was written) to the claimer
+    whose UPDATE reached the row, else ``None``. The stamp is the claim's
+    identity: :func:`finish_ok` and :func:`finish_failed` match it, so a run
+    whose lock was taken over cannot finish the newer run. It is strictly
+    later than the stamp it replaces (a backward clock refuses the claim
+    until it passes the stored stamp), so no two claims of a row share one.
+    """
     if not _id_ok(dashboard_id):
-        return False
+        return None
     now = _utc(now)
+    started = ChatDashboard.refresh_started_at
     stale = now - timedelta(seconds=STALE_LOCK_SECONDS)
-    result = await db.execute(
-        update(ChatDashboard)
-        .where(ChatDashboard.id == dashboard_id, ChatDashboard.principal == principal,
-               or_(ChatDashboard.refresh_status == IDLE,
-                   ChatDashboard.refresh_started_at < stale))
-        .values(refresh_status=RUNNING, refresh_started_at=now, updated_at=now)
-        .execution_options(synchronize_session=False))
-    await db.commit()
-    return (result.rowcount or 0) == 1
+    count = await _write(db, update(ChatDashboard)
+                         .where(ChatDashboard.id == dashboard_id,
+                                ChatDashboard.principal == principal,
+                                or_(started.is_(None), started < stale,
+                                    and_(ChatDashboard.refresh_status == IDLE, started < now)))
+                         .values(refresh_status=RUNNING, refresh_started_at=now, updated_at=now))
+    return now if count == 1 else None
+
+
+def _claimed_by(claimed_at: datetime) -> Any:
+    """The WHERE terms of a finish: the row is still running the claim that
+    wrote ``claimed_at``."""
+    if not isinstance(claimed_at, datetime):
+        raise TypeError("claimed_at: the stamp claim_refresh answered")
+    return and_(ChatDashboard.refresh_status == RUNNING,
+                ChatDashboard.refresh_started_at == _utc(claimed_at))
 
 
 # ---------------------------------------------------------------------------
 # The refresh run's and the app's functions (system code, by id)
 # ---------------------------------------------------------------------------
 async def finish_ok(db: AsyncSession, dashboard_id: str, run_id: str, data_json: str,
-                    model: str | None, *, now: datetime | None = None) -> bool:
+                    model: str | None, *, claimed_at: datetime,
+                    now: datetime | None = None) -> bool:
     """Record a successful refresh in one transaction: the lock released with
-    ``last_refresh_status`` ``ok`` (a conditional UPDATE WHERE the row is
-    still ``running``), the snapshot ``run_id`` inserted and the snapshots
-    beyond the newest :data:`MAX_SNAPSHOTS` deleted. The UPDATE goes first so
-    the row lock is held before the insert. False, and nothing written, when
-    the row was deleted or swept meanwhile."""
+    ``last_refresh_status`` ``ok`` (a conditional UPDATE WHERE the row still
+    runs the claim ``claimed_at``, the stamp :func:`claim_refresh` answered),
+    the snapshot ``run_id`` inserted and the other snapshots beyond the newest
+    :data:`MAX_SNAPSHOTS` deleted (never ``run_id`` itself, whatever the clocks
+    say). The UPDATE goes first so the row lock is held before the insert.
+    False, and nothing written, when the row was deleted, swept or taken over
+    by another claim meanwhile."""
     if not isinstance(data_json, str) or len(data_json.encode("utf-8")) > MAX_SNAPSHOT_BYTES:
         raise _refuse("data")
     if not isinstance(run_id, str) or not 0 < len(run_id) <= 36:
         raise _refuse("run_id")
+    mine = _claimed_by(claimed_at)
     model = model[:128] if isinstance(model, str) and model else None
     now = _utc(now)
     try:
         result = await db.execute(
             update(ChatDashboard)
-            .where(ChatDashboard.id == dashboard_id, ChatDashboard.refresh_status == RUNNING)
+            .where(ChatDashboard.id == dashboard_id, mine)
             .values(refresh_status=IDLE, last_refresh_status=OK, last_refreshed_at=now,
                     last_refresh_error=None, updated_at=now)
             .execution_options(synchronize_session=False))
@@ -406,14 +439,15 @@ async def finish_ok(db: AsyncSession, dashboard_id: str, run_id: str, data_json:
         db.add(ChatDashboardSnapshot(id=run_id, dashboard_id=dashboard_id, created_at=now,
                                      data_json=data_json, model=model))
         await db.flush()
-        ids = list((await db.execute(
+        others = [sid for sid in (await db.execute(
             select(ChatDashboardSnapshot.id)
             .where(ChatDashboardSnapshot.dashboard_id == dashboard_id)
             .order_by(ChatDashboardSnapshot.created_at.desc(), ChatDashboardSnapshot.id.desc())
-        )).scalars().all())[MAX_SNAPSHOTS:]
-        for start in range(0, len(ids), _IN_CHUNK):
+        )).scalars().all() if sid != run_id]
+        doomed = others[MAX_SNAPSHOTS - 1:]
+        for start in range(0, len(doomed), _IN_CHUNK):
             await db.execute(sql_delete(ChatDashboardSnapshot)
-                             .where(ChatDashboardSnapshot.id.in_(ids[start:start + _IN_CHUNK]))
+                             .where(ChatDashboardSnapshot.id.in_(doomed[start:start + _IN_CHUNK]))
                              .execution_options(synchronize_session=False))
         await db.commit()
     except IntegrityError:
@@ -428,22 +462,19 @@ async def finish_ok(db: AsyncSession, dashboard_id: str, run_id: str, data_json:
 
 
 async def finish_failed(db: AsyncSession, dashboard_id: str, code: Any, *,
-                        now: datetime | None = None) -> bool:
+                        claimed_at: datetime, now: datetime | None = None) -> bool:
     """Record a failed refresh: the lock released with ``last_refresh_status``
     ``failed`` and ``last_refresh_error`` ``code`` (one of
     :data:`ERROR_CODES`, anything else :data:`FALLBACK_ERROR`), WHERE the row
-    is still ``running``. The snapshots are left alone. False when the row
-    was deleted or no longer running."""
+    still runs the claim ``claimed_at``. The snapshots are left alone. False
+    when the row was deleted, swept or taken over by another claim."""
+    mine = _claimed_by(claimed_at)
     code = code if code in ERROR_CODES else FALLBACK_ERROR
-    now = _utc(now)
-    result = await db.execute(
-        update(ChatDashboard)
-        .where(ChatDashboard.id == dashboard_id, ChatDashboard.refresh_status == RUNNING)
-        .values(refresh_status=IDLE, last_refresh_status=FAILED, last_refresh_error=code,
-                updated_at=now)
-        .execution_options(synchronize_session=False))
-    await db.commit()
-    return (result.rowcount or 0) == 1
+    count = await _write(db, update(ChatDashboard)
+                         .where(ChatDashboard.id == dashboard_id, mine)
+                         .values(refresh_status=IDLE, last_refresh_status=FAILED,
+                                 last_refresh_error=code, updated_at=_utc(now)))
+    return count == 1
 
 
 async def sweep_running_at_startup(db: AsyncSession | None = None) -> int:
@@ -454,13 +485,10 @@ async def sweep_running_at_startup(db: AsyncSession | None = None) -> int:
     if db is None:
         async with SessionLocal() as session:
             return await sweep_running_at_startup(session)
-    result = await db.execute(
-        update(ChatDashboard).where(ChatDashboard.refresh_status == RUNNING)
-        .values(refresh_status=IDLE, last_refresh_status=FAILED,
-                last_refresh_error=INTERRUPTED, updated_at=utcnow())
-        .execution_options(synchronize_session=False))
-    await db.commit()
-    return result.rowcount or 0
+    return await _write(db, update(ChatDashboard)
+                        .where(ChatDashboard.refresh_status == RUNNING)
+                        .values(refresh_status=IDLE, last_refresh_status=FAILED,
+                                last_refresh_error=INTERRUPTED, updated_at=utcnow()))
 
 
 async def purge_snapshots_older_than(db: AsyncSession, days: Any) -> int:
@@ -470,8 +498,5 @@ async def purge_snapshots_older_than(db: AsyncSession, days: Any) -> int:
     if not isinstance(days, int) or isinstance(days, bool) or days < 1:
         return 0
     cutoff = utcnow() - timedelta(days=days)
-    result = await db.execute(
-        sql_delete(ChatDashboardSnapshot).where(ChatDashboardSnapshot.created_at < cutoff)
-        .execution_options(synchronize_session=False))
-    await db.commit()
-    return result.rowcount or 0
+    return await _write(db, sql_delete(ChatDashboardSnapshot)
+                        .where(ChatDashboardSnapshot.created_at < cutoff))

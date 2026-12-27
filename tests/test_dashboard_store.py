@@ -88,7 +88,8 @@ async def snapshots(did: str) -> list[ChatDashboardSnapshot]:
         )).scalars().all())
 
 
-async def claim(did: str, principal: str = ALICE, now: datetime | None = None) -> bool:
+async def claim(did: str, principal: str = ALICE,
+                now: datetime | None = None) -> datetime | None:
     async with SessionLocal() as s:
         return await ds.claim_refresh(s, principal, did, now=now)
 
@@ -295,9 +296,9 @@ async def test_delete_removes_the_snapshots_and_the_row():
 # ---------------------------------------------------------------------------
 async def test_claim_refresh_once_then_refused():
     row = await create()
-    assert await claim(row.id, BOB) is False
-    assert await claim(row.id) is True
-    assert await claim(row.id) is False
+    assert await claim(row.id, BOB) is None
+    assert await claim(row.id) is not None
+    assert await claim(row.id) is None
     stored = await fetch(row.id)
     assert stored.refresh_status == "running" and stored.refresh_started_at is not None
 
@@ -305,20 +306,21 @@ async def test_claim_refresh_once_then_refused():
 async def test_a_lock_older_than_360_seconds_is_taken_over():
     row = await create()
     start = datetime.now(UTC) - timedelta(seconds=400)
-    assert await claim(row.id, now=start) is True
-    assert await claim(row.id, now=start + timedelta(seconds=359)) is False
-    assert await claim(row.id) is True
+    assert await claim(row.id, now=start) is not None
+    assert await claim(row.id, now=start + timedelta(seconds=359)) is None
+    assert await claim(row.id) is not None
     assert aware((await fetch(row.id)).refresh_started_at) > start
 
 
 async def test_finish_ok_stores_the_snapshot_and_frees_the_lock():
     row = await create(first_data={"n": 1})
-    await claim(row.id)
+    stamp = await claim(row.id)
     async with SessionLocal() as s:
         await s.execute(update(ChatDashboard).where(ChatDashboard.id == row.id)
                         .values(last_refresh_error="timeout"))
         await s.commit()
-        assert await ds.finish_ok(s, row.id, "run-1", json.dumps({"n": 2}), "model-a") is True
+        assert await ds.finish_ok(s, row.id, "run-1", json.dumps({"n": 2}), "model-a",
+                                  claimed_at=stamp) is True
     stored = await fetch(row.id)
     assert (stored.refresh_status, stored.last_refresh_status, stored.last_refresh_error) == \
         ("idle", "ok", None)
@@ -332,28 +334,30 @@ async def test_finish_ok_stores_the_snapshot_and_frees_the_lock():
 async def test_finish_ok_without_a_running_lock_writes_nothing():
     row = await create()
     async with SessionLocal() as s:
-        assert await ds.finish_ok(s, row.id, "run-1", "{}", None) is False
+        assert await ds.finish_ok(s, row.id, "run-1", "{}", None,
+                                  claimed_at=datetime.now(UTC)) is False
     assert await snapshots(row.id) == []
     assert (await fetch(row.id)).last_refresh_status == "never"
 
 
 async def test_finish_ok_on_a_deleted_dashboard_writes_nothing():
     row = await create()
-    await claim(row.id)
+    stamp = await claim(row.id)
     async with SessionLocal() as s:
         assert await ds.delete(s, ALICE, row.id) is True
     async with SessionLocal() as s:
-        assert await ds.finish_ok(s, row.id, "run-1", "{}", None) is False
+        assert await ds.finish_ok(s, row.id, "run-1", "{}", None, claimed_at=stamp) is False
         assert (await s.execute(select(func.count()).select_from(ChatDashboardSnapshot))
                 ).scalar_one() == 0
 
 
 async def test_finish_ok_refuses_a_snapshot_over_one_mib():
     row = await create()
-    await claim(row.id)
+    stamp = await claim(row.id)
     async with SessionLocal() as s:
         with pytest.raises(ds.DashboardRefused):
-            await ds.finish_ok(s, row.id, "run-1", '"' + "x" * ds.MAX_SNAPSHOT_BYTES + '"', None)
+            await ds.finish_ok(s, row.id, "run-1", '"' + "x" * ds.MAX_SNAPSHOT_BYTES + '"', None,
+                               claimed_at=stamp)
     assert (await fetch(row.id)).refresh_status == "running"
 
 
@@ -362,10 +366,11 @@ async def test_prune_keeps_exactly_the_newest_ten():
     base = datetime.now(UTC) - timedelta(hours=1)
     for i in range(11):
         when = base + timedelta(minutes=i)
-        assert await claim(row.id, now=when) is True
+        stamp = await claim(row.id, now=when)
+        assert stamp is not None
         async with SessionLocal() as s:
             assert await ds.finish_ok(s, row.id, f"run-{i:02d}", json.dumps({"n": i}), None,
-                                      now=when) is True
+                                      claimed_at=stamp, now=when) is True
     snaps = await snapshots(row.id)
     assert [s.id for s in snaps] == [f"run-{i:02d}" for i in range(1, 11)]
 
@@ -376,19 +381,19 @@ async def test_prune_touches_only_this_dashboard():
     base = datetime.now(UTC) - timedelta(hours=1)
     for i in range(11):
         when = base + timedelta(minutes=i)
-        await claim(a.id, now=when)
+        stamp = await claim(a.id, now=when)
         async with SessionLocal() as s:
-            await ds.finish_ok(s, a.id, f"a-{i:02d}", "{}", None, now=when)
+            await ds.finish_ok(s, a.id, f"a-{i:02d}", "{}", None, claimed_at=stamp, now=when)
     assert len(await snapshots(b.id)) == 1
 
 
 async def test_finish_failed_keeps_the_previous_snapshot():
     row = await create(first_data={"n": 1})
     before = await snapshots(row.id)
-    await claim(row.id)
+    stamp = await claim(row.id)
     async with SessionLocal() as s:
-        assert await ds.finish_failed(s, row.id, "timeout") is True
-        assert await ds.finish_failed(s, row.id, "timeout") is False
+        assert await ds.finish_failed(s, row.id, "timeout", claimed_at=stamp) is True
+        assert await ds.finish_failed(s, row.id, "timeout", claimed_at=stamp) is False
     stored = await fetch(row.id)
     assert (stored.refresh_status, stored.last_refresh_status, stored.last_refresh_error) == \
         ("idle", "failed", "timeout")
@@ -398,18 +403,18 @@ async def test_finish_failed_keeps_the_previous_snapshot():
 @pytest.mark.parametrize("code", ["Some text with spaces", "not_a_known_code", "", None])
 async def test_finish_failed_stores_only_a_known_code(code):
     row = await create()
-    await claim(row.id)
+    stamp = await claim(row.id)
     async with SessionLocal() as s:
-        assert await ds.finish_failed(s, row.id, code) is True
+        assert await ds.finish_failed(s, row.id, code, claimed_at=stamp) is True
     assert (await fetch(row.id)).last_refresh_error == "run_failed"
 
 
 @pytest.mark.parametrize("code", sorted(ds.ERROR_CODES))
 async def test_every_contract_code_is_stored(code):
     row = await create()
-    await claim(row.id)
+    stamp = await claim(row.id)
     async with SessionLocal() as s:
-        assert await ds.finish_failed(s, row.id, code) is True
+        assert await ds.finish_failed(s, row.id, code, claimed_at=stamp) is True
     assert (await fetch(row.id)).last_refresh_error == code
 
 
@@ -417,6 +422,131 @@ def test_the_error_codes_are_the_contract():
     assert ds.ERROR_CODES == frozenset({
         "sign_in_needed", "agent_unavailable", "invalid_data", "no_result", "timeout",
         "model_unavailable", "run_failed", "interrupted", "canceled"})
+
+
+# ---------------------------------------------------------------------------
+# A finish belongs to its claim (fix round 1)
+# ---------------------------------------------------------------------------
+async def _takeover(row_id: str) -> tuple[datetime, datetime]:
+    """Run A claims 400 s ago and hangs; run B takes the stale lock now."""
+    first = await claim(row_id, now=datetime.now(UTC) - timedelta(seconds=400))
+    second = await claim(row_id)
+    assert first is not None and second is not None and second != first
+    return first, second
+
+
+async def test_claim_answers_the_stamp_it_wrote():
+    row = await create()
+    stamp = await claim(row.id)
+    assert aware((await fetch(row.id)).refresh_started_at) == stamp
+
+
+async def test_a_late_finish_ok_of_a_taken_over_claim_writes_nothing():
+    row = await create(first_data={"n": 0})
+    first, second = await _takeover(row.id)
+    async with SessionLocal() as s:
+        assert await ds.finish_ok(s, row.id, "run-a", '{"n": 1}', None, claimed_at=first) is False
+    stored = await fetch(row.id)
+    assert (stored.refresh_status, stored.last_refresh_status) == ("running", "never")
+    assert aware(stored.refresh_started_at) == second
+    assert "run-a" not in [s.id for s in await snapshots(row.id)]
+    async with SessionLocal() as s:
+        assert await ds.finish_ok(s, row.id, "run-b", '{"n": 2}', None, claimed_at=second) is True
+    assert (await fetch(row.id)).last_refresh_status == "ok"
+    assert [s.id for s in await snapshots(row.id)][-1] == "run-b"
+
+
+async def test_a_late_finish_failed_of_a_taken_over_claim_changes_nothing():
+    row = await create()
+    first, second = await _takeover(row.id)
+    async with SessionLocal() as s:
+        assert await ds.finish_failed(s, row.id, "timeout", claimed_at=first) is False
+    stored = await fetch(row.id)
+    assert (stored.refresh_status, stored.last_refresh_status, stored.last_refresh_error) == \
+        ("running", "never", None)
+    async with SessionLocal() as s:
+        assert await ds.finish_failed(s, row.id, "timeout", claimed_at=second) is True
+    assert (await fetch(row.id)).last_refresh_error == "timeout"
+
+
+async def test_a_claim_is_never_stamped_at_or_before_the_stored_stamp():
+    row = await create()
+    later = datetime.now(UTC) + timedelta(minutes=5)
+    async with SessionLocal() as s:
+        await s.execute(update(ChatDashboard).where(ChatDashboard.id == row.id)
+                        .values(refresh_started_at=later))
+        await s.commit()
+    assert await claim(row.id) is None
+    assert await claim(row.id, now=later) is None
+    assert await claim(row.id, now=later + timedelta(microseconds=1)) is not None
+
+
+async def test_a_running_row_without_a_start_stamp_can_be_claimed():
+    row = await create()
+    async with SessionLocal() as s:
+        await s.execute(update(ChatDashboard).where(ChatDashboard.id == row.id)
+                        .values(refresh_status="running", refresh_started_at=None))
+        await s.commit()
+    assert await claim(row.id) is not None
+    assert await claim(row.id, BOB) is None
+
+
+async def test_prune_never_deletes_the_snapshot_just_stored():
+    row = await create()
+    ahead = datetime.now(UTC) + timedelta(hours=1)
+    async with SessionLocal() as s:
+        for i in range(ds.MAX_SNAPSHOTS):
+            s.add(ChatDashboardSnapshot(id=f"ahead-{i:02d}", dashboard_id=row.id,
+                                        created_at=ahead + timedelta(minutes=i), data_json="{}"))
+        await s.commit()
+    stamp = await claim(row.id)
+    async with SessionLocal() as s:
+        assert await ds.finish_ok(s, row.id, "run-now", "{}", None, claimed_at=stamp) is True
+    ids = {s.id for s in await snapshots(row.id)}
+    assert "run-now" in ids and len(ids) == ds.MAX_SNAPSHOTS
+    assert "ahead-00" not in ids
+
+
+async def test_an_agent_ref_is_counted_in_utf16_units():
+    with pytest.raises(ds.DashboardRefused) as exc:
+        await create(agent_ref="admin:" + "\U0001F600" * 40)
+    assert exc.value.field == "agent_ref"
+    await create(agent_ref="admin:" + "\U0001F600" * 37)
+
+
+class _Failing:
+    """A session whose statements fail, to see the rollback."""
+
+    def __init__(self) -> None:
+        self.rolled_back = False
+
+    def get_bind(self):
+        class _Bind:
+            class dialect:
+                name = "sqlite"
+        return _Bind()
+
+    async def execute(self, *a, **k):
+        raise RuntimeError("database gone")
+
+    async def commit(self):
+        raise AssertionError("no commit after a failure")
+
+    async def rollback(self):
+        self.rolled_back = True
+
+
+@pytest.mark.parametrize("call", [
+    lambda s: ds.claim_refresh(s, ALICE, "a" * 36),
+    lambda s: ds.finish_failed(s, "a" * 36, "timeout", claimed_at=datetime.now(UTC)),
+    lambda s: ds.sweep_running_at_startup(s),
+    lambda s: ds.purge_snapshots_older_than(s, 30),
+])
+async def test_a_failed_statement_rolls_back(call):
+    session = _Failing()
+    with pytest.raises(RuntimeError):
+        await call(session)
+    assert session.rolled_back is True
 
 
 # ---------------------------------------------------------------------------
@@ -441,9 +571,9 @@ async def test_sweep_running_at_startup():
 async def test_purge_deletes_old_snapshots_and_keeps_definitions():
     row = await create(first_data={"n": 0})
     old = datetime.now(UTC) - timedelta(days=40)
-    await claim(row.id, now=old)
+    stamp = await claim(row.id, now=old)
     async with SessionLocal() as s:
-        await ds.finish_ok(s, row.id, "old-run", "{}", None, now=old)
+        await ds.finish_ok(s, row.id, "old-run", "{}", None, claimed_at=stamp, now=old)
         await s.execute(update(ChatDashboardSnapshot)
                         .where(ChatDashboardSnapshot.id != "old-run")
                         .values(created_at=datetime.now(UTC) - timedelta(days=1)))
