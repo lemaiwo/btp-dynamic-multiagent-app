@@ -84,6 +84,27 @@ def test_ordinary_text_is_left_alone(plain):
     assert mask_text(plain) == plain
 
 
+@pytest.mark.parametrize("plain", [
+    "channel 19:abc@thread.tacv2 not found",
+    "chat 19:meeting_x@thread.v2 refused",
+    "chat 19:a_b@unq.gbl.spaces refused",
+    "CHANNEL 19:ABC@THREAD.TACV2",
+])
+def test_a_teams_id_is_not_taken_for_userinfo(plain):
+    # A Teams channel or chat id has the shape user:pass@host: it is an id,
+    # not a credential, and stays readable in a log line.
+    assert mask_text(plain) == plain
+
+
+def test_userinfo_next_to_a_teams_id_is_still_masked():
+    out = mask_text(f"user:{SECRET}@host and 19:abc@thread.tacv2")
+    assert SECRET not in out and "19:abc@thread.tacv2" in out, out
+    # A host that only starts like a Teams id suffix is a host.
+    for raw in (f"user:{SECRET}@thread.example.com", f"user:{SECRET}@thread.tacv2.evil.example",
+                f"user:{SECRET}@unq.gbl.spaces-x.example"):
+        assert SECRET not in mask_text(raw), raw
+
+
 def test_the_message_is_cut():
     out = describe_exception(RuntimeError("x" * 5000))
     assert out.startswith("RuntimeError: ")
