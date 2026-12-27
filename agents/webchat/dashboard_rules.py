@@ -14,8 +14,16 @@ The rule covers what the agent can reach, as the channel rule does
 (``channel_rules._reachable``): an admin agent AND every agent it can
 delegate to through ``peers``, up to the registry's delegation bound,
 enabled or not (towards refusing); a personal agent through every admin
-agent it consults and their peers. The orchestrator delegates to every
-chat agent and is never allowed.
+agent it consults and their peers. A consult whose row is missing is
+skipped: an agent that does not exist cannot write (the run builds no
+delegation tool for it). The orchestrator delegates to every chat agent and
+is never allowed.
+
+It fails closed on configuration it cannot read: ``AgentConfig.mcp_servers``,
+``peers`` and the personal agent's ``load_list`` swallow a stored value that
+does not parse (a write switch in a broken ``oauth_json`` would read as no
+switch at all), so the RAW columns are checked first (:func:`_raw_problem`):
+not empty and not of the expected shape is a refusal.
 
 Every answer is one fixed text (no agent name, no URL): the routes show it
 after ``This agent cannot refresh dashboards: ``.
@@ -23,6 +31,8 @@ after ``This agent cannot refresh dashboards: ``.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Callable
 from typing import Any
 
 from sqlalchemy import select
@@ -48,6 +58,7 @@ RECONCILE_URL = "builtin:reconcile"
 
 WRITES = "it can write, send or approve"
 BACKGROUND = "it starts background runs"
+UNREADABLE = "it has a configuration that cannot be read"
 ORCHESTRATOR = "it is the orchestrator"
 GONE = "it is no longer available"
 _DELEGATES = "an agent it delegates to "
@@ -82,6 +93,36 @@ def refresh_problem(servers: Any) -> str | None:
     return None
 
 
+def _parsed(raw: str | None, shape: Callable[[Any], bool]) -> bool:
+    """A stored JSON column is readable: NULL / empty, or JSON of ``shape``."""
+    if raw is None or raw == "":
+        return True
+    try:
+        return shape(json.loads(raw))
+    except (TypeError, ValueError):
+        return False
+
+
+def _strings(value: Any) -> bool:
+    return isinstance(value, list) and all(isinstance(v, str) for v in value)
+
+
+def _extras(value: Any) -> bool:
+    """A list of entries each with a non-empty text ``url`` and, when it has
+    one, an object ``oauth`` (``mcp_servers`` drops anything else)."""
+    return isinstance(value, list) and all(
+        isinstance(e, dict) and isinstance(e.get("url"), str) and e["url"].strip()
+        and ("oauth" not in e or isinstance(e["oauth"], dict)) for e in value)
+
+
+def _raw_problem(row: AgentConfig) -> str | None:
+    if not (_parsed(row.oauth_json, lambda v: isinstance(v, dict))
+            and _parsed(row.extra_servers_json, _extras)
+            and _parsed(row.peers_json, _strings)):
+        return UNREADABLE
+    return None
+
+
 def _through(prefix: str, rule: str) -> str:
     """``it can write ...`` said of a reached agent: ``<prefix>can write ...``."""
     return prefix + rule.removeprefix("it ")
@@ -91,7 +132,7 @@ async def _admin_problem(db: AsyncSession, row: AgentConfig, prefix: str | None)
     """The rule of ``row`` itself (``prefix`` None: said as ``it``), then of
     every agent it can delegate to (said with ``prefix`` or as delegated)."""
     for index, reached in enumerate(await reachable_agents(db, row)):
-        rule = refresh_problem(reached.mcp_servers)
+        rule = _raw_problem(reached) or refresh_problem(reached.mcp_servers)
         if rule is None:
             continue
         if prefix is not None:
@@ -108,6 +149,8 @@ async def agent_problem(db: AsyncSession, target: RefTarget) -> str | None:
     if target.kind == "admin" and target.admin_row is not None:
         return await _admin_problem(db, target.admin_row, None)
     if target.kind == "mine" and target.user_row is not None:
+        if not _parsed(target.user_row.consults_json, _strings):
+            return UNREADABLE
         names = consult_names(target.user_row)
         if not names:
             return None

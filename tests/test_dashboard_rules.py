@@ -191,6 +191,93 @@ async def test_a_target_without_its_row_is_refused(db) -> None:
     assert await rules.agent_problem(db, RefTarget("other", "x")) == "it is no longer available"
 
 
+# --- configuration that cannot be read fails closed --------------------------------
+
+UNREADABLE = "it has a configuration that cannot be read"
+
+
+def raw_agent(name: str, *, oauth_json=None, extra_servers_json=None, peers_json=None,
+              url: str = "builtin:odata") -> AgentConfig:
+    return AgentConfig(name=name, description="d", instructions="i", mcp_url=url,
+                       auth_mode="destination", oauth_json=oauth_json,
+                       extra_servers_json=extra_servers_json, peers_json=peers_json)
+
+
+@pytest.mark.parametrize("columns", [
+    {"oauth_json": '{"services": ["s"], "allow_write": true'},  # cut short
+    {"oauth_json": '{"allow_send": true,}', "url": "builtin:outlook"},
+    {"oauth_json": "[]"},
+    {"oauth_json": '"allow_write"'},
+    {"oauth_json": "   "},
+    {"extra_servers_json": '[{"url": "builtin:git", "oauth": {"allow_push": true}'},
+    {"extra_servers_json": '{"url": "builtin:git"}'},
+    {"extra_servers_json": '[{"oauth": {"allow_push": true}}]'},
+    {"extra_servers_json": '[{"url": ""}]'},
+    {"extra_servers_json": '[{"url": 5}]'},
+    {"extra_servers_json": '["builtin:git"]'},
+    {"extra_servers_json": '[{"url": "builtin:git", "oauth": "allow_push"}]'},
+    {"peers_json": '["a", '},
+    {"peers_json": '[{"name": "w"}]'},
+    {"peers_json": '"w"'},
+])
+async def test_an_unreadable_column_is_a_refusal(db, columns) -> None:
+    row, = await add(db, raw_agent("broken", **columns))
+    assert await rules.agent_problem(db, RefTarget("admin", "broken", admin_row=row)) == (
+        UNREADABLE)
+
+
+async def test_an_unreadable_peer_or_consult_is_a_refusal(db) -> None:
+    front, _ = await add(db, agent("front3", peers=["bad"]),
+                         raw_agent("bad", extra_servers_json="not json"))
+    assert await rules.agent_problem(db, RefTarget("admin", "front3", admin_row=front)) == (
+        "an agent it delegates to has a configuration that cannot be read")
+    mine, = await add(db, personal("E", ["bad"]))
+    assert await rules.agent_problem(db, RefTarget("mine", "E", user_row=mine)) == (
+        "an agent it consults has a configuration that cannot be read")
+
+
+async def test_a_personal_agents_unreadable_consults_are_a_refusal(db) -> None:
+    for raw in ('["safe"', '{"a": 1}', '[1]'):
+        row = ChatUserAgent(principal="user@example.com", name="F", name_key="f",
+                            instructions="i", consults_json=raw)
+        assert await rules.agent_problem(db, RefTarget("mine", "F", user_row=row)) == (
+            UNREADABLE)
+
+
+async def test_healthy_raw_columns_still_pass(db) -> None:
+    row, = await add(db, raw_agent(
+        "healthy", oauth_json='{"services": ["s"]}',
+        extra_servers_json='[{"url": "builtin:hana", "auth_mode": "destination", '
+                           '"oauth": {"systems": []}}, {"url": "https://mcp.example.com"}]',
+        peers_json="[]"))
+    assert await rules.agent_problem(db, RefTarget("admin", "healthy", admin_row=row)) is None
+    empty, = await add(db, raw_agent("empty", oauth_json="", extra_servers_json="",
+                                     peers_json=""))
+    assert await rules.agent_problem(db, RefTarget("admin", "empty", admin_row=empty)) is None
+    mine = ChatUserAgent(principal="user@example.com", name="G", name_key="g",
+                         instructions="i", consults_json="")
+    assert await rules.agent_problem(db, RefTarget("mine", "G", user_row=mine)) is None
+
+
+# --- the texts -------------------------------------------------------------------------
+
+def test_every_rule_text_starts_with_it_and_each_derived_text_is_pinned() -> None:
+    own = [rules.WRITES, rules.BACKGROUND, rules.UNREADABLE]
+    assert all(text.startswith("it ") for text in own)
+    assert [rules._through(rules._DELEGATES, t) for t in own] == [
+        "an agent it delegates to can write, send or approve",
+        "an agent it delegates to starts background runs",
+        "an agent it delegates to has a configuration that cannot be read",
+    ]
+    assert [rules._through(rules._CONSULTS, t) for t in own] == [
+        "an agent it consults can write, send or approve",
+        "an agent it consults starts background runs",
+        "an agent it consults has a configuration that cannot be read",
+    ]
+    assert rules.ORCHESTRATOR == "it is the orchestrator"
+    assert rules.GONE == "it is no longer available"
+
+
 def test_the_peer_bound_is_the_registrys() -> None:
     from agents import registry
 
