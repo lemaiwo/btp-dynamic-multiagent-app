@@ -23,7 +23,10 @@ each part goes out as one percent-encoded path segment.
 allowed only when its Graph ``webUrl``, read raw with ``urlsplit`` (https, no
 userinfo, no port, the host equal to a listed site's host), has a path that,
 percent-decoded and ASCII-lower-cased, equals the listed site's path or starts
-with it plus ``/`` (a site and its subsites). Only ASCII letters are folded, so
+with it plus ``/`` (a site and its subsites). A root-site pin
+(``https://<host>``, no path) is the host's root site collection and its
+subsites only: an item whose first path segment is ``sites``, ``teams`` or
+``personal`` (another site collection) is outside it. Only ASCII letters are folded, so
 a non-ASCII character (a Kelvin sign) never matches a pin's letter; a decoded
 path with a dot segment, a backslash or a control character fails closed. With
 no list, everything the user can open, OneDrive included.
@@ -173,6 +176,25 @@ def check_query(value: Any, *, required: bool = True) -> str:
     return value.strip()
 
 
+SEARCH_TEXT_RULE = "quotes and parentheses must be balanced"
+
+
+def check_search_text(value: Any) -> str:
+    """A ``files_search`` text: :func:`check_query`, and its quotes and
+    parentheses balanced, so the text cannot open a phrase or group that
+    swallows the site clause appended after it (the per-hit site rule is the
+    barrier; this keeps Graph's narrowing what it says)."""
+    text = check_query(value)
+    depth = 0
+    for char in text:
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth < 0:
+            break
+    if depth != 0 or text.count('"') % 2:
+        raise ArgumentError("query", SEARCH_TEXT_RULE)
+    return text
+
+
 def check_kind(value: Any) -> str:
     if value not in KINDS:
         raise ArgumentError("kind", "must be all, files or pages")
@@ -225,9 +247,28 @@ def site_allowed(web_url: Any, sites: Any) -> bool:
         if pin is None or pin[0] != host:
             continue
         prefix = _ascii_lower(pin[1])
-        if path == prefix or path.startswith(prefix + "/"):
+        if prefix == "":
+            if _in_root_site(path):
+                return True
+        elif path == prefix or path.startswith(prefix + "/"):
             return True
     return False
+
+
+# The first path segments of the site collections that are not the host's
+# root site collection (team, communication and OneDrive sites).
+SITE_COLLECTION_ROOTS = frozenset({"sites", "teams", "personal"})
+
+
+def _in_root_site(path: str) -> bool:
+    """Whether a path (decoded, ASCII-lower-cased) lies in the host's root
+    site collection, i.e. its first segment is not ``sites``, ``teams`` or
+    ``personal``: a root-site pin (``https://<host>``) must not reach every
+    other site collection of the host. The segment is also compared
+    case-folded, so a non-ASCII look-alike (a long s) fails closed."""
+    first = path.split("/")[1] if path.startswith("/") else path
+    return (first not in SITE_COLLECTION_ROOTS
+            and first.casefold() not in SITE_COLLECTION_ROOTS)
 
 
 _ASCII_UPPER = {ord(c): ord(c) + 32 for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ"}
@@ -368,8 +409,8 @@ def recheck(action: str, args: dict[str, Any], config: dict[str, Any]) -> str | 
 # ---------------------------------------------------------------------------
 # What the previews and the stored history keep (agents.connectors.activity)
 # ---------------------------------------------------------------------------
-# Arguments that hold content: shown as their length, never kept.
-DROPPED_ARGS = ("text", "query", "file_name")
+# Arguments that hold content or name a site: shown as their length, never kept.
+DROPPED_ARGS = ("text", "query", "file_name", "site")
 
 
 def _ids(values: list[Any]) -> list[str]:
@@ -423,10 +464,12 @@ __all__ = [
     "FOLDER_LIMIT_DEFAULT", "FOLDER_LIMIT_MAX", "KINDS", "LIST_FOLDER", "LIST_SITES",
     "MAX_SITE_PINS", "PAGE_HINT", "PDF_MAX_PAGES", "PDF_PAGES_RULE", "READ", "READ_MAX_BYTES",
     "READ_PAGE", "READ_PART", "READ_TOOLS", "SEARCH", "SEARCH_LIMIT_DEFAULT", "SEARCH_LIMIT_MAX",
-    "SEND_NOTE", "SEND_TOOLS", "SITES_LIMIT_DEFAULT", "SITES_LIMIT_MAX", "SITE_URL_RE",
+    "SEARCH_TEXT_RULE", "SEND_NOTE", "SEND_TOOLS", "SITE_COLLECTION_ROOTS",
+    "SITES_LIMIT_DEFAULT", "SITES_LIMIT_MAX", "SITE_URL_RE",
     "SITE_URL_RULE", "START_MAX", "SUMMARY_MAX", "TITLES", "UPLOAD", "UPLOAD_MAX_BYTES",
     "actions_for", "budget_error", "card", "check_chat_file_id", "check_file_name", "check_kind",
-    "check_limit", "check_query", "check_site_url", "check_start", "error", "human_size",
+    "check_limit", "check_query", "check_search_text", "check_site_url", "check_start",
+    "error", "human_size",
     "is_site_url", "page_error", "parse_file_id", "recheck", "site_allowed",
     "split_sharepoint_url", "ONEDRIVE_LABEL",
 ]

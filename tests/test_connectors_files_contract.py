@@ -211,7 +211,7 @@ def test_site_allowed() -> None:
 
 def test_site_allowed_reads_the_authority_raw() -> None:
     root = ["https://contoso.sharepoint.com"]
-    assert fc.site_allowed("https://contoso.sharepoint.com/sites/x/a.docx", root)
+    assert fc.site_allowed("https://contoso.sharepoint.com/Shared Documents/x/a.docx", root)
     # An encoded slash cannot move the real host into the path.
     assert not fc.site_allowed("https://contoso.sharepoint.com%2F@evil.example/x", root)
     assert not fc.site_allowed("https://contoso.sharepoint.com%2F@evil.example/x", [SITE])
@@ -225,6 +225,48 @@ def test_site_allowed_reads_the_authority_raw() -> None:
     assert fc.site_allowed(SITE + "/_layouts/15/Doc.aspx?sourcedoc=%7B1%7D&file=a.docx", [SITE])
     assert not fc.site_allowed(
         "https://contoso.sharepoint.com/_layouts/15/Doc.aspx?x=/sites/finance/a", [SITE])
+
+
+ROOT_SITE = "https://contoso.sharepoint.com"
+
+
+def test_root_pin_is_the_root_site_collection_only() -> None:
+    root = [ROOT_SITE]
+    # The root site collection and its subsites.
+    assert fc.site_allowed(ROOT_SITE, root)
+    assert fc.site_allowed(ROOT_SITE + "/", root)
+    assert fc.site_allowed(ROOT_SITE + "/Shared Documents/a.docx", root)
+    assert fc.site_allowed(ROOT_SITE + "/Shared%20Documents/a.docx", root)
+    assert fc.site_allowed(ROOT_SITE + "/subsite/Shared Documents/a.docx", root)
+    assert fc.site_allowed(ROOT_SITE + "/SitePages/Home.aspx", root)
+    assert fc.site_allowed(ROOT_SITE + "/_layouts/15/Doc.aspx?sourcedoc=%7B1%7D", root)
+    # Not another site collection of the host, in any spelling.
+    for path in ("/sites/hr/a.docx", "/sites/hr", "/sites", "/teams/x/a.docx",
+                 "/personal/user_example_com/Documents/a.docx", "/SITES/hr/a.docx",
+                 "/Teams/x", "/%73ites/hr/a.docx", "/sites%2Fhr/a.docx"):
+        assert not fc.site_allowed(ROOT_SITE + path, root), path
+    # A non-ASCII look-alike of "sites" (a long s) fails closed.
+    assert not fc.site_allowed(ROOT_SITE + "/\u017fites/hr/a.docx", root)
+    assert not fc.site_allowed(ROOT_SITE + "/%C5%BFites/hr/a.docx", root)
+    # OneDrive is another host.
+    assert not fc.site_allowed("https://contoso-my.sharepoint.com/personal/x/a.docx", root)
+
+
+def test_root_pin_next_to_a_site_pin() -> None:
+    pins = [ROOT_SITE, SITE]
+    assert fc.site_allowed(ROOT_SITE + "/Shared Documents/a.docx", pins)
+    assert fc.site_allowed(SITE + "/Shared Documents/a.docx", pins)
+    assert not fc.site_allowed("https://contoso.sharepoint.com/sites/hr/a.docx", pins)
+    assert not fc.site_allowed("https://contoso.sharepoint.com/teams/x/a.docx", pins)
+
+
+def test_recheck_with_a_root_pin() -> None:
+    root = {**UPLOADING, "sites": [ROOT_SITE]}
+    assert fc.recheck(fc.UPLOAD, _upload_args(site_url=ROOT_SITE), root) is None
+    assert fc.recheck(fc.UPLOAD, _upload_args(site_url=ROOT_SITE + "/subsite"), root) is None
+    assert fc.recheck(fc.UPLOAD, _upload_args(
+        site_url="https://contoso.sharepoint.com/sites/hr"), root) == "not_allowed"
+    assert fc.recheck(fc.UPLOAD, _upload_args(), root) == "not_allowed"  # /sites/finance
 
 
 def test_site_allowed_refuses_non_ascii() -> None:
@@ -413,7 +455,7 @@ class _ToolReturn:
 def test_activity_declares_every_tool() -> None:
     assert {a.tool for a in fc.ACTIVITY} == set(fc.READ_TOOLS + fc.SEND_TOOLS)
     for activity in fc.ACTIVITY:
-        assert activity.dropped_args == ("text", "query", "file_name")
+        assert activity.dropped_args == ("text", "query", "file_name", "site")
         assert activity.error_codes == fc.EXTRA_ERROR_CODES
         assert activity.keep_return is False
 
@@ -452,6 +494,9 @@ def test_activity_lines_and_ids() -> None:
     assert kept == {"chat_file_id": "f1", "folder_id": FILE_ID, "file_name": "<16 chars>"}
     search = ca.kept_args(_activity(fc.SEARCH), {"query": "salary list", "kind": "all"})
     assert search == {"query": "<11 chars>", "kind": "all"}
+    # A site URL names a tenant and a site: kept as its length only.
+    folder = ca.kept_args(_activity(fc.LIST_FOLDER), {"site": SITE, "limit": 5})
+    assert folder == {"site": f"<{len(SITE)} chars>", "limit": 5}
 
 
 def test_stored_history_keeps_file_ids() -> None:

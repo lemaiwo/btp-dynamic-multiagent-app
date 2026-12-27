@@ -242,7 +242,7 @@ def search_answer(*hits: dict[str, Any]) -> tuple[int, dict[str, Any]]:
 async def test_search_sends_one_request_for_drive_items(graph):
     graph.on("POST", "/search/query", search_answer())
     answer = await tools().files_search("budget")
-    assert answer == {"results": [], "filtered_out": 0}
+    assert answer == {"results": [], "filtered_out": 0, "unreadable": 0}
     (request,) = graph.requests
     assert json.loads(request.content) == {"requests": [{
         "entityTypes": ["driveItem"], "query": {"queryString": "budget"},
@@ -254,7 +254,7 @@ async def test_search_with_sites_adds_the_path_clause(graph):
     await tools(sites=[SITE, OTHER_SITE]).files_search("budget", limit=5)
     body = json.loads(graph.requests[0].content)
     assert body["requests"][0]["query"]["queryString"] == (
-        f'budget (path:"{SITE}" OR path:"{OTHER_SITE}")')
+        f'(budget) (path:"{SITE}" OR path:"{OTHER_SITE}")')
     assert body["requests"][0]["size"] == 5
 
 
@@ -300,7 +300,48 @@ async def test_search_drops_a_hit_without_usable_ids(graph):
         hit("x.docx", f"{SITE}/a/x.docx", drive="bad drive"),
         hit("y.docx", f"{SITE}/a/y.docx", iid="../etc")))
     answer = await tools().files_search("budget")
-    assert answer == {"results": [], "filtered_out": 0}
+    assert answer == {"results": [], "filtered_out": 0, "unreadable": 2}
+
+
+async def test_search_counts_a_hit_without_a_drive_as_unreadable(graph):
+    lost = hit("z.docx", f"{SITE}/a/z.docx")
+    del lost["resource"]["parentReference"]
+    graph.on("POST", "/search/query", search_answer(lost, hit("p.docx", f"{SITE}/a/p.docx")))
+    answer = await tools().files_search("budget")
+    assert answer["unreadable"] == 1 and len(answer["results"]) == 1
+
+
+async def test_search_with_a_root_pin_drops_other_site_collections(graph):
+    root = f"https://{HOST}"
+    graph.on("POST", "/search/query", search_answer(
+        hit("home.docx", f"{root}/Shared%20Documents/home.docx", iid="01A"),
+        hit("hr.docx", f"{root}/sites/hr/Shared%20Documents/hr.docx", iid="01B"),
+        hit("t.docx", f"{root}/teams/x/Shared%20Documents/t.docx", iid="01C"),
+        hit("me.docx", "https://contoso-my.sharepoint.com/personal/a/Documents/me.docx",
+            iid="01D")))
+    answer = await tools(sites=[root]).files_search("budget")
+    assert [r["id"] for r in answer["results"]] == [f"{DRIVE}:01A"]
+    assert answer["filtered_out"] == 3
+    body = json.loads(graph.requests[0].content)
+    assert body["requests"][0]["query"]["queryString"] == f'(budget) (path:"{root}")'
+
+
+@pytest.mark.parametrize("query", ['budget"', "budget (x", "budget )", 'a "b" "c', "(a))("])
+async def test_search_refuses_unbalanced_quotes_and_parentheses(graph, query):
+    answer = await tools(sites=[SITE]).files_search(query)
+    assert answer["error"]["code"] == "invalid_argument"
+    assert answer["error"]["argument"] == "query"
+    assert answer["error"]["rule"] == fc.SEARCH_TEXT_RULE
+    assert query not in json.dumps(answer)
+    assert graph.requests == []
+
+
+async def test_search_keeps_balanced_quotes_and_parentheses(graph):
+    graph.on("POST", "/search/query", search_answer())
+    await tools(sites=[SITE]).files_search('"budget plan" (2026 OR 2027)')
+    body = json.loads(graph.requests[0].content)
+    assert body["requests"][0]["query"]["queryString"] == (
+        f'("budget plan" (2026 OR 2027)) (path:"{SITE}")')
 
 
 @pytest.mark.parametrize("args, argument", [

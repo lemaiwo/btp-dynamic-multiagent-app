@@ -8,7 +8,9 @@ rule, refusal texts, activity lines).
 * ``files_search(query, kind="all", limit=10)``: ONE ``POST /search/query``
   with one request of ``entityTypes: ["driveItem"]`` (files, folders, pages
   and news), ``from: 0``, ``size: limit``; with ``sites`` the query string
-  ends in ``(path:"<site>" OR ...)``. That clause only narrows what Graph
+  is ``(<text>) (path:"<site>" OR ...)`` (the text's quotes and parentheses
+  must be balanced: ``files_contract.check_search_text``; a hit without a
+  usable drive or item id is counted in ``unreadable``). That clause only narrows what Graph
   returns: the barrier is the site rule applied here to every hit
   (``files_contract.site_allowed``; a hit outside is dropped and counted in
   ``filtered_out``). ``kind`` (``files`` / ``pages``) is applied to the hits
@@ -301,7 +303,7 @@ class FilesTools:
     async def files_search(self, query: str, kind: str = "all",
                            limit: int = fc.SEARCH_LIMIT_DEFAULT) -> dict[str, Any]:
         try:
-            text = fc.check_query(query)
+            text = fc.check_search_text(query)
             kind = fc.check_kind(kind)
             limit = fc.check_limit(limit, fc.SEARCH_LIMIT_MAX)
         except fc.ArgumentError as exc:
@@ -309,7 +311,9 @@ class FilesTools:
         sites = self._sites()
         query_string = text
         if sites:
-            query_string += " (" + " OR ".join(f'path:"{site}"' for site in sites) + ")"
+            # The text in its own group, so its OR cannot join the site clause.
+            query_string = (f"({text}) ("
+                            + " OR ".join(f'path:"{site}"' for site in sites) + ")")
         body = {"requests": [{"entityTypes": ["driveItem"],
                               "query": {"queryString": query_string},
                               "from": 0, "size": limit}]}
@@ -320,11 +324,12 @@ class FilesTools:
         hits = _hits(data)
         summaries = await asyncio.to_thread(_clean_summaries, [h.get("summary") for h in hits])
         results: list[dict[str, Any]] = []
-        filtered = 0
+        filtered = unreadable = 0
         for hit, summary in zip(hits, summaries):
             node = hit["resource"]
             file_id = compound(_drive_of(node), node.get("id"))
             if file_id is None:
+                unreadable += 1  # no drive id (or ids of another form): no id to hand out
                 continue
             raw_web = node.get("webUrl")
             if not fc.site_allowed(raw_web, sites):
@@ -341,7 +346,8 @@ class FilesTools:
                 "modified_by": _modified_by(node), "size": _size(node.get("size")),
                 "summary": summary,
             })
-        result = {"results": results[:limit], "filtered_out": filtered}
+        result = {"results": results[:limit], "filtered_out": filtered,
+                  "unreadable": unreadable}
         return fc.error("result_too_large") if _too_large(result) else result
 
     # -- files_list_sites -------------------------------------------------
@@ -561,8 +567,9 @@ _DESCRIPTIONS = {
     fc.SEARCH: ("Search the SharePoint and OneDrive files the user can open: query (words, "
                 "at most 200 characters); kind all, files (no pages) or pages; limit 1-25. "
                 "Answers ids, names, sites, links, times and short summaries; read a file "
-                "with files_read. filtered_out counts hits outside the sites this connector "
-                "may reach."),
+                "with files_read. Quotes and parentheses in query must be balanced. "
+                "filtered_out counts hits outside the sites this connector may reach, "
+                "unreadable hits that could not be identified."),
     fc.LIST_SITES: ("List the SharePoint sites this connector may reach, optionally those "
                     "whose name holds query; limit 1-50. unreadable counts sites that could "
                     "not be read."),
