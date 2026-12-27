@@ -796,7 +796,7 @@ opaTest("a SharePoint connector with a site list and uploads; a bad site and the
         viewName: DETAIL,
         check: function (area: UI5Element) { return (area as TextArea).getValueState() === "Error"; },
         success: function (area: UI5Element) {
-            Opa5.assert.ok((area as TextArea).getValueStateText().indexOf("Site 1 of the list is not a SharePoint site URL") === 0,
+            Opa5.assert.ok((area as TextArea).getValueStateText().indexOf("Item 1 of the list is not a SharePoint site URL") === 0,
                 "a OneDrive host is refused before sending");
             Opa5.assert.strictEqual(backend.countRequests("POST connectors"), 0, "nothing was sent");
         }

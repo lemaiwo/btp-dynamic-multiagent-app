@@ -478,6 +478,14 @@ QUnit.test("a Teams or SharePoint save that widens an entry names what is new", 
     assert.deepEqual(keys(teams(), { ...teams(), allow_channel_read: false }), [], "channel reads off narrows");
     assert.deepEqual(keys(off, { ...off, allow_channel_post: true }), ["conEnableTeamsPostNoReplies"]);
     assert.deepEqual(keys(teams(), teams({ allow_channel_post: true })), ["conEnableTeamsPost"]);
+    const posting = { ...off, allow_channel_post: true };
+    assert.deepEqual(keys(posting, { ...posting, allow_channel_read: true }),
+        ["conEnableTeamsChannelRead", "conEnableAdminConsent", "conEnableTeamsPost"],
+        "channel reads turned on while posting is on: replies are newly offered");
+    assert.deepEqual(keys(off, { ...off, allow_channel_read: true, allow_channel_post: true }),
+        ["conEnableTeamsChannelRead", "conEnableAdminConsent", "conEnableTeamsPost"], "both turned on: the post text once");
+    assert.deepEqual(keys(teams({ allow_channel_post: true }), teams({ allow_channel_post: true, allow_chats: true })),
+        ["conEnableTeamsChats"], "posting with channel reads unchanged: no post text");
     assert.deepEqual(keys(teams(), teams({ allow_chats: true })), ["conEnableTeamsChats"]);
     assert.deepEqual(keys(teams({ allow_chats: true }), teams({ allow_chats: true, allow_chat_send: true })),
         ["conEnableTeamsChatSend"]);

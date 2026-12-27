@@ -191,7 +191,8 @@ function pinsWidening(was: string, now: string, keys: { any: string; added: stri
 
 /** What a save of a switched-on `teams` or `sharepoint` entry lets its users
  *  do that it did not: a switch turned on (channel reads with the consent
- *  they need), a pin list emptied or extended. */
+ *  they need, and the replies they add to posting that was on already), a
+ *  pin list emptied or extended. */
 export function microsoftWidening(before: ConnectorForm, after: ConnectorForm): ConnectorText[] {
     const texts: ConnectorText[] = [];
     if (after.type === "sharepoint") {
@@ -207,6 +208,9 @@ export function microsoftWidening(before: ConnectorForm, after: ConnectorForm): 
     }
     if (!before.allow_channel_post && after.allow_channel_post) {
         texts.push({ key: postKey(after) });
+    } else if (after.allow_channel_post && !before.allow_channel_read && after.allow_channel_read) {
+        // Posting was on already; channel reads now also offer replies.
+        texts.push({ key: "conEnableTeamsPost" });
     }
     if (!before.allow_chats && after.allow_chats) {
         texts.push({ key: "conEnableTeamsChats" });
