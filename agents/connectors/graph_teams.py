@@ -199,7 +199,11 @@ class Cursors:
         self._links: OrderedDict[str, tuple[tuple[str, ...], str]] = OrderedDict()
         self._count = 0
 
-    def add(self, key: tuple[str, ...], link: str) -> str:
+    def add(self, key: tuple[str, ...], link: str) -> str | None:
+        """A new ``c<n>``; ``None`` once 9,999 were given in this turn (the
+        cursor form has at most four digits): the page then has no next."""
+        if self._count >= 9999:
+            return None
         self._count += 1
         name = f"c{self._count}"
         self._links[name] = (key, link)
@@ -266,7 +270,7 @@ class TeamsTools:
             return tc.error("provider_error")
         result["next_cursor"] = None
         if _too_large(result):
-            return tc.error("result_too_large")
+            return tc.error("result_too_large", hint=tc.SMALLER_LIMIT_HINT)
         if link is not None:
             result["next_cursor"] = self.cursors.add(key, link)
         return result
@@ -389,7 +393,8 @@ class TeamsTools:
 # ---------------------------------------------------------------------------
 _PAGING = ("limit 1-50 (default 20); a page with more answers next_cursor: pass it as cursor, "
            "with the same other arguments, to read the next page (a cursor works only in this "
-           "answer's turn).")
+           "answer's turn). A page too large to pass on is refused as result_too_large: "
+           "retry with a smaller limit.")
 _MESSAGES = ("Each message: id, from, created, text (at most 4,000 characters, cut marked), "
              "attachments (a count) and importance; system events and deleted messages are "
              "skipped and counted in skipped.")

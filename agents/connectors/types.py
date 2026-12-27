@@ -115,9 +115,11 @@ class BaseType:
     # entries): their fixed preview lines and what the stored history keeps
     # (``agents.connectors.activity``); registered for the previews at import.
     activity: tuple[ca.ToolActivity, ...] = ()
-    # The configuration ``describe`` lists the scopes of: the least a sign-in
-    # asks for (a type whose absent switch reads as on names it off here).
-    least_config: dict[str, Any] = {}
+    def least_config(self) -> dict[str, Any]:
+        """The configuration ``describe`` lists the scopes of: the least a
+        sign-in asks for (a type whose absent switch reads as on names it off
+        here). A fresh dict per call: no state shared between callers."""
+        return {}
 
     def check_config(self, config: Any) -> dict[str, Any]:
         return cc.check_config(self.name, config)
@@ -176,7 +178,7 @@ class BaseType:
             "label": self.label,
             "kind_by_auth": dict(self.kind_by_auth),
             "fields": [f.as_dict() for f in self.fields],
-            "scopes": list(self.scopes(self.least_config)),
+            "scopes": list(self.scopes(self.least_config())),
         }
 
 
@@ -448,7 +450,8 @@ class TeamsType(_MicrosoftType):
         FieldSpec("teams", "guids"),
         _SECRET_FIELD,
     )
-    least_config = {"allow_channel_read": False}
+    def least_config(self) -> dict[str, Any]:
+        return {"allow_channel_read": False}
 
     def scopes(self, config: dict[str, Any]) -> tuple[str, ...]:
         # Least privilege per switch (each counts only as the JSON boolean

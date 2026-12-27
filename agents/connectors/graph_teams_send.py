@@ -190,6 +190,10 @@ class TeamsSendTools:
                 _channel_path(team_id, channel_id) + f"/messages/{_seg(message_id)}")
         except GraphError as exc:
             return tc.error(exc.code)
+        if node.get("id") != message_id:
+            # The card shows the parent it reads: an answer for another
+            # message (or none) is not the message the reply goes to.
+            return tc.error("provider_error")
         if not gt.is_shown_message(node):
             return tc.error("invalid_argument", argument="message_id",
                             rule="not a message a person wrote that can be replied to")
@@ -203,7 +207,9 @@ class TeamsSendTools:
 
     async def _members(self, chat_id: str) -> tuple[list[str], int]:
         """Up to :data:`teams_contract.CARD_MEMBERS_MAX` member names and the
-        member count, at most ``MEMBERS_CAP`` ("that many or more"). Raises
+        member count, at most ``MEMBERS_CAP`` ("that many or more": reading
+        stops there, so a chat of exactly 100 members is also shown as "100 or
+        more"). Raises
         ``GraphError`` (a next link off Graph, or a list that does not end
         within :data:`MAX_MEMBER_PAGES` pages, is ``provider_error``)."""
         data = await self.client.read(f"/chats/{_seg(chat_id)}/members")

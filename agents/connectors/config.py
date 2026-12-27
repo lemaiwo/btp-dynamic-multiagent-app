@@ -48,9 +48,8 @@ DESTINATION_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,200}")
 TOOL_NAME_RE = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 MAX_TOOL_NAMES = 100
 GUID_RE = re.compile(r"[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}")
-# A team pin: the team's id, a GUID written lower-case (teams_contract.team_allowed
-# compares the lower-cased id with the pins).
-TEAM_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# A team pin: the contract's rule (teams_contract.team_allowed reads the pins).
+TEAM_ID_RE = teams_contract.TEAM_ID_RE
 GOOGLE_CLIENT_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,200}")
 _LABEL = r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 DOMAIN_RE = re.compile(rf"{_LABEL}(?:\.{_LABEL})+")

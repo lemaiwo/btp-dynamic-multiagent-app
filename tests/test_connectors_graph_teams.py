@@ -181,7 +181,8 @@ async def test_list_teams_reads_joined_teams_with_select(graph):
     assert result["filtered_out"] == 0
     first, second = result["teams"]
     assert first["id"] == TEAM and first["name"] == "Ops team"
-    assert len(first["description"]) <= tc.DESCRIPTION_MAX + len(" …[truncated]")
+    assert len(first["description"]) == tc.DESCRIPTION_MAX
+    assert first["description"].endswith(tc.CUT_MARK)
     assert second == {"id": TEAM2, "name": "Second", "description": ""}
 
 
@@ -356,7 +357,33 @@ async def test_a_result_over_the_cap_is_refused_and_leaves_no_cursor(graph):
     t = tools()
     result = await t.teams_read_channel(TEAM, CHANNEL)
     assert result["error"]["code"] == "result_too_large"
+    assert result["error"]["hint"] == "retry with a smaller limit"
     assert t.cursors.get("c1", ("teams_read_channel", TEAM, CHANNEL)) is None
+
+
+def test_cursor_numbers_stop_at_9999():
+    cursors = gt.Cursors()
+    cursors._count = 9998
+    assert cursors.add(("read_channel", TEAM), f"{GRAPH}/x?p=1") == "c9999"
+    assert cursors.add(("read_channel", TEAM), f"{GRAPH}/x?p=2") is None
+    assert cursors.get("c9999", ("read_channel", TEAM)) == f"{GRAPH}/x?p=1"
+
+
+async def test_a_needed_sign_in_propagates_from_a_read(graph, monkeypatch):
+    # The turn's guard turns it into sign_in_required; the tool must not
+    # swallow it as a Graph refusal.
+    from agents.oauth2 import OAuthAuthorizationRequired
+
+    t = tools()
+
+    async def ask_sign_in(*_args: Any, **_kwargs: Any) -> Any:
+        raise OAuthAuthorizationRequired("connector:microsoft:x")
+
+    monkeypatch.setattr(t.client, "read", ask_sign_in)
+    with pytest.raises(OAuthAuthorizationRequired):
+        await t.teams_read_channel(TEAM, CHANNEL)
+    with pytest.raises(OAuthAuthorizationRequired):
+        await t.teams_list_teams()
 
 
 @pytest.mark.parametrize(("status", "code"), [(403, "forbidden"), (404, "not_found"),
@@ -432,6 +459,16 @@ async def test_read_chat_reads_the_chats_messages(graph):
     (sent,) = graph.sent(path)
     assert CHAT_SEGMENT in sent.url.raw_path.decode() and sent.url.params["$top"] == "10"
     assert [m["id"] for m in result["messages"]] == [MSG] and result["skipped"] == 1
+
+
+@pytest.mark.parametrize("channel_like", ["19:abc@thread.tacv2", "19:abc@THREAD.TACV2"])
+async def test_read_chat_refuses_a_channel_id(graph, channel_like):
+    # A channel id has the form of a chat id; /chats/{channel id} must not be read.
+    result = await tools(allow_chats=True).teams_read_chat(channel_like)
+    assert result["error"]["code"] == "invalid_argument"
+    assert result["error"]["argument"] == "chat_id"
+    assert channel_like not in str(result)
+    assert graph.requests == []
 
 
 # ---------------------------------------------------------------------------

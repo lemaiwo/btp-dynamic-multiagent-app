@@ -651,6 +651,23 @@ def test_teams_scopes_follow_the_switches() -> None:
     assert teams.describe()["scopes"] == list(base)
 
 
+
+def test_least_config_is_not_shared_state() -> None:
+    # A class-level dict would be one object for every instance and caller:
+    # a change by one caller would change describe() for all.
+    for name in ct.TYPES:
+        kind = ct.get_type(name)
+        first = kind.least_config()
+        assert isinstance(first, dict)
+        before = kind.describe()["scopes"]
+        first["allow_channel_read"] = True
+        first["allow_upload"] = True
+        assert kind.least_config() is not first
+        assert kind.describe()["scopes"] == before
+    assert ct.get_type("teams").least_config() == {"allow_channel_read": False}
+    assert ct.get_type("sharepoint").least_config() == {}
+
+
 def test_sharepoint_scopes() -> None:
     sp = ct.get_type("sharepoint")
     base = (*MS_BASE, "Sites.Read.All")

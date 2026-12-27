@@ -388,6 +388,19 @@ async def test_a_long_parent_is_cut_to_the_preview(graph):
     tc.card(tc.REPLY, args)
 
 
+@pytest.mark.parametrize("node", [parent(id="1700000000999"), parent(id=None),
+                                  {k: v for k, v in parent().items() if k != "id"}])
+async def test_a_parent_answered_for_another_id_is_a_provider_error(graph, node):
+    # The card must show the message the reply goes to: a Graph answer for
+    # another message (or none) is no parent.
+    env = await setup()
+    names_on(graph)
+    graph.on("GET", f"{POST_PATH}/{MSG}", (200, node))
+    answer = await send_tools(env).teams_reply_message(TEAM, CHANNEL, MSG, TEXT)
+    assert answer["error"]["code"] == "provider_error"
+    assert await stored_rows() == []
+
+
 @pytest.mark.parametrize("node", [
     parent(messageType="systemEventMessage"),
     parent(deletedDateTime="2026-12-20T10:00:00Z"),
@@ -423,6 +436,22 @@ async def test_a_chat_message_stores_topic_and_members_as_read(graph):
     assert shown["fields"][0] == {"label": "Chat", "value": "Chat with Person 0, Person 1, "
                                                             "Person 2"}
     assert shown["fields"][1]["value"].startswith("26 people: Person 0")
+
+
+async def test_a_chat_message_to_a_channel_id_is_refused(graph):
+    env = await setup()
+    answer = await send_tools(env).teams_send_chat_message("19:abc@thread.tacv2", TEXT)
+    assert answer["error"]["code"] == "invalid_argument"
+    assert answer["error"]["argument"] == "chat_id"
+    assert graph.requests == [] and await stored_rows() == []
+
+
+async def test_execute_a_stored_channel_id_as_chat_sends_nothing(graph):
+    env = await setup()
+    args = {**CHAT_ARGS, "chat_id": "19:abc@Thread.Tacv2"}
+    assert await gts.execute(tc.SEND_CHAT, args, execute_context(env)) == {
+        "outcome": "not_allowed"}
+    assert graph.requests == []
 
 
 async def test_a_large_chat_reads_at_most_a_hundred_members(graph):

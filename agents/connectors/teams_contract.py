@@ -85,6 +85,9 @@ CHAT_TITLE_MEMBERS = 3     # names in "Chat with A, B, C"
 CUT_MARK = " …[cut]"
 
 TEAMS_ID_RE = re.compile(r"[A-Za-z0-9:@._=-]{1,256}")
+# A team pin of the config: the team's id, a GUID written lower-case
+# (team_allowed compares the lower-cased id with the pins); config.py reads it.
+TEAM_ID_RE = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 CURSOR_RE = re.compile(r"c[0-9]{1,4}")
 CURSOR_RULE = "not a cursor of this turn"
 
@@ -100,15 +103,23 @@ ERROR_MESSAGES: dict[str, str] = {
 }
 
 
-def error(code: str, *, argument: str | None = None, rule: str | None = None) -> dict[str, Any]:
+# The hint of a paged read whose page is over the result cap.
+SMALLER_LIMIT_HINT = "retry with a smaller limit"
+
+
+def error(code: str, *, argument: str | None = None, rule: str | None = None,
+          hint: str | None = None) -> dict[str, Any]:
     """The refusal of a Teams tool: a fixed text by ``code``; ``argument`` and
-    ``rule`` (fixed words, never a value) for ``invalid_argument``."""
+    ``rule`` (fixed words, never a value) for ``invalid_argument``; ``hint``
+    a fixed word of advice."""
     body: dict[str, Any] = {"code": code,
                             "message": ERROR_MESSAGES.get(code, ERROR_MESSAGES["provider_error"])}
     if argument is not None:
         body["argument"] = argument
     if rule is not None:
         body["rule"] = rule
+    if hint is not None:
+        body["hint"] = hint
     return {"error": body}
 
 
@@ -177,8 +188,17 @@ def check_message_id(value: Any) -> str:
     return _check_id(value, "message_id", "message")
 
 
+CHANNEL_ID_SUFFIX = "@thread.tacv2"
+
+
 def check_chat_id(value: Any) -> str:
-    return _check_id(value, "chat_id", "chat")
+    """A chat id; never a channel id (``...@thread.tacv2``, any case), which
+    has the same form: a chat tool must not read or post a channel through
+    ``/chats/{id}``."""
+    value = _check_id(value, "chat_id", "chat")
+    if value.lower().endswith(CHANNEL_ID_SUFFIX):
+        raise ArgumentError("chat_id", "must be a chat id")
+    return value
 
 
 def check_text(value: Any) -> str:
@@ -372,7 +392,8 @@ __all__ = [
     "LIST_TEAMS", "MAX_TEAMS_PINS", "MEMBERS_CAP", "PARENT_PREVIEW_MAX", "POST", "READ_CHANNEL",
     "READ_CHAT", "READ_REPLIES", "READ_TOOLS", "REPLY", "SEND_CHAT", "SEND_NOTE", "SEND_TOOLS",
     "SHOWN_TEXT_MAX", "TEAMS_ID_RE", "TEXT_MAX", "TITLES", "actions_for", "card",
-    "channel_reads", "check_channel_id", "check_chat_id", "check_cursor", "check_limit",
+    "CHANNEL_ID_SUFFIX", "SMALLER_LIMIT_HINT", "TEAM_ID_RE", "channel_reads",
+    "check_channel_id", "check_chat_id", "check_cursor", "check_limit",
     "check_message_id", "check_team_id", "check_text", "cut_text", "error", "recheck",
     "team_allowed", "tools_for", "is_teams_id", "NAME_MAX",
 ]

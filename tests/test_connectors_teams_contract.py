@@ -139,6 +139,8 @@ def test_switches_count_only_as_the_boolean_true() -> None:
 ])
 def test_id_rules(check: Any, argument: str) -> None:
     for good in (TEAM, CHANNEL, MESSAGE, CHAT, "a:b@unq.gbl.spaces", "x=y_z.1-2"):
+        if check is tc.check_chat_id and good == CHANNEL:
+            continue  # a channel id is never a chat id (below)
         assert check(good) == good
     for bad in ("", "a/b", "a b", "a?b", "a#b", "a%2Fb", "é", "x" * 257, LONG, 5, None,
                 ["a"], ".", "..", "....."):
@@ -150,6 +152,17 @@ def test_id_rules(check: Any, argument: str) -> None:
         assert error["error"]["code"] == "invalid_argument"
         if isinstance(bad, str) and len(bad) > 3:  # shorter ones occur in the fixed text
             assert not _echoes(error, bad)
+
+
+@pytest.mark.parametrize("value", ["19:abc@thread.tacv2", "19:abc@THREAD.TacV2",
+                                   "a@thread.tacv2"])
+def test_a_channel_id_is_no_chat_id(value: str) -> None:
+    with pytest.raises(mc.ArgumentError) as info:
+        tc.check_chat_id(value)
+    assert (info.value.argument, info.value.rule) == ("chat_id", "must be a chat id")
+    assert info.value.as_error()["error"]["code"] == "invalid_argument"
+    assert tc.check_channel_id(value) == value
+    assert tc.recheck(tc.SEND_CHAT, _chat_args(chat_id=value), POSTING) == "not_allowed"
 
 
 def test_text_rule() -> None:
