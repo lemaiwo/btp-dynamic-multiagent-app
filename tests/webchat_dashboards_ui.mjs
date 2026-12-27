@@ -232,4 +232,212 @@ export async function runDashboardSections({ check, eq }) {
       check('dashboards: every call is marked as an AJAX call', calls.every((c) => c.headers['X-Requested-With'] === 'XMLHttpRequest'));
     } finally { globalThis.fetch = saved; }
   }
+
+  await runRendererSections({ check, eq, D });
+}
+
+// ---------------------------------------------------------------- the widget renderers
+// Markup a model could write into a title, a label, a value or a tag: it must
+// stay text everywhere (no element, attribute or class is made from it).
+const EVIL = '<img src=x onerror="globalThis.__pwned=1"><b>bold</b>';
+const OPTS = { theme: 'light', width: 520, locale: 'en-US', timeZone: 'UTC' };
+
+const RENDER_DATA = {
+  totals: { open: 31, delta: -2, trend: [41, 38, 36, 31], hours: 142.5, share: 45, name: EVIL },
+  people: [{ name: 'Ana', open: 7, done: 4 }, { name: EVIL, open: 9, done: 'x' }, { name: 'Chloé', open: null, done: 2 }],
+  overdue: [
+    { title: EVIL, owner: 'Ben', due: '2026-12-21', late: 3, progress: 60, cost: 1234.5, booked: 7.25 },
+    { title: 'Review', owner: null, due: null, late: null, progress: null, cost: null, booked: null },
+  ],
+  blocked: [
+    { title: 'Upgrade', owner: 'Dev', status: 'Blocked', reason: 'Waiting for review.' },
+    { title: EVIL, owner: EVIL, status: EVIL, reason: EVIL },
+    { title: 'Move', owner: 'Ana', status: 'toString', reason: null },
+    { title: 'Mail', owner: 'Eli', status: 'Unknown tag', reason: null },
+  ],
+  meetings: [
+    { start: '2026-12-24T09:00:00Z', end: '2026-12-24T10:00:00Z', title: 'Planning', kind: 'Planning', room: 'Room 2', who: ['Ana', 'Ben'] },
+    { start: '2026-12-25', title: 'Holiday', kind: 'Off', room: null, who: null },
+    { start: '2026-12-24T14:00:00Z', end: null, title: EVIL, kind: EVIL, room: EVIL, who: EVIL },
+  ],
+  summary: ['First line.', EVIL],
+  empty: [],
+};
+
+const RENDER_LAYOUT = {
+  version: 2, title: 'Team', widgets: [
+    { id: 'k', type: 'kpi', title: EVIL, value: 'totals.open', format: 'number', delta: 'totals.delta', delta_label: EVIL, better: 'lower', trend: 'totals.trend', unit: EVIL },
+    { id: 'h', type: 'kpi', title: 'Hours', value: 'totals.hours', format: 'hours' },
+    { id: 'p', type: 'kpi', title: 'Share', value: 'totals.share', format: 'percent' },
+    { id: 'n', type: 'kpi', title: 'Name', value: 'totals.name', format: 'text' },
+    { id: 'b', type: 'bar', title: 'Per person', size: 2, items: 'people', x: 'name', x_label: EVIL, y: [{ label: EVIL, path: 'open' }, { label: 'Done', path: 'done' }], stacked: true, format: 'number', note: `${EVIL}\nsecond line` },
+    { id: 'l', type: 'line', title: 'Line', items: 'people', x: 'name', y: [{ label: 'Open', path: 'open' }], format: 'number' },
+    { id: 'a', type: 'area', title: 'Area', items: 'people', x: 'name', y: [{ label: 'Open', path: 'open' }], format: 'number' },
+    { id: 'pi', type: 'pie', title: 'Pie', items: 'people', x: 'name', y: [{ label: 'Open', path: 'open' }], format: 'number' },
+    { id: 's', type: 'scatter', title: 'Scatter', items: 'people', x: 'done', y: [{ label: 'Open', path: 'open' }], format: 'number' },
+    { id: 't', type: 'table', title: 'Overdue', items: 'overdue', columns: [
+      { label: EVIL, path: 'title', format: 'text' }, { label: 'Owner', path: 'owner', format: 'text' },
+      { label: 'Due', path: 'due', format: 'date' }, { label: 'Late', path: 'late', format: 'number' },
+      { label: 'Done', path: 'progress', format: 'percent' }, { label: 'Cost', path: 'cost', format: 'currency' },
+      { label: 'Booked', path: 'booked', format: 'hours' }] },
+    { id: 'li', type: 'list', title: 'Blocked', items: 'blocked', fields: { title: 'title', subtitle: 'owner', tag: 'status', detail: 'reason' },
+      tag_colors: { Blocked: 'red', [EVIL]: 'green', toString: 'blue', Waiting: 'purple' } },
+    { id: 'ag', type: 'agenda', title: 'Week', items: 'meetings', fields: { start: 'start', end: 'end', title: 'title', tag: 'kind', detail: 'room' },
+      tag_colors: { Planning: 'green', Off: 'grey' }, expand: [{ label: 'Attendees', path: 'who' }, { label: EVIL, path: 'room' }] },
+    { id: 'tx', type: 'text', title: 'Summary', value: 'summary' },
+    { id: 'tl', type: 'text', title: 'Literal', text: `${EVIL}\nline two` },
+    { id: 'hid', type: 'text', title: 'Hidden one', hidden: true, text: 'not shown' },
+    { id: 'u', type: 'unsupported', title: EVIL },
+    { id: 'e', type: 'table', title: 'Empty', items: 'empty', columns: [{ label: 'A', path: 'a', format: 'text' }] },
+  ],
+};
+
+async function runRendererSections({ check, eq, D }) {
+  const W = await import('../static/chat/render/dashboardWidgets.js');
+  const byId = (id) => RENDER_LAYOUT.widgets.find((w) => w.id === id);
+  const render = (id, data = RENDER_DATA, opts = OPTS) => W.renderWidget(byId(id), data, opts);
+  const texts = (root, sel) => [...root.querySelectorAll(sel)].map((n) => n.textContent);
+  // every element in the output is one the renderer chose: none named img / b / script
+  const noMarkup = (root) => !root.querySelector('img, b, script, iframe, a[href^="javascript"]') && globalThis.__pwned === undefined;
+
+  console.log('\n== dashboards: widget renderers, each type from data ==');
+  {
+    const k = render('k');
+    check('kpi: the value, the delta with its label and the sparkline', k.querySelector('.kpi-number').textContent === '31'
+      && k.querySelector('.kpi-delta-value').textContent === '−2' && k.querySelector('.kpi-delta-label').textContent === EVIL
+      && !!k.querySelector('svg.kpi-spark') && k.querySelector('.kpi-delta').classList.contains('good'));
+    check('kpi: the card is a section with its title as text', k.tagName === 'SECTION' && k.querySelector('.dash-card-title').textContent === EVIL && noMarkup(k));
+    check('kpi: hours and percent formats', render('h').querySelector('.kpi-number').textContent === '142.5 h'
+      && render('p').querySelector('.kpi-value').textContent.replace(/\s/g, '') === '45%');
+    check('kpi: a text value stays text', render('n').querySelector('.kpi-number').textContent === EVIL && noMarkup(render('n')));
+
+    for (const id of ['b', 'l', 'a', 'pi', 's']) {
+      const c = render(id);
+      check(`chart ${byId(id).type}: drawn as an SVG with a Table toggle`, !!c.querySelector('.chart svg') && c.querySelector('button.dash-toggle')?.textContent === 'Table');
+    }
+    const bar = render('b');
+    check('bar: one stacked bar per number (2 open, 2 done; null and text are no bar)', bar.querySelectorAll('path.bar').length === 4, String(bar.querySelectorAll('path.bar').length));
+    check('bar: the legend names the series as text; size 2 and the note', texts(bar, '.legend-name')[0] === EVIL && bar.classList.contains('size-2')
+      && bar.querySelector('.dash-note').textContent === `${EVIL}\nsecond line` && noMarkup(bar));
+    const toggle = bar.querySelector('button.dash-toggle');
+    toggle.click();
+    const tbl = bar.querySelector('table');
+    check('the Table toggle shows the series as a table (x label first, labels as text, a repeated label told apart)', toggle.getAttribute('aria-pressed') === 'true' && !!tbl
+      && eq(texts(tbl, 'th'), [`${EVIL} (2)`, EVIL, 'Done']) && texts(tbl, 'tbody tr:nth-child(2) td')[0] === EVIL && noMarkup(bar), JSON.stringify(texts(tbl, 'th')));
+    check('the toggle has no attribute made from data', [...toggle.attributes].every((a) => !a.value.includes('<img')));
+    toggle.click();
+    check('the toggle switches back to the chart', !!bar.querySelector('.chart svg') && toggle.textContent === 'Table');
+
+    const t = render('t');
+    const head = texts(t, 'thead th');
+    const row1 = texts(t, 'tbody tr:nth-child(1) td');
+    const row2 = texts(t, 'tbody tr:nth-child(2) td');
+    check('table: labels as headers, as text', head[0] === EVIL && head.length === 7 && noMarkup(t));
+    check('table: every format in the cells', eq(row1, [EVIL, 'Ben', 'Dec 21, 2026', '3', '60%', '1,234.50', '7.25 h']), JSON.stringify(row1));
+    check('table: a missing value is the en dash', row2.slice(1).every((c) => c === D.EMPTY), JSON.stringify(row2));
+    check('table: numeric cells are right-aligned', t.querySelector('tbody tr:nth-child(1) td:nth-child(4)').classList.contains('num')
+      && !t.querySelector('tbody tr:nth-child(1) td:nth-child(1)').classList.contains('num'));
+
+    const li = render('li');
+    const items = [...li.querySelectorAll('.dash-list-item')];
+    check('list: one row per item with title, subtitle, tag and detail', items.length === 4 && items[0].querySelector('.dash-list-title').textContent === 'Upgrade'
+      && items[0].querySelector('.dash-list-sub').textContent === 'Dev' && items[0].querySelector('.dash-tag').textContent === 'Blocked'
+      && items[0].querySelector('.dash-list-detail').textContent === 'Waiting for review.');
+    check('list: markup in every field stays text', items[1].querySelector('.dash-list-title').textContent === EVIL
+      && items[1].querySelector('.dash-tag').textContent === EVIL && items[1].querySelector('.dash-list-detail').textContent === EVIL && noMarkup(li));
+    check('list: no detail element for a null detail', !items[2].querySelector('.dash-list-detail'));
+
+    const ag = render('ag');
+    const days = [...ag.querySelectorAll('.dash-agenda-day')];
+    check('agenda: one group per day, days in order', days.length === 2 && texts(ag, '.dash-agenda-date')[0] === 'Dec 24, 2026'
+      && texts(ag, '.dash-agenda-date')[1] === 'Dec 25, 2026');
+    const firstDay = [...days[0].querySelectorAll('.dash-agenda-item')];
+    check('agenda: items by start time, time range and title', firstDay.length === 2 && firstDay[0].querySelector('.dash-agenda-title').textContent === 'Planning'
+      && firstDay[0].querySelector('.dash-agenda-time').textContent.replace(/\u202f/g, ' ') === '9:00 AM – 10:00 AM'
+      && firstDay[1].querySelector('.dash-agenda-title').textContent === EVIL && noMarkup(ag));
+    check('agenda: a date-only start is all day', days[1].querySelector('.dash-agenda-time').textContent === W.WIDGET_TEXTS.all_day);
+    const det = firstDay[0].querySelector('details');
+    check('agenda: expand shows the labelled values (a list joined)', !!det && eq(texts(det, 'dt'), ['Attendees', EVIL]) && texts(det, 'dd')[0] === 'Ana, Ben'
+      && texts(det, 'dd')[1] === 'Room 2');
+    check('agenda: the detail line', firstDay[0].querySelector('.dash-agenda-detail').textContent === 'Room 2');
+
+    const tx = render('tx');
+    check('text: a list of strings, one paragraph each, as text', eq(texts(tx, '.dash-text'), ['First line.', EVIL]) && noMarkup(tx));
+    const tl = render('tl');
+    check('text: a literal keeps its line feed, as text', tl.querySelector('.dash-text').textContent === `${EVIL}\nline two` && noMarkup(tl));
+
+    const u = render('u');
+    check('unsupported: the fixed notice, the title as text', u.querySelector('.dash-unsupported').textContent === 'This widget cannot be shown in this version.'
+      && u.querySelector('.dash-card-title').textContent === EVIL && noMarkup(u) && D.TEXTS.unsupported === 'This widget cannot be shown in this version.');
+    check('an unknown type renders as unsupported, with no class made from the type', (() => {
+      const x = W.renderWidget({ id: 'x', type: 'evil type', title: 'X' }, RENDER_DATA, OPTS);
+      return !!x.querySelector('.dash-unsupported') && ![...x.classList].some((c) => c.includes('evil'));
+    })());
+    check('an empty list: No items', render('e').querySelector('.dash-empty').textContent === 'No items');
+  }
+
+  console.log('\n== dashboards: widget renderers, missing data ==');
+  {
+    const ok = [];
+    for (const w of RENDER_LAYOUT.widgets) {
+      try {
+        const out = W.renderWidget(w, {}, OPTS);
+        ok.push(out instanceof window.HTMLElement);
+        W.renderWidget(w, null, OPTS);
+        W.renderWidget(w, { people: 'not a list', overdue: [1, null, 'x'], blocked: [null], meetings: 5, summary: { a: 1 }, totals: [] }, OPTS);
+      } catch (e) { ok.push(false); console.log(`    ${w.id}: ${e.message}`); }
+    }
+    check('every widget renders without throwing when its paths are missing or of another kind', ok.every(Boolean));
+    check('a missing list renders No items', W.renderWidget(byId('t'), {}, OPTS).querySelector('.dash-empty').textContent === 'No items'
+      && W.renderWidget(byId('b'), {}, OPTS).querySelector('.dash-empty').textContent === 'No items'
+      && W.renderWidget(byId('ag'), {}, OPTS).querySelector('.dash-empty').textContent === 'No items'
+      && W.renderWidget(byId('li'), {}, OPTS).querySelector('.dash-empty').textContent === 'No items');
+    check('a missing kpi value is the en dash; a missing text too', W.renderWidget(byId('k'), {}, OPTS).querySelector('.kpi-number').textContent === D.EMPTY
+      && W.renderWidget(byId('tx'), {}, OPTS).querySelector('.dash-text').textContent === D.EMPTY);
+    check('a prototype key in data is not read', W.renderWidget({ id: 'z', type: 'kpi', title: 'Z', value: 'constructor', format: 'text' }, {}, OPTS)
+      .querySelector('.kpi-number').textContent === D.EMPTY);
+    check('not a widget: an unsupported card, never a throw', W.renderWidget(null, RENDER_DATA, OPTS).querySelector('.dash-unsupported') !== null);
+  }
+
+  console.log('\n== dashboards: tag colours ==');
+  {
+    const li = W.renderWidget(byId('li'), RENDER_DATA, OPTS);
+    const tags = [...li.querySelectorAll('.dash-tag')];
+    const colour = (n) => [...n.classList].filter((c) => c.startsWith('dash-tag-'));
+    check('a mapped tag gets its colour class', eq(colour(tags[0]), ['dash-tag-red']));
+    check('a tag mapped by a markup key gets the class of its fixed colour, nothing from the key', eq(colour(tags[1]), ['dash-tag-green']));
+    check('a prototype name as tag gets the mapped class only from an own key', eq(colour(tags[2]), ['dash-tag-blue']));
+    check('an unknown tag gets no colour class', eq(colour(tags[3]), []));
+    const odd = W.renderWidget({ ...byId('li'), tag_colors: { Blocked: 'purple', Waiting: 'red' } }, RENDER_DATA, OPTS);
+    check('an unknown colour gives no class (never one built from the value)', eq(colour(odd.querySelector('.dash-tag')), []) && !odd.querySelector('[class*="purple"]'));
+    const protoTags = W.renderWidget({ ...byId('li'), tag_colors: { Blocked: 'constructor', Waiting: 'red' } }, RENDER_DATA, OPTS);
+    const pt = [...protoTags.querySelectorAll('.dash-tag')];
+    check('prototype names find nothing: a tag "toString" without an own key, a colour "constructor"', eq(colour(pt[0]), []) && eq(colour(pt[2]), []));
+    check('the six classes of the contract', eq(Object.values(W.TAG_CLASSES).sort(), ['dash-tag-blue', 'dash-tag-green', 'dash-tag-grey', 'dash-tag-orange', 'dash-tag-red', 'dash-tag-yellow']));
+    const css = (await import('node:fs')).readFileSync(new URL('../static/chat/dashboards.css', import.meta.url), 'utf8');
+    check('dashboards.css styles the six tag classes', ['green', 'red', 'orange', 'blue', 'yellow', 'grey'].every((c) => css.includes(`.dash-tag-${c}`)));
+    check('dashboards.css sets the tag colours for dark and the high-contrast skins', css.includes(':root[data-theme="dark"]')
+      && css.includes('[data-skin="horizon-hcb"]') && css.includes('[data-skin="horizon-hcw"]'));
+    const html = (await import('node:fs')).readFileSync(new URL('../templates/webchat.html', import.meta.url), 'utf8');
+    check('the page links dashboards.css once', html.split('/static/chat/dashboards.css').length === 2);
+  }
+
+  console.log('\n== dashboards: the page helper ==');
+  {
+    const grid = W.renderWidgets(RENDER_LAYOUT, RENDER_DATA, OPTS);
+    const titles = texts(grid, '.dash-card-title');
+    check('hidden widgets are not rendered; the others in layout order', !titles.includes('Hidden one') && titles.length === RENDER_LAYOUT.widgets.length - 1
+      && titles[0] === EVIL && titles[titles.length - 1] === 'Empty');
+    check('the grid carries the widget ids for the page, not in the DOM', grid.classList.contains('dash-grid') && eq(grid._cards.map((c) => c.id).slice(0, 2), ['k', 'h'])
+      && !grid.querySelector('#k, #h, #t, [data-id], [data-widget]'));
+    const fill = (g) => g.querySelector('.dash-bar path.bar').getAttribute('fill');
+    const before = fill(grid);
+    grid.setTheme('dark');
+    const { CHART_PALETTE } = await import('../static/chat/render/charts.js');
+    check('setTheme re-renders the charts in the other palette', before === CHART_PALETTE.light[0] && fill(grid) === CHART_PALETTE.dark[0]);
+    const none = W.renderWidgets({ widgets: [{ id: 'a', type: 'text', title: 'A', text: 'x', hidden: true }] }, {}, OPTS);
+    check('every widget hidden: a fixed notice', none.textContent === W.WIDGET_TEXTS.all_hidden);
+    check('not a layout: a fixed notice, never a throw', W.renderWidgets(null, null, OPTS).textContent === W.WIDGET_TEXTS.all_hidden);
+    check('the whole page: no element made from data', noMarkup(grid));
+  }
 }

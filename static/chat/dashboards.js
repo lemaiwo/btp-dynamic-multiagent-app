@@ -30,7 +30,7 @@ export const TEXTS = {
   empty_list: 'No dashboards yet. Open a dashboard in a chat and choose “Save as dashboard”.',
   empty_widget: 'No items',
   no_data: 'No data yet. Refresh to load it.',
-  unsupported: 'This widget cannot be shown.',
+  unsupported: 'This widget cannot be shown in this version.',
   agent_gone: 'Agent no longer exists',
   agent_unusable: 'This agent can no longer refresh this dashboard. Pick another agent in Edit.',
   refresh: 'Refresh',
