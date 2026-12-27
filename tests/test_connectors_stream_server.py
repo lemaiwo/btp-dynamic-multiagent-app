@@ -476,6 +476,7 @@ async def test_channel_reply_card_shows_the_parent_and_posts_once(world: Any) ->
     assert (await _card(client, cid, card["id"]))["outcome"]["code"] == "posted"
     (post,) = world.graph.ms.teams.posts
     assert post["path"].endswith(f"/messages/{ms.MSG_1}/replies")
+    assert (post["content_type"], post["text"]) == ("text", ms.REPLY_TEXT)
     stored = await _stored(cid)
     for marker in MS_MARKERS:
         assert marker not in stored, marker
@@ -560,6 +561,8 @@ async def test_upload_once_then_name_taken(world: Any) -> None:
     puts = (await client.get("/_e2e/ms/puts")).json()["puts"]
     assert [(p["name"], p["conflict"], p["status"]) for p in puts] == [
         ("Budget overview.xlsx", "fail", 201), ("Budget overview.xlsx", "fail", 409)]
+    xlsx = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    assert [p["content_type"] for p in puts] == [xlsx, xlsx]
 
 
 async def test_entry_without_channel_reads_offers_no_channel_tools(world: Any) -> None:
@@ -587,6 +590,31 @@ async def test_files_double_refuses_a_put_without_fail_and_a_second_name() -> No
     assert route({"@microsoft.graph.conflictBehavior": "fail"}).status_code == 201
     assert route({"@microsoft.graph.conflictBehavior": "fail"}).status_code == 409
     assert [p["status"] for p in files.puts] == [400, 201, 409]
+
+
+async def test_teams_double_refuses_a_post_without_content_or_with_another_type() -> None:
+    teams = ms.FakeTeams()
+    path = f"/teams/{ms.TEAM_ID}/channels/{ms.CHANNEL_ID}/messages"
+    for body in (None, {}, {"body": {"contentType": "text", "content": ""}},
+                 {"body": {"contentType": "markdown", "content": "x"}},
+                 {"body": {"content": "x"}}):
+        assert teams.route("POST", path, {}, body).status_code == 400, body
+    assert teams.posts == []
+    for kind in ("text", "html"):
+        ok = teams.route("POST", path, {}, {"body": {"contentType": kind, "content": "x"}})
+        assert ok.status_code == 201
+    assert [p["content_type"] for p in teams.posts] == ["text", "html"]
+
+
+@pytest.mark.parametrize("method, path", [
+    ("GET", f"/teams/{ms.TEAM_ID}/unknown"), ("DELETE", f"/teams/{ms.TEAM_ID}"),
+    ("GET", f"/drives/{ms.DRIVE}/root/children"), ("PATCH", f"/drives/{ms.DRIVE}/items/x"),
+])
+async def test_ms_doubles_answer_404_for_paths_they_do_not_handle(method: str, path: str) -> None:
+    fakes = ms.MsFakes()
+    request = httpx.Request(method, "https://graph.microsoft.com/v1.0" + path)
+    answer = fakes.route(request, path, None)
+    assert answer is not None and answer.status_code == 404
 
 
 async def test_download_host_needs_no_token_and_knows_its_files() -> None:

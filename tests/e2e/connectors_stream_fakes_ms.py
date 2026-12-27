@@ -172,10 +172,14 @@ class FakeTeams:
         self._made = 0
 
     def _created(self, path: str, body: Any) -> httpx.Response:
+        content = body.get("body") if isinstance(body, dict) else None
+        content = content if isinstance(content, dict) else {}
+        text, kind = content.get("content"), content.get("contentType")
+        # Graph refuses a message without content or of another content type.
+        if not isinstance(text, str) or not text or kind not in ("text", "html"):
+            return _json(400, {"error": {"code": "BadRequest"}})
         self._made += 1
-        content = (body or {}).get("body", {}) if isinstance(body, dict) else {}
-        self.posts.append({"path": path, "content_type": content.get("contentType"),
-                           "text": content.get("content")})
+        self.posts.append({"path": path, "content_type": kind, "text": text})
         return _json(201, {"id": f"17000000009{self._made:02d}", "messageType": "message"})
 
     def route(self, method: str, path: str, params: dict[str, str],
@@ -424,6 +428,10 @@ class MsFakes:
         if answer is None:
             answer = self.files.route(request.method, path, params, body, request.content,
                                       request.headers.get("content-type"))
+        if answer is None and path.startswith(("/teams/", "/drives/")):
+            # A path of these doubles they do not handle: Graph's 404, never
+            # the server's other routes.
+            answer = _not_found()
         return answer
 
     def reset(self) -> None:
