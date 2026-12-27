@@ -212,12 +212,36 @@ async def test_put_content_401_asks_for_a_sign_in(
     ("/drives/x/content", "a=b#c"),
     ("/drives/x/content", "a=b\nc"),
     ("/drives/x/content", ""),
+    ("/drives/x/items/a%:/b:/content", QUERY),  # a % that is no percent-escape
+    ("/drives/x/items/a%zz:/b:/content", QUERY),
+    ("/drives/x/items/a%2:/b:/content", QUERY),
+    ("/drives/x/items/a:/%2E%2E:/content", QUERY),  # an encoded dot segment
 ])
 async def test_put_content_refuses_a_path_or_query_of_another_form(
         graph: FakeGraph, client: gh.GraphClient, path: str, query: str) -> None:
     graph.answers = [201]
     with pytest.raises(ValueError):
         await client.put_content(path, DATA, MEDIA, query=query)
+    assert graph.requests == []
+
+
+async def test_put_content_takes_a_percent_escape(
+        graph: FakeGraph, client: gh.GraphClient) -> None:
+    graph.answers = [(201, {"id": "01NEW"})]
+    await client.put_content("/drives/x/items/a:/b%20c%2Bd.docx:/content", DATA, MEDIA,
+                             query=QUERY)
+    assert len(graph.requests) == 1
+
+
+async def test_put_content_refuses_bytes_over_its_own_cap(
+        graph: FakeGraph, client: gh.GraphClient, monkeypatch) -> None:
+    # The caller bounds an upload lower (sharepoint: 10 MB); this is the last
+    # guard, Graph's simple-upload size.
+    assert gh.PUT_MAX_BYTES == 250 * 1024 * 1024
+    monkeypatch.setattr(gh, "PUT_MAX_BYTES", len(DATA) - 1)
+    graph.answers = [201]
+    with pytest.raises(ValueError):
+        await client.put_content(PATH, DATA, MEDIA, query=QUERY)
     assert graph.requests == []
 
 

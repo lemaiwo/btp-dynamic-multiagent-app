@@ -159,6 +159,9 @@ async def propose_upload(tools: Any, chat_file_id: Any, folder_id: Any,
         return fc.error("provider_error")
     if row is None:
         return _not_this_conversation()
+    # The stored size first: a file over the cap is refused without copying it.
+    if type(row.size) is not int or row.size > fc.UPLOAD_MAX_BYTES:
+        return fc.error("file_too_large")
     data = bytes(row.data)
     if len(data) > fc.UPLOAD_MAX_BYTES:
         return fc.error("file_too_large")

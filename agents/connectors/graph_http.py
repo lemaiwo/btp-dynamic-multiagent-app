@@ -77,7 +77,11 @@ ID_RE = re.compile(r"[A-Za-z0-9_=+/-]{1,512}")
 # put_content's own arguments (the caller's code, never model text): a path
 # below GRAPH_BASE without a query or fragment (ids and names already
 # percent-encoded), a literal query, a media type.
-_PUT_PATH_RE = re.compile(r"/(?!/)[A-Za-z0-9_.~!*'()@:,;=+$%/-]{1,2048}")
+# A PUT path: printable path characters, a "%" only as a percent-escape.
+_PUT_PATH_RE = re.compile(r"/(?!/)(?:[A-Za-z0-9_.~!*'()@:,;=+$/-]|%[0-9A-Fa-f]{2}){1,2048}")
+# Graph's simple-upload size; every caller bounds its uploads lower (the
+# sharepoint type at files_contract.UPLOAD_MAX_BYTES, 10 MB): the last guard.
+PUT_MAX_BYTES = 250 * 1024 * 1024
 _PUT_QUERY_RE = re.compile(r"[A-Za-z0-9@._~$=&:-]{1,256}")
 MEDIA_TYPE_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}")
@@ -123,6 +127,10 @@ def is_id(value: Any) -> bool:
 
 
 def _dot_segment(path: str) -> bool:
+    """A ``.`` or ``..`` segment, plain, or any percent-encoded dot at all
+    (``%2e``, which a server may decode into a dot segment). Coarse on
+    purpose: an id or a name with an encoded dot is refused too, which only
+    fails closed (the callers encode no dots)."""
     return any(part in (".", "..") for part in path.split("/")) or "%2e" in path.lower()
 
 
@@ -329,6 +337,8 @@ class GraphClient:
         another form is a ``ValueError`` before anything is sent."""
         if not isinstance(data, (bytes, bytearray)):
             raise TypeError("put_content: data must be bytes")
+        if len(data) > PUT_MAX_BYTES:
+            raise ValueError("put_content: data is larger than one PUT takes")
         if (not isinstance(path, str) or not _PUT_PATH_RE.fullmatch(path)
                 or _dot_segment(path)):
             raise ValueError("put_content: path must be a Graph path without a query")
@@ -336,6 +346,8 @@ class GraphClient:
             raise ValueError("put_content: query must be a literal query string")
         if not isinstance(media_type, str) or not MEDIA_TYPE_RE.fullmatch(media_type):
             raise ValueError("put_content: media_type must be a media type")
+        # bytes(data) is the object itself for bytes; a bytearray is copied
+        # once, so the caller cannot change what is sent while it is sent.
         return await self._send_once("PUT", f"{path}?{query}", content=bytes(data),
                                      headers={"Content-Type": media_type},
                                      expect=expect, deadline=deadline)
@@ -443,7 +455,7 @@ async def _read_capped(response: httpx.Response, status: int) -> Any:
 
 __all__ = [
     "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "MEDIA_TYPE_RE",
-    "NEXT_LINK_MAX",
+    "NEXT_LINK_MAX", "PUT_MAX_BYTES",
     "PRE_SEND_TIMEOUT_SECONDS", "READ_RETRIES", "SignedInAuth", "TIMEOUT_SECONDS",
     "account_label", "is_id", "is_next_link", "lacks_write_consent", "outcome_of", "segment",
     "status_code",

@@ -117,6 +117,8 @@ class FakeGraph:
         answer = answers.pop(0) if len(answers) > 1 else answers[0]
         if isinstance(answer, Exception):
             raise answer
+        if isinstance(answer, httpx.Response):
+            return answer
         if isinstance(answer, int):
             return httpx.Response(answer, stream=_Raising())
         status, payload = answer
@@ -355,6 +357,25 @@ async def test_a_file_over_the_cap_is_too_large(graph, monkeypatch) -> None:
     assert code(refused) == "file_too_large" and graph.requests == []
 
 
+async def test_the_stored_size_is_judged_before_the_bytes_are_copied(graph,
+                                                                    monkeypatch) -> None:
+    env = await setup()
+
+    class _Row:
+        name, media_type, size = "big.xlsx", "application/octet-stream", 50 * 1024 * 1024
+
+        @property
+        def data(self) -> bytes:
+            raise AssertionError("the bytes of a file over the cap were read")
+
+    async def big_row(*_args: Any) -> Any:
+        return _Row()
+
+    monkeypatch.setattr(gfu, "_chat_file", big_row)
+    refused = await propose(env)
+    assert code(refused) == "file_too_large" and graph.requests == []
+
+
 async def test_the_folder_must_be_a_folder_within_the_sites(graph) -> None:
     env = await setup(sites=[SITE])
     graph.on("GET", FOLDER_PATH, (200, folder(folder=None, file={"mimeType": "x"})))
@@ -399,6 +420,35 @@ async def test_a_click_uploads_once_and_never_overwrites(graph) -> None:
     assert graph.bodies[graph.requests.index(put)] == DATA
     # The folder was read again right before the PUT.
     assert [r.method for r in graph.requests] == ["GET", "GET", "PUT"]
+
+
+async def test_a_put_refused_401_is_resent_once_by_the_real_auth(graph, monkeypatch) -> None:
+    # Graph refused the token: the user's auth (PerUserOAuth2Auth, through
+    # GraphClient.for_user) refreshes once and re-sends the refused PUT (not
+    # processed: no second file). A second 401 is sign_in_required.
+    from agents.oauth2 import PerUserOAuth2Auth
+
+    refreshed: list[str] = []
+
+    async def force_refresh(self, user_id, config):
+        refreshed.append(user_id)
+        return "token-alice", "Bearer"
+
+    monkeypatch.setattr(PerUserOAuth2Auth, "_force_refresh", force_refresh)
+    env = await setup()
+    cid = await proposed(env, graph)
+    # httpx drains a 401's body inside its auth loop: a plain 401 here.
+    graph.on("PUT", PUT_PATH, httpx.Response(401), (201, {"id": "01NEW"}))
+    card = await decide(env, cid)
+    assert card["outcome"]["code"] == "uploaded" and refreshed == [ALICE]
+    puts = graph.puts()
+    assert len(puts) == 2
+    assert [graph.bodies[graph.requests.index(p)] for p in puts] == [DATA, DATA]
+    assert all(p.url.raw_path.split(b"?", 1)[1] == QUERY for p in puts)
+    again = await proposed(env, graph)
+    graph.on("PUT", PUT_PATH, httpx.Response(401))
+    assert (await decide(env, again))["outcome"]["code"] == "sign_in_required"
+    assert len(graph.puts()) == 4
 
 
 async def test_two_concurrent_decisions_upload_once(graph) -> None:
