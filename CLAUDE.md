@@ -5691,8 +5691,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `teams_read_replies(..., message_id, ...)`; with `allow_chats`
     `teams_list_chats(limit, cursor)` (`$expand=members`: at most 10 names shown,
     `members_count` 25 means "25 or more") and `teams_read_chat(chat_id, ...)`
-    (a `chat_id` ending in `@thread.tacv2`, any case, is a channel id and
-    `invalid_argument` for every chat tool, the proposal and the executor's
+    (a `chat_id` ending in `@thread.tacv2` or `@thread.skype`, any case, is a
+    channel id and `invalid_argument` for every chat tool (`@thread.v2` group and
+    meeting chats and `@unq.gbl.spaces` one-to-one chats pass), the proposal and the executor's
     recheck included). A paged read over the result cap answers the hint "retry
     with a smaller limit"; cursor numbers stop at `c9999`.
     `limit` 1..50; a message is `{id, from, created, text, reply_count?,
@@ -5739,7 +5740,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (`https://<host>`) is the host's root site collection and its subsites only:
     an item whose first path segment is `sites`, `teams` or `personal` (ASCII- and
     case-folded, so a look-alike fails closed) is another site collection and
-    outside it (before 2.67.0's final fix a root pin allowed the whole host). The
+    outside it, and so is a path with an empty segment before the last
+    (`//sites/hr/...`) (before 2.67.0's final fix a root pin allowed the whole host). The
     rule is applied to every search
     hit (others counted in `filtered_out`), to a folder and its children, to the
     file read and to an upload's folder at the proposal, the click and right
@@ -5777,7 +5779,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     spend put back, a spend counting on the run's current entry before an older
     held one; ONE process-wide budget (`graph_files_pdf.RUN_BUDGET`) per run,
     shared by the SharePoint entries of that run, a call without a run id counted
-    per toolset): past it `document_budget`
+    per toolset; like Ariba's, its table of 256 runs drops the least recently
+    used, so a long run's budget can start over under that many concurrent runs): past it `document_budget`
     with the hint "report what you have, or ask in a new message". **Ariba keeps
     its own copy of the budget** (it ran on a landscape; moving it onto the module
     is a follow-up), so the two can drift. **Page text** (`graph_files_page`): the
@@ -8199,8 +8202,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   chat's Connectors page no longer keeps a stale "The sign-in did not finish"
   after a sign-in that finished elsewhere. The final review's fixes: a SharePoint
   root-site pin (`https://<host>`) reaches the root site collection and its
-  subsites only, never `/sites/`, `/teams/` or `/personal/`; a Teams channel id
-  (`...@thread.tacv2`) is refused as a `chat_id`; one PDF budget per run shared
+  subsites only, never `/sites/`, `/teams/` or `/personal/` (an empty path
+  segment before the last, `//sites/...`, fails closed); a Teams channel id
+  (`...@thread.tacv2` or `...@thread.skype`) is refused as a `chat_id`; one PDF budget per run shared
   by every SharePoint entry; a `site` URL argument is stored as its length only;
   `agents/errors.mask_text` no longer masks a Teams channel or chat id as
   userinfo. **No schema change** (HANA schema

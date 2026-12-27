@@ -396,6 +396,13 @@ async def test_an_answer_over_the_result_cap_is_refused(graph, monkeypatch) -> N
     assert code(await reader().files_read_page(FILE_ID)) == "result_too_large"
 
 
+def test_the_cap_is_graph_files_public_one() -> None:
+    import inspect
+
+    assert "too_large" in gf.__all__ and not hasattr(gf, "_too_large")
+    assert "gf.too_large(" in inspect.getsource(gp)
+
+
 async def test_at_most_two_hundred_web_parts_are_read(graph) -> None:
     parts = [text_part(f"<p>part-{n:03d}</p>") for n in range(gp.MAX_WEB_PARTS + 30)]
     serve(graph, answer=page([parts], vertical=[image_part()]))

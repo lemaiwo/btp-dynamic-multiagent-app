@@ -245,6 +245,10 @@ def test_root_pin_is_the_root_site_collection_only() -> None:
                  "/personal/user_example_com/Documents/a.docx", "/SITES/hr/a.docx",
                  "/Teams/x", "/%73ites/hr/a.docx", "/sites%2Fhr/a.docx"):
         assert not fc.site_allowed(ROOT_SITE + path, root), path
+    # An empty segment hides the site collection behind it: fails closed.
+    for path in ("//sites/hr/a.docx", "///sites/hr", "/Shared Documents//x/a.docx"):
+        assert not fc.site_allowed(ROOT_SITE + path, root), path
+    assert fc.site_allowed(ROOT_SITE + "/Shared Documents/", root)  # a trailing slash
     # A non-ASCII look-alike of "sites" (a long s) fails closed.
     assert not fc.site_allowed(ROOT_SITE + "/\u017fites/hr/a.docx", root)
     assert not fc.site_allowed(ROOT_SITE + "/%C5%BFites/hr/a.docx", root)

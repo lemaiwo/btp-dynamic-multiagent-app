@@ -22,7 +22,10 @@ per process (:data:`RUN_BUDGET`, ``budget_of``), keyed by the run, so the
 SharePoint entries of one run share it: every PDF stays in the run's context
 and is resent with every further model request of the run, whichever entry
 read it. A call without a run id is counted per toolset (one entry's turn),
-never in one bucket of all users. A refused document consumes nothing.
+never in one bucket of all users. A refused document consumes nothing. The
+table holds at most 256 runs, the least recently used dropped first (and a run
+idle for an hour), so under that many concurrent runs a long run's budget can
+start over from zero, as for Ariba's own table.
 
 **The answer** is a ``ToolReturn``: ``return_value`` ``{id, name, media_type:
 "application/pdf", size, web_url, pages}`` (what the activity line and the

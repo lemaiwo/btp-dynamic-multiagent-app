@@ -152,7 +152,7 @@ class PageReader:
                   "next_start": end if end < len(text) else None, "cut": read["cut"],
                   "skipped": read["skipped"]}
         # The same cap as files_read: an answer too large is refused, not cut.
-        return fc.error("result_too_large") if gf._too_large(result) else result
+        return fc.error("result_too_large") if gf.too_large(result) else result
 
     async def _read(self, drive: str, item: str) -> dict[str, Any]:
         """``{title, web_url, text, cut, skipped}`` of the page, or a refusal."""

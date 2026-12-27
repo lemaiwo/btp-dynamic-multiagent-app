@@ -188,15 +188,18 @@ def check_message_id(value: Any) -> str:
     return _check_id(value, "message_id", "message")
 
 
-CHANNEL_ID_SUFFIX = "@thread.tacv2"
+# The suffixes of a channel id (a standard channel, and the older form); a
+# group or meeting chat is "@thread.v2", a one-to-one chat "@unq.gbl.spaces".
+CHANNEL_ID_SUFFIXES = ("@thread.tacv2", "@thread.skype")
 
 
 def check_chat_id(value: Any) -> str:
-    """A chat id; never a channel id (``...@thread.tacv2``, any case), which
-    has the same form: a chat tool must not read or post a channel through
-    ``/chats/{id}``."""
+    """A chat id; never a channel id (``...@thread.tacv2`` or
+    ``...@thread.skype``, any case), which has the same form: a chat tool must
+    not read or post a channel through ``/chats/{id}``. A group or meeting chat
+    (``@thread.v2``) and a one-to-one chat (``@unq.gbl.spaces``) pass."""
     value = _check_id(value, "chat_id", "chat")
-    if value.lower().endswith(CHANNEL_ID_SUFFIX):
+    if value.lower().endswith(CHANNEL_ID_SUFFIXES):
         raise ArgumentError("chat_id", "must be a chat id")
     return value
 
@@ -392,7 +395,7 @@ __all__ = [
     "LIST_TEAMS", "MAX_TEAMS_PINS", "MEMBERS_CAP", "PARENT_PREVIEW_MAX", "POST", "READ_CHANNEL",
     "READ_CHAT", "READ_REPLIES", "READ_TOOLS", "REPLY", "SEND_CHAT", "SEND_NOTE", "SEND_TOOLS",
     "SHOWN_TEXT_MAX", "TEAMS_ID_RE", "TEXT_MAX", "TITLES", "actions_for", "card",
-    "CHANNEL_ID_SUFFIX", "SMALLER_LIMIT_HINT", "TEAM_ID_RE", "channel_reads",
+    "CHANNEL_ID_SUFFIXES", "SMALLER_LIMIT_HINT", "TEAM_ID_RE", "channel_reads",
     "check_channel_id", "check_chat_id", "check_cursor", "check_limit",
     "check_message_id", "check_team_id", "check_text", "cut_text", "error", "recheck",
     "team_allowed", "tools_for", "is_teams_id", "NAME_MAX",

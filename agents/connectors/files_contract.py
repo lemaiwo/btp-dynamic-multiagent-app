@@ -265,8 +265,13 @@ def _in_root_site(path: str) -> bool:
     site collection, i.e. its first segment is not ``sites``, ``teams`` or
     ``personal``: a root-site pin (``https://<host>``) must not reach every
     other site collection of the host. The segment is also compared
-    case-folded, so a non-ASCII look-alike (a long s) fails closed."""
-    first = path.split("/")[1] if path.startswith("/") else path
+    case-folded, so a non-ASCII look-alike (a long s) fails closed. An empty
+    segment before the last (``//sites/hr``) fails closed too: it would hide
+    the segment that names the site collection."""
+    segments = path.split("/")[1:] if path.startswith("/") else [path]
+    if any(segment == "" for segment in segments[:-1]):
+        return False
+    first = segments[0]
     return (first not in SITE_COLLECTION_ROOTS
             and first.casefold() not in SITE_COLLECTION_ROOTS)
 

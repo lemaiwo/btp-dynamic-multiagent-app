@@ -221,7 +221,9 @@ def _hits(data: dict[str, Any]) -> list[dict[str, Any]]:
     return found
 
 
-def _too_large(result: dict[str, Any]) -> bool:
+def too_large(result: dict[str, Any]) -> bool:
+    """Whether a tool answer is over :data:`MAX_RESULT_CHARS` as the model
+    receives it (``tool_results.result_chars``); such an answer is refused."""
     return result_chars(result) > MAX_RESULT_CHARS
 
 
@@ -353,7 +355,7 @@ class FilesTools:
             })
         result = {"results": results[:limit], "filtered_out": filtered,
                   "unreadable": unreadable}
-        return fc.error("result_too_large") if _too_large(result) else result
+        return fc.error("result_too_large") if too_large(result) else result
 
     # -- files_list_sites -------------------------------------------------
     async def files_list_sites(self, query: str = "",
@@ -398,7 +400,7 @@ class FilesTools:
                     continue
                 out.append({"site": url, "name": one_line(node.get("displayName"))})
         result = {"sites": out[:limit], "unreadable": unreadable}
-        return fc.error("result_too_large") if _too_large(result) else result
+        return fc.error("result_too_large") if too_large(result) else result
 
     # -- files_list_folder ------------------------------------------------
     async def files_list_folder(self, site: str | None = None, folder_id: str | None = None,
@@ -472,7 +474,7 @@ class FilesTools:
                           "web_url": web_url(node.get("webUrl"))})
         next_cursor = self.cursors.add(key, data.get("@odata.nextLink"), (folder, folder_drive))
         result = {"folder": folder, "items": items[:limit], "next_cursor": next_cursor}
-        return fc.error("result_too_large") if _too_large(result) else result
+        return fc.error("result_too_large") if too_large(result) else result
 
     # -- files_read -------------------------------------------------------
     async def files_read(self, ctx: RunContext[Any], file_id: str,
@@ -493,7 +495,7 @@ class FilesTools:
                   "size": found["size"], "web_url": found["web_url"],
                   "text": text[start:end], "text_chars": len(text), "start": start,
                   "next_start": end if end < len(text) else None, "cut": cut}
-        return fc.error("result_too_large") if _too_large(result) else result
+        return fc.error("result_too_large") if too_large(result) else result
 
     async def read_text(self, ctx: Any, file_id: str, drive: str, item: str,
                         start: int) -> Any:
@@ -618,4 +620,4 @@ def build_toolset(ctx: Any) -> FunctionToolset:
 __all__ = ["Cursors", "FilesTools", "MAX_CURSORS", "READABLE_EXTENSIONS", "TEXT_CACHE",
            "build_toolset", "compound", "item_path", "kind_of", "one_line", "site_of",
            "site_path",
-           "toolset_for", "web_url"]
+           "toolset_for", "too_large", "web_url"]

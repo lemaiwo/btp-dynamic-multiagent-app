@@ -155,7 +155,8 @@ def test_id_rules(check: Any, argument: str) -> None:
 
 
 @pytest.mark.parametrize("value", ["19:abc@thread.tacv2", "19:abc@THREAD.TacV2",
-                                   "a@thread.tacv2"])
+                                   "a@thread.tacv2", "19:abc@thread.skype",
+                                   "19:abc@Thread.Skype"])
 def test_a_channel_id_is_no_chat_id(value: str) -> None:
     with pytest.raises(mc.ArgumentError) as info:
         tc.check_chat_id(value)
@@ -163,6 +164,12 @@ def test_a_channel_id_is_no_chat_id(value: str) -> None:
     assert info.value.as_error()["error"]["code"] == "invalid_argument"
     assert tc.check_channel_id(value) == value
     assert tc.recheck(tc.SEND_CHAT, _chat_args(chat_id=value), POSTING) == "not_allowed"
+
+
+@pytest.mark.parametrize("value", ["19:meeting_x@thread.v2", "19:a_b@unq.gbl.spaces",
+                                   "19:abc@THREAD.V2"])
+def test_group_meeting_and_one_to_one_chat_ids_pass(value: str) -> None:
+    assert tc.check_chat_id(value) == value
 
 
 def test_text_rule() -> None:
