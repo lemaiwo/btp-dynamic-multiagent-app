@@ -80,6 +80,9 @@ DECLINED_LINES = {
     "calendar_update_event": "The user declined it. The meeting was not changed.",
     "calendar_cancel_event": "The user declined it. The meeting was not cancelled.",
     "run_tool": "The user declined it. The tool was not run.",
+    "teams_post_message": "The user declined it. The message was not posted.",
+    "teams_reply_message": "The user declined it. The message was not posted.",
+    "files_upload": "The user declined it. The file was not uploaded.",
 }
 BLOCK_HEADING = "## Confirmation outcomes"
 BLOCK_INTRO = (

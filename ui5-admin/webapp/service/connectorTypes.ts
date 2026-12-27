@@ -5,7 +5,8 @@ import type { ReloadOutcome } from "./types";
  * The secret is never answered: `has_secret` says whether one is stored.
  */
 
-export type ConnectorTypeName = "mcp" | "outlook_mail" | "outlook_calendar" | "gmail" | "agent_tools";
+export type ConnectorTypeName = "mcp" | "outlook_mail" | "outlook_calendar" | "gmail" | "agent_tools" | "teams"
+    | "sharepoint";
 export type ConnectorAudience = "everyone" | "advanced";
 
 /** One field of a type, as `GET /types` lists it (`FieldSpec.as_dict`). */

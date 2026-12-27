@@ -161,7 +161,7 @@ async def test_slug_is_unique() -> None:
 
 async def test_create_runs_every_field_rule() -> None:
     with pytest.raises(ConnectorConfigError, match=r"^type: "):
-        await create(mail(type="teams"))
+        await create(mail(type="slack"))
     with pytest.raises(ConnectorConfigError, match=r"^config\.tenant: "):
         await create(mail(config={"tenant": "common", "client_id": CLIENT}))
     with pytest.raises(ConnectorConfigError, match=r"^name: "):

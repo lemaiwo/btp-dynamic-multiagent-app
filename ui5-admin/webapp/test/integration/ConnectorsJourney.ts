@@ -18,11 +18,14 @@ import type NavigationList from "sap/tnt/NavigationList";
 import type Switch from "sap/m/Switch";
 import type Table from "sap/m/Table";
 import type Text from "sap/m/Text";
+import type TextArea from "sap/m/TextArea";
 import type UI5Element from "sap/ui/core/Element";
 import Common, { backend } from "./pages/Common";
 import { iPressInDialog, iSeeADialog } from "./pages/Dialogs";
 import PropertyStrictEquals from "sap/ui/test/matchers/PropertyStrictEquals";
-import { PROBLEM_AGENT_TIER, REDIRECT_URI, SECRET_FOR_NEW_SIGN_IN, SECRET_NOT_STORED, SLUG_TAKEN } from "./FakeConnectors";
+import {
+    PROBLEM_AGENT_TIER, REDIRECT_URI, SECRET_FOR_NEW_SIGN_IN, SECRET_NOT_STORED, SITE_URL_RULE, SLUG_TAKEN
+} from "./FakeConnectors";
 
 const PROBLEM_HOLDS = "an agent offered as a connector may not hold a builtin:bitbucket entry that approves";
 
@@ -618,6 +621,218 @@ opaTest("an agent with a further write switch is refused at the agent field", fu
                 "the server's rule for a git push switch");
         },
         errorMessage: "The write switch was not refused"
+    });
+
+    Then.iStopTheApp();
+});
+
+const TENANT = "00000000-0000-0000-0000-000000000000";
+const CLIENT = "11111111-2222-3333-4444-555555555555";
+const TEAM = "aaaaaaaa-1111-2222-3333-444444444444";
+const CONSENT = "needs a tenant administrator's consent";
+
+/** Picks the type of a new connector as a user does: the change event fires. */
+function iPickTheType(When: Common, type: string): void {
+    When.waitFor({
+        id: "conTypeSelect",
+        viewName: DETAIL,
+        actions: function (element: UI5Element | null) {
+            const select = element as Select;
+            select.setSelectedKey(type);
+            select.fireChange({ selectedItem: select.getSelectedItem() ?? undefined });
+        }
+    });
+}
+
+/** Puts `text` (several lines) into the text area `id`, as typing does. */
+function iFillLines(When: Common, id: string, text: string): void {
+    When.waitFor({
+        id,
+        viewName: DETAIL,
+        actions: function (element: UI5Element | null) {
+            const area = element as TextArea;
+            area.setValue(text);
+            area.fireLiveChange({ value: text });
+        }
+    });
+}
+
+function iSeeTheScopes(Then: Common, has: string[], lacks: string[], what: string): void {
+    Then.waitFor({
+        id: "conScopes",
+        viewName: DETAIL,
+        check: function (text: UI5Element) {
+            const scopes = (text as Text).getText(false).split(" ");
+            return has.every((s) => scopes.indexOf(s) !== -1) && lacks.every((s) => scopes.indexOf(s) === -1);
+        },
+        success: function () { Opa5.assert.ok(true, what); },
+        errorMessage: `The scopes are not right: ${what}`
+    });
+}
+
+opaTest("a Teams connector: channel reads on by default, the admin consent named while they are on, a pin and chats sent as typed", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors/_new");
+
+    iSeeTheConnector(Then, "New connector");
+    iPickTheType(When, "teams");
+    Then.waitFor({
+        id: "conAllowChannelRead",
+        viewName: DETAIL,
+        success: function (toggle: UI5Element) {
+            Opa5.assert.ok((toggle as Switch).getState(), "a new Teams connector reads channel messages");
+        }
+    });
+    Then.waitFor({
+        id: "conAdminConsent",
+        viewName: DETAIL,
+        check: function (strip: UI5Element) { return (strip as MessageStrip).getVisible(); },
+        success: function (strip: UI5Element) {
+            Opa5.assert.ok((strip as MessageStrip).getText().indexOf("ChannelMessage.Read.All") !== -1, "the sign-in panel names the consent");
+        }
+    });
+    iSeeTheScopes(Then, ["Team.ReadBasic.All", "ChannelMessage.Read.All"], ["Chat.Read"], "channel reads ask for their scope");
+    iType(When, "conSlug", "team_chat");
+    iType(When, "conName", "Team chat");
+    iType(When, "conTenant", TENANT);
+    iType(When, "conClientId", CLIENT);
+    iFillLines(When, "conTeams", `${TEAM}\n`);
+    Then.waitFor({
+        id: "conAllowChatSend",
+        viewName: DETAIL,
+        enabled: false,
+        success: function (toggle: UI5Element) {
+            Opa5.assert.notOk((toggle as Switch).getEnabled(), "chat sending waits for chats");
+        }
+    });
+    iFlip(When, "conAllowChats", true);
+    Then.waitFor({
+        id: "conAllowChatSend",
+        viewName: DETAIL,
+        check: function (toggle: UI5Element) { return (toggle as Switch).getEnabled(); },
+        success: function () { Opa5.assert.ok(true, "chats on: chat sending can be switched"); }
+    });
+    iSeeTheScopes(Then, ["Chat.Read"], ["ChatMessage.Send"], "chats ask for Chat.Read only");
+    iType(When, "conSecret", "team-secret");
+
+    iFlip(When, "conEnabledSwitch", true);
+    iSeeADialog(Then, function (dialog: UI5Element) {
+        const box = dialog as Dialog;
+        const text = textsIn(box);
+        Opa5.assert.ok(text.indexOf("Team chat (Microsoft Teams)") !== -1, "who");
+        Opa5.assert.ok(text.indexOf("only in the 1 listed team(s)") !== -1, "the pin");
+        Opa5.assert.ok(text.indexOf("read the user's chats") !== -1, "chats");
+        Opa5.assert.ok(text.indexOf(CONSENT) !== -1, "the admin consent");
+        const focus = Element.getElementById(String(box.getInitialFocus())) as Button | undefined;
+        Opa5.assert.strictEqual(focus?.getText(), "Cancel", "Cancel has the focus");
+    }, "the enable question with channel reads");
+    iPressInDialog(When, "Cancel");
+    Then.waitFor({
+        id: "conEnabledSwitch",
+        viewName: DETAIL,
+        check: function (toggle: UI5Element) { return !(toggle as Switch).getState(); },
+        success: function () { Opa5.assert.ok(true, "Cancel leaves it off"); }
+    });
+
+    iFlip(When, "conAllowChannelRead", false);
+    Then.waitFor({
+        id: "conAdminConsent",
+        viewName: DETAIL,
+        visible: false,
+        check: function (strip: UI5Element) { return !(strip as MessageStrip).getVisible(); },
+        success: function () { Opa5.assert.ok(true, "no consent notice without channel reads"); }
+    });
+    iSeeTheScopes(Then, ["Chat.Read"], ["ChannelMessage.Read.All"], "no ChannelMessage.Read.All without channel reads");
+    iFlip(When, "conEnabledSwitch", true);
+    iSeeADialog(Then, function (dialog: UI5Element) {
+        const text = textsIn(dialog);
+        Opa5.assert.ok(text.indexOf(CONSENT) === -1, "the consent line is gone");
+        Opa5.assert.ok(text.indexOf("Channel messages and replies are not read.") !== -1, "no channel reads");
+    }, "the enable question without channel reads");
+    iPressInDialog(When, "Cancel");
+
+    iFlip(When, "conAllowChannelRead", true);
+    iFlip(When, "conEnabledSwitch", true);
+    iSeeADialog(Then, function (dialog: UI5Element) {
+        Opa5.assert.ok(textsIn(dialog).indexOf(CONSENT) !== -1, "the consent line is back");
+    }, "the enable question with channel reads again");
+    iPressInDialog(When, "Switch on");
+    iPress(When, "conSaveButton");
+    iSeeTheConnector(Then, "Team chat");
+    Then.waitFor({
+        id: "connectorDetailPage",
+        viewName: DETAIL,
+        check: function () { return hash() === "connectors/team_chat"; },
+        success: function () {
+            const sent = backend.bodies["POST connectors"] ?? {};
+            Opa5.assert.deepEqual(sent.config, {
+                tenant: TENANT, client_id: CLIENT, allow_channel_read: true, allow_channel_post: false, allow_chats: true,
+                allow_chat_send: false, teams: [TEAM]
+            }, "every switch written out, the pin as typed, the blank line dropped");
+            Opa5.assert.deepEqual(sent.secret, { client_secret: "team-secret" }, "the secret");
+            Opa5.assert.strictEqual(sent.enabled, true, "switched on");
+        }
+    });
+
+    Then.iStopTheApp();
+});
+
+opaTest("a SharePoint connector with a site list and uploads; a bad site and the server's refusal mark the site field", function (Given: Common, When: Common, Then: Common) {
+    Given.iStartTheApp("connectors/_new");
+
+    iSeeTheConnector(Then, "New connector");
+    iPickTheType(When, "sharepoint");
+    iSeeTheScopes(Then, ["Sites.Read.All", "Files.Read.All"], ["Files.ReadWrite.All"], "reads only");
+    iType(When, "conSlug", "files");
+    iType(When, "conName", "Files");
+    iType(When, "conTenant", TENANT);
+    iType(When, "conClientId", CLIENT);
+    iType(When, "conSecret", "files-secret");
+    iFlip(When, "conAllowUpload", true);
+    iSeeTheScopes(Then, ["Files.ReadWrite.All"], ["Files.Read.All"], "uploads ask for Files.ReadWrite.All in its place");
+    iFillLines(When, "conSites", "https://contoso-my.sharepoint.com");
+    iPress(When, "conSaveButton");
+    Then.waitFor({
+        id: "conSites",
+        viewName: DETAIL,
+        check: function (area: UI5Element) { return (area as TextArea).getValueState() === "Error"; },
+        success: function (area: UI5Element) {
+            Opa5.assert.ok((area as TextArea).getValueStateText().indexOf("Item 1 of the list is not a SharePoint site URL") === 0,
+                "a OneDrive host is refused before sending");
+            Opa5.assert.strictEqual(backend.countRequests("POST connectors"), 0, "nothing was sent");
+        }
+    });
+    iFillLines(When, "conSites", "https://contoso.sharepoint.com/sites/finance\nhttps://contoso.sharepoint.com/teams/hr");
+    When.waitFor({
+        id: "connectorDetailPage",
+        viewName: DETAIL,
+        success: function () {
+            backend.failNext = { path: "connectors", method: "POST", status: 422,
+                body: { detail: `config.sites[0]: ${SITE_URL_RULE}` } };
+        }
+    });
+    iPress(When, "conSaveButton");
+    Then.waitFor({
+        id: "conSites",
+        viewName: DETAIL,
+        check: function (area: UI5Element) { return (area as TextArea).getValueState() === "Error"; },
+        success: function (area: UI5Element) {
+            Opa5.assert.strictEqual((area as TextArea).getValueStateText(), `config.sites[0]: ${SITE_URL_RULE}`,
+                "the server's text at the site field");
+        },
+        errorMessage: "The site field does not show the server's refusal"
+    });
+    iPress(When, "conSaveButton");
+    iSeeTheConnector(Then, "Files");
+    Then.waitFor({
+        id: "connectorDetailPage",
+        viewName: DETAIL,
+        check: function () { return hash() === "connectors/files"; },
+        success: function () {
+            Opa5.assert.deepEqual((backend.bodies["POST connectors"] ?? {}).config, {
+                tenant: TENANT, client_id: CLIENT, allow_upload: true,
+                sites: ["https://contoso.sharepoint.com/sites/finance", "https://contoso.sharepoint.com/teams/hr"]
+            }, "the sites one per line, as typed");
+        }
     });
 
     Then.iStopTheApp();

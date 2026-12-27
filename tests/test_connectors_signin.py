@@ -64,7 +64,7 @@ MCP_URL = "https://mcp.example.com/mcp"
 def entry(slug: str, type_: str, config: dict[str, Any], **extra: Any) -> dict[str, Any]:
     data = {"slug": slug, "type": type_, "name": slug.replace("_", " ").title(),
             "description": "", "enabled": True, "audience": "everyone", "config": config}
-    if type_ in ("outlook_mail", "outlook_calendar", "gmail"):
+    if type_ in ("outlook_mail", "outlook_calendar", "gmail", "teams", "sharepoint"):
         data["secret"] = {"client_secret": SECRET}
     data.update(extra)
     return data
@@ -87,6 +87,16 @@ def calendar(slug: str = "calendar", **kw: Any) -> dict[str, Any]:
     cfg, extra = _split(kw)
     return entry(slug, "outlook_calendar", {"tenant": TENANT, "client_id": CLIENT, **cfg},
                  **extra)
+
+
+def teams(slug: str = "teams", **kw: Any) -> dict[str, Any]:
+    cfg, extra = _split(kw)
+    return entry(slug, "teams", {"tenant": TENANT, "client_id": CLIENT, **cfg}, **extra)
+
+
+def files(slug: str = "files", **kw: Any) -> dict[str, Any]:
+    cfg, extra = _split(kw)
+    return entry(slug, "sharepoint", {"tenant": TENANT, "client_id": CLIENT, **cfg}, **extra)
 
 
 def gmail(slug: str = "old_mail") -> dict[str, Any]:
@@ -150,6 +160,21 @@ async def test_mail_and_calendar_share_one_key_with_the_union_of_scopes() -> Non
     assert await oauth2.find_oauth_spec(key) == spec
     config = await oauth2.find_oauth_config(key)
     assert config.client_id == CLIENT and config.client_secret == SECRET
+
+
+async def test_teams_and_sharepoint_share_the_mail_sign_in_with_the_union_of_scopes() -> None:
+    m = await create(mail())
+    t = await create(teams(allow_channel_post=True))
+    f = await create(files(allow_upload=True))
+    key = cs.sign_in_key_of(m)
+    assert cs.sign_in_key_of(t) == key == cs.sign_in_key_of(f)
+    spec = await signin.spec_for_key(key)
+    assert spec["client_id"] == CLIENT and spec["client_secret"] == SECRET
+    # In the entries' slug order (files, teams, work_mail), each scope once.
+    assert spec["scope"].split() == [
+        "offline_access", "openid", "profile", "User.Read", "Sites.Read.All",
+        "Files.ReadWrite.All", "Team.ReadBasic.All", "Channel.ReadBasic.All",
+        "ChannelMessage.Read.All", "ChannelMessage.Send", "Mail.ReadWrite"]
 
 
 async def test_a_disabled_entry_adds_no_scope_and_no_enabled_entry_is_no_spec() -> None:
@@ -300,6 +325,21 @@ def test_a_narrower_graph_grant_does_not_serve_a_wider_want() -> None:
         assert signin.lacks_consent(granted, needed, server_key=MS_KEY), (granted, needed)
 
 
+def test_a_readwrite_all_grant_serves_a_read_all_want() -> None:
+    granted = "Files.ReadWrite.All Sites.Read.All User.Read"
+    assert not signin.lacks_consent(granted, ("Files.Read.All",), server_key=MS_KEY)
+    assert not signin.lacks_consent("https://graph.microsoft.com/files.readwrite.all",
+                                    ("Files.Read.All",), server_key=MS_KEY)
+    assert signin.lacks_consent(granted, ("Files.Read.All",), server_key=GOOGLE_KEY)
+    assert signin.lacks_consent(granted, ("Files.Read.All",))
+    # Never the other way round, nor across the .All boundary.
+    for have, want in (("Files.Read.All", "Files.ReadWrite.All"),
+                       ("Files.ReadWrite", "Files.Read.All"),
+                       ("Files.ReadWrite.All", "Files.Read"),
+                       ("Sites.ReadWrite.All", "Files.Read.All")):
+        assert signin.lacks_consent(have, (want,), server_key=MS_KEY), (have, want)
+
+
 def test_the_wider_grant_rule_is_for_microsoft_keys_only() -> None:
     granted, needed = "Calendars.ReadWrite", ("Calendars.Read",)
     for key in (GOOGLE_KEY, None, "https://mcp.example.com/mcp"):
@@ -316,6 +356,32 @@ async def test_a_writing_sign_in_reads_connected_on_a_read_only_calendar() -> No
     assert (await statuses())["calendar"][1] == "connected"
     await token(ALICE, key, scope="Mail.ReadWrite Calendars.Read.Shared User.Read")
     assert (await statuses())["calendar"][1] == "needs_consent"
+
+
+async def test_teams_channel_reads_need_their_own_consent() -> None:
+    t = await create(teams())
+    key = cs.sign_in_key_of(t)
+    await enable(ALICE, t)
+    await token(ALICE, key, scope="User.Read Team.ReadBasic.All Channel.ReadBasic.All")
+    assert (await statuses())["teams"][1] == "needs_consent"
+    # Channel reads switched off: the same token is enough.
+    async with SessionLocal() as s:
+        row = await cs.get_connector(s, t.id)
+        body = {"name": row.name, "description": row.description, "enabled": True,
+                "audience": row.audience,
+                "config": {**json.loads(row.config_json), "allow_channel_read": False}}
+        await cs.update_connector(s, t.id, body, principal=ADMIN)
+    assert (await statuses())["teams"][1] == "connected"
+
+
+async def test_an_upload_sign_in_reads_connected_on_a_read_only_sharepoint_entry() -> None:
+    f = await create(files())
+    key = cs.sign_in_key_of(f)
+    await enable(ALICE, f)
+    await token(ALICE, key, scope="User.Read Sites.Read.All Files.ReadWrite.All")
+    assert (await statuses())["files"][1] == "connected"
+    await token(ALICE, key, scope="User.Read Sites.Read.All")
+    assert (await statuses())["files"][1] == "needs_consent"
 
 
 async def test_status_of_the_other_kinds() -> None:

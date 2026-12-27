@@ -1,5 +1,6 @@
 """The one Microsoft Graph client of the connector library (``outlook_mail``,
-``outlook_calendar``): every call is the signed-in user's own.
+``outlook_calendar``, ``teams``, ``sharepoint``): every call is the signed-in
+user's own.
 
 **Identity.** :class:`SignedInAuth` hands each request to
 ``agents.oauth2.PerUserOAuth2Auth`` on the entry's sign-in key
@@ -30,6 +31,13 @@ repeat after a 401 is a request Graph refused). A write whose request may
 have left and whose answer is not the expected one (a 5xx, a 3xx, another
 2xx, a timeout or a lost connection after sending) is ``outcome_unknown``;
 a connection that was never made is ``unreachable`` (``sent`` False).
+:meth:`GraphClient.put_content` is the same one write with a raw body (a
+file's bytes) and a literal query appended unencoded
+(``@microsoft.graph.conflictBehavior=fail``: Graph replaces an existing name
+by default, so every upload sends it). :meth:`GraphClient.next_page` reads an
+``@odata.nextLink`` as given, only when it lies below ``GRAPH_BASE``
+(:func:`is_next_link`); any other link is refused before anything is sent and
+is never logged.
 
 Every failure is a :class:`GraphError` with a code of
 ``mail_contract.ERROR_MESSAGES`` (and the HTTP status for the caller's own
@@ -66,6 +74,18 @@ PRE_SEND_TIMEOUT_SECONDS = 15.0
 RETRY_AFTER_MAX = 10
 RETRY_AFTER_DEFAULT = 2
 ID_RE = re.compile(r"[A-Za-z0-9_=+/-]{1,512}")
+# put_content's own arguments (the caller's code, never model text): a path
+# below GRAPH_BASE without a query or fragment (ids and names already
+# percent-encoded), a literal query, a media type.
+# A PUT path: printable path characters, a "%" only as a percent-escape.
+_PUT_PATH_RE = re.compile(r"/(?!/)(?:[A-Za-z0-9_.~!*'()@:,;=+$/-]|%[0-9A-Fa-f]{2}){1,2048}")
+# Graph's simple-upload size; every caller bounds its uploads lower (the
+# sharepoint type at files_contract.UPLOAD_MAX_BYTES, 10 MB): the last guard.
+PUT_MAX_BYTES = 250 * 1024 * 1024
+_PUT_QUERY_RE = re.compile(r"[A-Za-z0-9@._~$=&:-]{1,256}")
+MEDIA_TYPE_RE = re.compile(
+    r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}")
+NEXT_LINK_MAX = 4096
 
 # Failures that say the request never left: no connection was made.
 _NEVER_LEFT = (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout,
@@ -104,6 +124,31 @@ def segment(value: Any, argument: str) -> str:
 
 def is_id(value: Any) -> bool:
     return isinstance(value, str) and ID_RE.fullmatch(value) is not None
+
+
+def _dot_segment(path: str) -> bool:
+    """A ``.`` or ``..`` segment, plain, or any percent-encoded dot at all
+    (``%2e``, which a server may decode into a dot segment). Coarse on
+    purpose: an id or a name with an encoded dot is refused too, which only
+    fails closed (the callers encode no dots)."""
+    return any(part in (".", "..") for part in path.split("/")) or "%2e" in path.lower()
+
+
+def is_next_link(link: Any) -> bool:
+    """An ``@odata.nextLink`` this client follows: a string of at most
+    :data:`NEXT_LINK_MAX` printable ASCII characters (no blank, ``\\`` or
+    ``#``) that starts with ``GRAPH_BASE + "/"`` (so the scheme, host and
+    port are Graph's and no userinfo can come in) and whose path holds no
+    ``.`` or ``..`` segment, plain or percent-encoded (a path that would
+    leave ``/v1.0`` once normalised)."""
+    if not isinstance(link, str) or len(link) > NEXT_LINK_MAX:
+        return False
+    if not link.startswith(GRAPH_BASE + "/"):
+        return False
+    if any(not 0x21 <= ord(c) <= 0x7E for c in link) or "\\" in link or "#" in link:
+        return False
+    path = link[len(GRAPH_BASE):].split("?", 1)[0]
+    return not _dot_segment(path)
 
 
 # ---------------------------------------------------------------------------
@@ -182,6 +227,7 @@ class GraphClient:
     # -- one exchange -----------------------------------------------------
     async def _exchange(self, method: str, path: str, *, params: dict[str, Any] | None,
                         headers: dict[str, str] | None, body: Any,
+                        content: bytes | None = None,
                         deadline: float = TIMEOUT_SECONDS,
                         ) -> tuple[int, Any, int | None]:
         """``(status, parsed JSON of a 2xx answer or None, Retry-After)``.
@@ -194,7 +240,7 @@ class GraphClient:
         try:
             async with asyncio.timeout(deadline):
                 async with self._http.stream(method, path, params=params, headers=headers,
-                                             json=body) as response:
+                                             json=body, content=content) as response:
                     status = response.status_code
                     if status == 401:
                         raise OAuthAuthorizationRequired(self.sign_in_key, None,
@@ -258,6 +304,16 @@ class GraphClient:
                                       if isinstance(v, str) and "@" in v}))
         return self._own
 
+    async def next_page(self, link: Any) -> dict[str, Any]:
+        """The next page of a list: a GET of the ``@odata.nextLink`` Graph
+        answered, as given, like :meth:`read`. Only a link of
+        :func:`is_next_link`'s form is followed; any other is
+        ``GraphError("provider_error")`` before anything is sent, and the link
+        is never logged (it may carry a search or a skip token)."""
+        if not is_next_link(link):
+            raise GraphError("provider_error")
+        return await self.read(link)
+
     # -- writes -----------------------------------------------------------
     async def write(self, method: str, path: str, *, body: Any = None,
                     headers: dict[str, str] | None = None,
@@ -267,9 +323,45 @@ class GraphClient:
         and the code of :func:`status_code` for a 4xx Graph refused (or a
         connection never made: ``unreachable``), ``outcome_unknown`` with
         ``sent`` True when it may have been processed."""
+        return await self._send_once(method, path, body=body, headers=headers,
+                                     expect=expect)
+
+    async def put_content(self, path: str, data: bytes, media_type: str, *, query: str,
+                          expect: tuple[int, ...] = (201,),
+                          deadline: float = TIMEOUT_SECONDS) -> dict[str, Any] | None:
+        """One raw-bytes ``PUT`` (a file's content), sent ONCE under the rules
+        of :meth:`write`. ``query`` is appended to ``path`` literally, never
+        encoded (``@microsoft.graph.conflictBehavior=fail``: Graph's default
+        for an existing name is to replace it). ``path``, ``query`` and
+        ``media_type`` are the caller's code, never model text: a value of
+        another form is a ``ValueError`` before anything is sent."""
+        if not isinstance(data, (bytes, bytearray)):
+            raise TypeError("put_content: data must be bytes")
+        if len(data) > PUT_MAX_BYTES:
+            raise ValueError("put_content: data is larger than one PUT takes")
+        if (not isinstance(path, str) or not _PUT_PATH_RE.fullmatch(path)
+                or _dot_segment(path)):
+            raise ValueError("put_content: path must be a Graph path without a query")
+        if not isinstance(query, str) or not _PUT_QUERY_RE.fullmatch(query):
+            raise ValueError("put_content: query must be a literal query string")
+        if not isinstance(media_type, str) or not MEDIA_TYPE_RE.fullmatch(media_type):
+            raise ValueError("put_content: media_type must be a media type")
+        # bytes(data) is the object itself for bytes; a bytearray is copied
+        # once, so the caller cannot change what is sent while it is sent.
+        return await self._send_once("PUT", f"{path}?{query}", content=bytes(data),
+                                     headers={"Content-Type": media_type},
+                                     expect=expect, deadline=deadline)
+
+    async def _send_once(self, method: str, path: str, *, body: Any = None,
+                         content: bytes | None = None,
+                         headers: dict[str, str] | None = None,
+                         expect: tuple[int, ...] = (202,),
+                         deadline: float = TIMEOUT_SECONDS) -> dict[str, Any] | None:
+        """The one-write rule of :meth:`write` and :meth:`put_content`."""
         try:
             status, data, _retry = await self._exchange(method, path, params=None,
-                                                        headers=headers, body=body)
+                                                        headers=headers, body=body,
+                                                        content=content, deadline=deadline)
         except OAuthAuthorizationRequired:
             raise
         except GraphError as exc:
@@ -362,7 +454,9 @@ async def _read_capped(response: httpx.Response, status: int) -> Any:
 
 
 __all__ = [
-    "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "PRE_SEND_TIMEOUT_SECONDS",
-    "READ_RETRIES", "SignedInAuth", "TIMEOUT_SECONDS", "account_label", "is_id",
-    "lacks_write_consent", "outcome_of", "segment", "status_code",
+    "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "MEDIA_TYPE_RE",
+    "NEXT_LINK_MAX", "PUT_MAX_BYTES",
+    "PRE_SEND_TIMEOUT_SECONDS", "READ_RETRIES", "SignedInAuth", "TIMEOUT_SECONDS",
+    "account_label", "is_id", "is_next_link", "lacks_write_consent", "outcome_of", "segment",
+    "status_code",
 ]

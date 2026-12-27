@@ -13,7 +13,7 @@ export const TEXTS = {
   intro: 'Accounts and tools your agents may use in your own conversations: the orchestrator and your personal agents. Nothing is sent or changed until you confirm it on a card.',
   empty: 'The admin offers no connectors yet.',
   load_failed: 'The connectors could not be loaded.',
-  notice: 'What you connect is read by the AI model: mail and calendar content can appear in answers and in this conversation\u2019s history. Nothing is sent or changed until you confirm it on a card.',
+  notice: 'What you connect is read by the AI model: its content (mail, calendar entries, messages, files) can appear in answers and in this conversation\u2019s history. Nothing is sent, posted or uploaded until you confirm it on a card.',
   use: 'Use in my conversations',
   sign_in: 'Sign in',
   sign_in_again: 'Sign in again',
@@ -66,11 +66,15 @@ export const TEXTS = {
   dont_change: 'Don\u2019t change',
   keep_meeting: 'Keep the meeting',
   dont_run: 'Don\u2019t run',
+  dont_post: 'Don\u2019t post',
+  dont_upload: 'Don\u2019t upload',
   // a declined card, worded for its action when the server sends no text
   declined_create: 'Not created: you chose not to create the meeting.',
   declined_change: 'Not changed: you chose not to change the meeting.',
   declined_cancel: 'Not cancelled: you kept the meeting.',
   declined_run: 'Not run: you chose not to run it.',
+  declined_post: 'Not posted: you chose not to post it.',
+  declined_upload: 'Not uploaded: you chose not to upload it.',
 };
 
 const TYPE_LABELS = {
@@ -79,6 +83,8 @@ const TYPE_LABELS = {
   outlook_calendar: 'Outlook calendar',
   gmail: 'Gmail',
   agent_tools: 'Admin agent tools',
+  teams: 'Microsoft Teams',
+  sharepoint: 'SharePoint',
 };
 export function typeLabel(type) { return TYPE_LABELS[type] || 'Connector'; }
 
@@ -142,9 +148,10 @@ export const needsSignIn = (item) => !!item && item.enabled && item.kind === 'pe
 export const signInLabel = (item) => (item?.status === 'needs_sign_in' ? TEXTS.sign_in : TEXTS.sign_in_again);
 /** A token of the user exists for it (a personal connector that was signed in once). */
 export const canDisconnect = (item) => !!item && item.kind === 'personal' && ['connected', 'sign_in_expired', 'needs_consent'].includes(item.status);
-const MAIL_OR_CALENDAR = new Set(['outlook_mail', 'outlook_calendar', 'gmail']);
-/** The notice before the first sign-in of a mail or calendar connector. */
-export const showsNotice = (item) => !!item && item.status === 'needs_sign_in' && MAIL_OR_CALENDAR.has(item.type);
+// the types that read the user's own content (mail, calendar entries, messages, files)
+const CONTENT_TYPES = new Set(['outlook_mail', 'outlook_calendar', 'gmail', 'teams', 'sharepoint']);
+/** The notice before the first sign-in of a connector that reads the user's content. */
+export const showsNotice = (item) => !!item && item.status === 'needs_sign_in' && CONTENT_TYPES.has(item.type);
 
 /** The names of the other connectors one sign-in serves (in the list's order). */
 export function sharedNames(item, items) {
@@ -160,7 +167,7 @@ export function sharesText(names) {
 export function disconnectText(item, items) {
   const others = sharedNames(item, items);
   const lines = [others.length
-    ? `${item.name} and ${others.join(', ')} share one sign-in: all of them are disconnected.`
+    ? `${[item.name, ...others].slice(0, -1).join(', ')} and ${others.at(-1)} share one sign-in: all of them are disconnected.`
     : `${item.name} is disconnected; your agents can no longer use it until you sign in again.`];
   lines.push('Requests waiting for your confirmation on these connectors expire.');
   if (item.type === 'mcp') lines.push(TEXTS.mcp_shared_key);
@@ -266,19 +273,25 @@ const CARD_ACTIONS = {
   mail_send: 'Send', mail_send_reply: 'Send', mail_send_draft: 'Send',
   calendar_create_event: 'Create meeting', calendar_update_event: 'Change meeting', calendar_cancel_event: 'Cancel meeting',
   run_tool: 'Run',
+  teams_post_message: 'Post', teams_reply_message: 'Post reply', teams_send_chat_message: 'Send',
+  files_upload: 'Upload',
 };
 /**
  * The two buttons of a card, keyed on its action alone: {confirm, decline}.
  * `confirm` is null for "unknown" or any action outside the list: the server
  * refuses to send it, so only the decline is offered.
  */
-// the decline button and the declined status of each action; mail and anything
-// outside the list keep "Don't send" / "Not sent"
+// the decline button and the declined status of each action; mail, a chat
+// message and anything outside the list keep "Don't send" / "Not sent"
 const DECLINES = {
   calendar_create_event: [TEXTS.dont_create, TEXTS.declined_create],
   calendar_update_event: [TEXTS.dont_change, TEXTS.declined_change],
   calendar_cancel_event: [TEXTS.keep_meeting, TEXTS.declined_cancel],
   run_tool: [TEXTS.dont_run, TEXTS.declined_run],
+  teams_post_message: [TEXTS.dont_post, TEXTS.declined_post],
+  teams_reply_message: [TEXTS.dont_post, TEXTS.declined_post],
+  // teams_send_chat_message keeps the mail's "Don't send" / "Not sent"
+  files_upload: [TEXTS.dont_upload, TEXTS.declined_upload],
 };
 const actionOf = (card) => (typeof card?.action === 'string' ? card.action : '');
 const declineOf = (card) => {
@@ -293,6 +306,9 @@ export function cardButtons(card) {
 
 const OUTCOME_TEXTS = {
   sent: 'Sent.', created: 'Meeting created.', updated: 'Meeting changed.', cancelled: 'Meeting cancelled.', done: 'Done.',
+  posted: 'Posted.', uploaded: 'Uploaded.',
+  name_taken: 'Not uploaded: a file of this name is already in the folder.',
+  file_unavailable: 'Not uploaded: the file is no longer in this conversation.',
   not_allowed: 'Not sent: the connector no longer allows this.',
   connector_unavailable: 'Not sent: the connector is no longer available.',
   disconnected: 'Not sent: the connector was disconnected.',
@@ -355,8 +371,8 @@ export function partText(part) {
   if (part.status === 'needs_consent') return `${part.name} needs you to sign in again to allow what it needs.`;
   return `${part.name} ${TEXTS.part_lead}`;
 }
-/** The notice is shown on a part of a first sign-in (the part names no type, or a mail or calendar one). */
-export const partShowsNotice = (part) => part?.status === 'needs_sign_in' && (!part.connector_type || MAIL_OR_CALENDAR.has(part.connector_type));
+/** The notice is shown on a part of a first sign-in (the part names no type, or one that reads the user's content). */
+export const partShowsNotice = (part) => part?.status === 'needs_sign_in' && (!part.connector_type || CONTENT_TYPES.has(part.connector_type));
 
 export const CONNECTORS_HASH = '#/connectors';
 export const isConnectorsHash = (hash) => /^#\/connectors(?:[/?#]|$)/.test(hash || '');

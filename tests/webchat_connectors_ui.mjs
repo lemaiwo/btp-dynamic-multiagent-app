@@ -52,7 +52,7 @@ export async function runConnectorSections({ check, eq, dom }) {
     check('canDisconnect: a personal connector with a token only', C.canDisconnect(list.items[1]) && C.canDisconnect(list.items[4]) && !C.canDisconnect(list.items[0]) && !C.canDisconnect(list.items[2]));
     check('showsNotice: the first sign-in of a mail or calendar connector only',
       C.showsNotice(list.items[0]) && !C.showsNotice(list.items[4]) && !C.showsNotice({ ...list.items[0], type: 'mcp' }));
-    check('the notice is the fixed text of the plan', C.TEXTS.notice === 'What you connect is read by the AI model: mail and calendar content can appear in answers and in this conversation\u2019s history. Nothing is sent or changed until you confirm it on a card.');
+    check('the notice is the fixed text of the plan', C.TEXTS.notice === 'What you connect is read by the AI model: its content (mail, calendar entries, messages, files) can appear in answers and in this conversation\u2019s history. Nothing is sent, posted or uploaded until you confirm it on a card.');
     check('sharedNames / sharesText: the other connectors of one sign-in', eq(C.sharedNames(list.items[0], list.items), ['Calendar']) && C.sharesText(['Calendar']) === 'Same sign-in as Calendar' && C.sharesText([]) === '');
     const una = C.normalizeItem({ id: 'u1', name: 'Gone', kind: 'personal', enabled: true, status: 'unavailable', account: 'x', shares_sign_in: ['k1'] });
     check('unavailable: kept as a status, no account, no sign-in, no disconnect, still counted as enabled',
@@ -61,6 +61,10 @@ export async function runConnectorSections({ check, eq, dom }) {
     check('sharedNames: an entry named by slug matches too', eq(C.sharedNames({ ...list.items[0], shares_sign_in: ['calendar'] }, list.items), ['Calendar']));
     const q = C.disconnectText(list.items[1], list.items);
     check('disconnectText: names every connector of the sign-in and how to withdraw the permission', q.text.startsWith('Calendar and Work mail share one sign-in') && q.text.includes(C.TEXTS.revoke_hint) && !q.text.includes(C.TEXTS.mcp_shared_key));
+    const four = [{ id: 'a', name: 'Teams chats', shares_sign_in: ['b', 'c', 'd'] }, { id: 'b', name: 'Work files' },
+      { id: 'c', name: 'Work mail' }, { id: 'd', name: 'Work Teams' }];
+    check('disconnectText: four connectors of one sign-in read as one list', C.disconnectText(four[0], four).text
+      .startsWith('Teams chats, Work files, Work mail and Work Teams share one sign-in'));
     check('disconnectText: an mcp connector says admin agents on the same server lose the sign-in too', C.disconnectText({ ...list.items[2], type: 'mcp', shares_sign_in: [] }, []).text.includes(C.TEXTS.mcp_shared_key));
     check('signInPath encodes the id', C.signInPath('a/b') === '/chat/api/my/connectors/a%2Fb/sign-in');
     check('validateAgentConnectors: null (all) or at most 10 distinct ids',
@@ -401,7 +405,30 @@ export async function runConnectorSections({ check, eq, dom }) {
     state = { limits: { enabled: 10 }, connectors: [] };
     await page.load();
     check('page: none offered says so', host.querySelector('.connectors-empty').textContent === C.TEXTS.empty);
+    // a sign-in that timed out here but finished in another tab: the page re-reads on focus and drops the stale message
+    const stale = items().connectors;
+    state = { limits: { enabled: 10 }, connectors: [stale[0], stale[4]] };
+    await page.load();
+    page.__end = null;
+    row('k1').querySelector('.connector-signin').click();
+    page.__end('timeout', null);
+    check('refocus: the timeout message is shown', row('k1').querySelector('.connector-message')?.textContent === C.TEXTS.signin_timeout);
+    state = { limits: { enabled: 10 }, connectors: [{ ...stale[0], status: 'connected', account: 'alice@example.test' }, stale[4]] };
+    const nGets = () => calls.filter((c) => c.method === 'GET' && c.path === '/my/connectors').length;
+    const before = nGets();
+    window.dispatchEvent(new dom.window.Event('focus'));
+    await tick();
+    check('refocus: focus re-reads; connected shows and the message is gone', nGets() === before + 1 && row('k1').querySelector('.connector-status').textContent === 'Connected as alice@example.test' && !row('k1').querySelector('.connector-message'));
+    row('k5').querySelector('.connector-signin').click();
+    page.__end('timeout', null);
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    await tick();
+    check('refocus: visibilitychange re-reads; a still-unsigned item keeps its message', nGets() === before + 2 && row('k5').querySelector('.connector-message')?.textContent === C.TEXTS.signin_timeout);
     page.hide();
+    window.dispatchEvent(new dom.window.Event('focus'));
+    document.dispatchEvent(new dom.window.Event('visibilitychange'));
+    await tick();
+    check('refocus: a hidden page does not re-read', nGets() === before + 2);
     host.remove();
   }
 

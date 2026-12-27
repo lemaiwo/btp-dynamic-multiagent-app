@@ -19,7 +19,9 @@ what the product really does. Only the outside world is replaced:
   reply, "meeting" proposes a calendar event, "what happened" repeats the
   confirmation outcomes the turn was told, "tools" lists the connector
   tools it was given);
-- **Microsoft Graph**: :class:`FakeGraph`, an ``httpx.MockTransport`` handed
+- **Microsoft Graph**: :class:`FakeGraph` (Teams and SharePoint answered by
+  ``connectors_stream_fakes_ms.py``, whose download host goes in through
+  ``graph_files_download.DOWNLOAD_TRANSPORT``), an ``httpx.MockTransport`` handed
   to the connector code through its own seams (``graph_http.HTTP_TRANSPORT``
   and ``signin.HTTP_TRANSPORT``), so nothing leaves the process; it records
   every call (``GET /_e2e/graph/calls``);
@@ -44,7 +46,9 @@ token), ``GET /_e2e/conversations/{cid}/stored`` (the raw ``parts_json`` and
 ``model_json`` of each message), ``GET /_e2e/confirmations/{cid}`` (the rows
 with status, outcome and expiry), ``POST /_e2e/confirmations/{id}/age``
 (sets a pending card's ``expires_at`` one minute in the past: the 30-minute
-``confirmations.TTL`` is a constant, so the run ages the row instead).
+``confirmations.TTL`` is a constant, so the run ages the row instead),
+``GET /_e2e/ms/posts`` (the Teams POSTs) and ``GET /_e2e/ms/puts`` (the
+SharePoint upload PUTs).
 
 Start (from the repo root)::
 
@@ -133,6 +137,7 @@ import secrets  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 from urllib.parse import urlencode  # noqa: E402
 
+import connectors_stream_fakes_ms as ms  # noqa: E402  (the Teams and SharePoint doubles)
 import httpx  # noqa: E402
 import jwt  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
@@ -153,7 +158,7 @@ from starlette.responses import JSONResponse, RedirectResponse, Response  # noqa
 from starlette.routing import Route  # noqa: E402
 
 from agents import auth  # noqa: E402
-from agents.connectors import graph_http, signin  # noqa: E402
+from agents.connectors import graph_files_download, graph_http, signin  # noqa: E402
 from agents.db import (  # noqa: E402
     ChatConfirmation,
     ChatMessage,
@@ -240,15 +245,18 @@ class FakeGraph:
         self.events = {EVENT_1: _event(EVENT_1, "Team stand-up", "2027-01-04T09:00:00.0000000",
                                        "2027-01-04T09:15:00.0000000", [])}
         self._made = 0
+        self.ms = ms.MsFakes()  # Teams and SharePoint (connectors_stream_fakes_ms.py)
         self.transport = httpx.MockTransport(self.handle)
 
     def writes(self) -> list[dict[str, Any]]:
-        """The calls that change something (``findMeetingTimes`` reads)."""
-        return [c for c in self.calls
-                if c["method"] in self.WRITES and not c["path"].endswith("/findMeetingTimes")]
+        """The calls that change something (``findMeetingTimes`` and the
+        file search read)."""
+        return [c for c in self.calls if c["method"] in self.WRITES
+                and not c["path"].endswith(("/findMeetingTimes", "/search/query"))]
 
     def reset(self) -> None:
         self.calls.clear()
+        self.ms.reset()
 
     async def handle(self, request: httpx.Request) -> httpx.Response:
         url = request.url
@@ -265,7 +273,7 @@ class FakeGraph:
                            "authorized": authorized})
         if not authorized:
             return httpx.Response(401, json={"error": {"code": "InvalidAuthenticationToken"}})
-        return self._route(request.method, path, body)
+        return self.ms.route(request, path, body) or self._route(request.method, path, body)
 
     def _route(self, method: str, path: str, body: Any) -> httpx.Response:
         if method == "GET" and path == "/me":
@@ -448,7 +456,7 @@ def token_for(who: str) -> str:
 # ---------------------------------------------------------------------------
 OUTCOMES = re.compile(r"<connector-confirmations>(.*?)</connector-confirmations>", re.DOTALL)
 CONNECTOR_SUFFIXES = ("_mail_search", "_mail_read", "_mail_send_reply", "_mail_send",
-                      "_calendar_list_events", "_calendar_create_event")
+                      "_calendar_list_events", "_calendar_create_event", *ms.SUFFIXES)
 
 
 def _text(part: UserPromptPart) -> str:
@@ -465,7 +473,7 @@ def _turn(messages: list[Any]) -> tuple[str, list[tuple[str, Any]]]:
         if not isinstance(message, ModelRequest):
             continue
         for part in message.parts:
-            if isinstance(part, UserPromptPart):
+            if isinstance(part, UserPromptPart) and not ms.is_tool_content(part):
                 prompt, outcomes = _text(part), []
             elif isinstance(part, ToolReturnPart):
                 outcomes.append((part.tool_name, part.content))
@@ -504,6 +512,9 @@ def decide(messages: list[Any], info: AgentInfo) -> tuple[str, Any, Any]:
         names = sorted(t.name for t in info.function_tools
                        if t.name.endswith(CONNECTOR_SUFFIXES))
         return ("text", "Connector tools in this turn: " + (", ".join(names) or "none"), None)
+    teams_or_files = ms.decide(low, outcomes, messages, info)
+    if teams_or_files is not None:
+        return teams_or_files
     if "meeting" in low:
         create = _tool(info, "_calendar_create_event")
         if not create:
@@ -572,6 +583,7 @@ def install(graph: FakeGraph, patch: Callable[[Any, str, Any], None] = setattr) 
     import agents.webchat.run as run_mod
 
     patch(graph_http, "HTTP_TRANSPORT", graph.transport)
+    patch(graph_files_download, "DOWNLOAD_TRANSPORT", graph.ms.download_transport)
     patch(signin, "HTTP_TRANSPORT", graph.transport)
     patch(signin, "MICROSOFT_LOGIN", LOGIN_BASE)
     patch(auth, "_validator", E2EValidator())
@@ -669,6 +681,7 @@ def control_app(graph: FakeGraph, idp: FakeIdp) -> Starlette:
         Route(f"{E2E_PREFIX}/confirmations/{{cid}}", confirmations, methods=["GET"]),
         Route(f"{E2E_PREFIX}/confirmations/{{id}}/age", age, methods=["POST"]),
         Route(f"{E2E_PREFIX}/as/{{who}}", as_user, methods=["GET"]),
+        *ms.routes(graph.ms, E2E_PREFIX),
     ])
 
 

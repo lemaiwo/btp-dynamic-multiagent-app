@@ -51,8 +51,11 @@ _MASKS: tuple[tuple[re.Pattern[str], str], ...] = (
     ),
     # any remaining query string: "?a=b&c=d" or "?<secret>=1"
     (re.compile(r"\?[^\s'\"?]*=[^\s'\"]*"), "?[masked]"),
-    # userinfo without a scheme: "user:pass@host"
-    (re.compile(r"[^\s:/@'\"]+:[^\s/@'\"]+@(?=[A-Za-z0-9])"), "[masked]@"),
+    # userinfo without a scheme: "user:pass@host"; not a Teams channel or chat
+    # id, which has the same shape ("19:abc@thread.tacv2", "...@unq.gbl.spaces")
+    (re.compile(r"[^\s:/@'\"]+:[^\s/@'\"]+@(?=[A-Za-z0-9])"
+                r"(?!(?i:thread\.(?:tacv2|v2|skype)|unq\.gbl\.spaces)(?![\w.-]))"),
+     "[masked]@"),
 )
 
 

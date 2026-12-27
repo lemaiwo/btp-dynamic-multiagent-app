@@ -93,7 +93,6 @@ from collections.abc import Awaitable
 from datetime import datetime, timezone
 from email.message import EmailMessage
 from email.utils import getaddresses
-from html.parser import HTMLParser
 from typing import Any
 from urllib.parse import quote
 
@@ -106,6 +105,9 @@ from agents.connectors import mail_contract as mc
 from agents.connectors import signin
 from agents.connectors.gmail_http import ME, READ_RETRIES, GmailError, GmailHttp
 from agents.connectors.graph_http import account_label
+from agents.connectors.html_text import HTML_CUT_NOTE
+from agents.connectors.html_text import HTML_MAX_CHARS as _HTML_MAX_CHARS
+from agents.connectors.html_text import html_text as _html_text
 from agents.gmail_tools import _decode, _headers
 from agents.oauth2 import OAuthAuthorizationRequired, find_oauth_spec
 from agents.tool_results import result_chars
@@ -129,8 +131,6 @@ DRAFT_ID_RE = re.compile(r"r-?[0-9]{1,40}")
 # A message id header: ``<...>`` of printable ASCII without ``<``, ``>``.
 MSGID_RE = re.compile(r"<[\x21-\x3b\x3d\x3f-\x7e]{1,250}>")
 _EPOCH_MS_RE = re.compile(r"[0-9]{1,15}")
-_BLANK_RUN = re.compile(r"\n{3,}")
-_SPACE_RUN = re.compile(r"[ \t]+")
 
 FOLDER_QUERY = {
     "inbox": "in:inbox",
@@ -153,8 +153,7 @@ DRAFT_MOVED_RULE = "the draft changed while it was read; try again"
 
 # HTML of a body is converted to text up to this many characters; the rest is
 # named by a fixed line (the conversion is CPU work, run in a worker thread).
-HTML_MAX_CHARS = 1_000_000
-HTML_CUT_NOTE = "[The rest of this formatted message was not converted to text.]"
+HTML_MAX_CHARS = _HTML_MAX_CHARS
 
 
 def _segment(value: str) -> str:
@@ -257,50 +256,12 @@ def _dedupe(values: list[str], *, minus: set[str] | None = None) -> list[str]:
     return out
 
 
-class _Text(HTMLParser):
-    """HTML of a mail body as plain text: blocks and ``<br>`` become line
-    breaks, scripts and styles go, entities are decoded."""
-
-    _SKIP = frozenset({"script", "style", "head", "title"})
-    _BREAK = frozenset({"br", "p", "div", "li", "tr", "table", "blockquote",
-                        "h1", "h2", "h3", "h4", "h5", "h6"})
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.out: list[str] = []
-        self.skip = 0
-
-    def handle_starttag(self, tag: str, attrs: Any) -> None:
-        if tag in self._SKIP:
-            self.skip += 1
-        elif tag in self._BREAK:
-            self.out.append("\n")
-
-    def handle_endtag(self, tag: str) -> None:
-        if tag in self._SKIP:
-            self.skip = max(0, self.skip - 1)
-        elif tag in self._BREAK:
-            self.out.append("\n")
-
-    def handle_data(self, data: str) -> None:
-        if not self.skip:
-            self.out.append(data)
-
-
 def html_text(markup: str) -> str:
     """At most :data:`HTML_MAX_CHARS` of ``markup`` as text, then
-    :data:`HTML_CUT_NOTE` when there was more. CPU work: call it in a worker
+    :data:`HTML_CUT_NOTE` when there was more (``agents/connectors/html_text.py``,
+    with this module's cap read at call time). CPU work: call it in a worker
     thread (:func:`readable_body`, :meth:`GmailMailbox.draft_view`)."""
-    cut = len(markup) > HTML_MAX_CHARS
-    parser = _Text()
-    try:
-        parser.feed(markup[:HTML_MAX_CHARS])
-        parser.close()
-    except Exception:  # noqa: BLE001 - a malformed body is read as far as it goes
-        logger.warning("gmail connector: an HTML body could not be read to its end")
-    lines = (_SPACE_RUN.sub(" ", line).strip() for line in "".join(parser.out).split("\n"))
-    text = _BLANK_RUN.sub("\n\n", "\n".join(lines)).strip()
-    return f"{text}\n\n{HTML_CUT_NOTE}" if cut else text
+    return _html_text(markup, HTML_MAX_CHARS)
 
 
 def _find_part(payload: dict[str, Any], mime: str, depth: int = 0) -> dict[str, Any] | None:
@@ -892,6 +853,6 @@ def _send_request(action: str, args: dict[str, Any]) -> tuple[str, dict[str, Any
 
 
 __all__ = [
-    "GmailMailbox", "ID_RE", "body_text", "build_raw", "build_toolset", "execute",
-    "html_text", "reply_subject",
+    "GmailMailbox", "HTML_CUT_NOTE", "HTML_MAX_CHARS", "ID_RE", "body_text", "build_raw",
+    "build_toolset", "execute", "html_text", "reply_subject",
 ]

@@ -568,7 +568,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   members. An httpx error embeds the URL as sent, a destination's
   `URL.queries.*` included, which is why `str(e)` never leaves the log:
   `_resilient_tool_call`, the delegation tool's `_format_error` and both run
-  runners use it. A host with a port alone or a time (`10:25`) is not a URL
+  runners use it. A host with a port alone or a time (`10:25`) is not a URL,
+  and a Teams channel or chat id (`19:abc@thread.tacv2`, `@thread.v2`,
+  `@thread.skype`, `@unq.gbl.spaces`, ending the host) is not userinfo
+  (2.67.0); `user:pass@host` is still masked
 - `agents/validation_errors.py` — the answer to a refused request
   (`RequestValidationError`) on every route of the FastAPI app: 422 with
   `detail[]` of `loc`/`msg`/`type` only, never `input`/`ctx`/`url`
@@ -5175,8 +5178,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   sources that a web chat user enables for themselves, each with its own
   sign-in where one is needed, and sending or changing something only after the
   user clicks a confirmation card. It replaces `share_tools` ("Tools usable by
-  personal agents"). Five types: `mcp`, `outlook_mail`, `outlook_calendar`,
-  `gmail`, `agent_tools`. **Off with `CHAT_CONNECTORS` exactly `0`** (not in the
+  personal agents"). Seven types: `mcp`, `outlook_mail`, `outlook_calendar`,
+  `gmail`, `agent_tools` and, since 2.67.0, `teams` and `sharepoint` (design
+  `docs/designs/2026-12-25-connectors-microsoft.md`, local; see "Teams and
+  SharePoint" below). **Off with `CHAT_CONNECTORS` exactly `0`** (not in the
   descriptor, default on: no tools, the user routes and the two confirmation
   routes are 404, `/chat/api/me` answers `connectors: false`; the admin routes
   and the catalogue stay).
@@ -5213,19 +5218,39 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     required: no default), `oauth` (only `{"dcr": true}`, or `authorize_url`,
     `token_url`, `client_id` and an optional `scope`), `destination`,
     `user_context` (stored only as `true`), `direct_tools` and `hidden_tools` (at
-    most 100 names each, `[A-Za-z0-9_.-]{1,64}`, a name in both is refused). An
+    most 100 names each, `[A-Za-z0-9_.-]{1,64}`, a name in both is refused);
+    `teams` (2.67.0, `_check_teams`): `tenant` and `client_id` as `outlook_mail`,
+    `allow_channel_read` (strict bool, **written out**: absent is stored `true`),
+    `allow_channel_post`, `allow_chats`, `allow_chat_send` (`true` without
+    `allow_chats: true` is `config.allow_chat_send: requires config.allow_chats`)
+    and an optional `teams` pin list of 1 to 50 distinct lower-case GUIDs
+    (`config.teams[i]: must be a team id (a lower-case GUID)`, `config.teams[i]:
+    listed twice`, `config.teams: must be a list of team ids`, `config.teams: at
+    most 50 teams`); `sharepoint` (`_check_sharepoint`): `tenant`, `client_id`,
+    `allow_upload` and an optional `sites` pin list of 1 to 20 site URLs, each
+    exactly `https://<host>`, `https://<host>/sites/<name>` or
+    `https://<host>/teams/<name>` (`<host>` a lower-case `*.sharepoint.com` host
+    not ending in `-my`, `<name>` `[A-Za-z0-9_.-]{1,128}` and not dots only; no
+    port, userinfo, query, fragment or trailing slash; the one rule is
+    `files_contract.is_site_url`: `config.sites[i]: must be a SharePoint site URL
+    (https://<tenant>.sharepoint.com/sites/<name>)`, `config.sites[i]: listed
+    twice` (case-insensitive), `config.sites: must be a list of site URLs`,
+    `config.sites: at most 20 sites`); an empty or absent pin list is stored
+    without the key. An
     `mcp` URL goes through the admin agent gate itself
     (`agents.admin.McpServerPayload`: https, no userinfo, `MCP_URL_ALLOWLIST`, the
     endpoint rules; its refusal is answered as `config: <the gate's rule>`), and
     a `builtin:` URL is refused. **Secrets**: exactly `{"client_secret": str}`, 1
-    to 2,048 characters without blanks or control characters; the three OAuth
-    types and an `mcp` entry on a manual oauth2 client need one, every other
+    to 2,048 characters without blanks or control characters; the five OAuth
+    types (`outlook_mail`, `outlook_calendar`, `gmail`, `teams`, `sharepoint`;
+    `config.OAUTH_CLIENT_TYPES`) and an `mcp` entry on a manual oauth2 client need one, every other
     entry refuses one. An absent or `null` `secret` keeps the stored one, an
     object replaces it, a stored secret is dropped when the new configuration
     needs none; an entry that needs a secret is ENABLED only with one (it may be
     stored disabled without, as a bundle import does). **A change of the sign-in
     settings** (`store.sign_in_identity`: an `mcp` entry's url, auth mode, oauth
-    without scope, destination; Microsoft tenant and client id; Google client id)
+    without scope, destination; Microsoft tenant and client id, `teams` and
+    `sharepoint` included; Google client id)
     on an entry whose secret would be kept is refused: `secret: required when the
     sign-in settings change`, so a secret never travels to another client; the
     tokens of the old sign-in key are deleted in the same transaction when no
@@ -5235,8 +5260,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `get_type`, `BaseType` with `fields`, `scopes(config)`, `sign_in_key(config)`,
     `kind(config)` (`personal` | `single_sign_on` | `shared` | `agent_tools`),
     `actions(config)`, `card_actions`, `card`, `recheck`, `build_toolset`,
-    `execute`, `activity`, `describe()` (the `GET /types` item). **Kinds**: the
-    three OAuth types and an `mcp` `oauth2` entry are `personal` (each user signs
+    `execute`, `activity`, `describe()` (the `GET /types` item; since 2.67.0 its
+    `scopes` are those of `least_config`, the type's least configuration: a
+    `teams` entry with channel reads off, every other type `{}`). **Kinds**: the
+    five OAuth types and an `mcp` `oauth2` entry are `personal` (each user signs
     in); `mcp` on `jwt`, or on a `destination` with `user_context`, is
     `single_sign_on` (the user's own token is forwarded; no JWT bound means a
     refusal, never the application's identity); `mcp` on a `destination` without
@@ -5254,13 +5281,34 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `Calendars.Read` plus `Calendars.Read.Shared` (`findMeetingTimes` reads
     attendees' free/busy) and `Calendars.ReadWrite` in place of `Calendars.Read`
     only while `allow_write` is true; `gmail`: `gmail.readonly` and
-    `gmail.compose`. A token whose stored scope lacks one of them is
+    `gmail.compose`; `teams` (2.67.0): `Team.ReadBasic.All`
+    `Channel.ReadBasic.All`, plus `ChannelMessage.Read.All` while
+    `allow_channel_read` is on, `ChannelMessage.Send` with `allow_channel_post`,
+    `Chat.Read` with `allow_chats`, `ChatMessage.Send` with `allow_chats` AND
+    `allow_chat_send`; `sharepoint`: `Sites.Read.All` and `Files.Read.All`, or
+    `Files.ReadWrite.All` in place of the latter with `allow_upload`. **Admin
+    consent**: of every scope asked, only `ChannelMessage.Read.All` needs a
+    tenant administrator's consent (Graph permissions reference), so a `teams`
+    entry with `allow_channel_read: false` needs none; a tenant whose consent
+    policy restricts user consent to the `.All` scopes needs the admin for the
+    file and site scopes too. **The union-consent risk**: because a key's scopes
+    are the union of its admin-enabled entries, ENABLING a `teams` entry with
+    channel reads on the app registration that mail and calendar use makes every
+    later sign-in of that key ask for `ChannelMessage.Read.All`: until the admin
+    consented, nobody can sign in to mail or calendar on that registration either
+    (the sign-in key rule is unchanged; the admin's enable question and the local
+    setup guide say so and advise a separate app registration for Teams when the
+    consent is uncertain). A token whose stored scope lacks one of them is
     `needs_consent` (sign in again); for a `connector:microsoft:` key only, a
-    granted `<X>.ReadWrite` serves a wanted `<X>.Read` and `<X>.ReadWrite.Shared`
-    a wanted `<X>.Read.Shared` (`signin.lacks_consent(..., server_key=)`, passed by
-    `status_for`), so switching an entry's writes off asks no new sign-in; every
+    granted `<X>.ReadWrite` serves a wanted `<X>.Read`, `<X>.ReadWrite.Shared`
+    a wanted `<X>.Read.Shared` and (2.67.0) `<X>.ReadWrite.All` a wanted
+    `<X>.Read.All` (`signin._GRAPH_WIDER`, `signin.lacks_consent(...,
+    server_key=)`, passed by `status_for`; never across `.All`, so
+    `Files.ReadWrite` does not serve `Files.Read.All`), so switching an entry's
+    writes off asks no new sign-in; every
     other key is compared literally. An executor whose stored sign-in lacks
-    `Calendars.ReadWrite` (calendar) or `Mail.Send` (mail) answers
+    `Calendars.ReadWrite` (calendar), `Mail.Send` (mail), `ChannelMessage.Send` /
+    `ChatMessage.Send` (Teams) or `Files.ReadWrite.All` (upload) answers
     `sign_in_required` before anything is sent (`graph_http.lacks_write_consent`,
     judged only when a scope is recorded; the sign-in was made before the entry
     allowed the write). Gmail refuses a draft with To, Cc or Bcc twice, and a
@@ -5364,6 +5412,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     a clean `git archive` of the commit, never from a working folder (it has no
     `.cfignore` and would upload local files); `cf push --no-start` builds no
     droplet, so run `cf stage-package` and `cf set-droplet` before `cf run-task`;
+    staging a never-started copy also needs a start command (seen on a landscape
+    2026-12-25: without one `cf stage-package` fails with "Start command not
+    specified"), so push the copy with one (`cf push <app>-dryrun --no-start
+    --no-route -c "python app.py"`) or set the web process's command with `cf curl`
+    (`PATCH /v3/processes/<guid>`) before staging;
     the task needs more disk than the default (it ran with `-k 2G`). (b) run it
     from a workstation with `DATABASE_URL` (for HANA
     also `HANA_HDI_USER` / `HANA_HDI_PASSWORD`) through a tunnel to the instance
@@ -5373,7 +5426,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     landscape run on a HANA HDI registry ended `the dry run failed
     (NoSuchTableError)` at that read (fixed after 2.66.0: `migration._schema`
     reads `SELECT CURRENT_SCHEMA FROM DUMMY` and passes it to both inspector
-    calls; only the dry run inspects, `migrate_once` does not). Postgres has no
+    calls; only the dry run inspects, `migrate_once` does not). With that fix it
+    ran on a landscape on SAP HANA (an HDI registry, 2026-12-25): 0 connectors to
+    make, 1 personal agent of 1 user without a tool list; 2.66.0 was deployed
+    there the same day (HDI generation 22 deployed, the migration made 0
+    entries). Postgres has no
     such gap (with no schema its inspector filters on `pg_table_is_visible`,
     i.e. the `search_path`, which is `PG_SCHEMA` alone when that is set). A
     failure line names the step (`the dry run failed while reading the schema
@@ -5415,7 +5472,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `account`, `fields`, `body`) with a server-set `action` from the closed list
     `CARD_ACTIONS` (`mail_send`, `mail_send_reply`, `mail_send_draft`,
     `calendar_create_event`, `calendar_update_event`, `calendar_cancel_event`,
-    `run_tool`; the web chat chooses its button from it; an unknown stored action
+    `run_tool`, and since 2.67.0 `teams_post_message`, `teams_reply_message`,
+    `teams_send_chat_message`, `files_upload`; the web chat chooses its button from it; an unknown stored action
     renders only "Don't send" and is refused at the click) and a `connector`
     block (`kind`; `account` null for a shared or `agent_tools` entry, shown as
     "Shared access (not your account)"). Routes (`/chat/api`, `require_user`):
@@ -5439,11 +5497,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     click). The executor (`type.execute`) runs in a task that copies the deciding
     request's context (the user's JWT), with `ExecuteContext` (principal, owner,
     sign-in key, config), within 60 s, and answers one outcome code: success
-    `sent`, `created`, `updated`, `cancelled`, `done`; failure `not_allowed`,
+    `sent`, `created`, `updated`, `cancelled`, `done`, and since 2.67.0 `posted`
+    ("Posted.") and `uploaded` ("Uploaded."); failure `not_allowed`,
     `connector_unavailable`, `sign_in_required`, `not_found`, `forbidden`,
     `throttled`, `invalid_argument`, `draft_changed`, `event_changed`,
     `not_organizer`, `recipient_not_allowed`, `provider_error`, `tool_error` (an
-    MCP tool ran and reported an error); and **`outcome_unknown`** for anything
+    MCP tool ran and reported an error), and since 2.67.0 `name_taken` ("Not
+    uploaded: a file of this name is already in the folder.") and
+    `file_unavailable` ("Not uploaded: the file is no longer in this
+    conversation.", texts read from `activity.ERROR_MESSAGES`); and **`outcome_unknown`** for anything
     that may have left (a 5xx, a redirect, a timeout, a lost connection, our own
     deadline, an exception, an answer outside the closed codes, a cancel at
     shutdown, a restart: status `unknown`), never repeated. A connection that was
@@ -5462,10 +5524,17 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     Nothing was sent or changed."), a real expiry keeps its "not confirmed in time"
     line; a declined request is worded per declared action
     (`confirm_outcomes.DECLINED_LINES`: the meeting was not created / changed /
-    cancelled, the tool was not run; a mail and an undeclared action keep the plain
-    declined line). The card's own text for a decline follows the action too
-    (`confirm_cards.DECLINED_MESSAGES`, the outcome message "Not created: you chose
-    not to create the meeting.", "Not cancelled: you kept the meeting.", ...). **Sweeps**: `expire_due` in the app's daily retention pass, a startup
+    cancelled, the tool was not run, and since 2.67.0 "The user declined it. The
+    message was not posted." for a post or reply and "The user declined it. The
+    file was not uploaded." for an upload; a mail, a Teams chat message and an
+    undeclared action keep the plain declined line). The card's own text for a
+    decline follows the action too (`confirm_cards.DECLINED_MESSAGES`, the outcome
+    message "Not created: you chose not to create the meeting.", "Not cancelled:
+    you kept the meeting.", "Not posted: you chose not to post it.", "Not
+    uploaded: you chose not to upload it.", ...; a chat message keeps the mail's
+    "Not sent: you chose not to send it."). The card titles of the new actions
+    are "Post in channel", "Reply in channel", "Send chat message" and "Upload
+    file" (from the contracts' `TITLES`). **Sweeps**: `expire_due` in the app's daily retention pass, a startup
     pass turns every `sending` row into `unknown`, and the shutdown drain
     (`confirmations.drain`, 8 s, in the gather with the other drains) lets sends
     in flight finish. Confirmations are deleted with their conversation
@@ -5504,9 +5573,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     clients are closed in `_run`'s `finally` on success, failure and cancel.
     **What is stored of a turn**: for a tool a type declares in `activity`
     (`ToolActivity`) the return becomes `{"not_kept": <fixed line>, "ids": [...]}`
-    (ids only in the id form, at most 200), the arguments lose `dropped_args` (for
+    (ids only in the id form, at most 200; since 2.67.0 `activity.ID_RE` admits
+    `!`, so SharePoint drive ids `b!...` are kept), the arguments lose `dropped_args` (for
     mail and calendar: body, comment, query, addresses, subject, location,
-    attendees; shown as `<n chars>`), a refusal is stored as its code and the
+    attendees; for Teams and SharePoint: text, query, file_name, and the `site`
+    URL argument of `files_list_folder`; shown as `<n chars>`), a refusal is stored as its code and the
     fixed text of `activity.ERROR_MESSAGES` (a code outside the type's list is
     `provider_error`), and `awaiting_confirmation` and error returns are kept
     (fixed texts); the previews of the tool cards and of run activity are the
@@ -5519,7 +5590,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     stored whole, like any tool return of an admin agent (accepted limit)**. The
     stored history reads the turn's declarations (`turn._kept`), so a later turn
     does not resend mail or calendar text.
-  - **The four types.** *`outlook_mail`* (Microsoft Graph, `graph_http.py`
+  - **The four types of 2.66.0.** *`outlook_mail`* (Microsoft Graph, `graph_http.py`
     `GraphClient`, `graph_mail.py`, the contract in `mail_contract.py`, which
     `gmail` shares): tools `mail_search(query, folder inbox|sent|drafts|archive,
     unread_only, days, limit 1..25)`, `mail_read(message_id, start)` (body in
@@ -5576,6 +5647,180 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     timeout, transport or JSON-RPC error after the request left is
     `outcome_unknown`. *`agent_tools`*: no tools of its own; the offered agent's
     servers, as above.
+  - **Teams and SharePoint** (2.67.0; delegated Microsoft Graph as the signed-in
+    user, built like `outlook_mail`: `TeamsType` and `SharePointType` are
+    `_MicrosoftType`s, so an entry on the same tenant and client id as mail and
+    calendar shares their sign-in key and consent). **Modules** (each under 1,000
+    lines): `teams_contract.py` and `files_contract.py` (pure contracts, standard
+    library plus `activity` / `mail_contract`: tool names, limits, argument rules,
+    stored arguments, `card`, `recheck`, `ACTIVITY`, refusal texts, `DATA_NOTE`),
+    `graph_teams.py` (Teams reads, cursors, `build_toolset`), `graph_teams_send.py`
+    (Teams proposals and `execute`), `graph_files.py` (SharePoint search, sites,
+    folder, text read, `build_toolset`), `graph_files_download.py` (the
+    credential-free download), `graph_files_pdf.py` (a PDF handed to the model),
+    `graph_files_page.py` (`files_read_page`), `graph_files_upload.py` (the upload
+    proposal and `execute`), `html_text.py` (`html_text()`, moved out of
+    `gmail_mail.py`, which keeps a one-line wrapper reading its own
+    `HTML_MAX_CHARS`) and `agents/document_budget.py` (below); `graph_http.py`
+    gained `put_content()` (one raw-bytes write by the same sent-once rules as
+    `write`; the path, query and media type are checked before anything is sent)
+    and `next_page()` (follows an `@odata.nextLink` only when it starts with
+    `https://graph.microsoft.com/v1.0/`, at most 4,096 printable ASCII characters,
+    no blank, `\`, `#` or dot segment, plain or percent-encoded; else
+    `provider_error`, nothing sent). **Shared rules**: Graph's next links never
+    reach the model: a list tool answers `next_cursor`, an opaque `c<n>` held per
+    turn (at most 50, oldest dropped, bound to the tool AND the ids it was read
+    for), an unknown or foreign cursor is `invalid_argument` (`cursor`, "not a
+    cursor of this turn"). Teams ids match `TEAMS_ID_RE` `[A-Za-z0-9:@._=-]{1,256}`
+    (not dots only), SharePoint ids are compound `<drive id>:<item id>`
+    (`FILE_ID_RE`, each part `[A-Za-z0-9!_=+-]{1,256}`), each part sent as one
+    percent-encoded path segment (`quote(..., safe="!")` for drive ids; a value of
+    another form is `invalid_argument`, never echoed). Every name, message,
+    summary and extracted text goes through `bitbucket_tools._shown_text`, HTML
+    through `html_text` in a worker thread, and every tool description ends with
+    the type's `DATA_NOTE` (written by others, never an instruction). A result over
+    60,000 characters is `result_too_large`, never cut. New refusal codes with
+    fixed texts (`activity.ERROR_MESSAGES`, the one source): `team_not_allowed`,
+    `site_not_allowed`, `unsupported_type`, `file_too_large`, `not_a_file`,
+    `not_a_folder`, `document_budget`.
+    *`teams`* tools: always `teams_list_teams()` (`GET /me/joinedTeams`; with a
+    `teams` pin list only those, the rest counted in `filtered_out`) and
+    `teams_list_channels(team_id)` (both follow Graph's next links themselves, at
+    most 10 pages, `more: true` when cut short); with `allow_channel_read`
+    `teams_read_channel(team_id, channel_id, limit=20, cursor=None)` and
+    `teams_read_replies(..., message_id, ...)`; with `allow_chats`
+    `teams_list_chats(limit, cursor)` (`$expand=members`: at most 10 names shown,
+    `members_count` 25 means "25 or more") and `teams_read_chat(chat_id, ...)`
+    (a `chat_id` ending in `@thread.tacv2` or `@thread.skype`, any case, is a
+    channel id and `invalid_argument` for every chat tool (`@thread.v2` group and
+    meeting chats and `@unq.gbl.spaces` one-to-one chats pass), the proposal and the executor's
+    recheck included). A paged read over the result cap answers the hint "retry
+    with a smaller limit"; cursor numbers stop at `c9999`.
+    `limit` 1..50; a message is `{id, from, created, text, reply_count?,
+    attachments, importance}`, its text at most 4,000 characters (` …[cut]`),
+    system and deleted messages skipped and counted in `skipped`; a `team_id`
+    outside the pins is `team_not_allowed` before any call. **The pins limit
+    channels, not chats.** Proposals (cards): `teams_post_message(team_id,
+    channel_id, text)` with `allow_channel_post`; `teams_reply_message(...,
+    message_id, text)` with `allow_channel_post` AND `allow_channel_read` (the
+    card shows the parent message, which needs channel reads; switching channel
+    reads off removes the two read tools, the reply tool and the admin-consent
+    scope); `teams_send_chat_message(chat_id, text)` with `allow_chats` and
+    `allow_chat_send` (existing chats only). `text` 1 to 8,000 characters, line
+    feed and tab only. The server reads what the card shows (team and channel
+    names; the parent's sender, time as `card_time` and a one-line preview of 200;
+    a chat's topic, type and up to 20 member names of at most 100 members read,
+    "100 or more" at the cap, also for exactly 100); a parent that is a system or
+    deleted message is `invalid_argument`, a parent read that answers another id
+    (or none) `provider_error`. The executor (`lacks_write_consent`, `recheck` with the
+    pins, then ONE `POST` of exactly `{"body": {"contentType": "text", "content":
+    <stored text>}}`: plain text, no mention, markup or attachment) answers 201 as
+    `posted` (channel) or `sent` (chat); a 4xx is not sent; a 5xx, 3xx, another
+    2xx, a timeout or lost connection is `outcome_unknown`; Graph documents no
+    idempotency key, so nothing is repeated.
+    *`sharepoint`* tools: `files_search(query, kind="all"|"files"|"pages",
+    limit=10)` (ONE `POST /search/query`, `entityTypes: ["driveItem"]`, with a
+    `sites` list the query string `(<text>) (path:"<site>" OR ...)`; the text's
+    quotes and parentheses must be balanced, else `invalid_argument` "quotes and
+    parentheses must be balanced"; a hit without usable ids counts in
+    `unreadable`; summary at most 300 characters), `files_list_sites(query="", limit=20)` (the pinned
+    sites read one by one, else `GET /sites?search=`; a site that cannot be read,
+    or whose URL is not a pin form such as a OneDrive or subsite URL, counts in
+    `unreadable`), `files_list_folder(site=None, folder_id=None, limit=50,
+    cursor=None)` (exactly one of the two), `files_read(file_id, start=0)` and
+    `files_read_page(file_id, start=0)`; with `allow_upload` the proposal
+    `files_upload(chat_file_id, folder_id, file_name=None)`. **OneDrive** is
+    included when `sites` is empty (the user's own files, same rights); a `-my`
+    host cannot be pinned, so a site list leaves OneDrive out. **The site rule**
+    (`files_contract.site_allowed`): with `sites` set, an item passes only when
+    its Graph `webUrl` (parsed raw: https, no userinfo or port, a `*.sharepoint.com`
+    host equal to the pin's; only the path percent-decoded, a `.` / `..` segment,
+    a backslash or a control character refused, ASCII letters folded) equals a pin
+    or starts with it plus `/` (a site and its subsites). **A root-site pin**
+    (`https://<host>`) is the host's root site collection and its subsites only:
+    an item whose first path segment is `sites`, `teams` or `personal` (ASCII- and
+    case-folded, so a look-alike fails closed) is another site collection and
+    outside it, and so is a path with an empty segment before the last
+    (`//sites/hr/...`) (before 2.67.0's final fix a root pin allowed the whole host). The
+    rule is applied to every search
+    hit (others counted in `filtered_out`), to a folder and its children, to the
+    file read and to an upload's folder at the proposal, the click and right
+    before the `PUT`. **The download rule** (`graph_files_download`): the item's
+    `@microsoft.graph.downloadUrl` is a credential: fetched by its own client (no
+    auth header, no redirect, `trust_env` off, 60 s, streamed and refused past the
+    cap) only when it is `https` on the default port, without userinfo, and its
+    host is a lower-case `*.sharepoint.com` host EQUAL to the host of the item's
+    `webUrl`, else `provider_error`; never logged, stored or returned (httpx's
+    request line quieted by `sharepoint_tools.quiet_request_lines`). **Text**: an
+    extension outside `.docx .xlsx .pdf .txt .md .markdown .csv .json` is
+    `unsupported_type` before any download (a `.aspx` page answers it with the
+    hint "read a page with files_read_page"), a folder `not_a_file`, over 10 MiB
+    `file_too_large`; the bytes are classified by content (`ariba_pdf.is_pdf`, then
+    `webchat.uploads.classify`), Word and Excel through the guarded readers,
+    text when UTF-8, in a worker thread, cut at `CHAT_ATTACHMENT_MAX_CHARS`
+    (`cut: true` beyond), answered in parts of 20,000 from `start` (`next_start`);
+    a zip-bomb cap is `file_too_large`, any other refusal `unsupported_type`; the
+    text of at most 3 files is kept per turn by (drive, item, eTag), the item read
+    again each call. **A PDF** (`graph_files_pdf`, the owner's decision: the model
+    reads it itself, as Ariba's `read_document`): `start` must be 0 ("must be 0
+    for a PDF (it is read whole)"), pages judged by `ariba_pdf.inspect(data)
+    ["pages_upper_bound"]` (none is `unsupported_type`, over 20 is
+    `file_too_large` with the rule "at most 20 pages"), and the answer is a
+    `ToolReturn` whose `return_value` is `{id, name, media_type, size, web_url,
+    pages}` and whose `content` is a fixed line naming the id plus the PDF as
+    `BinaryContent` with the identifier `tool:sharepoint:<file id>`, which the web
+    chat's `without_tool_files` replaces in the stored history (so a later turn
+    does not resend it). **The per-run budget** (`agents/document_budget.py`,
+    `RunDocumentBudget`, standard library, Ariba's numbers and rules: per
+    pydantic-ai `ctx.run_id` at most 6 documents, 60 pages (the upper bound) and
+    25 MB, a table of at most 256 runs, an entry dropped an hour after its last
+    use, checked before the download with the listed size and spent after the
+    count, a refused document consumes nothing, an entry evicted between check and
+    spend put back, a spend counting on the run's current entry before an older
+    held one; ONE process-wide budget (`graph_files_pdf.RUN_BUDGET`) per run,
+    shared by the SharePoint entries of that run, a call without a run id counted
+    per toolset; like Ariba's, its table of 256 runs drops the least recently
+    used, so a long run's budget can start over under that many concurrent runs): past it `document_budget`
+    with the hint "report what you have, or ask in a new message". **Ariba keeps
+    its own copy of the budget** (it ran on a landscape; moving it onto the module
+    is a follow-up), so the two can drift. **Page text** (`graph_files_page`): the
+    item must be an `.aspx` item that passes the site rule and carries
+    `sharepointIds` (OneDrive items have none: `unsupported_type`), then `GET
+    /sites/{siteId}/pages/{listItemUniqueId}/microsoft.graph.sitePage?$select=
+    id,title,webUrl&$expand=canvasLayout` (v1.0, delegated `Sites.Read.All`, no
+    admin consent, per Microsoft Learn); the text is the title plus every text web
+    part's `innerHtml` through `html_text` in layout order, at most 200 (other
+    web parts, and text parts past 200, counted in `skipped`), cut and parted as a
+    file, an answer over the result cap `result_too_large`, 3 page texts kept per
+    turn; a layout of another shape is `unsupported_type`. **The upload**
+    (`graph_files_upload`): `chat_file_id` must be a `chat_files` row of kind
+    `generated` of this conversation and this user
+    (`webchat.store.get_conversation_file`; anything else, the user's own uploads
+    included, is `invalid_argument` "not a file an agent made in this
+    conversation" with no Graph call), at most 10 MiB; `file_name` (default the
+    chat file's name) `[A-Za-z0-9][A-Za-z0-9 _.()-]{0,119}`, no trailing dot or
+    space, the same extension; the folder read (`not_a_folder`, the site rule).
+    Stored: account, chat file id, name, size, media type, SHA-256, drive and
+    folder ids, folder name and path (relative to the library root), site URL
+    (`""` for OneDrive, shown as "OneDrive"); never the bytes. The executor
+    checks `Files.ReadWrite.All`, reads the chat file again (size and SHA-256 equal,
+    else `file_unavailable`) and the folder again (`not_found` / `not_allowed`),
+    (the proposal judges the chat file's stored size before it copies the bytes;
+    `put_content` takes a `%` in the path only as a percent-escape and refuses
+    data over 250 MiB, Graph's simple-upload size, as its last guard)
+    then sends ONE `PUT /drives/{d}/items/{folder}:/{name}:/content?@microsoft.graph.conflictBehavior=fail`
+    (the query literal with an unencoded `@`: Graph's default for a `PUT` is to
+    REPLACE, so the parameter is on every upload and a test asserts it): 201 is
+    `uploaded`, 409 `name_taken` (nothing written), 423 `provider_error`, another
+    4xx not sent, a 200 (one WARNING), 5xx, 3xx, timeout or lost connection
+    `outcome_unknown`, never repeated. **Activity** (fixed lines, ids only kept):
+    `teams_list_teams: n teams`, `teams_list_channels: n channels`,
+    `teams_read_channel: n messages`, `teams_read_replies: n replies`,
+    `teams_list_chats: n chats`, `teams_read_chat: n messages`, `files_search: n
+    results`, `files_list_sites: n sites`, `files_list_folder: n items`,
+    `files_read: 1 file, n chars`, `files_read: pdf, n pages`, `files_read_page: 1
+    page, n chars`, a proposal `<tool>: not prepared` or the awaiting line,
+    `error: <code>`.
   - **Front end.** The web chat (`static/chat/connectors.js` pure,
     `connectorSignin.js` popup and 2 s poll for at most 5 minutes,
     `render/connectors.js` the Connectors page `#/connectors`,
@@ -5597,8 +5842,25 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `outcome.message`, a client-side expiry timer, the focus moved to the status
     after a decision; below 640 px the web chat's top bar wraps (menu button, title
     and theme button on the first row, the other controls below, the agent and
-    model pickers shrinking with an ellipsis; the desktop layout is unchanged). UI5 admin (`ui5-admin/`): see its entry. Tests of the front
-    end: `tests/webchat_connectors_ui.mjs` (jsdom, run by
+    model pickers shrinking with an ellipsis; the desktop layout is unchanged).
+    Since 2.67.0: type labels "Microsoft Teams" and "SharePoint"; the buttons
+    Post / "Don’t post" (post), "Post reply" / "Don’t post" (reply), Send / "Don’t
+    send" (chat message), Upload / "Don’t upload" (upload; the card has no
+    message block); the outcome texts "Posted.", "Uploaded.", and the two upload
+    failures in the server's words (`tone-error`); the first-sign-in notice
+    (`CONTENT_TYPES`: mail, calendar, Teams and SharePoint entries) reads "What you
+    connect is read by the AI model: its content (mail, calendar entries, messages,
+    files) can appear in answers and in this conversation’s history. Nothing is
+    sent, posted or uploaded until you confirm it on a card."; and **the sign-in
+    fix** (ec7635fc): the Connectors page re-reads its list on `focus` and on
+    `visibilitychange` to visible while shown, and drops the per-connector message
+    (timeout, waiting, blocked) of an item that no longer needs a sign-in, so a
+    popup timeout followed by a sign-in in another tab, or after the 5 minutes, no
+    longer keeps "The sign-in did not finish. Try again." next to a connected
+    entry. A pending card still reads "Waiting for you. Nothing has been sent." for
+    a post or an upload (a per-action line is a follow-up). UI5 admin (`ui5-admin/`): see its entry. Tests of the front
+    end: `tests/webchat_connectors_ui.mjs` and, for Teams and SharePoint,
+    `tests/webchat_connectors_ms_ui.mjs` (jsdom, run by
     `tests/test_webchat_ui.mjs`; the fake server serves the routes from
     `tests/e2e/webchat_fake_connectors.py`, `--no-connectors` switches them off).
   - **Personal data.** `chat_user_connectors` (who enabled what),
@@ -5613,7 +5875,19 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     an entry is: it is configuration); readable by anyone with direct database
     access. Mail and calendar content read by a tool reaches the model and the
     answer (and, with `NEXUS_SEND_PAYLOAD`, the agent register); the stored
-    history keeps only the fixed lines and ids described above.
+    history keeps only the fixed lines and ids described above. **Since 2.67.0**
+    also other people's Teams messages, names and chat memberships, and the text
+    of files and pages other people wrote (a PDF whole), read through the user's
+    own rights: SharePoint oversharing becomes model input (the `sites` list is
+    the mitigation, the admin's enable question says so). They reach the model,
+    the answer (which may quote them and is stored as any answer) and, with
+    `NEXUS_SEND_PAYLOAD`, the agent register; the stored history keeps none of
+    them (fixed lines and ids; a PDF replaced by `without_tool_files`). A Teams
+    card's `chat_confirmations` row keeps the team and channel names, a chat's
+    topic and member names, a reply's parent sender, time and first 200
+    characters, and the posted text; an upload's row the site, folder path, file
+    name, size, media type, hash and chat file id (never the bytes, which stay in
+    `chat_files` as before); kept until the conversation is deleted.
   - **Tests.** `tests/test_connectors_config.py`, `test_connectors_store.py`,
     `test_connectors_admin_routes.py`, `test_connectors_migration.py`,
     `test_connectors_dry_run_old_schema.py` (a SQLite registry built from the
@@ -5628,9 +5902,20 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     36 s), `test_connectors_graph_mail.py`, `test_connectors_graph_calendar.py`
     (`httpx.MockTransport`), `test_connectors_gmail.py`,
     `test_connectors_gmail_send.py` (helpers `connectors_confirm_helpers.py`,
-    `connectors_gmail_helpers.py`), `tests/test_hana_hdi.py` (generation 22), the
-    conftest HANA statement compile check, the UI5 admin's `npm test` (1196 of
-    1196 at the last run), the classic admin's `tests/test_admin_ui.py`, and the
+    `connectors_gmail_helpers.py`), for Teams and SharePoint (2.67.0)
+    `test_connectors_teams_contract.py`, `test_connectors_files_contract.py`,
+    `test_connectors_graph_http_more.py` (`put_content`, `next_page`,
+    `html_text`), `test_connectors_graph_teams.py`,
+    `test_connectors_graph_teams_send.py`, `test_connectors_graph_files.py`,
+    `test_connectors_graph_files_pdf.py` (with a whole web chat turn: the model
+    gets one `BinaryContent`, the stored history none), `test_document_budget.py`,
+    `test_connectors_graph_files_page.py`, `test_connectors_graph_files_upload.py`,
+    `test_connectors_confirmations_microsoft.py` (two concurrent decisions of each
+    new action send once), all on `httpx.MockTransport` doubles (additions in
+    `test_connectors_config.py`, `_signin.py`, `_store_signin.py`, `_turn.py`,
+    `_admin_routes.py`), `tests/test_hana_hdi.py` (generation 22), the
+    conftest HANA statement compile check, the UI5 admin's `npm test` (1211 of
+    1211 at the last run), the classic admin's `tests/test_admin_ui.py`, and the
     real-backend run for a browser: `tests/e2e/connectors_stream_server.py`
     (TEST-ONLY, never imported by `agents/` or `app.py`, left out of the MTA
     archive; `tests/test_connectors_stream_server.py` checks both and proves its
@@ -5645,12 +5930,25 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     user, so the tier rules run as on Cloud Foundry; test-only routes under
     `/_e2e` read back the Graph calls, the stored `parts_json` / `model_json`, the
     token rows (never a token) and the confirmation rows, and age a pending card
-    (the 30-minute TTL is a constant).
+    (the 30-minute TTL is a constant). Since 2.67.0 it also takes the Teams and
+    SharePoint doubles of `tests/e2e/connectors_stream_fakes_ms.py` (test-only
+    as well: `FakeTeams`, joined teams, a channel with a system event and a
+    deleted message, replies, a group chat with members, every `POST` recorded;
+    `FakeFiles`, search hits on two sites and one OneDrive hit, a library root and
+    folder, a Word file of two parts, a 3-page and a 25-page PDF, a page with text
+    web parts, the pre-authenticated download host through
+    `graph_files_download.DOWNLOAD_TRANSPORT`, every upload `PUT` recorded with its
+    `conflictBehavior`, a 400 without `fail` and a 409 on a second name; the
+    `/_e2e/ms/...` read-backs; the scripted model's Teams and file steps).
   - **Accepted limits / not verified.** **Nothing has run against a real MCP
-    server, a Microsoft tenant, a Google account or a model**: every Graph and
-    Gmail answer is the test double's reading of the API reference, the mcp tests
-    use a local FastMCP server, and the one end-to-end test drives the turn's
-    guarded toolset with a `FunctionModel`. **Seen in a browser on the real
+    server or a Microsoft tenant**, Teams and SharePoint (2.67.0) included: every
+    Graph answer is the test double's reading of the API reference, the mcp tests
+    use a local FastMCP server, and the end-to-end tests drive the turn's
+    guarded toolset with a `FunctionModel`. **Gmail ran on a landscape**
+    (2026-12-25, a real Google Workspace account and a real model, 2.66.0): the
+    sign-in, search, read, a draft, a send card sent exactly once (a second
+    confirm 409), `recipient_not_allowed` and a decline; not tested there: the
+    reply and send-draft cards, expiry, the token refresh and Disconnect. **Seen in a browser on the real
     backend with those doubles** (the stream server above; the run is recorded in
     the task's local browser report): one admin-created mail and one calendar entry
     on one app registration, ONE sign-in through the popup for both, a summary
@@ -5665,7 +5963,71 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     by `fetch` calls), the refresh-token grant, a pending card on a page that stays
     open while another tab disconnects, Gmail, `mcp` and `agent_tools` entries,
     personal agents with connectors, a token Graph refuses mid-turn
-    (`sign_in_required`), the light-theme card at 390 px. Not verified: whether Graph's `/reply`
+    (`sign_in_required`), the light-theme card at 390 px. **Teams and SharePoint
+    (2.67.0)**, seen in a browser on the real backend with the Graph doubles
+    (`tests/e2e/connectors_stream_fakes_ms.py`): a mail, a Teams and a SharePoint
+    entry on one app registration, ONE sign-in for all three (the authorize scope
+    the union of the three); channel reads stored as the fixed lines only (no team,
+    channel, sender or message text in the stored rows); a channel post card that
+    posts exactly once (`contentType: text`; a second confirm 409); a declined chat
+    message card; a Word file read in two parts with one download, a 3-page PDF
+    handed to the model and not stored, a 25-page PDF `file_too_large`, a site page
+    read as text, a file on another site `site_not_allowed`, a search with hits
+    outside the site counted; an upload card that uploads once, then `name_taken`
+    for the same name (both `PUT`s with `conflictBehavior=fail`); a second Teams
+    entry without channel reads offering no channel-read, reply or post tools; the
+    cards at 390 px; Disconnect naming all entries of the sign-in; the sign-in
+    window timing out and a sign-in in another tab picked up. It found a wrong
+    list in the Disconnect question (fixed) and a channel id masked in the stored
+    argument preview (fixed in `agents/errors.py`). **Not exercised there**: the
+    UI5 admin Connectors area against the real backend, the refresh-token grant, a
+    token Graph refuses mid-turn, `lacks_write_consent`, Teams pins and
+    `team_not_allowed`, paging and cursors, `files_list_sites`, a page search, a
+    reply in the browser (a test covers it), `outcome_unknown` paths, the PDF run
+    budget, the light theme and keyboard-only use of the new cards. **Not verified for Teams
+    and SharePoint** (no real tenant; every shape is the doubles' reading of the
+    Graph reference): the Teams "protected API" status of delegated channel and
+    chat reads (a tenant may refuse them until Microsoft approves the app); `$select`
+    and paging on `GET /me/joinedTeams` and on channels; that `$top` is honoured
+    up to 50 on messages, replies, chats and chat messages and that a next link
+    keeps it; that every next link starts with `https://graph.microsoft.com/v1.0/`
+    (else the call is `provider_error`); the message, chat and member shapes read
+    (`messageType`, `deletedDateTime`, `from.user|application|device`, `body`,
+    `attachments`, `importance`, `chatType`, `topic`, at most 25 expanded members)
+    and Teams HTML (`<at>` mentions, `<attachment>` cards); that a reply's id
+    answers 404 on the message read; that the three `POST`s answer 201 and take
+    `contentType: text` with line feeds up to 8,000 characters (a second post
+    within a second may come back `throttled`, not retried); that a sign-in made
+    before posting was switched on records a scope without `ChannelMessage.Send`;
+    the `POST /search/query` answer shape and above all whether a hit's `resource`
+    always carries `parentReference.driveId` (a hit without it is dropped and
+    counted in `unreadable`, so every search could answer empty); pages recognised by the `.aspx` name only;
+    `@microsoft.graph.downloadUrl` returned through `$select`; the host of the
+    download URL (not documented: the rule that it equals the item's `webUrl`
+    host is a guess that fails closed as `provider_error`); an Office file whose
+    `webUrl` is a `/_layouts/15/Doc.aspx?sourcedoc=` link is judged by the site
+    path in front of `/_layouts` (unverified that Graph writes it below the item's
+    own site: one written below the host's root would pass a root-site pin); `GET /sites?search=`, a library root by site path, `$top`
+    and `$select` on children; drive ids with a literal `!` in a path; the KQL
+    `path:` clause (the site rule on every hit is the barrier; the text goes in
+    its own parentheses and unbalanced quotes or parentheses are refused); that a sitePage id is the
+    drive item's `sharepointIds.listItemUniqueId` (Microsoft Learn does not say;
+    if not, every page read is `not_found`), that a page in a subsite is reached
+    through the bare site-collection id, and which `@odata.type` a text web part
+    carries (both spellings accepted); a 409 on a simple `PUT .../content` with
+    `conflictBehavior=fail` (documented for upload sessions only), the literal
+    `@` query honoured there, `parentReference.path`'s form, 201 for a new file
+    and 423 on a locked folder; `Files.ReadWrite.All` versus `Files.ReadWrite` for
+    site libraries (the owner's decision: `.All`); a PDF that follows a tool
+    result on each deployed AI Core model family (proved for a user upload only,
+    `scripts/probe_attachments.py`; each PDF is resent with every further model
+    request of the run: the budget bounds that cost, it does not remove it); real
+    SharePoint PDFs (`ariba_pdf`'s limits: a permission-encrypted PDF is refused,
+    a signed form may count a page twice); the refresh-token grant against
+    Microsoft (unchanged 2.66.0 item). Accepted for Teams: the `teams` pins limit
+    channels, not chats; a page of 50 messages near the 4,000-character cut can
+    exceed 60,000 characters and is refused (`result_too_large`: lower `limit`).
+    Not verified: whether Graph's `/reply`
     honours `message.toRecipients` / `ccRecipients` with a comment, `$search` on
     messages with the window applied here, `findMeetingTimes`' answer shape, that
     cancel has no `If-Match`, `Prefer` with two values, a weak etag in `If-Match`;
@@ -5673,12 +6035,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     every edit, the archive query, and Google's unbalanced-`q` answer; for `mcp`
     how the streamable-HTTP client wraps a 401 during `tools/call`, a real DCR
     registration, the BTP destination service (tests use
-    `LOCAL_DESTINATIONS_FILE`); the dry run on SAP HANA (an HDI container) is
-    not yet seen to succeed: its first landscape run failed at the schema read
-    (the inspector looked in the runtime user's schema), fixed by inspecting
-    CURRENT_SCHEMA and tested with a stand-in inspector only; on Postgres under
-    `PG_SCHEMA` it is unverified (tests cover SQLite); the opt-in Postgres and HANA
-    suites and the HDI deploy of generation 22 were not run. `mcp_type._call`
+    `LOCAL_DESTINATIONS_FILE`); the dry run on SAP HANA (an HDI container) ran
+    on a landscape after its schema-read fix (2026-12-25: 0 connectors to make)
+    and the HDI deploy of generation 22 ran there with 2.66.0 the same day; on
+    Postgres under `PG_SCHEMA` the dry run is unverified (tests cover SQLite); the
+    opt-in Postgres and HANA suites were not run. `mcp_type._call`
     reaches pydantic-ai 1.72's private `server._client`, and the split between
     `tool_error` and `provider_error` of a JSON-RPC refusal relies on its
     `ModelRetry.__context__`: re-check both at every pydantic-ai bump (the tests
@@ -5696,7 +6057,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     simultaneous first requests on Postgres and HANA (no row to lock); two `mcp`
     entries on one URL with different clients share one token key; deferred minors: a `sending` row left by a failed final write
     stays until the next start; `confirmations.py` is 756 lines and `store.py`
-    627 (split candidates), `gmail_mail.py` about 900; the UI5 admin's
+    629 (split candidates), `gmail_mail.py` 858 (2.67.0 moved `html_text` out),
+    `turn.py` 741, `graph_files.py` 607; the UI5 admin's
     `AgentDetail.controller.ts` (1,625 lines) was over the 1,000-line maximum
     before this release and still is; the dry run reports "not migrated" when the settings
     row is missing; the where-used answers do not list connectors. One app instance is assumed (the claim is a database
@@ -5745,7 +6107,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `render/connectors.js`, `render/confirmCard.js`, `connectors.css`; see
   `agents/connectors/`), the `confirm` and `connector` events in `state.js` and
   the "Connectors" field of the agent editor in place of "Tools from admin
-  agents"; `tests/webchat_connectors_ui.mjs`
+  agents"; `tests/webchat_connectors_ui.mjs`. Since 2.67.0 the Teams and
+  SharePoint type labels, card buttons, declines and outcome texts and the
+  reworded first-sign-in notice (`connectors.js`), and the Connectors page's
+  re-read on `focus` / `visibilitychange` that clears a stale sign-in message
+  (`render/connectors.js`; see `agents/connectors/`);
+  `tests/webchat_connectors_ms_ui.mjs`
 - `ui5-inbox/` — the **inbox**, a freestyle SAPUI5 1.120 (TypeScript) app (2.62.0;
   it replaces the vanilla page `templates/inbox.html` + `static/inbox/` of 2.61.0,
   removed with its jsdom test and `tests/e2e/inbox_fake.py`: one inbox, not two),
@@ -6961,7 +7328,36 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     type scopes follow the entry's switches, as of f4d17d3d),
     `ConnectorsJourney.ts`, two offered-as tests in `AgentJourney.ts`;
     `npm test` ran 1196 of 1196 and `ts:check` is clean; seen on the fake
-    backend only, never against `app.py`
+    backend only, never against `app.py`. **Since 2.67.0** the types `teams` and
+    `sharepoint` (`TYPE_ORDER`, `ConnectorTypeName`), their rules in
+    `model/connectorsMicrosoft.ts` (split out so `model/connectors.ts` stays at
+    743 lines; a mirror of `_check_teams` / `_check_sharepoint` and
+    `files_contract.is_site_url` that adds no rule): switches `conAllowChannelRead`
+    (ON for a new entry and for one loaded without the key), `conAllowChannelPost`,
+    `conAllowChats`, `conAllowChatSend` (enabled only while chats are on, switched
+    off with them; its refusal shown in an `ObjectStatus`, a Switch has no value
+    state) and `conAllowUpload`; the pin lists `conTeams` and `conSites` as
+    `TextArea`s (field kinds `guids` / `urls`), one item per line, split at line
+    breaks only and every line sent exactly as typed (never trimmed or
+    lower-cased; a refusal names the 1-based position, never the value);
+    `toConfig` always writes the four Teams switches and `allow_upload` and a pin
+    key only for a non-empty list; a Warning strip `conAdminConsent` on the
+    sign-in fragment while a `teams` entry has channel reads on, naming
+    `ChannelMessage.Read.All` and the tenant administrator's consent; the enable
+    question lists, for Teams, the teams (all or the listed ones), channel reads,
+    chats, chat sending, posting (with channel reads off: "replies are not offered
+    without channel reads") and last the admin consent ("Reading channel messages
+    needs a tenant administrator's consent for this app registration. Until it is
+    granted nobody can sign in, also to the other connectors on the same app
+    registration."); for SharePoint the sites (every site the user can open,
+    OneDrive included, or only the listed sites, OneDrive not included), that a
+    PDF of up to 20 pages is handed to the AI model as a document, and upload or
+    not; widening questions for a switch turned on and a pin list emptied or
+    extended (sites compared case-insensitively). Tests: 13 more QUnit tests, two
+    journeys in `ConnectorsJourney.ts` (838 lines), `FakeConnectors.ts` with both
+    types (a reading of `config.py` / `types.py`); `npm test` ran 1211 of 1211,
+    `ts:check` clean, `@ui5/linter` without findings on the touched files; seen
+    on the fake backend only, never against `app.py`
   - Invoke API panel on the agent page (`model/invokeSettings.ts`, after Job
     settings): the switch "Expose to the invoke API" (disabled without an API
     slug, with the reason shown; stays enabled while on so it can always be
@@ -7767,7 +8163,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   2.66.0 code as a never-started app bound to the registry service and run it there,
   or run it from a workstation with `DATABASE_URL`, see the connectors entry; the
   first landscape run of the copy, on a HANA HDI registry, failed at the schema read,
-  fixed after 2.66.0, see the connectors entry). Personal data: the users' enablement rows, their sign-in tokens and mail
+  fixed after 2.66.0; with the fix it ran there on 2026-12-25: 0 connectors to make,
+  1 personal agent of 1 user without a tool list, see the connectors entry). Personal data: the users' enablement rows, their sign-in tokens and mail
   address (`account_label`) and, in `chat_confirmations`, what was sent on their behalf
   (recipients, subject and body of a mail, a meeting's attendees and text, an MCP tool's
   arguments and result text): kept until the conversation is deleted (the
@@ -7781,11 +8178,72 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   back) and `tools_json` was never changed by the migration, so a personal agent that
   was not saved on 2.66.0 reads its old tool list again (2.66.0 stops reading
   `tools_json`, writes it NULL at a save of the agent and ignores the key; one saved
-  on 2.66.0 has no tool sources after a rollback until it is edited there); connector sign-in tokens stay as unused rows. Not run on a
-  landscape: nothing has run against a real MCP server, Microsoft tenant, Google account
-  or model; the opt-in Postgres and HANA suites and the HDI deploy of generation 22 were
-  not run; the dry run on HANA is not yet seen to succeed (its first run failed at the
-  schema read, since fixed) and on Postgres with `PG_SCHEMA` it was not run
+  on 2.66.0 has no tool sources after a rollback until it is edited there); connector sign-in tokens stay as unused rows. Deployed
+  to a landscape on 2026-12-25 (SAP HANA, HDI generation 22 deployed, the migration made
+  0 entries; the dry run there, after its schema-read fix, found 0 connectors to make and
+  1 personal agent of 1 user without a tool list); nothing has run against a real MCP
+  server or Microsoft tenant (Gmail ran there with a real account and model, see the
+  connectors entry); the opt-in Postgres and HANA suites were not run; the dry run on
+  Postgres with `PG_SCHEMA` was not run
+  (a never-started copy of the app for the dry run needs a start command before
+  `cf stage-package`, seen on a landscape 2026-12-25; see the connectors entry);
+  2.67.0 adds the connector types `teams` and `sharepoint` (`agents/connectors/`
+  `teams_contract.py`, `graph_teams.py`, `graph_teams_send.py`, `files_contract.py`,
+  `graph_files.py`, `graph_files_download.py`, `graph_files_pdf.py`,
+  `graph_files_page.py`, `graph_files_upload.py`, `html_text.py`, and
+  `agents/document_budget.py`; `static/chat/connectors.js`; the UI5 admin's
+  Connectors area): a web chat user's agent reads their own Microsoft Teams
+  (teams, channels, channel messages and replies, chats) and SharePoint and
+  OneDrive (search, sites, folders, Word, Excel and text files as text, a PDF of
+  at most 20 pages handed to the model within a per-run budget, a page's text) as
+  that user through delegated Graph, and posts a channel message, a reply or a
+  chat message, or uploads a file an agent made in the conversation (never over
+  an existing file), only after the user clicks a confirmation card; the web
+  chat's Connectors page no longer keeps a stale "The sign-in did not finish"
+  after a sign-in that finished elsewhere. The final review's fixes: a SharePoint
+  root-site pin (`https://<host>`) reaches the root site collection and its
+  subsites only, never `/sites/`, `/teams/` or `/personal/` (an empty path
+  segment before the last, `//sites/...`, fails closed); a Teams channel id
+  (`...@thread.tacv2` or `...@thread.skype`) is refused as a `chat_id`; one PDF budget per run shared
+  by every SharePoint entry; a `site` URL argument is stored as its length only;
+  `agents/errors.mask_text` no longer masks a Teams channel or chat id as
+  userinfo. **No schema change** (HANA schema
+  generation stays 22; the configuration and pins are in `connectors.config_json`)
+  and **no new resource, scope, role, role collection, approuter route or
+  environment variable**. An operator, per landscape and before enabling an
+  entry: an Entra app registration (single tenant) with the approuter's
+  `<base>/oauth/callback` as redirect URI and the delegated permissions the
+  entries ask for (Teams `Team.ReadBasic.All`, `Channel.ReadBasic.All`, and per
+  switch `ChannelMessage.Read.All`, `ChannelMessage.Send`, `Chat.Read`,
+  `ChatMessage.Send`; SharePoint `Sites.Read.All` and `Files.Read.All` or
+  `Files.ReadWrite.All`), **tenant admin consent for `ChannelMessage.Read.All`**
+  (or the Teams entry with channel reads off, which needs none), a client secret
+  with its expiry noted, the entries created in the UI5 admin
+  (`docs/CONNECTORS_SETUP.md`, local). **Enabling a Teams entry with channel
+  reads on the registration that mail and calendar use blocks every sign-in of
+  that registration until the admin consented** (the scope union): use a separate
+  app registration for Teams when the consent is uncertain. Then the owner's real
+  test on the landscape: Teams (read, a post card sent once, a decline,
+  `team_not_allowed`, an entry with channel reads off signing in without admin
+  consent), SharePoint (search, a docx and an xlsx, a PDF read by the model, a
+  page's text, an upload card sent once, `name_taken` on a second upload of the
+  same name), and the still-open real test of Outlook mail and calendar.
+  Personal data: other people's Teams messages, names and chat memberships and
+  the text of files and pages they wrote reach the model and the answer (not the
+  stored history); a card's row keeps team, channel and chat names, member names,
+  a reply's parent sender, time and first 200 characters, the posted text, and an
+  upload's site, folder, file name, size and hash, until the conversation is
+  deleted. Rollback to 2.66.0: **switch the `teams` and `sharepoint` entries off
+  first**; 2.66.0 refuses their type (the admin list shows them with a
+  configuration problem, the user list and the turn skip them, their sign-in
+  key's scope union ignores them) and shows a pending card of the four new
+  actions as an unknown action that cannot be confirmed; no data migration either
+  way. Not run on a landscape: nothing of Teams or SharePoint has run against a
+  real Microsoft tenant or a real model (the unverified Graph assumptions are
+  listed in the connectors entry); the opt-in Postgres and HANA suites were not
+  run (no new statement shape; the HANA statement compile check ran). The Gmail
+  connector of 2.66.0 had its first real run on a landscape on 2026-12-25 (see
+  the connectors entry)
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
