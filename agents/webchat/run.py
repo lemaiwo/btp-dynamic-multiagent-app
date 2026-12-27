@@ -380,15 +380,23 @@ async def resolve_runner(data: TurnInput, connectors: ConnectorsFor | None = Non
     when given, makes the turn's connectors once the agent is known and
     before a personal agent is built (its sub-agents and old sources depend
     on them)."""
-    target = await user_agents.resolve_agent_ref(data.principal, data.agent_ref,
-                                                 data.access)
+    return await resolve_target_runner(data.principal, data.agent_ref, data.access,
+                                       data.model_name, connectors)
+
+
+async def resolve_target_runner(principal: str, agent_ref: str | None, access: str,
+                                model_name: str | None,
+                                connectors: ConnectorsFor | None = None) -> Runner:
+    """:func:`resolve_runner` without a turn: also a dashboard refresh's
+    (``agents/webchat/dashboard_refresh.py``), which has no conversation."""
+    target = await user_agents.resolve_agent_ref(principal, agent_ref, access)
     if isinstance(target, str):
         raise AgentUnavailable(target)
     if target.kind == "orchestrator":
         if connectors is not None:
             await connectors(target)
-        return Runner(registry.orchestrator, ORCHESTRATOR_AGENT, catalog.build(data.model_name),
-                      data.model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR,
+        return Runner(registry.orchestrator, ORCHESTRATOR_AGENT, catalog.build(model_name),
+                      model_name or catalog.default_name(), nexus_agent=ORCHESTRATOR,
                       memory_scope=memory_tools.scope_of(target), target=target)
     build = registry.build
     if target.kind == "admin":
@@ -400,7 +408,7 @@ async def resolve_runner(data: TurnInput, connectors: ConnectorsFor | None = Non
         return Runner(specialist, target.name, None, _model_id(specialist.model),
                       counter=getattr(build, "in_flight", None), nexus_agent=target.name,
                       memory_scope=memory_tools.scope_of(target), target=target)
-    model, model_name = await _personal_model(target.user_row.model_name, data.model_name)
+    model, model_name = await _personal_model(target.user_row.model_name, model_name)
     extra: dict[str, Any] = {}
     if connectors is not None:
         conn = await connectors(target)
