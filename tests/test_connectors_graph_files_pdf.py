@@ -82,6 +82,13 @@ class Run:
         self.run_id = run_id
 
 
+@pytest.fixture(autouse=True)
+def _fresh_run_budget(monkeypatch):
+    # One budget per process, shared by every SharePoint entry of a run: a
+    # test starts with an empty one, whatever run ids the others used.
+    monkeypatch.setattr(gpdf, "RUN_BUDGET", RunDocumentBudget())
+
+
 def code(answer: Any) -> str:
     return answer["error"]["code"]
 
@@ -233,15 +240,33 @@ def _item_without_size() -> dict[str, Any]:
     return item(NAME, size=None)
 
 
-async def test_one_budget_per_toolset_and_a_call_without_a_run_id_shares_one(graph, dl):
+async def test_a_call_without_a_run_id_counts_per_entry_and_turn(graph, dl):
     serve(graph, dl, unsigned_pdf(), name=NAME)
     t = tools()
     t.pdf_budget = RunDocumentBudget(max_documents=1)
     assert isinstance(await t.files_read(Run(None), FILE_ID), ToolReturn)
     assert code(await t.files_read(Run(None), FILE_ID)) == "document_budget"
-    # A new turn's toolset starts with its own budget.
+    # Without a run id, another toolset (another user's turn) is not this one.
     assert isinstance(await tools().files_read(Run(None), FILE_ID), ToolReturn)
     assert gpdf.budget_of(t) is t.pdf_budget
+
+
+async def test_one_budget_per_run_shared_by_every_sharepoint_entry(graph, dl):
+    # Two SharePoint entries in one turn are two toolsets; every PDF stays in
+    # the run's context, so they draw on ONE budget of the run.
+    serve(graph, dl, unsigned_pdf(), name=NAME)
+    first, second = tools(), tools()
+    assert gpdf.budget_of(first) is gpdf.budget_of(second) is gpdf.RUN_BUDGET
+    for _ in range(4):
+        assert isinstance(await first.files_read(Run("shared"), FILE_ID), ToolReturn)
+    for _ in range(2):
+        assert isinstance(await second.files_read(Run("shared"), FILE_ID), ToolReturn)
+    before = downloads(dl)
+    assert code(await second.files_read(Run("shared"), FILE_ID)) == "document_budget"
+    assert code(await first.files_read(Run("shared"), FILE_ID)) == "document_budget"
+    assert downloads(dl) == before
+    # Another run of either entry has its own.
+    assert isinstance(await second.files_read(Run("other"), FILE_ID), ToolReturn)
 
 
 async def test_nothing_of_the_pdf_is_logged(graph, dl, caplog):

@@ -306,7 +306,9 @@ def split_sharepoint_url(url: Any) -> tuple[str, str] | None:
     return netloc, _ascii_lower(path)
 
 
-def _extension(name: str) -> str:
+def file_extension(name: str) -> str:
+    """A file name's extension, lower-cased, with its dot (``.xlsx``); "" for
+    none (a leading dot is no extension)."""
     dot = name.rfind(".")
     return name[dot:].lower() if dot > 0 else ""
 
@@ -320,7 +322,7 @@ def check_file_name(value: Any, extension: str | None) -> str:
         raise ArgumentError("file_name", FILE_NAME_RULE)
     if value.endswith((".", " ")):
         raise ArgumentError("file_name", "must not end with a dot or a space")
-    if extension is not None and _extension(value) != extension.lower():
+    if extension is not None and file_extension(value) != extension.lower():
         raise ArgumentError("file_name", "must keep the file's extension")
     return value
 
@@ -469,7 +471,7 @@ __all__ = [
     "SITE_URL_RULE", "START_MAX", "SUMMARY_MAX", "TITLES", "UPLOAD", "UPLOAD_MAX_BYTES",
     "actions_for", "budget_error", "card", "check_chat_file_id", "check_file_name", "check_kind",
     "check_limit", "check_query", "check_search_text", "check_site_url", "check_start",
-    "error", "human_size",
+    "error", "file_extension", "human_size",
     "is_site_url", "page_error", "parse_file_id", "recheck", "site_allowed",
     "split_sharepoint_url", "ONEDRIVE_LABEL",
 ]

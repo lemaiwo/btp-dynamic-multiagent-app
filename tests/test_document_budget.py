@@ -147,6 +147,21 @@ def test_an_eviction_between_check_and_spend_does_not_reset_the_counters():
         budget.check("r1")
 
 
+def test_a_spend_counts_on_the_current_entry_before_an_older_held_one():
+    budget = RunDocumentBudget(max_documents=3)
+    read(budget, "r1")
+    read(budget, "r1")
+    current = budget._table["r1"]
+    # A held entry left from an earlier check (white box: not the table's):
+    # the spend must not count on it and lose the documents of the current.
+    budget._held["r1"] = db._Spent(used_at=current.used_at)
+    budget.spend("r1", 1, 1)
+    assert budget._table["r1"] is current and current.documents == 3
+    assert "r1" not in budget._held
+    with pytest.raises(BudgetExceeded):
+        budget.check("r1")
+
+
 def test_bad_counts_never_lower_what_was_spent():
     budget = RunDocumentBudget(max_pages=2, max_bytes=100)
     read(budget, "r", pages=2, size=100)

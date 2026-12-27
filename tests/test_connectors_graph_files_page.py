@@ -370,6 +370,40 @@ async def test_a_new_version_is_read_again(graph) -> None:
     assert len(graph.sent(PAGE_PATH)) == 2
 
 
+async def test_a_cache_hit_after_the_item_moved_outside_the_sites_is_refused(graph) -> None:
+    r = reader(sites=[SITE])
+    serve(graph)
+    assert "text" in await r.files_read_page(FILE_ID)
+    # The same version, now under another site: the site rule runs before
+    # the turn's cache is asked.
+    graph.on("GET", ITEM_PATH, item(web_url=f"{OTHER_SITE}/SitePages/{PAGE_NAME}"))
+    assert code(await r.files_read_page(FILE_ID)) == "site_not_allowed"
+    assert len(graph.sent(PAGE_PATH)) == 1
+
+
+async def test_a_refused_sign_in_propagates(graph) -> None:
+    # A 401 is the turn's sign_in_required (its guard), never a tool refusal.
+    from agents.oauth2 import OAuthAuthorizationRequired
+
+    graph.on("GET", ITEM_PATH, 401)
+    with pytest.raises(OAuthAuthorizationRequired):
+        await reader().files_read_page(FILE_ID)
+
+
+async def test_an_answer_over_the_result_cap_is_refused(graph, monkeypatch) -> None:
+    serve(graph)
+    monkeypatch.setattr(gf, "MAX_RESULT_CHARS", 50)
+    assert code(await reader().files_read_page(FILE_ID)) == "result_too_large"
+
+
+async def test_at_most_two_hundred_web_parts_are_read(graph) -> None:
+    parts = [text_part(f"<p>part-{n:03d}</p>") for n in range(gp.MAX_WEB_PARTS + 30)]
+    serve(graph, answer=page([parts], vertical=[image_part()]))
+    answer = await reader().files_read_page(FILE_ID)
+    assert "part-199" in answer["text"] and "part-200" not in answer["text"]
+    assert answer["skipped"] == 31
+
+
 # ---------------------------------------------------------------------------
 # The toolset, the stored history and the log
 # ---------------------------------------------------------------------------

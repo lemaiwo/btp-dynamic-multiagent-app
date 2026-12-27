@@ -125,9 +125,12 @@ class RunDocumentBudget:
         was pushed out meanwhile). :class:`BudgetExceeded`, and nothing
         counted, when it does not fit."""
         key, now = self._key(run_id), self._clock()
-        spent = self._held.pop(key, None)
+        held = self._held.pop(key, None)
+        # The table's entry when the run still has one (the current counts);
+        # the held one only when the table lost it since the check.
+        spent = self._table.get(key)
         if spent is None:
-            spent = self._table.get(key)
+            spent = held
         if spent is None or now - spent.used_at > self.idle_seconds:
             spent = _Spent()
         self._keep(key, spent, now)

@@ -79,7 +79,7 @@ ID_RE = re.compile(r"[A-Za-z0-9_=+/-]{1,512}")
 # percent-encoded), a literal query, a media type.
 _PUT_PATH_RE = re.compile(r"/(?!/)[A-Za-z0-9_.~!*'()@:,;=+$%/-]{1,2048}")
 _PUT_QUERY_RE = re.compile(r"[A-Za-z0-9@._~$=&:-]{1,256}")
-_MEDIA_TYPE_RE = re.compile(
+MEDIA_TYPE_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}/[A-Za-z0-9][A-Za-z0-9!#$&^_.+-]{0,126}")
 NEXT_LINK_MAX = 4096
 
@@ -334,7 +334,7 @@ class GraphClient:
             raise ValueError("put_content: path must be a Graph path without a query")
         if not isinstance(query, str) or not _PUT_QUERY_RE.fullmatch(query):
             raise ValueError("put_content: query must be a literal query string")
-        if not isinstance(media_type, str) or not _MEDIA_TYPE_RE.fullmatch(media_type):
+        if not isinstance(media_type, str) or not MEDIA_TYPE_RE.fullmatch(media_type):
             raise ValueError("put_content: media_type must be a media type")
         return await self._send_once("PUT", f"{path}?{query}", content=bytes(data),
                                      headers={"Content-Type": media_type},
@@ -442,7 +442,8 @@ async def _read_capped(response: httpx.Response, status: int) -> Any:
 
 
 __all__ = [
-    "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "NEXT_LINK_MAX",
+    "GRAPH_BASE", "GraphClient", "GraphError", "ID_RE", "MAX_BYTES", "MEDIA_TYPE_RE",
+    "NEXT_LINK_MAX",
     "PRE_SEND_TIMEOUT_SECONDS", "READ_RETRIES", "SignedInAuth", "TIMEOUT_SECONDS",
     "account_label", "is_id", "is_next_link", "lacks_write_consent", "outcome_of", "segment",
     "status_code",

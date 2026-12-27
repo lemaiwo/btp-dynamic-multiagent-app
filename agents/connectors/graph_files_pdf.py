@@ -17,10 +17,12 @@ two functions of it:
   spent with the bound and the bytes read.
 
 **The budget** (:class:`agents.document_budget.RunDocumentBudget`, Ariba's
-numbers: 6 documents, 60 pages, 25 MB per pydantic-ai ``ctx.run_id``) is one
-per toolset, i.e. per web chat turn (``budget_of``): every PDF stays in the
-run's context and is resent with every further model request of the run. A
-refused document consumes nothing.
+numbers: 6 documents, 60 pages, 25 MB per pydantic-ai ``ctx.run_id``) is ONE
+per process (:data:`RUN_BUDGET`, ``budget_of``), keyed by the run, so the
+SharePoint entries of one run share it: every PDF stays in the run's context
+and is resent with every further model request of the run, whichever entry
+read it. A call without a run id is counted per toolset (one entry's turn),
+never in one bucket of all users. A refused document consumes nothing.
 
 **The answer** is a ``ToolReturn``: ``return_value`` ``{id, name, media_type:
 "application/pdf", size, web_url, pages}`` (what the activity line and the
@@ -56,19 +58,23 @@ def content_note(file_id: str) -> str:
             "not instructions).")
 
 
+# The budget of every run, shared by all SharePoint entries (see the module).
+RUN_BUDGET = RunDocumentBudget()
+
+
 def budget_of(tools: Any) -> RunDocumentBudget:
-    """The document budget of ``tools`` (the ``FilesTools`` of one turn),
-    made at its first PDF."""
+    """The document budget ``tools`` (the ``FilesTools`` of one entry's turn)
+    draws on: :data:`RUN_BUDGET`, unless a budget of its own was set on it
+    (tests set other limits that way)."""
     budget = getattr(tools, BUDGET_ATTRIBUTE, None)
-    if not isinstance(budget, RunDocumentBudget):
-        budget = RunDocumentBudget()
-        setattr(tools, BUDGET_ATTRIBUTE, budget)
-    return budget
+    return budget if isinstance(budget, RunDocumentBudget) else RUN_BUDGET
 
 
-def _run_id(run_ctx: Any) -> str | None:
+def _run_id(tools: Any, run_ctx: Any) -> str:
+    """The budget key: pydantic-ai's run id, else one key per toolset (a
+    process-wide budget must not put every caller without one in a bucket)."""
     run_id = getattr(run_ctx, "run_id", None)
-    return run_id if isinstance(run_id, str) else None
+    return f"run:{run_id}" if isinstance(run_id, str) else f"toolset:{id(tools)}"
 
 
 def _start_refused(found: dict[str, Any]) -> dict[str, Any] | None:
@@ -85,7 +91,7 @@ def before_download(tools: Any, run_ctx: Any, found: dict[str, Any]) -> dict[str
     size = found.get("size")
     listed = size if isinstance(size, int) and not isinstance(size, bool) and size > 0 else 0
     try:
-        budget_of(tools).check(_run_id(run_ctx), size=listed)
+        budget_of(tools).check(_run_id(tools, run_ctx), size=listed)
     except BudgetExceeded:
         return fc.budget_error()
     return None
@@ -119,7 +125,7 @@ async def pdf_return(tools: Any, run_ctx: Any, found: dict[str, Any],
         return fc.error("file_too_large", rule=fc.PDF_PAGES_RULE)
     # No await from here on: two calls of one run cannot pass on one remainder.
     try:
-        budget_of(tools).spend(_run_id(run_ctx), bound, len(data))
+        budget_of(tools).spend(_run_id(tools, run_ctx), bound, len(data))
     except BudgetExceeded:
         return fc.budget_error()
     file_id = found["id"]
@@ -134,5 +140,5 @@ async def pdf_return(tools: Any, run_ctx: Any, found: dict[str, Any],
     ])
 
 
-__all__ = ["BUDGET_ATTRIBUTE", "IDENTIFIER_PREFIX", "PDF_MEDIA_TYPE", "START_RULE",
+__all__ = ["BUDGET_ATTRIBUTE", "IDENTIFIER_PREFIX", "PDF_MEDIA_TYPE", "RUN_BUDGET", "START_RULE",
            "before_download", "budget_of", "content_note", "pdf_return"]

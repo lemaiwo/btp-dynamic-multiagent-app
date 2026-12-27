@@ -20,8 +20,12 @@ already a scope of the entry):
 **The text** is the page title, then the ``innerHtml`` of every text web part
 in layout order (each horizontal section's columns from left to right, then
 the vertical section), each through ``html_text`` (scripts and styles are no
-text) in ONE worker thread; every other web part (images, lists, embeds) is
-skipped and counted in ``skipped``, nothing of it passed on. A layout of
+text) in ONE worker thread, at most :data:`MAX_WEB_PARTS` of them; every other
+web part (images, lists, embeds, text parts past the cap) is skipped and
+counted in ``skipped``, nothing of it passed on. (``GraphClient.read`` caps
+the page answer at ``graph_http.MAX_BYTES`` before any of this.) An answer
+over ``graph_files.MAX_RESULT_CHARS`` is ``result_too_large``, as for
+``files_read``. A layout of
 another shape is ``unsupported_type``. The text is filtered by character like
 a file's, cut at ``uploads.MAX_TEXT_CHARS`` (``cut``) and answered in parts of
 ``files_contract.READ_PART`` from ``start``. The texts of at most
@@ -50,6 +54,8 @@ from agents.connectors.html_text import html_text
 from agents.webchat import uploads
 
 PAGE_CACHE = 3
+# Text web parts read per page; the rest are counted in ``skipped``.
+MAX_WEB_PARTS = 200
 ITEM_FIELDS = "id,name,webUrl,eTag,sharepointIds"
 PAGE_FIELDS = "id,title,webUrl"
 START_RULE = "must be below text_chars"
@@ -141,10 +147,12 @@ class PageReader:
         if start and start >= len(text):
             return fc.error("invalid_argument", argument="start", rule=START_RULE)
         end = start + fc.READ_PART
-        return {"id": file_id, "title": read["title"], "web_url": read["web_url"],
-                "text": text[start:end], "text_chars": len(text), "start": start,
-                "next_start": end if end < len(text) else None, "cut": read["cut"],
-                "skipped": read["skipped"]}
+        result = {"id": file_id, "title": read["title"], "web_url": read["web_url"],
+                  "text": text[start:end], "text_chars": len(text), "start": start,
+                  "next_start": end if end < len(text) else None, "cut": read["cut"],
+                  "skipped": read["skipped"]}
+        # The same cap as files_read: an answer too large is refused, not cut.
+        return fc.error("result_too_large") if gf._too_large(result) else result
 
     async def _read(self, drive: str, item: str) -> dict[str, Any]:
         """``{title, web_url, text, cut, skipped}`` of the page, or a refusal."""
@@ -185,8 +193,8 @@ class PageReader:
             parts = _web_parts(data.get("canvasLayout"))
         except _Unreadable:
             return fc.error("unsupported_type")
-        markups = [p["innerHtml"] for p in parts if _is_text_part(p)]
-        title = gf._one_line(data.get("title")) or gf._one_line(name[:-len(".aspx")])
+        markups = [p["innerHtml"] for p in parts if _is_text_part(p)][:MAX_WEB_PARTS]
+        title = gf.one_line(data.get("title")) or gf.one_line(name[:-len(".aspx")])
         text, cut = await asyncio.to_thread(_page_text, title, markups)
         read = {"title": title, "web_url": gf.web_url(raw_web), "text": text, "cut": cut,
                 "skipped": len(parts) - len(markups)}
@@ -204,5 +212,5 @@ def page_tool(files: gf.FilesTools) -> Tool:
                 description=DESCRIPTION + " " + fc.DATA_NOTE)
 
 
-__all__ = ["DESCRIPTION", "ITEM_FIELDS", "PAGE_CACHE", "PAGE_FIELDS", "PageReader",
+__all__ = ["DESCRIPTION", "ITEM_FIELDS", "MAX_WEB_PARTS", "PAGE_CACHE", "PAGE_FIELDS", "PageReader",
            "page_tool"]

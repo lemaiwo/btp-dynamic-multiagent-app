@@ -58,7 +58,7 @@ from agents.connectors import confirmations as cf
 from agents.connectors import files_contract as fc
 from agents.connectors import graph_files as gf
 from agents.connectors.graph_http import (
-    _MEDIA_TYPE_RE,
+    MEDIA_TYPE_RE,
     GraphClient,
     GraphError,
     account_label,
@@ -125,12 +125,12 @@ def folder_path(node: dict[str, Any]) -> str:
         full = unquote(path.split("root:", 1)[1]).rstrip("/") + "/" + name
     else:
         full = name
-    return gf._one_line(full, PATH_MAX)
+    return gf.one_line(full, PATH_MAX)
 
 
 def _media_type(value: Any) -> str:
     """The chat file's media type when ``put_content`` takes it as a header."""
-    return value if isinstance(value, str) and _MEDIA_TYPE_RE.fullmatch(value) else (
+    return value if isinstance(value, str) and MEDIA_TYPE_RE.fullmatch(value) else (
         FALLBACK_MEDIA_TYPE)
 
 
@@ -165,7 +165,7 @@ async def propose_upload(tools: Any, chat_file_id: Any, folder_id: Any,
     stored_name = row.name if isinstance(row.name, str) else ""
     try:
         name = fc.check_file_name(stored_name if file_name is None else file_name,
-                                  fc._extension(stored_name))
+                                  fc.file_extension(stored_name))
     except fc.ArgumentError as exc:
         return exc.as_error()
     try:
@@ -186,7 +186,7 @@ async def propose_upload(tools: Any, chat_file_id: Any, folder_id: Any,
         "chat_file_id": fid, "file_name": name, "size": len(data),
         "media_type": _media_type(row.media_type),
         "sha256": hashlib.sha256(data).hexdigest(), "drive_id": drive, "folder_id": item,
-        "folder_name": gf._one_line(node.get("name")), "folder_path": folder_path(node),
+        "folder_name": gf.one_line(node.get("name")), "folder_path": folder_path(node),
         "site_url": site_url,
     }
     return await cf.propose(ctx.propose, connector_id=ctx.connector_id, action=fc.UPLOAD,

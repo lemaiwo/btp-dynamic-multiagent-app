@@ -85,7 +85,7 @@ SUCCESS = {tc.POST: "posted", tc.REPLY: "posted", tc.SEND_CHAT: "sent"}
 
 
 def _seg(value: str) -> str:
-    return gt._segment(value)
+    return gt.path_segment(value)
 
 
 def card_created(value: Any) -> str:

@@ -36,14 +36,15 @@ rule, refusal texts, activity lines).
   :data:`TEXT_CACHE` files are kept per turn (keyed by drive, item and eTag),
   so the next part does not download again.
 
-**Seams.** A PDF goes to ``agents.connectors.graph_files_pdf`` (Task 7),
-imported at the call: ``before_download(tools, run_ctx, found)`` when the
+**Seams.** A PDF goes to ``agents.connectors.graph_files_pdf``, imported at
+the call: ``before_download(tools, run_ctx, found)`` when the
 module has it (a refusal dict, or ``None``; may be async) for a ``.pdf`` name
 before anything is downloaded, then ``await pdf_return(tools, run_ctx, found,
 data)`` whose answer is returned as is. ``found`` is ``{id, drive, item,
 name, size, web_url, start}``. Without that module a PDF is
-``unsupported_type``. ``files_read_page`` (Task 8) and ``files_upload``
-(Task 9) register in :func:`toolset_for`.
+``unsupported_type``. ``files_read_page`` (``graph_files_page``) and
+``files_upload`` (``graph_files_upload``, only with ``allow_upload``) register
+in :func:`toolset_for`.
 
 Everything a file, a site or Graph holds is data: names, summaries and text
 reach the model only through ``bitbucket_tools._shown_text`` and every tool
@@ -119,7 +120,9 @@ def compound(drive: Any, item: Any) -> str | None:
     return value if fc.FILE_ID_RE.fullmatch(value) else None
 
 
-def _one_line(value: Any, limit: int = NAME_MAX) -> str:
+def one_line(value: Any, limit: int = NAME_MAX) -> str:
+    """Text from Graph on one line (whitespace folded), filtered by character
+    and cut to ``limit`` (``bitbucket_tools._shown_text``)."""
     return _shown_text(" ".join(value.split()) if isinstance(value, str) else "", limit)
 
 
@@ -156,7 +159,7 @@ def site_of(value: Any) -> str | None:
 def _modified_by(node: dict[str, Any]) -> str:
     by = node.get("lastModifiedBy")
     user = by.get("user") if isinstance(by, dict) else None
-    return _one_line(user.get("displayName") if isinstance(user, dict) else None)
+    return one_line(user.get("displayName") if isinstance(user, dict) else None)
 
 
 def _drive_of(node: dict[str, Any]) -> Any:
@@ -179,11 +182,6 @@ def kind_of(node: dict[str, Any]) -> str:
     return "file"
 
 
-def _extension(name: str) -> str:
-    dot = name.rfind(".")
-    return name[dot:].lower() if dot > 0 else ""
-
-
 def site_path(site: str) -> str | None:
     """The Graph path of a site URL of the config's form: ``/sites/{host}``
     or ``/sites/{host}:/sites/{name}``."""
@@ -201,7 +199,7 @@ def _clean_summaries(values: list[Any]) -> list[str]:
     out = []
     for value in values:
         text = html_text(value, 10_000) if isinstance(value, str) and value else ""
-        out.append(_one_line(text, fc.SUMMARY_MAX))
+        out.append(one_line(text, fc.SUMMARY_MAX))
     return out
 
 
@@ -240,7 +238,8 @@ def _extract(name: str, data: bytes) -> tuple[str, str, bool]:
 
 
 def _pdf_module() -> Any:
-    """``graph_files_pdf`` (Task 7) or ``None`` while it does not exist."""
+    """``graph_files_pdf``, or ``None`` when it cannot be imported (a PDF is
+    then ``unsupported_type``)."""
     try:
         return importlib.import_module(PDF_MODULE)
     except ModuleNotFoundError as exc:
@@ -340,7 +339,7 @@ class FilesTools:
                     kind == "pages" and found_kind != "page"):
                 continue
             results.append({
-                "id": file_id, "kind": found_kind, "name": _one_line(node.get("name")),
+                "id": file_id, "kind": found_kind, "name": one_line(node.get("name")),
                 "site": site_of(raw_web), "web_url": web_url(raw_web),
                 "modified": _time(node.get("lastModifiedDateTime")),
                 "modified_by": _modified_by(node), "size": _size(node.get("size")),
@@ -375,7 +374,7 @@ class FilesTools:
                         unreadable += 1
                         continue
                     return fc.error(exc.code)
-                name = _one_line(data.get("displayName"))
+                name = one_line(data.get("displayName"))
                 if needle and needle not in name.casefold() and needle not in site.casefold():
                     continue
                 out.append({"site": site, "name": name})
@@ -391,7 +390,7 @@ class FilesTools:
                 if not fc.is_site_url(url):
                     unreadable += 1
                     continue
-                out.append({"site": url, "name": _one_line(node.get("displayName"))})
+                out.append({"site": url, "name": one_line(node.get("displayName"))})
         result = {"sites": out[:limit], "unreadable": unreadable}
         return fc.error("result_too_large") if _too_large(result) else result
 
@@ -443,7 +442,7 @@ class FilesTools:
             folder_id_out = compound(folder_drive, node.get("id"))
             if folder_id_out is None:
                 return fc.error("provider_error")
-            folder = {"id": folder_id_out, "name": _one_line(node.get("name")),
+            folder = {"id": folder_id_out, "name": one_line(node.get("name")),
                       "web_url": web_url(node.get("webUrl"))}
             folder_item = folder_id_out.split(":", 1)[1]
             try:
@@ -460,7 +459,7 @@ class FilesTools:
             child_id = compound(_drive_of(node) or folder_drive, node.get("id"))
             if child_id is None or not fc.site_allowed(node.get("webUrl"), sites):
                 continue
-            items.append({"id": child_id, "name": _one_line(node.get("name")),
+            items.append({"id": child_id, "name": one_line(node.get("name")),
                           "kind": kind_of(node), "size": _size(node.get("size")),
                           "modified": _time(node.get("lastModifiedDateTime")),
                           "modified_by": _modified_by(node),
@@ -510,10 +509,10 @@ class FilesTools:
         size = _size(node.get("size"))
         if size is not None and size > fc.READ_MAX_BYTES:
             return fc.error("file_too_large")
-        extension = _extension(name)
+        extension = fc.file_extension(name)
         if extension not in READABLE_EXTENSIONS:
             return fc.error("unsupported_type")
-        found = {"id": file_id, "drive": drive, "item": item, "name": _one_line(name),
+        found = {"id": file_id, "drive": drive, "item": item, "name": one_line(name),
                  "size": size, "web_url": web_url(raw_web), "start": start}
         etag = node.get("eTag")
         key = (drive, item, etag) if isinstance(etag, str) and etag else None
@@ -579,8 +578,10 @@ _DESCRIPTIONS = {
                      "null, reads the next page with the same site or folder_id."),
     fc.READ: ("Read a Word, Excel or text file by its id as text, in parts of 20,000 "
               "characters from start (next_start: the start of the next part, null at the "
-              "end; cut: the file holds more text than is passed on). Pages, images, "
-              "presentations and other types cannot be read here."),
+              "end; cut: the file holds more text than is passed on). A PDF of at most 20 "
+              "pages is handed to you whole (start must be 0; at most 6 documents per run). "
+              "Pages (use files_read_page), images, presentations and other types cannot be "
+              "read here."),
 }
 
 
@@ -595,7 +596,6 @@ def toolset_for(client: GraphClient, ctx: Any) -> FunctionToolset:
              _tool(files.files_list_sites, fc.LIST_SITES),
              _tool(files.files_list_folder, fc.LIST_FOLDER),
              _tool(files.files_read, fc.READ, takes_ctx=True)]
-    # Task 8 registers files_read_page here; Task 9 files_upload (allow_upload).
     tools.append(importlib.import_module("agents.connectors.graph_files_page").page_tool(files))
     tools += importlib.import_module("agents.connectors.graph_files_upload").tools_for(files)
     return FunctionToolset(tools)
@@ -610,5 +610,6 @@ def build_toolset(ctx: Any) -> FunctionToolset:
 
 
 __all__ = ["Cursors", "FilesTools", "MAX_CURSORS", "READABLE_EXTENSIONS", "TEXT_CACHE",
-           "build_toolset", "compound", "item_path", "kind_of", "site_of", "site_path",
+           "build_toolset", "compound", "item_path", "kind_of", "one_line", "site_of",
+           "site_path",
            "toolset_for", "web_url"]

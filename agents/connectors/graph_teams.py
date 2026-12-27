@@ -88,7 +88,7 @@ def _time(value: Any) -> str | None:
     return value if isinstance(value, str) and _ISO.fullmatch(value) else None
 
 
-def _segment(value: str) -> str:
+def path_segment(value: str) -> str:
     """An id already checked by the contract, as ONE path segment."""
     return quote(value, safe="")
 
@@ -314,7 +314,7 @@ class TeamsTools:
         if self._pinned_out(team_id):
             return tc.error("team_not_allowed")
         try:
-            found, more = await self._all_pages(f"/teams/{_segment(team_id)}/channels",
+            found, more = await self._all_pages(f"/teams/{path_segment(team_id)}/channels",
                                                 {"$select": CHANNEL_FIELDS})
         except GraphError as exc:
             return tc.error(exc.code)
@@ -337,7 +337,7 @@ class TeamsTools:
             return exc.as_error()
         if self._pinned_out(team_id):
             return tc.error("team_not_allowed")
-        path = f"/teams/{_segment(team_id)}/channels/{_segment(channel_id)}/messages"
+        path = f"/teams/{path_segment(team_id)}/channels/{path_segment(channel_id)}/messages"
         return await self._messages((tc.READ_CHANNEL, team_id, channel_id), path, limit, cursor)
 
     async def teams_read_replies(self, team_id: str, channel_id: str, message_id: str,
@@ -353,8 +353,8 @@ class TeamsTools:
             return exc.as_error()
         if self._pinned_out(team_id):
             return tc.error("team_not_allowed")
-        path = (f"/teams/{_segment(team_id)}/channels/{_segment(channel_id)}"
-                f"/messages/{_segment(message_id)}/replies")
+        path = (f"/teams/{path_segment(team_id)}/channels/{path_segment(channel_id)}"
+                f"/messages/{path_segment(message_id)}/replies")
         return await self._messages((tc.READ_REPLIES, team_id, channel_id, message_id),
                                     path, limit, cursor)
 
@@ -384,8 +384,8 @@ class TeamsTools:
             cursor = tc.check_cursor(cursor)
         except tc.ArgumentError as exc:
             return exc.as_error()
-        return await self._messages((tc.READ_CHAT, chat_id), f"/chats/{_segment(chat_id)}/messages",
-                                    limit, cursor)
+        return await self._messages((tc.READ_CHAT, chat_id),
+                                    f"/chats/{path_segment(chat_id)}/messages", limit, cursor)
 
 
 # ---------------------------------------------------------------------------
@@ -453,5 +453,5 @@ def build_toolset(ctx: Any) -> FunctionToolset:
 __all__ = [
     "Cursors", "DESCRIPTIONS", "MAX_CURSORS", "MAX_LIST_PAGES", "MAX_RESULT_CHARS",
     "TeamsTools", "build_toolset", "is_shown_message", "message_text", "message_view",
-    "read_tool_names", "sender_name", "shown", "toolset_for",
+    "path_segment", "read_tool_names", "sender_name", "shown", "toolset_for",
 ]
