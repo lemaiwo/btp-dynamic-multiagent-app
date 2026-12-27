@@ -545,6 +545,44 @@ async def test_stale_says_an_on_open_dashboard_needs_a_refresh(client, reader) -
     assert again["stale"] is True and again["snapshot"] is None
 
 
+UNREADABLE = "This dashboard cannot be shown in this version."
+
+
+@pytest.mark.parametrize("stored", [
+    '{"version": 3, "title": "Later", "widgets": []}',
+    "not json " + SECRET,
+    '{"version": 2, "title": 5, "widgets": []}',
+    "[]",
+])
+async def test_an_unreadable_stored_layout_is_422_never_500(client, reader, caplog, stored) -> None:
+    out = await saved(client)
+    other = await saved(client, title="Other")
+    async with SessionLocal() as s:
+        row = await s.get(ChatDashboard, out["id"])
+        row.layout_json = stored
+        await s.commit()
+    url = f"{URL}/{out['id']}"
+    refused(await client.get(url), 422, UNREADABLE)
+    stamp = (await client.get(URL)).json()
+    stamp = next(d["updated_at"] for d in stamp if d["id"] == out["id"])
+    for patch in ({"expected_updated_at": stamp, "title": "x"},
+                  {"expected_updated_at": stamp,
+                   "widgets": [{"id": w["id"], "hidden": True}
+                               for w in out["layout"]["widgets"]]}):
+        refused(await client.patch(url, json=patch), 422, UNREADABLE)
+    # Another user still gets the usual 404 first.
+    refused(await client.get(url, **as_user(BOB)), 404, NOT_FOUND)
+    # The list shows it from its row; the others are unaffected; it can be deleted.
+    listing = {d["id"]: d for d in (await client.get(URL)).json()}
+    assert listing[out["id"]]["title"] == "Q1 sales"
+    assert (await client.get(f"{URL}/{other['id']}")).status_code == 200
+    async with SessionLocal() as s:
+        assert (await s.get(ChatDashboard, out["id"])).revision == 1
+    assert (await client.delete(url)).status_code == 204
+    assert SECRET not in "\n".join(r.getMessage() for r in caplog.records
+                                   if not r.name.startswith(("aiosqlite", "sqlalchemy")))
+
+
 # ---------------------------------------------------------------------------
 # PATCH /{id}
 # ---------------------------------------------------------------------------

@@ -77,6 +77,7 @@ PROMPT_LENGTH = "refresh_prompt: must be 1 to 4,000 characters"
 PROMPT_CONTROL = ("refresh_prompt: control characters other than line feed and tab "
                   "are not allowed")
 STALE_RULE = "stale_after_minutes: must be a whole number from 5 to 10,080"
+UNREADABLE = "This dashboard cannot be shown in this version."
 
 
 def dashboards_enabled() -> bool:
@@ -292,12 +293,15 @@ async def _summary(row: Any, agents: _Agents) -> dict[str, Any]:
 
 
 def _layout(row: Any) -> dict[str, Any]:
+    """The stored layout for the page; 422 :data:`UNREADABLE` when its shell
+    is broken or of a later version (``read_layout`` refuses it), never a
+    500. The list does not read layouts, and a delete still works."""
     try:
         return dl.read_layout(row.layout_json)
     except (ValueError, RecursionError) as exc:
         logger.warning("dashboards: the stored layout of %s could not be read (%s)",
                        row.id, type(exc).__name__)
-        return {"version": dl.VERSION, "title": row.title, "widgets": []}
+        raise _refuse(UNREADABLE) from None
 
 
 async def _dashboard(db: Any, principal: str, row: Any, agents: _Agents) -> dict[str, Any]:
@@ -461,6 +465,7 @@ async def patch_dashboard(did: str, request: Request) -> dict[str, Any]:
         row = await ds.get_owned(db, principal, did)
     if row is None:
         raise _refuse(NOT_FOUND, 404)
+    _layout(row)  # a layout this version cannot read is not edited: 422
     if stamp_moved(row.updated_at, body.expected_updated_at):
         raise _refuse(CHANGED, 409)
     layout = _reordered(row, body.widgets) if "widgets" in sent else None
