@@ -153,6 +153,7 @@ from urllib.parse import parse_qs, quote, unquote, urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from webchat_fake_channels import ChannelFake  # noqa: E402
 from webchat_fake_connectors import ConnectorFake  # noqa: E402
+from webchat_fake_dashboards import DashboardFake  # noqa: E402
 from webchat_fake_memory import MemoryFake  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -1264,7 +1265,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json(200, {"principal": PRINCIPAL, "models": MODELS, "app_name": APP_NAME,
                                         "developer": DEVELOPER, "access_default": "basic", "tiers": list(TIERS),
                                         "routines": ROUTINES, "max_routines": 5, "approver": APPROVER,
-                                        "channels": CHANNELS_ON, "memory": MEMORY_ON, "connectors": CONNECTORS.on,
+                                        "channels": CHANNELS_ON, "memory": MEMORY_ON, "connectors": CONNECTORS.on, "dashboards": DASHBOARDS.on,
                                         "limits": {"max_file_bytes": MAX_FILE_BYTES, "max_files": MAX_FILES,
                                                    "media_types": MEDIA_TYPES}})
         if parts == ["catalog"] and method == "GET":
@@ -1424,6 +1425,8 @@ class Handler(BaseHTTPRequestHandler):
             return self.import_bundle()
         if parts[:1] == ["connectors"]:
             return CONNECTORS.handle_my(self, method, parts[1:])
+        if parts[:1] == ["dashboards"]:
+            return DASHBOARDS.handle(self, method, parts[1:])
         if parts[:1] == ["memory"]:
             if not MEMORY_ON:
                 return self.detail(404, "Not Found")
@@ -1940,6 +1943,7 @@ def memory_resolve(scope: str) -> tuple[str, str | None, bool, bool]:
 
 MEMORY = MemoryFake(resolve=memory_resolve)
 CONNECTORS = ConnectorFake(developer=DEVELOPER)
+DASHBOARDS = DashboardFake(store=STORE, admin_agents=ADMIN_AGENTS, developer=lambda: DEVELOPER)
 
 
 def make_channels() -> ChannelFake:
@@ -1948,7 +1952,7 @@ def make_channels() -> ChannelFake:
 
 
 def main(argv=None) -> int:
-    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER, CHANNELS_ON, CHANNELS, MEMORY_ON, CONNECTORS
+    global FAST, SLOW, DEVELOPER, ADMIN, ROUTINES, APPROVER, CHANNELS_ON, CHANNELS, MEMORY_ON, CONNECTORS, DASHBOARDS
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--port", type=int, default=7935)
     ap.add_argument("--host", default="127.0.0.1")
@@ -1961,6 +1965,7 @@ def main(argv=None) -> int:
     ap.add_argument("--no-channels", action="store_true", help="team channels off: /me says channels false, the routes answer 404")
     ap.add_argument("--no-memory", action="store_true", help="agent memory off: /me says memory false, the routes answer 404")
     ap.add_argument("--no-connectors", action="store_true", help="CHAT_CONNECTORS=0: /me says connectors false, the routes answer 404")
+    ap.add_argument("--no-dashboards", action="store_true", help="CHAT_DASHBOARDS=0: /me says dashboards false, the routes answer 404")
     args = ap.parse_args(argv)
     MEMORY_ON = not args.no_memory
     CHANNELS_ON = not args.no_channels
@@ -1974,6 +1979,7 @@ def main(argv=None) -> int:
         STORE.__init__()  # re-seed without the developer-only rows
     CHANNELS = make_channels()
     CONNECTORS = ConnectorFake(developer=DEVELOPER, on=not args.no_connectors)
+    DASHBOARDS = DashboardFake(store=STORE, admin_agents=ADMIN_AGENTS, developer=lambda: DEVELOPER, on=not args.no_dashboards)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
     print(f"webchat fake server on http://{args.host}:{args.port}/chat", flush=True)
