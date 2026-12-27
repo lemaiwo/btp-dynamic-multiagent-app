@@ -61,6 +61,10 @@ export async function runConnectorSections({ check, eq, dom }) {
     check('sharedNames: an entry named by slug matches too', eq(C.sharedNames({ ...list.items[0], shares_sign_in: ['calendar'] }, list.items), ['Calendar']));
     const q = C.disconnectText(list.items[1], list.items);
     check('disconnectText: names every connector of the sign-in and how to withdraw the permission', q.text.startsWith('Calendar and Work mail share one sign-in') && q.text.includes(C.TEXTS.revoke_hint) && !q.text.includes(C.TEXTS.mcp_shared_key));
+    const four = [{ id: 'a', name: 'Teams chats', shares_sign_in: ['b', 'c', 'd'] }, { id: 'b', name: 'Work files' },
+      { id: 'c', name: 'Work mail' }, { id: 'd', name: 'Work Teams' }];
+    check('disconnectText: four connectors of one sign-in read as one list', C.disconnectText(four[0], four).text
+      .startsWith('Teams chats, Work files, Work mail and Work Teams share one sign-in'));
     check('disconnectText: an mcp connector says admin agents on the same server lose the sign-in too', C.disconnectText({ ...list.items[2], type: 'mcp', shares_sign_in: [] }, []).text.includes(C.TEXTS.mcp_shared_key));
     check('signInPath encodes the id', C.signInPath('a/b') === '/chat/api/my/connectors/a%2Fb/sign-in');
     check('validateAgentConnectors: null (all) or at most 10 distinct ids',

@@ -167,7 +167,7 @@ export function sharesText(names) {
 export function disconnectText(item, items) {
   const others = sharedNames(item, items);
   const lines = [others.length
-    ? `${item.name} and ${others.join(', ')} share one sign-in: all of them are disconnected.`
+    ? `${[item.name, ...others].slice(0, -1).join(', ')} and ${others.at(-1)} share one sign-in: all of them are disconnected.`
     : `${item.name} is disconnected; your agents can no longer use it until you sign in again.`];
   lines.push('Requests waiting for your confirmation on these connectors expire.');
   if (item.type === 'mcp') lines.push(TEXTS.mcp_shared_key);
