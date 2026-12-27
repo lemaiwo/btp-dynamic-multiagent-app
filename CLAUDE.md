@@ -568,7 +568,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   members. An httpx error embeds the URL as sent, a destination's
   `URL.queries.*` included, which is why `str(e)` never leaves the log:
   `_resilient_tool_call`, the delegation tool's `_format_error` and both run
-  runners use it. A host with a port alone or a time (`10:25`) is not a URL
+  runners use it. A host with a port alone or a time (`10:25`) is not a URL,
+  and a Teams channel or chat id (`19:abc@thread.tacv2`, `@thread.v2`,
+  `@thread.skype`, `@unq.gbl.spaces`, ending the host) is not userinfo
+  (2.67.0); `user:pass@host` is still masked
 - `agents/validation_errors.py` — the answer to a refused request
   (`RequestValidationError`) on every route of the FastAPI app: 422 with
   `detail[]` of `loc`/`msg`/`type` only, never `input`/`ctx`/`url`
@@ -5423,7 +5426,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     landscape run on a HANA HDI registry ended `the dry run failed
     (NoSuchTableError)` at that read (fixed after 2.66.0: `migration._schema`
     reads `SELECT CURRENT_SCHEMA FROM DUMMY` and passes it to both inspector
-    calls; only the dry run inspects, `migrate_once` does not). Postgres has no
+    calls; only the dry run inspects, `migrate_once` does not). With that fix it
+    ran on a landscape on SAP HANA (an HDI registry, 2026-12-25): 0 connectors to
+    make, 1 personal agent of 1 user without a tool list; 2.66.0 was deployed
+    there the same day (HDI generation 22 deployed, the migration made 0
+    entries). Postgres has no
     such gap (with no schema its inspector filters on `pg_table_is_visible`,
     i.e. the `search_path`, which is `PG_SCHEMA` alone when that is set). A
     failure line names the step (`the dry run failed while reading the schema
@@ -5569,7 +5576,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (ids only in the id form, at most 200; since 2.67.0 `activity.ID_RE` admits
     `!`, so SharePoint drive ids `b!...` are kept), the arguments lose `dropped_args` (for
     mail and calendar: body, comment, query, addresses, subject, location,
-    attendees; for Teams and SharePoint: text, query, file_name; shown as `<n chars>`), a refusal is stored as its code and the
+    attendees; for Teams and SharePoint: text, query, file_name, and the `site`
+    URL argument of `files_list_folder`; shown as `<n chars>`), a refusal is stored as its code and the
     fixed text of `activity.ERROR_MESSAGES` (a code outside the type's list is
     `provider_error`), and `awaiting_confirmation` and error returns are kept
     (fixed texts); the previews of the tool cards and of run activity are the
@@ -5682,7 +5690,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `teams_read_channel(team_id, channel_id, limit=20, cursor=None)` and
     `teams_read_replies(..., message_id, ...)`; with `allow_chats`
     `teams_list_chats(limit, cursor)` (`$expand=members`: at most 10 names shown,
-    `members_count` 25 means "25 or more") and `teams_read_chat(chat_id, ...)`.
+    `members_count` 25 means "25 or more") and `teams_read_chat(chat_id, ...)`
+    (a `chat_id` ending in `@thread.tacv2`, any case, is a channel id and
+    `invalid_argument` for every chat tool, the proposal and the executor's
+    recheck included). A paged read over the result cap answers the hint "retry
+    with a smaller limit"; cursor numbers stop at `c9999`.
     `limit` 1..50; a message is `{id, from, created, text, reply_count?,
     attachments, importance}`, its text at most 4,000 characters (` …[cut]`),
     system and deleted messages skipped and counted in `skipped`; a `team_id`
@@ -5697,8 +5709,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     feed and tab only. The server reads what the card shows (team and channel
     names; the parent's sender, time as `card_time` and a one-line preview of 200;
     a chat's topic, type and up to 20 member names of at most 100 members read,
-    "100 or more" at the cap); a parent that is a system or deleted message is
-    `invalid_argument`. The executor (`lacks_write_consent`, `recheck` with the
+    "100 or more" at the cap, also for exactly 100); a parent that is a system or
+    deleted message is `invalid_argument`, a parent read that answers another id
+    (or none) `provider_error`. The executor (`lacks_write_consent`, `recheck` with the
     pins, then ONE `POST` of exactly `{"body": {"contentType": "text", "content":
     <stored text>}}`: plain text, no mention, markup or attachment) answers 201 as
     `posted` (channel) or `sent` (chat); a 4xx is not sent; a 5xx, 3xx, another
@@ -5706,8 +5719,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     idempotency key, so nothing is repeated.
     *`sharepoint`* tools: `files_search(query, kind="all"|"files"|"pages",
     limit=10)` (ONE `POST /search/query`, `entityTypes: ["driveItem"]`, with a
-    `sites` list the clause `(path:"<site>" OR ...)` appended to the query; summary
-    at most 300 characters), `files_list_sites(query="", limit=20)` (the pinned
+    `sites` list the query string `(<text>) (path:"<site>" OR ...)`; the text's
+    quotes and parentheses must be balanced, else `invalid_argument` "quotes and
+    parentheses must be balanced"; a hit without usable ids counts in
+    `unreadable`; summary at most 300 characters), `files_list_sites(query="", limit=20)` (the pinned
     sites read one by one, else `GET /sites?search=`; a site that cannot be read,
     or whose URL is not a pin form such as a OneDrive or subsite URL, counts in
     `unreadable`), `files_list_folder(site=None, folder_id=None, limit=50,
@@ -5720,7 +5735,12 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     its Graph `webUrl` (parsed raw: https, no userinfo or port, a `*.sharepoint.com`
     host equal to the pin's; only the path percent-decoded, a `.` / `..` segment,
     a backslash or a control character refused, ASCII letters folded) equals a pin
-    or starts with it plus `/` (a site and its subsites); applied to every search
+    or starts with it plus `/` (a site and its subsites). **A root-site pin**
+    (`https://<host>`) is the host's root site collection and its subsites only:
+    an item whose first path segment is `sites`, `teams` or `personal` (ASCII- and
+    case-folded, so a look-alike fails closed) is another site collection and
+    outside it (before 2.67.0's final fix a root pin allowed the whole host). The
+    rule is applied to every search
     hit (others counted in `filtered_out`), to a folder and its children, to the
     file read and to an upload's folder at the proposal, the click and right
     before the `PUT`. **The download rule** (`graph_files_download`): the item's
@@ -5754,7 +5774,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     25 MB, a table of at most 256 runs, an entry dropped an hour after its last
     use, checked before the download with the listed size and spent after the
     count, a refused document consumes nothing, an entry evicted between check and
-    spend put back; one budget per turn's toolset): past it `document_budget`
+    spend put back, a spend counting on the run's current entry before an older
+    held one; ONE process-wide budget (`graph_files_pdf.RUN_BUDGET`) per run,
+    shared by the SharePoint entries of that run, a call without a run id counted
+    per toolset): past it `document_budget`
     with the hint "report what you have, or ask in a new message". **Ariba keeps
     its own copy of the budget** (it ran on a landscape; moving it onto the module
     is a follow-up), so the two can drift. **Page text** (`graph_files_page`): the
@@ -5763,9 +5786,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     /sites/{siteId}/pages/{listItemUniqueId}/microsoft.graph.sitePage?$select=
     id,title,webUrl&$expand=canvasLayout` (v1.0, delegated `Sites.Read.All`, no
     admin consent, per Microsoft Learn); the text is the title plus every text web
-    part's `innerHtml` through `html_text` in layout order (other web parts
-    counted in `skipped`), cut and parted as a file, 3 page texts kept per turn; a
-    layout of another shape is `unsupported_type`. **The upload**
+    part's `innerHtml` through `html_text` in layout order, at most 200 (other
+    web parts, and text parts past 200, counted in `skipped`), cut and parted as a
+    file, an answer over the result cap `result_too_large`, 3 page texts kept per
+    turn; a layout of another shape is `unsupported_type`. **The upload**
     (`graph_files_upload`): `chat_file_id` must be a `chat_files` row of kind
     `generated` of this conversation and this user
     (`webchat.store.get_conversation_file`; anything else, the user's own uploads
@@ -5778,6 +5802,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (`""` for OneDrive, shown as "OneDrive"); never the bytes. The executor
     checks `Files.ReadWrite.All`, reads the chat file again (size and SHA-256 equal,
     else `file_unavailable`) and the folder again (`not_found` / `not_allowed`),
+    (the proposal judges the chat file's stored size before it copies the bytes;
+    `put_content` takes a `%` in the path only as a percent-escape and refuses
+    data over 250 MiB, Graph's simple-upload size, as its last guard)
     then sends ONE `PUT /drives/{d}/items/{folder}:/{name}:/content?@microsoft.graph.conflictBehavior=fail`
     (the query literal with an unencoded `@`: Graph's default for a `PUT` is to
     REPLACE, so the parameter is on every upload and a test asserts it): 201 is
@@ -5934,7 +5961,27 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     open while another tab disconnects, Gmail, `mcp` and `agent_tools` entries,
     personal agents with connectors, a token Graph refuses mid-turn
     (`sign_in_required`), the light-theme card at 390 px. **Teams and SharePoint
-    (2.67.0)**: [TASK 13: browser run result goes here]. **Not verified for Teams
+    (2.67.0)**, seen in a browser on the real backend with the Graph doubles
+    (`tests/e2e/connectors_stream_fakes_ms.py`): a mail, a Teams and a SharePoint
+    entry on one app registration, ONE sign-in for all three (the authorize scope
+    the union of the three); channel reads stored as the fixed lines only (no team,
+    channel, sender or message text in the stored rows); a channel post card that
+    posts exactly once (`contentType: text`; a second confirm 409); a declined chat
+    message card; a Word file read in two parts with one download, a 3-page PDF
+    handed to the model and not stored, a 25-page PDF `file_too_large`, a site page
+    read as text, a file on another site `site_not_allowed`, a search with hits
+    outside the site counted; an upload card that uploads once, then `name_taken`
+    for the same name (both `PUT`s with `conflictBehavior=fail`); a second Teams
+    entry without channel reads offering no channel-read, reply or post tools; the
+    cards at 390 px; Disconnect naming all entries of the sign-in; the sign-in
+    window timing out and a sign-in in another tab picked up. It found a wrong
+    list in the Disconnect question (fixed) and a channel id masked in the stored
+    argument preview (fixed in `agents/errors.py`). **Not exercised there**: the
+    UI5 admin Connectors area against the real backend, the refresh-token grant, a
+    token Graph refuses mid-turn, `lacks_write_consent`, Teams pins and
+    `team_not_allowed`, paging and cursors, `files_list_sites`, a page search, a
+    reply in the browser (a test covers it), `outcome_unknown` paths, the PDF run
+    budget, the light theme and keyboard-only use of the new cards. **Not verified for Teams
     and SharePoint** (no real tenant; every shape is the doubles' reading of the
     Graph reference): the Teams "protected API" status of delegated channel and
     chat reads (a tenant may refuse them until Microsoft approves the app); `$select`
@@ -5950,16 +5997,17 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     within a second may come back `throttled`, not retried); that a sign-in made
     before posting was switched on records a scope without `ChannelMessage.Send`;
     the `POST /search/query` answer shape and above all whether a hit's `resource`
-    always carries `parentReference.driveId` (a hit without it is dropped, so
-    every search could answer empty); pages recognised by the `.aspx` name only;
+    always carries `parentReference.driveId` (a hit without it is dropped and
+    counted in `unreadable`, so every search could answer empty); pages recognised by the `.aspx` name only;
     `@microsoft.graph.downloadUrl` returned through `$select`; the host of the
     download URL (not documented: the rule that it equals the item's `webUrl`
     host is a guess that fails closed as `provider_error`); an Office file whose
-    `webUrl` is not a path below its site (a `Doc.aspx?sourcedoc=` link) fails the
-    site compare closed; `GET /sites?search=`, a library root by site path, `$top`
+    `webUrl` is a `/_layouts/15/Doc.aspx?sourcedoc=` link is judged by the site
+    path in front of `/_layouts` (unverified that Graph writes it below the item's
+    own site: one written below the host's root would pass a root-site pin); `GET /sites?search=`, a library root by site path, `$top`
     and `$select` on children; drive ids with a literal `!` in a path; the KQL
-    `path:` clause (the site rule on every hit is the barrier, a query that
-    unbalances it can at worst make Graph answer 400); that a sitePage id is the
+    `path:` clause (the site rule on every hit is the barrier; the text goes in
+    its own parentheses and unbalanced quotes or parentheses are refused); that a sitePage id is the
     drive item's `sharepointIds.listItemUniqueId` (Microsoft Learn does not say;
     if not, every page read is `not_found`), that a page in a subsite is reached
     through the bare site-collection id, and which `@odata.type` a text web part
@@ -5984,12 +6032,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     every edit, the archive query, and Google's unbalanced-`q` answer; for `mcp`
     how the streamable-HTTP client wraps a 401 during `tools/call`, a real DCR
     registration, the BTP destination service (tests use
-    `LOCAL_DESTINATIONS_FILE`); the dry run on SAP HANA (an HDI container) is
-    not yet seen to succeed: its first landscape run failed at the schema read
-    (the inspector looked in the runtime user's schema), fixed by inspecting
-    CURRENT_SCHEMA and tested with a stand-in inspector only; on Postgres under
-    `PG_SCHEMA` it is unverified (tests cover SQLite); the opt-in Postgres and HANA
-    suites and the HDI deploy of generation 22 were not run. `mcp_type._call`
+    `LOCAL_DESTINATIONS_FILE`); the dry run on SAP HANA (an HDI container) ran
+    on a landscape after its schema-read fix (2026-12-25: 0 connectors to make)
+    and the HDI deploy of generation 22 ran there with 2.66.0 the same day; on
+    Postgres under `PG_SCHEMA` the dry run is unverified (tests cover SQLite); the
+    opt-in Postgres and HANA suites were not run. `mcp_type._call`
     reaches pydantic-ai 1.72's private `server._client`, and the split between
     `tool_error` and `provider_error` of a JSON-RPC refusal relies on its
     `ModelRetry.__context__`: re-check both at every pydantic-ai bump (the tests
@@ -8113,7 +8160,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   2.66.0 code as a never-started app bound to the registry service and run it there,
   or run it from a workstation with `DATABASE_URL`, see the connectors entry; the
   first landscape run of the copy, on a HANA HDI registry, failed at the schema read,
-  fixed after 2.66.0, see the connectors entry). Personal data: the users' enablement rows, their sign-in tokens and mail
+  fixed after 2.66.0; with the fix it ran there on 2026-12-25: 0 connectors to make,
+  1 personal agent of 1 user without a tool list, see the connectors entry). Personal data: the users' enablement rows, their sign-in tokens and mail
   address (`account_label`) and, in `chat_confirmations`, what was sent on their behalf
   (recipients, subject and body of a mail, a meeting's attendees and text, an MCP tool's
   arguments and result text): kept until the conversation is deleted (the
@@ -8127,11 +8175,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   back) and `tools_json` was never changed by the migration, so a personal agent that
   was not saved on 2.66.0 reads its old tool list again (2.66.0 stops reading
   `tools_json`, writes it NULL at a save of the agent and ignores the key; one saved
-  on 2.66.0 has no tool sources after a rollback until it is edited there); connector sign-in tokens stay as unused rows. Not run on a
-  landscape: nothing has run against a real MCP server, Microsoft tenant, Google account
-  or model; the opt-in Postgres and HANA suites and the HDI deploy of generation 22 were
-  not run; the dry run on HANA is not yet seen to succeed (its first run failed at the
-  schema read, since fixed) and on Postgres with `PG_SCHEMA` it was not run
+  on 2.66.0 has no tool sources after a rollback until it is edited there); connector sign-in tokens stay as unused rows. Deployed
+  to a landscape on 2026-12-25 (SAP HANA, HDI generation 22 deployed, the migration made
+  0 entries; the dry run there, after its schema-read fix, found 0 connectors to make and
+  1 personal agent of 1 user without a tool list); nothing has run against a real MCP
+  server or Microsoft tenant (Gmail ran there with a real account and model, see the
+  connectors entry); the opt-in Postgres and HANA suites were not run; the dry run on
+  Postgres with `PG_SCHEMA` was not run
   (a never-started copy of the app for the dry run needs a start command before
   `cf stage-package`, seen on a landscape 2026-12-25; see the connectors entry);
   2.67.0 adds the connector types `teams` and `sharepoint` (`agents/connectors/`
@@ -8147,7 +8197,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   chat message, or uploads a file an agent made in the conversation (never over
   an existing file), only after the user clicks a confirmation card; the web
   chat's Connectors page no longer keeps a stale "The sign-in did not finish"
-  after a sign-in that finished elsewhere. **No schema change** (HANA schema
+  after a sign-in that finished elsewhere. The final review's fixes: a SharePoint
+  root-site pin (`https://<host>`) reaches the root site collection and its
+  subsites only, never `/sites/`, `/teams/` or `/personal/`; a Teams channel id
+  (`...@thread.tacv2`) is refused as a `chat_id`; one PDF budget per run shared
+  by every SharePoint entry; a `site` URL argument is stored as its length only;
+  `agents/errors.mask_text` no longer masks a Teams channel or chat id as
+  userinfo. **No schema change** (HANA schema
   generation stays 22; the configuration and pins are in `connectors.config_json`)
   and **no new resource, scope, role, role collection, approuter route or
   environment variable**. An operator, per landscape and before enabling an

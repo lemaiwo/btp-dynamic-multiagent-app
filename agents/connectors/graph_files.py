@@ -46,6 +46,12 @@ name, size, web_url, start}``. Without that module a PDF is
 ``files_upload`` (``graph_files_upload``, only with ``allow_upload``) register
 in :func:`toolset_for`.
 
+**Not verified against a tenant**: the form of an Office document's
+``webUrl``. The site rule reads its path; a ``/_layouts/15/Doc.aspx?sourcedoc=``
+link is judged by the site path in front of ``/_layouts`` (the query is not
+part of the compare), and that Graph always writes such a link below the
+item's own site, never below the host's root, is assumed.
+
 Everything a file, a site or Graph holds is data: names, summaries and text
 reach the model only through ``bitbucket_tools._shown_text`` and every tool
 description ends with ``files_contract.DATA_NOTE``. Nothing of it, and never a

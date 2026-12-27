@@ -4,8 +4,9 @@
 // access, not your own account"), a Sign in button that opens the sign-in
 // window inside the click and re-reads the list every 2 s while it is open
 // (connectorSignin.js), the fixed notice before the first sign-in of a
-// connector that reads the user's content (mail, calendar, Teams, SharePoint), and Disconnect (asked first; it names every connector
-// of the same sign-in). Everything of the server is inserted as text.
+// connector that reads the user's content (mail, calendar, Teams,
+// SharePoint), and Disconnect (asked first; it names every connector of the
+// same sign-in). Everything of the server is inserted as text.
 
 import * as api from '../api.js';
 import {
