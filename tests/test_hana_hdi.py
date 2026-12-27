@@ -244,7 +244,7 @@ def test_generation_22_adds_the_connector_library():
     """Connector library (2.66.0): three new tables (the admin's catalogue,
     the users' enablement, the confirmations) and three nullable columns
     appended (HDI alters those tables in place); nothing undeployed."""
-    assert GEN == 22
+    assert GEN >= 22
     assert 22 in hana_hdi.load_history()
     connectors = _columns("connectors")
     for line in ("id NVARCHAR(36) NOT NULL", "slug NVARCHAR(32) NOT NULL",
@@ -267,6 +267,61 @@ def test_generation_22_adds_the_connector_library():
     assert _columns("chat_user_agents")[-2:] == ["connectors_json NCLOB", "PRIMARY KEY (id)"]
     assert _columns("orchestrator_config")[-2:] == [
         "connectors_migrated_at TIMESTAMP", "PRIMARY KEY (id)"]
+
+
+def test_generation_23_adds_the_two_dashboard_tables():
+    """Dashboards (2.68.0): two new tables, their three indexes and the
+    cascading key of a snapshot to its dashboard; nothing undeployed."""
+    assert GEN == 23
+    assert 23 in hana_hdi.load_history()
+    dashboards = _columns("chat_dashboards")
+    for line in ("id NVARCHAR(36) NOT NULL", "principal NVARCHAR(255) NOT NULL",
+                 "title NVARCHAR(120) NOT NULL", "description NVARCHAR(300)",
+                 "agent_ref NVARCHAR(80) NOT NULL",
+                 "access NVARCHAR(16) DEFAULT 'basic' NOT NULL", "template NVARCHAR(64)",
+                 "refresh_prompt NCLOB NOT NULL", "contract_json NCLOB NOT NULL",
+                 "layout_json NCLOB NOT NULL", "revision INTEGER DEFAULT '1' NOT NULL",
+                 "refresh_mode NVARCHAR(16) DEFAULT 'manual' NOT NULL",
+                 "stale_after_minutes INTEGER DEFAULT '60' NOT NULL",
+                 "source_conversation_id NVARCHAR(36)",
+                 "refresh_status NVARCHAR(16) DEFAULT 'idle' NOT NULL",
+                 "refresh_started_at TIMESTAMP", "last_refreshed_at TIMESTAMP",
+                 "last_refresh_status NVARCHAR(16) DEFAULT 'never' NOT NULL",
+                 "last_refresh_error NVARCHAR(64)",
+                 "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL",
+                 "updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL"):
+        assert line in dashboards, line
+    assert dashboards[-1] == "PRIMARY KEY (id)"
+    assert _columns("chat_dashboard_snapshots") == [
+        "id NVARCHAR(36) NOT NULL", "dashboard_id NVARCHAR(36) NOT NULL",
+        "created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL",
+        "data_json NCLOB NOT NULL", "model NVARCHAR(128)", "PRIMARY KEY (id)"]
+    assert FILES["src/ix_chat_dashboards_principal.hdbindex"] == (
+        "INDEX ix_chat_dashboards_principal ON chat_dashboards (principal)\n")
+    assert FILES["src/ix_chat_dashboard_snapshots_dashboard_id.hdbindex"] == (
+        "INDEX ix_chat_dashboard_snapshots_dashboard_id ON chat_dashboard_snapshots "
+        "(dashboard_id)\n")
+    assert FILES["src/ix_chat_dashboard_snapshots_created_at.hdbindex"] == (
+        "INDEX ix_chat_dashboard_snapshots_created_at ON chat_dashboard_snapshots "
+        "(created_at)\n")
+    constraints = [c for p, c in FILES.items()
+                   if p.endswith(".hdbconstraint") and " ON chat_dashboard_snapshots " in c]
+    assert constraints == [
+        "CONSTRAINT fk_chat_dashboard_snapshots_dashboard_id ON chat_dashboard_snapshots "
+        "FOREIGN KEY (dashboard_id) REFERENCES chat_dashboards (id) ON DELETE CASCADE\n"]
+
+
+def test_the_dashboard_artifacts_are_two_tables_three_indexes_one_key():
+    """Generation 23 only adds files (checked once against the pinned digest
+    of 22 when it was made; see the task report): these six."""
+    assert {p for p in FILES if "dashboard" in p} == {
+        "src/chat_dashboards.hdbtable", "src/chat_dashboard_snapshots.hdbtable",
+        "src/ix_chat_dashboards_principal.hdbindex",
+        "src/ix_chat_dashboard_snapshots_dashboard_id.hdbindex",
+        "src/ix_chat_dashboard_snapshots_created_at.hdbindex",
+        "src/fk_chat_dashboard_snapshots_dashboard_id.hdbconstraint",
+    }
+
 
 def test_a_unique_constraint_and_a_partial_index_are_plain_unique_indexes():
     assert FILES["src/uq_agent_configs_name.hdbindex"] == (
