@@ -93,6 +93,7 @@ _TEXTS = {
 # What PATCH may change; every other column is the store's or the refresh's.
 PATCHABLE = frozenset({"title", "description", "agent_ref", "access", "refresh_prompt",
                        "refresh_mode", "stale_after_minutes", "layout"})
+_COLUMN = {"contract": "contract_json", "layout": "layout_json"}
 _ID_RE = re.compile(r"[0-9a-f-]{1,36}")
 _NOT_ONE_LINE = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zl", "Zp"})
 
@@ -189,9 +190,6 @@ def _check(field: str, value: Any) -> Any:
     if field in ("contract", "layout"):
         return _json_object(value, field)
     raise _refuse("changes")
-
-
-_COLUMN = {"contract": "contract_json", "layout": "layout_json"}
 
 
 def _snapshot_text(data: Any) -> str:
@@ -375,13 +373,11 @@ async def claim_refresh(db: AsyncSession, principal: str, dashboard_id: Any, *,
     than :data:`STALE_LOCK_SECONDS` (a run that died), or it is idle with a
     stamp before ``now``.
 
-    Answers the claim stamp (aware UTC, what was written) to the claimer
-    whose UPDATE reached the row, else ``None``. The stamp is the claim's
-    identity: :func:`finish_ok` and :func:`finish_failed` match it, so a run
-    whose lock was taken over cannot finish the newer run. It is strictly
-    later than the stamp it replaces (a backward clock refuses the claim
-    until it passes the stored stamp), so no two claims of a row share one.
-    """
+    Answers the claim stamp (aware UTC, as written) to the claimer whose
+    UPDATE reached the row, else ``None``. It is the claim's identity, which
+    :func:`finish_ok` / :func:`finish_failed` match, so a run whose lock was
+    taken over cannot finish the newer run; strictly later than the stamp it
+    replaces (a backward clock refuses until it passes it)."""
     if not _id_ok(dashboard_id):
         return None
     now = _utc(now)

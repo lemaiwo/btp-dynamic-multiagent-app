@@ -1,0 +1,197 @@
+"""Which agents may refresh a saved dashboard (``agents/webchat/dashboard_rules.py``):
+a refresh runs unattended, so no agent that can write, send, approve or start
+background runs, on itself or on an agent it delegates to or consults.
+
+Run:  PYTHONUTF8=1 .venv/Scripts/python -m pytest tests/test_dashboard_rules.py -q
+"""
+
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from sqlalchemy import delete
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+from tests.testdb import use_test_database  # noqa: E402
+
+use_test_database()
+
+from agents.db import AgentConfig, ChatUserAgent, SessionLocal, init_db  # noqa: E402
+from agents.webchat import dashboard_rules as rules  # noqa: E402
+from agents.webchat.user_agents import RefTarget  # noqa: E402
+
+WRITES = "it can write, send or approve"
+BACKGROUND = "it starts background runs"
+
+
+def entry(url: str, **oauth) -> dict:
+    out = {"url": url, "auth_mode": "destination"}
+    if oauth:
+        out["oauth"] = {"destination": "D", **oauth}
+    return out
+
+
+@pytest.mark.parametrize("server, expected", [
+    (entry("builtin:git", allow_push=True), WRITES),
+    (entry("builtin:git", allow_pull_request=True), WRITES),
+    (entry("builtin:jira", allow_comment=True), WRITES),
+    (entry("builtin:bitbucket", allow_comment=True), WRITES),
+    (entry("builtin:bitbucket", allow_comment=True, allow_approve=True), WRITES),
+    (entry("Builtin:Bitbucket/", allow_approve="true"), WRITES),
+    (entry("builtin:sharepoint", allow_upload=True), WRITES),
+    (entry("builtin:odata", services=["s"], allow_write=True), WRITES),
+    (entry("BUILTIN:ODATA ", allow_write="yes"), WRITES),
+    (entry("builtin:outlook", allow_send=True), WRITES),
+    (entry("builtin:gmail", allow_send=True), WRITES),
+    (entry("builtin:teams", allow_send=True), WRITES),
+    (entry("builtin:slack", allow_send=True), WRITES),
+    (entry("builtin:smtp", allow_send=True), WRITES),
+    (entry("builtin:reconcile"), BACKGROUND),
+    ({"url": "builtin:reconcile", "auth_mode": "none"}, BACKGROUND),
+    (entry("builtin:hana", systems=[{"name": "a", "destination": "D"}], allow_select=True), None),
+    (entry("builtin:ariba"), None),
+    (entry("builtin:git", allow_push=False), None),
+    (entry("builtin:jira"), None),
+    (entry("builtin:odata", services=["s"]), None),
+    (entry("builtin:outlook", allow_send=False), None),
+    (entry("builtin:bitbucket", allow_approve=False), None),
+    (entry("builtin:sharepoint", upload_folder="F"), None),
+    ({"url": "https://mcp.example.com/mcp", "auth_mode": "jwt"}, None),
+    ({"url": "https://mcp.example.com/mcp", "auth_mode": "oauth2",
+      "oauth": {"allow_write": True}}, None),
+])
+def test_refresh_problem_per_entry(server, expected) -> None:
+    assert rules.refresh_problem([server]) == expected
+
+
+def test_refresh_problem_reads_every_entry_and_ignores_junk() -> None:
+    assert rules.refresh_problem(None) is None
+    assert rules.refresh_problem("x") is None
+    assert rules.refresh_problem(["x", {"url": None}, {}]) is None
+    servers = [entry("builtin:hana"), entry("builtin:jira", allow_comment=True)]
+    assert rules.refresh_problem(servers) == WRITES
+
+
+def test_the_rules_share_the_connector_constants() -> None:
+    from agents.connectors import config
+
+    for url in config.SENDING_URLS:
+        assert rules.refresh_problem([entry(url, allow_send=True)]) == WRITES
+    for url, switches in config.WRITE_SWITCHES.items():
+        for switch in switches:
+            assert rules.refresh_problem([entry(url, **{switch: True})]) == WRITES
+
+
+# --- agents and the agents they reach -------------------------------------------------
+
+def agent(name: str, *servers: dict, peers=()) -> AgentConfig:
+    primary = servers[0] if servers else {"url": "https://mcp.example.com/mcp",
+                                          "auth_mode": "none"}
+    return AgentConfig(
+        name=name, description="d", instructions="i",
+        mcp_url=primary["url"], auth_mode=primary["auth_mode"],
+        oauth_json=json.dumps(primary["oauth"]) if "oauth" in primary else None,
+        extra_servers_json=json.dumps(list(servers[1:])) if len(servers) > 1 else None,
+        peers_json=json.dumps(list(peers)))
+
+
+@pytest.fixture
+async def db():
+    await init_db()
+    async with SessionLocal() as s:
+        await s.execute(delete(ChatUserAgent))
+        await s.execute(delete(AgentConfig))
+        await s.commit()
+        yield s
+        await s.execute(delete(ChatUserAgent))
+        await s.execute(delete(AgentConfig))
+        await s.commit()
+
+
+async def add(s, *rows):
+    s.add_all(rows)
+    await s.commit()
+    return rows
+
+
+async def test_the_orchestrator_never_refreshes(db) -> None:
+    assert await rules.agent_problem(db, RefTarget("orchestrator", "Orchestrator")) == (
+        "it is the orchestrator")
+
+
+async def test_an_admin_agent_by_its_own_servers(db) -> None:
+    clean, writer, reader = await add(
+        db, agent("clean"),
+        agent("writer", {"url": "https://mcp.example.com/mcp", "auth_mode": "jwt"},
+              entry("builtin:odata", services=["s"], allow_write=True)),
+        agent("reader", entry("builtin:hana"), entry("builtin:ariba")))
+    assert await rules.agent_problem(db, RefTarget("admin", "clean", admin_row=clean)) is None
+    assert await rules.agent_problem(db, RefTarget("admin", "reader", admin_row=reader)) is None
+    assert await rules.agent_problem(db, RefTarget("admin", "writer", admin_row=writer)) == WRITES
+
+
+async def test_a_peer_two_levels_deep_with_a_write_switch(db) -> None:
+    front, *_ = await add(
+        db, agent("front", peers=["middle"]), agent("middle", peers=["back", "front"]),
+        agent("back", entry("builtin:git", allow_push=True)))
+    assert await rules.agent_problem(db, RefTarget("admin", "front", admin_row=front)) == (
+        "an agent it delegates to can write, send or approve")
+
+
+async def test_a_disabled_peer_counts_and_reconcile_on_a_peer_is_named(db) -> None:
+    front, peer = await add(db, agent("front2", peers=["recon"]),
+                            agent("recon", entry("builtin:reconcile")))
+    peer.enabled = False
+    await db.commit()
+    assert await rules.agent_problem(db, RefTarget("admin", "front2", admin_row=front)) == (
+        "an agent it delegates to starts background runs")
+
+
+async def test_a_peer_beyond_the_delegation_bound_is_not_reached(db) -> None:
+    depth = rules.MAX_PEER_DEPTH
+    chain = [agent(f"d{i}", peers=[f"d{i + 1}"]) for i in range(depth + 1)]
+    chain.append(agent(f"d{depth + 1}", entry("builtin:smtp", allow_send=True)))
+    await add(db, *chain)
+    assert await rules.agent_problem(db, RefTarget("admin", "d0", admin_row=chain[0])) is None
+    assert await rules.agent_problem(db, RefTarget("admin", "d1", admin_row=chain[1])) == (
+        "an agent it delegates to can write, send or approve")
+
+
+async def test_its_own_problem_wins_over_a_peers(db) -> None:
+    own, _ = await add(db, agent("own", entry("builtin:reconcile"), peers=["w"]),
+                       agent("w", entry("builtin:jira", allow_comment=True)))
+    assert await rules.agent_problem(db, RefTarget("admin", "own", admin_row=own)) == BACKGROUND
+
+
+def personal(name: str, consults: list[str]) -> ChatUserAgent:
+    return ChatUserAgent(principal="user@example.com", name=name, name_key=name.casefold(),
+                         instructions="i", consults_json=json.dumps(consults))
+
+
+async def test_a_personal_agent_by_the_agents_it_consults(db) -> None:
+    await add(db, agent("safe"), agent("unsafe", entry("builtin:sharepoint", allow_upload=True)),
+              agent("relay", peers=["unsafe"]))
+    mine_safe, mine_unsafe, mine_relay, mine_gone = await add(
+        db, personal("A", ["safe"]), personal("B", ["safe", "unsafe"]),
+        personal("C", ["relay"]), personal("D", ["nobody"]))
+    consults = "an agent it consults can write, send or approve"
+    assert await rules.agent_problem(db, RefTarget("mine", "A", user_row=mine_safe)) is None
+    assert await rules.agent_problem(db, RefTarget("mine", "B", user_row=mine_unsafe)) == consults
+    assert await rules.agent_problem(db, RefTarget("mine", "C", user_row=mine_relay)) == consults
+    assert await rules.agent_problem(db, RefTarget("mine", "D", user_row=mine_gone)) is None
+
+
+async def test_a_target_without_its_row_is_refused(db) -> None:
+    assert await rules.agent_problem(db, RefTarget("admin", "x")) == "it is no longer available"
+    assert await rules.agent_problem(db, RefTarget("mine", "x")) == "it is no longer available"
+    assert await rules.agent_problem(db, RefTarget("other", "x")) == "it is no longer available"
+
+
+def test_the_peer_bound_is_the_registrys() -> None:
+    from agents import registry
+
+    assert rules.MAX_PEER_DEPTH == registry.MAX_DELEGATION_DEPTH
