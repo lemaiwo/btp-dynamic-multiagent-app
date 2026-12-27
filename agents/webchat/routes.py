@@ -41,6 +41,7 @@ from agents.webchat import (
     uploads,
     user_agents,
 )
+from agents.webchat.dashboard_routes import dashboards_enabled
 from agents.webchat.routines import MAX_ROUTINES, routines_enabled
 
 logger = logging.getLogger(__name__)
@@ -167,6 +168,8 @@ async def me() -> dict[str, Any]:
         "memory": memory_store.memory_enabled_feature(),
         # The connector library (agents/connectors/user_routes.py).
         "connectors": connector_signin.connectors_enabled(),
+        # Saved dashboards (agents/webchat/dashboard_routes.py).
+        "dashboards": dashboards_enabled(),
     }
 
 

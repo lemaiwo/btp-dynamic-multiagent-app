@@ -32,6 +32,7 @@ from agents.auth import require_user
 from agents.db import SessionLocal, SkillConfig
 from agents.multipart_form import FormRefused, FormSpec, read_multipart
 from agents.webchat import (
+    dashboard_routes,
     memory_routes,
     memory_store,
     my_draft,
@@ -409,3 +410,6 @@ router.include_router(routine_routes.router)
 
 # Agent memory (``memory_routes``: ``/chat/api/my/memory``)
 router.include_router(memory_routes.router)
+
+# Saved dashboards (``dashboard_routes``: ``/chat/api/my/dashboards``)
+router.include_router(dashboard_routes.router)
