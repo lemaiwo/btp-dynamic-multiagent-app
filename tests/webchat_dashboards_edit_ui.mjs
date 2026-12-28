@@ -294,6 +294,21 @@ export async function runDashboardEditSections({ check, eq }) {
     await tick();
     check('save: the orchestrator conversation: no agent prefilled', lastDialog('dash-save').querySelector('.dash-f-agent').value === '');
     lastDialog('dash-save').close();
+    check('save: a request that stands alone has no note', !dlg.querySelector('.dash-f-prompt-note'));
+    const back = conversation({ id: 'c4' });
+    back.messages = back.messages.map((m) => (m.id === 'u1' ? { ...m, content: 'create me a dashboard for it' } : m));
+    v.setConversation(back);
+    v.open('file:f9');
+    await tick();
+    v.el.querySelector('.viewer-save-dashboard').click();
+    await tick();
+    const backDlg = lastDialog('dash-save');
+    check('save: a message that points back is not filled in, and the dialog says why',
+      backDlg.querySelector('.dash-f-prompt').value === '' && backDlg.querySelector('.dash-f-prompt-note')?.textContent === D.TEXTS.save_prompt_note);
+    backDlg.close();
+    v.setConversation(conversation({ id: 'c3', agent_ref: null }));
+    v.open('file:f9');
+    await tick();
     api.dashboardAgents = () => Promise.resolve([]);
     v.el.querySelector('.viewer-save-dashboard').click();
     await tick();

@@ -213,6 +213,11 @@ export async function runDashboardSections({ check, eq }) {
     const cut = D.refreshPromptFrom([{ role: 'user', content: emoji.repeat(4100) }, { role: 'assistant', parts: [{ type: 'file', file_id: 'f' }] }], 'f');
     check('cut at 4,000 code points, never inside a pair', [...cut].length === 4000 && cut.length === 8000);
     check('not a list: nothing', D.refreshPromptFrom(null, 'f') === '');
+    check('refersBack: a short or blank message', D.refersBack('') && D.refersBack('  ') && D.refersBack('make a dashboard') && D.refersBack(null));
+    check('refersBack: a message that points back', D.refersBack('create me a dashboard for it') && D.refersBack('Please put them in a chart for me')
+      && D.refersBack('now make a nice dashboard of that') && D.refersBack('Can you chart those, per month please?') && D.refersBack('Make a dashboard of the list above'));
+    check('refersBack: a full request stands alone', !D.refersBack('Show the team workload this week') && !D.refersBack('Show our BTP spend per month')
+      && !D.refersBack('List the mails that are unread in my inbox today') && !D.refersBack('Summarise those open orders by customer'));
   }
 
   console.log('\n== dashboards: api calls ==');

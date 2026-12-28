@@ -6527,7 +6527,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   chat conversation carries, never a channel's file or an upload: title, agent
   from `GET .../agents` (the conversation's when offered, else the user picks),
   the refresh request prefilled with the user message before the answer cut at
-  4,000 code points, the mode and the minutes; the server's text of a 404, 409,
+  4,000 code points (left empty, with the note `save_prompt_note`, when that
+  message is under 5 words or points back to the conversation: `refersBack`
+  in `dashboards.js`, a guess; a refresh does not see the conversation), the mode and the minutes; the server's text of a 404, 409,
   413 or 422 in the error line; a toast with "Open" on 201),
   `render/dashboardEdit.js` (title, description, agent (the current one kept,
   marked "(no longer available)", when it is no longer offered), request, mode,

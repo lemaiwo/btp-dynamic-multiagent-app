@@ -59,6 +59,7 @@ export const TEXTS = {
   save_button: 'Save as dashboard',
   save_title: 'Save as dashboard',
   save_hint: 'The agent runs the refresh request again whenever the dashboard is refreshed, as you, with your access.',
+  save_prompt_note: 'Your last message was not filled in: it is short or refers to the earlier conversation, which a refresh does not see. Write in a full sentence what the agent should look up each time.',
   label_title: 'Title',
   label_description: 'Description',
   label_agent: 'Agent',
@@ -433,4 +434,21 @@ export function refreshPromptFrom(messages, fileId) {
     if (messages[i]?.role === 'user') return [...str(messages[i].content).trim()].slice(0, LIMITS.prompt).join('');
   }
   return '';
+}
+
+const BACK_WORD = /\b(it|them|above)\b/i;
+const BACK_END = /\b(this|that|these|those)\b\s*([.,!?;:]|$)/i;
+
+/**
+ * Does a chat message only make sense inside its conversation? True for a
+ * blank one, one of fewer than 5 words, and one that points back ("it",
+ * "them", "above", or "this" / "that" / "these" / "those" with no noun after
+ * it). A refresh runs without the conversation, so such a message is not a
+ * usable refresh request. A guess that errs towards asking the user to write.
+ */
+export function refersBack(text) {
+  const t = str(text).trim();
+  if (!t) return true;
+  if (t.split(/\s+/).length < 5) return true;
+  return BACK_WORD.test(t) || BACK_END.test(t);
 }
