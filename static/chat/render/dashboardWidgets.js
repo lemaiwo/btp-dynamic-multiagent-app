@@ -22,7 +22,7 @@
 
 import { chartView, kpiTile, dataTable } from './charts.js';
 import { resolve } from '../paths.js';
-import { formatValue, groupAgendaByDay, dayKey, TEXTS, EMPTY } from '../dashboards.js';
+import { formatValue, groupAgendaByDay, dayKey, kpiNumber, TEXTS, EMPTY } from '../dashboards.js';
 
 /** The six tag colours of the contract and the one class each maps to. */
 export const TAG_CLASSES = Object.freeze({
@@ -42,6 +42,8 @@ export const WIDGET_TEXTS = Object.freeze({
   table: 'Table',
   chart: 'Chart',
 });
+/** The toggle's accessible name, as the viewer words it (render/dashboard.js). */
+const toggleLabel = (title, showingTable) => (showingTable ? `Show ${title} as a chart` : `Show ${title} as a table`);
 
 // the class of a widget type comes from this table only, never from the type's text
 const TYPE_CLASS = Object.freeze({
@@ -112,12 +114,13 @@ function kpiBody(w, data, state) {
   const unit = str(w.unit);
   let value;
   let shownUnit = unit;
-  if (isNum(v) && format === 'number') value = v;
-  else if (isNum(v) && format === 'percent') { value = v; shownUnit = unit || '%'; }
+  // numbers in the page's locale (charts.js writes en-US): the compact form from 10,000
+  if (isNum(v) && format === 'number') value = kpiNumber(v, state.locale);
+  else if (isNum(v) && format === 'percent') { value = kpiNumber(v, state.locale); shownUnit = unit || '%'; }
   else value = v == null ? null : formatValue(v, format, state.locale, state.timeZone);
   const delta = valueAt(data, w.delta);
   const trend = valueAt(data, w.trend);
-  return kpiTile({
+  const tile = kpiTile({
     value,
     unit: shownUnit,
     delta: isNum(delta) ? delta : undefined,
@@ -125,6 +128,17 @@ function kpiBody(w, data, state) {
     better: w.better === 'higher' || w.better === 'lower' ? w.better : undefined,
     trend: Array.isArray(trend) ? trend : undefined,
   }, { theme: state.theme });
+  // the delta in the locale too: its text and the name charts.js gave it
+  const dv = tile.querySelector('.kpi-delta-value');
+  if (dv && isNum(delta)) {
+    const en = dv.textContent;
+    const local = `${delta > 0 ? '+' : delta < 0 ? '−' : '±'}${kpiNumber(Math.abs(delta), state.locale)}${shownUnit === '%' ? '%' : ''}`;
+    dv.textContent = local;
+    const box = dv.parentElement;
+    const label = box?.getAttribute('aria-label');
+    if (label) box.setAttribute('aria-label', label.replace(en, local));
+  }
+  return tile;
 }
 
 // ---------------------------------------------------------------- table
@@ -151,7 +165,7 @@ function xValue(v) {
 }
 
 /** The chart in the form render/charts.js draws ({type, x, y, data: {columns, rows}}), or null without items. */
-function chartModel(w, data) {
+function chartModel(w, data, title) {
   const items = listAt(data, w.items);
   if (!items || !items.length) return null;
   const series = Array.isArray(w.y) ? w.y.filter(isObj) : [];
@@ -172,6 +186,7 @@ function chartModel(w, data) {
   ]);
   return {
     type: w.type,
+    title, // the chart's accessible name (chartMarks.js reads it)
     x: xName,
     y: yNames,
     data: { columns: [xName, ...yNames], rows },
@@ -216,15 +231,19 @@ function timeText(entry, day, f, state) {
   return `${start} – ${end}`;
 }
 
+/** An item's details: the summary now, the labelled values on its first opening. */
 function expandEl(item, expand) {
   const det = el('details', 'dash-agenda-more');
   det.appendChild(el('summary', null, WIDGET_TEXTS.details));
-  const dl = el('dl');
-  for (const x of expand) {
-    dl.appendChild(el('dt', null, str(x.label)));
-    dl.appendChild(el('dd', null, fieldText(valueAt(item, x.path)) || EMPTY));
-  }
-  det.appendChild(dl);
+  det.addEventListener('toggle', () => {
+    if (!det.open || det.querySelector(':scope > dl')) return;
+    const dl = el('dl');
+    for (const x of expand) {
+      dl.appendChild(el('dt', null, str(x.label)));
+      dl.appendChild(el('dd', null, fieldText(valueAt(item, x.path)) || EMPTY));
+    }
+    det.appendChild(dl);
+  });
   return det;
 }
 
@@ -283,13 +302,14 @@ function card(widget, index, data, state) {
   const w = isObj(widget) ? widget : {};
   const sec = el('section', `dash-card dash-v2 ${TYPE_CLASS[type]}${w.size === 2 ? ' size-2' : ''}`);
   const head = el('header', 'dash-card-head');
-  const h = el('h3', 'dash-card-title', str(w.title) || `Widget ${index + 1}`);
+  const title = str(w.title) || `Widget ${index + 1}`;
+  const h = el('h3', 'dash-card-title', title);
   h.id = `dash-wg-${++uid}`;
   sec.setAttribute('aria-labelledby', h.id);
   head.appendChild(h);
   const body = el('div', 'dash-card-body');
   sec.append(head, body);
-  const chart = CHARTS.has(type) ? chartModel(w, data) : null;
+  const chart = CHARTS.has(type) ? chartModel(w, data, title) : null;
   let showTable = false;
   let lastWidth = 0;
   const render = () => {
@@ -312,10 +332,11 @@ function card(widget, index, data, state) {
     const toggle = el('button', 'btn small dash-toggle', WIDGET_TEXTS.table);
     toggle.type = 'button';
     toggle.setAttribute('aria-pressed', 'false');
-    toggle.setAttribute('aria-describedby', h.id);
+    toggle.setAttribute('aria-label', toggleLabel(title, false));
     toggle.addEventListener('click', () => {
       showTable = !showTable;
       toggle.setAttribute('aria-pressed', String(showTable));
+      toggle.setAttribute('aria-label', toggleLabel(title, showTable));
       toggle.textContent = showTable ? WIDGET_TEXTS.chart : WIDGET_TEXTS.table;
       render();
     });

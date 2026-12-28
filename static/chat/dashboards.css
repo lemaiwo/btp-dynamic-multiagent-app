@@ -44,6 +44,11 @@
 }
 
 /* ---------- every widget card ---------- */
+/* the KPI delta of a saved dashboard: charts.js colours it inline (#d03b3b is 3.3:1 in dark);
+   here the theme's own status colours, 5.2:1 or more on the card in every theme block
+   (good: --ok with a fifth of --ink, as light's --ok alone is 4.4:1) */
+.dash-v2 .kpi-delta.critical :is(.kpi-arrow, .kpi-delta-value) { color: var(--danger) !important; }
+.dash-v2 .kpi-delta.good :is(.kpi-arrow, .kpi-delta-value) { color: color-mix(in srgb, var(--ok) 80%, var(--ink)) !important; }
 .dash-v2 .dash-note { white-space: pre-wrap; overflow-wrap: anywhere; }
 .dash-v2 .dash-card-title { overflow-wrap: anywhere; }
 .dash-empty, .dash-unsupported { margin: 0; padding: 10px 0; font-size: 13.5px; color: var(--muted); }
@@ -117,6 +122,8 @@
 .dash-row-unusable { color: var(--danger); font-weight: 600; }
 .dash-row-error { font-size: 13px; color: var(--danger); overflow-wrap: anywhere; }
 .dash-row-signin { font-size: 13px; color: var(--accent); width: fit-content; }
+/* --faint is 4.1:1 in dark: the row's meta line ("Refreshed …") in --muted, 5.2:1 or more in every theme */
+.dash-row .row-meta { color: var(--muted); }
 
 /* one dashboard */
 .dash-page-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
@@ -169,8 +176,8 @@
 }
 .dash-w-actions { display: flex; gap: 4px; flex: none; }
 .dash-w-actions .dash-w-up, .dash-w-actions .dash-w-down { min-width: 2.25em; }
-/* the toast box lets clicks through; this toast has a link */
-.toast.dash-saved-toast { pointer-events: auto; }
+/* the toast box lets clicks through; a toast with an action link takes them (showToast) */
+.toast.has-action { pointer-events: auto; }
 .toast .toast-open { margin-left: 6px; color: inherit; font-weight: 600; text-decoration: underline; }
 @media (max-width: 640px) {
   .dash-edit-widget { flex-wrap: wrap; }

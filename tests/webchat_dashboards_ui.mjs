@@ -119,12 +119,24 @@ export async function runDashboardSections({ check, eq }) {
   console.log('\n== dashboards: staleness ==');
   {
     const now = new Date('2026-12-24T12:00:00Z');
-    const d = (o) => ({ refresh_mode: 'on_open', stale_after_minutes: 60, refreshing: false, snapshot: { id: 's', created_at: '2026-12-24T10:30:00Z', data: {} }, ...o });
+    const d = (o) => ({ refresh_mode: 'on_open', stale_after_minutes: 60, refreshing: false, agent: { ref: 'admin:a', name: 'a', usable: true },
+      last_refresh_status: 'ok', snapshot: { id: 's', created_at: '2026-12-24T10:30:00Z', data: {} }, ...o });
     check('on open and older than the limit: stale', D.isStale(d({}), now) === true);
     check('within the limit: not stale', D.isStale(d({ stale_after_minutes: 120 }), now) === false);
     check('manual: never stale', D.isStale(d({ refresh_mode: 'manual' }), now) === false);
     check('no snapshot: stale', D.isStale(d({ snapshot: null }), now) === true);
     check('shouldRefreshOnOpen: not while a refresh runs', D.shouldRefreshOnOpen(d({}), now) === true && D.shouldRefreshOnOpen(d({ refreshing: true }), now) === false);
+    check('shouldRefreshOnOpen: not when the agent cannot refresh it (or the answer does not say it can)',
+      D.shouldRefreshOnOpen(d({ agent: { ref: 'mine:9', name: null, usable: false } }), now) === false && D.shouldRefreshOnOpen(d({ agent: null }), now) === false);
+    check('shouldRefreshOnOpen: not after a failed refresh (Retry is by hand); a never refreshed one still is',
+      D.shouldRefreshOnOpen(d({ last_refresh_status: 'failed', last_refresh_error: 'timeout' }), now) === false
+      && D.shouldRefreshOnOpen(d({ last_refresh_status: 'never', snapshot: null }), now) === true);
+    check('refusedField: the form field a server text names, else null', D.refusedField(D.RULES.title) === 'title'
+      && D.refusedField('stale_after_minutes: must be a whole number from 5 to 10,080') === 'stale_after_minutes'
+      && D.refusedField('This dashboard has too many columns to be saved') === null && D.refusedField('body.<unknown field>: x') === null
+      && D.refusedField('constructor: x') === null && D.refusedField(null) === null);
+    check('kpiNumber: the locale, compact from 10,000', D.kpiNumber(1234.5, 'en-US') === '1,234.5' && D.kpiNumber(1234.5, 'de-DE') === '1.234,5'
+      && D.kpiNumber(12345, 'en-US') === '12.3K' && D.kpiNumber(null, 'en-US') === D.EMPTY && D.kpiNumber(31, 'en-US') === '31');
     check('an unreadable stamp falls back to the server\'s flag', D.isStale(d({ snapshot: { created_at: 'x' }, stale: false }), now) === false
       && D.isStale(d({ snapshot: { created_at: 'x' }, stale: true }), now) === true);
   }
@@ -330,6 +342,24 @@ async function runRendererSections({ check, eq, D }) {
     toggle.click();
     check('the toggle switches back to the chart', !!bar.querySelector('.chart svg') && toggle.textContent === 'Table');
 
+    {
+      const bar2 = W.renderWidget({ id: 'b2', type: 'bar', title: 'Done per team', items: 'people', x: 'name', y: [{ label: 'Done', path: 'done' }] }, RENDER_DATA, OPTS);
+      const svg = bar2.querySelector('.chart svg');
+      const tg = bar2.querySelector('button.dash-toggle');
+      check('chart: the accessible name carries the widget title (as in the viewer)', svg?.getAttribute('aria-label')?.startsWith('Bar chart: Done per team,'), svg?.getAttribute('aria-label'));
+      check('chart: the toggle names its widget', tg.getAttribute('aria-label') === 'Show Done per team as a table');
+      tg.click();
+      check('chart: ... and says the other way once the table is shown', tg.getAttribute('aria-label') === 'Show Done per team as a chart' && tg.textContent === 'Chart');
+      const untitled = W.renderWidget({ id: 'b3', type: 'bar', items: 'people', x: 'name', y: [{ label: 'Done', path: 'done' }] }, RENDER_DATA, OPTS);
+      check('chart: no title: the card\'s fixed name', untitled.querySelector('.chart svg').getAttribute('aria-label').startsWith('Bar chart: Widget 1,')
+        && untitled.querySelector('button.dash-toggle').getAttribute('aria-label') === 'Show Widget 1 as a table');
+      const de = { ...OPTS, locale: 'de-DE' };
+      const big = W.renderWidget({ id: 'kd', type: 'kpi', title: 'K', value: 'v', delta: 'd', format: 'number' }, { v: 1234.5, d: -2.5 }, de);
+      check('kpi: the number and the delta follow the locale', big.querySelector('.kpi-number').textContent === '1.234,5'
+        && big.querySelector('.kpi-delta-value').textContent === '−2,5' && big.querySelector('.kpi-delta').getAttribute('aria-label') === 'down −2,5', big.querySelector('.kpi-delta-value').textContent);
+      const huge = W.renderWidget({ id: 'kh', type: 'kpi', title: 'K', value: 'v', format: 'number' }, { v: 1234567 }, OPTS);
+      check('kpi: a large number in the compact form', huge.querySelector('.kpi-number').textContent === '1.2M');
+    }
     const t = render('t');
     const head = texts(t, 'thead th');
     const row1 = texts(t, 'tbody tr:nth-child(1) td');
@@ -359,8 +389,16 @@ async function runRendererSections({ check, eq, D }) {
       && firstDay[1].querySelector('.dash-agenda-title').textContent === EVIL && noMarkup(ag));
     check('agenda: a date-only start is all day', days[1].querySelector('.dash-agenda-time').textContent === W.WIDGET_TEXTS.all_day);
     const det = firstDay[0].querySelector('details');
+    check('agenda: the details of an item are built on its first toggle, not up front', !!det && !det.querySelector('dl, dt'));
+    det.open = true;
+    det.dispatchEvent(new window.Event('toggle'));
     check('agenda: expand shows the labelled values (a list joined)', !!det && eq(texts(det, 'dt'), ['Attendees', EVIL]) && texts(det, 'dd')[0] === 'Ana, Ben'
       && texts(det, 'dd')[1] === 'Room 2');
+    det.open = false;
+    det.dispatchEvent(new window.Event('toggle'));
+    det.open = true;
+    det.dispatchEvent(new window.Event('toggle'));
+    check('agenda: a second toggle does not build them twice', det.querySelectorAll('dl').length === 1);
     check('agenda: the detail line', firstDay[0].querySelector('.dash-agenda-detail').textContent === 'Room 2');
 
     const tx = render('tx');

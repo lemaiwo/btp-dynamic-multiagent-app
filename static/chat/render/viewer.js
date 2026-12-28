@@ -679,7 +679,7 @@ export function createViewer({ api = defaultApi, onToggle, onClose, canSaveDashb
     if (dash && typeof dash.setTheme === 'function') dash.setTheme(t);
   });
   saveDash.addEventListener('click', () => {
-    if (!saveDash.hidden && currentItem) openSaveDashboard({ api, file: currentItem, conversation: conv, title: dashSpec?.title || currentItem.title || '' });
+    if (!saveDash.hidden && currentItem) openSaveDashboard({ api, file: currentItem, conversation: conv, title: dashSpec?.title || currentItem.title || '', returnFocus: saveDash });
   });
   downloadCode.addEventListener('click', () => {
     if (currentItem?.type !== 'code') return;

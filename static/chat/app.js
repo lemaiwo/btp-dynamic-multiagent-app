@@ -16,6 +16,7 @@ import { parseMemoryHash, memoryHash } from './memory.js';
 import { createConnectorsPage } from './render/connectors.js';
 import { isConnectorsHash } from './connectors.js';
 import { createDashboardsRoute } from './dashboardsRoute.js';
+import { showToast } from './render/dashboardSave.js';
 import { createChannelView } from './render/channelView.js';
 import { parseChannelHash, channelHash } from './channels.js';
 import { createIdleWatch, createIdlePoll } from './idle.js';
@@ -111,13 +112,8 @@ function toastBox() {
   }
   return box;
 }
-function notify(text, kind = 'info') {
-  const t = document.createElement('div');
-  t.className = `toast ${kind}`;
-  t.textContent = text;
-  toastBox().appendChild(t);
-  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, 4500);
-}
+// one toast for the whole chat (render/dashboardSave.js); `action` {label, href} adds a link
+function notify(text, kind = 'info', action = null) { showToast(text, { kind, action, box: toastBox() }); }
 
 // ---------- theme ----------
 // The button opens a menu of radio items (render/themeMenu.js, shared with the

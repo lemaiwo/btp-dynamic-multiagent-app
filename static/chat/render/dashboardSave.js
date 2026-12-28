@@ -6,17 +6,22 @@
 // code points), when it refreshes and, for "when I open it", after how many
 // minutes. Checked by dashboards.js with the server's texts before anything
 // is sent; a refusal of the server (404, 409, 413, 422) shows the server's
-// own text in the dialog's error line, any other failure a fixed text. On 201
-// the dialog closes and a toast says so, with an "Open" link to the new
-// dashboard. Everything of the server and the model goes in as text or as a
-// field's value.
+// own text: on the field it names ("title: ...") or else in the dialog's error
+// line, any other failure a fixed text; the focus goes to that field or to the
+// error line, never out of the dialog. On 201 the dialog closes and a toast
+// says so, with an "Open" link to the new dashboard. A hash route change (Back,
+// the address bar) closes the dialog; on close the focus goes back to
+// `returnFocus` (the viewer's button). Everything of the server and the model
+// goes in as text or as a field's value.
 //
 // The form parts are shared with the edit dialog (render/dashboardEdit.js):
-// dashboardFields(), fillAgents(), formValues(), showErrors().
+// dashboardFields(), fillAgents(), formValues(), showErrors(), dialogShell(),
+// showRefusal(), closeOnRoute(). showToast() is the one toast of the web chat
+// (app.js's notify uses it too).
 
 import * as defaultApi from '../api.js';
 import { field } from './agentEditor.js';
-import { LIMITS, TEXTS, validateSaveForm, saveBody, refreshPromptFrom } from '../dashboards.js';
+import { LIMITS, TEXTS, validateSaveForm, saveBody, refreshPromptFrom, refusedField } from '../dashboards.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -87,9 +92,11 @@ export function dashboardFields({ description = false } = {}) {
  * Fill the agent select: an empty "Choose an agent" option unless `current`
  * is offered, the agents grouped (admin, then mine), names as text. A
  * `current` agent that is not offered (the edit dialog) stays as an option,
- * marked as no longer available, so an edit of other fields keeps it.
+ * marked as no longer available, so an edit of other fields keeps it; it is
+ * marked only when `listKnown` (the list arrived): before that, or when the
+ * read failed, nothing says it is gone.
  */
-export function fillAgents(select, agents, { current = '', currentName = '', keepCurrent = false } = {}) {
+export function fillAgents(select, agents, { current = '', currentName = '', keepCurrent = false, listKnown = true } = {}) {
   select.replaceChildren();
   const list = Array.isArray(agents) ? agents.filter((a) => a && typeof a.ref === 'string' && a.ref) : [];
   const offered = list.some((a) => a.ref === current);
@@ -111,7 +118,8 @@ export function fillAgents(select, agents, { current = '', currentName = '', kee
     select.appendChild(g);
   }
   if (!offered && keepCurrent && current) {
-    const o = el('option', null, `${currentName || TEXTS.agent_gone} ${TEXTS.not_available}`);
+    const name = currentName || TEXTS.agent_gone;
+    const o = el('option', null, listKnown ? `${name} ${TEXTS.not_available}` : name);
     o.value = current;
     select.appendChild(o);
   }
@@ -167,6 +175,7 @@ export function dialogShell(className, heading, submitLabel) {
   const foot = el('footer', 'panel-foot');
   const errorLine = el('p', 'form-error');
   errorLine.setAttribute('role', 'alert');
+  errorLine.tabIndex = -1; // the focus goes here after a refusal that names no field
   errorLine.hidden = true;
   const cancel = button(TEXTS.cancel, `btn ${className}-cancel`);
   const submit = button(submitLabel, `btn primary ${className}-submit`, 'submit');
@@ -178,23 +187,55 @@ export function dialogShell(className, heading, submitLabel) {
   return { dialog, form, body, errorLine, showError, cancel, close, submit };
 }
 
-/** A toast "Dashboard saved." with an Open link to it, in the page's toast box. */
-export function savedToast(id) {
-  let box = document.getElementById('toasts');
-  if (!box) {
-    box = el('div', 'toasts');
-    box.id = 'toasts';
-    box.setAttribute('aria-live', 'polite');
-    document.body.appendChild(box);
+/**
+ * Show a server refusal in a dialog: on the field it names ("<field>: ...",
+ * the server's text) or else in the error line; the focus goes there, so it
+ * never falls out of the modal dialog.
+ */
+export function showRefusal(f, shell, text) {
+  const of = { title: f.title, description: f.description, agent_ref: f.agent, refresh_prompt: f.prompt, refresh_mode: f.mode, stale_after_minutes: f.stale };
+  const key = refusedField(text);
+  const target = key && of[key] && !of[key].wrap.hidden ? of[key] : null;
+  if (target) {
+    shell.showError('');
+    target.setError(text);
+    target.control.focus();
+    return;
   }
-  const t = el('div', 'toast info dash-saved-toast', `${TEXTS.saved} `);
-  const open = el('a', 'toast-open', TEXTS.open);
-  open.href = `#/dashboards/${encodeURIComponent(String(id))}`;
+  shell.showError(text);
+  shell.errorLine.focus();
+}
+
+/** Close `dialog` on a hash route change (Back, the address bar); the listener goes when it closes. */
+export function closeOnRoute(dialog) {
+  const onRoute = () => { if (dialog.open) dialog.close(); };
+  window.addEventListener('hashchange', onRoute);
+  dialog.addEventListener('close', () => window.removeEventListener('hashchange', onRoute), { once: true });
+}
+
+/**
+ * The web chat's one toast: `text` in `box` (the page's #toasts, made when
+ * missing), gone after 4.5 s. With `action` ({label, href}) it carries a link,
+ * lasts 8 s and is kept while the pointer or the focus is on it.
+ */
+export function showToast(text, { kind = 'info', action = null, box = null } = {}) {
+  let into = box || document.getElementById('toasts');
+  if (!into) {
+    into = el('div', 'toasts');
+    into.id = 'toasts';
+    into.setAttribute('aria-live', 'polite');
+    document.body.appendChild(into);
+  }
+  const t = el('div', `toast ${kind}`, text);
   const gone = () => { t.classList.add('out'); setTimeout(() => t.remove(), 300); };
-  open.addEventListener('click', () => gone());
-  t.appendChild(open);
-  box.appendChild(t);
-  // longer than a plain toast (it has an action); kept while the pointer or the focus is on it
+  into.appendChild(t);
+  if (!action) { setTimeout(gone, 4500); return t; }
+  t.classList.add('has-action');
+  t.append(' ');
+  const link = el('a', 'toast-open', action.label);
+  link.href = action.href;
+  link.addEventListener('click', () => gone());
+  t.appendChild(link);
   let timer = null;
   const arm = () => { clearTimeout(timer); timer = setTimeout(gone, 8000); };
   t.addEventListener('mouseenter', () => clearTimeout(timer));
@@ -207,10 +248,11 @@ export function savedToast(id) {
 
 /**
  * Open the save dialog for `file` (a viewer item {id, name, title?}) of
- * `conversation` ({messages, agent_ref}). `title`: the dashboard's title.
- * Resolves when the agents are read (or failed).
+ * `conversation` ({messages, agent_ref}). `title`: the dashboard's title;
+ * `returnFocus`: where the focus goes when the dialog closes. Resolves when
+ * the agents are read (or failed).
  */
-export async function openSaveDashboard({ api = defaultApi, file, conversation, title = '' } = {}) {
+export async function openSaveDashboard({ api = defaultApi, file, conversation, title = '', returnFocus = null } = {}) {
   const shell = dialogShell('dash-save', TEXTS.save_title, TEXTS.save);
   const { dialog, form, body, showError, cancel, close, submit } = shell;
   const ui = dashboardFields();
@@ -223,7 +265,11 @@ export async function openSaveDashboard({ api = defaultApi, file, conversation, 
   cancel.addEventListener('click', done);
   close.addEventListener('click', done);
   dialog.addEventListener('cancel', (e) => { if (busy) e.preventDefault(); });
-  dialog.addEventListener('close', () => dialog.remove());
+  dialog.addEventListener('close', () => {
+    dialog.remove();
+    if (returnFocus && typeof returnFocus.focus === 'function' && returnFocus.isConnected) returnFocus.focus();
+  });
+  closeOnRoute(dialog);
 
   f.title.control.value = String(title || file?.title || '');
   f.prompt.control.value = refreshPromptFrom(conversation?.messages, file?.id);
@@ -262,9 +308,9 @@ export async function openSaveDashboard({ api = defaultApi, file, conversation, 
       const saved = await api.saveDashboardFromFile(saveBody(String(file.id), values));
       busy = false;
       dialog.close();
-      if (saved && saved.id != null) savedToast(saved.id);
+      if (saved && saved.id != null) showToast(TEXTS.saved, { action: { label: TEXTS.open, href: `#/dashboards/${encodeURIComponent(String(saved.id))}` } });
     } catch (err) {
-      if (err?.status !== 401) showError(refusalText(err, TEXTS.save_failed));
+      if (err?.status !== 401) showRefusal(f, shell, refusalText(err, TEXTS.save_failed));
     } finally {
       busy = false;
       if (dialog.open) submit.disabled = false;

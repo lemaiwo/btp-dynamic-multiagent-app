@@ -8,15 +8,20 @@
 // Save checks the form with the server's texts (dashboards.js), then sends
 // PATCH with `expected_updated_at` and only what changed (patchBody); nothing
 // changed closes the dialog without a request. A 409 (changed meanwhile,
-// also by a refresh) shows the server's text, reads the dashboard again and
-// fills the form from it (what was typed is replaced: the next Save starts
-// from the version shown); a 404, 413 or 422 shows the server's own text in
-// the error line. On 200 the dialog closes, a toast says so and the page gets
-// the answer (`onSaved`). Everything of the server and the data is text.
+// also by a refresh) reads the dashboard again, fills the form from it (what
+// was typed is replaced: the next Save starts from the version shown) and says
+// so in a fixed text; when that read fails a fixed text says so and Save stays
+// disabled. A 404, 413 or 422 shows the server's own text, on the field it
+// names or in the error line. After any refusal the focus is on that field or
+// the error line, inside the dialog. On 200 the dialog closes, a toast says so
+// and the page gets the answer (`onSaved`). A hash route change closes the
+// dialog (so does the page's hide(), through close()). The current agent is
+// marked "(no longer available)" only once the agent list arrived and does not
+// hold it. Everything of the server and the data is text.
 
 import * as defaultApi from '../api.js';
 import { TEXTS, validateSaveForm, patchBody } from '../dashboards.js';
-import { dashboardFields, fillAgents, formValues, showErrors, dialogShell, refusalText } from './dashboardSave.js';
+import { dashboardFields, fillAgents, formValues, showErrors, dialogShell, refusalText, showRefusal, closeOnRoute } from './dashboardSave.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -39,8 +44,9 @@ export function createDashboardEdit({ api = defaultApi, notify = () => {} } = {}
     if (current?.dialog.open) current.dialog.close();
     let base = dashboard;
     let widgets = [];
-    let agents = null; // the list once read; null when it could not be read
+    let agents = null; // the list once read; null until then, or when it could not be read
     let busy = false;
+    let stale = false; // a 409 whose read again failed: Save stays disabled
 
     const shell = dialogShell('dash-edit', TEXTS.edit_title, TEXTS.save);
     const { dialog, form, body, showError, cancel, close, submit } = shell;
@@ -64,6 +70,7 @@ export function createDashboardEdit({ api = defaultApi, notify = () => {} } = {}
       dialog.remove();
       if (returnFocus && typeof returnFocus.focus === 'function') returnFocus.focus();
     });
+    closeOnRoute(dialog);
 
     // ---- the widget list ----
     function renderWidgets(focus = null) {
@@ -123,7 +130,7 @@ export function createDashboardEdit({ api = defaultApi, notify = () => {} } = {}
       f.stale.control.value = Number.isInteger(d.stale_after_minutes) ? String(d.stale_after_minutes) : '60';
       ui.setMode();
       const ref = typeof d.agent?.ref === 'string' ? d.agent.ref : '';
-      fillAgents(f.agent.control, agents || [], { current: ref, currentName: typeof d.agent?.name === 'string' ? d.agent.name : '', keepCurrent: true });
+      fillAgents(f.agent.control, agents || [], { current: ref, currentName: typeof d.agent?.name === 'string' ? d.agent.name : '', keepCurrent: true, listKnown: agents !== null });
       const ws = Array.isArray(d.layout?.widgets) ? d.layout.widgets : [];
       widgets = ws.filter((w) => w && typeof w.id === 'string').map((w, i) => ({ id: w.id, title: widgetTitle(w, i), hidden: w.hidden === true }));
       renderWidgets();
@@ -144,21 +151,28 @@ export function createDashboardEdit({ api = defaultApi, notify = () => {} } = {}
     }
     if (!dialog.open) return;
     const chosen = f.agent.control.value;
-    fillAgents(f.agent.control, agents || [], { current: chosen, currentName: typeof base.agent?.name === 'string' ? base.agent.name : '', keepCurrent: true });
+    fillAgents(f.agent.control, agents || [], { current: chosen, currentName: typeof base.agent?.name === 'string' ? base.agent.name : '', keepCurrent: true, listKnown: agents !== null });
     submit.disabled = false;
 
+    /** After a 409: the version of the server in the form, and a fixed text that says so (or that it could not be read). */
     async function reloadAfterConflict() {
-      try {
-        const fresh = await api.getDashboard(String(base.id));
-        if (!dialog.open || !fresh || typeof fresh !== 'object') return;
-        fill(fresh);
-        onSaved(fresh);
-      } catch { /* the error line already says to reload; the next Save is refused again */ }
+      let fresh = null;
+      try { fresh = await api.getDashboard(String(base.id)); } catch { fresh = null; }
+      if (!dialog.open) return;
+      if (!fresh || typeof fresh !== 'object') {
+        stale = true;
+        submit.disabled = true;
+        showRefusal(f, shell, TEXTS.reload_failed);
+        return;
+      }
+      fill(fresh);
+      onSaved(fresh);
+      showRefusal(f, shell, TEXTS.changed_elsewhere);
     }
 
     form.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (busy || submit.disabled) return;
+      if (busy || stale || submit.disabled) return;
       showError('');
       const values = formValues(f);
       if (showErrors(f, validateSaveForm(values))) return;
@@ -178,11 +192,11 @@ export function createDashboardEdit({ api = defaultApi, notify = () => {} } = {}
       } catch (err) {
         busy = false;
         if (err?.status === 401) return;
-        showError(refusalText(err, TEXTS.save_failed));
         if (err?.status === 409) await reloadAfterConflict();
+        else showRefusal(f, shell, refusalText(err, TEXTS.save_failed));
       } finally {
         busy = false;
-        if (dialog.open) submit.disabled = false;
+        if (dialog.open) submit.disabled = stale;
       }
     });
   }

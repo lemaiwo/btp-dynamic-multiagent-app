@@ -99,6 +99,11 @@ export const TEXTS = {
   hidden_tag: 'Hidden',
   changes_saved: 'Changes saved.',
   close: 'Close',
+  // the final fix round
+  changed_elsewhere: 'This dashboard was changed elsewhere. The form now shows the current version; your changes were not saved.',
+  reload_failed: 'This dashboard was changed elsewhere and could not be read again. Close this dialog and open it again.',
+  session_expired: 'Your session has expired. Reload the page to sign in again.',
+  refresh_done: 'Refresh finished. The dashboard shows the new data.',
 };
 
 /** The last refresh error (a fixed code of the server) in words. */
@@ -182,6 +187,16 @@ function safeFormat(make, locale, options, value) {
 }
 const num = (v, locale, options) => safeFormat((l, o) => new Intl.NumberFormat(l, o), locale, options, v);
 const when = (v, locale, options) => safeFormat((l, o) => new Intl.DateTimeFormat(l, o), locale, options, v);
+
+/**
+ * A KPI number in the locale: up to two decimals below 10,000, the compact
+ * form above (12.3K in en-US, 12.300 in de-DE as Intl writes it).
+ */
+export function kpiNumber(v, locale) {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return EMPTY;
+  return Math.abs(v) < 1e4 ? num(v, locale, { maximumFractionDigits: 2 })
+    : num(v, locale, { notation: 'compact', maximumFractionDigits: 1 });
+}
 
 function scalarText(v) {
   if (v == null) return '';
@@ -292,9 +307,14 @@ export function isStale(d, now = new Date()) {
   return now.getTime() - at > d.stale_after_minutes * 60_000;
 }
 
-/** Post /refresh on open (once per page view, the caller keeps that): stale and not refreshing. */
+/**
+ * Post /refresh on open (once per page view, the caller keeps that): stale,
+ * not refreshing, an agent that can refresh it, and the last refresh did not
+ * fail (a failed one is retried by hand: the strip has Retry), so a broken
+ * dashboard does not run the model again on every page view.
+ */
 export function shouldRefreshOnOpen(d, now = new Date()) {
-  return d?.refreshing !== true && isStale(d, now);
+  return d?.refreshing !== true && d?.agent?.usable === true && d?.last_refresh_status !== 'failed' && isStale(d, now);
 }
 
 // ------------------------------------------------------------------ PATCH
@@ -377,6 +397,15 @@ export function validateSaveForm(form) {
   if (form?.refresh_mode !== undefined && form.refresh_mode !== 'manual' && form.refresh_mode !== 'on_open') errors.refresh_mode = TEXTS.pick_mode;
   if (form && own(form, 'stale_after_minutes') && form.stale_after_minutes !== undefined && !minutesOk(form.stale_after_minutes)) errors.stale_after_minutes = RULES.stale;
   return errors;
+}
+
+const FORM_FIELDS = ['title', 'description', 'agent_ref', 'refresh_prompt', 'refresh_mode', 'stale_after_minutes'];
+
+/** The form field a server refusal names (its text starts with "<field>:"), or null. */
+export function refusedField(detail) {
+  if (typeof detail !== 'string') return null;
+  const m = /^([a-z_]+):/.exec(detail);
+  return m && FORM_FIELDS.includes(m[1]) ? m[1] : null;
 }
 
 /** The POST /from-file body of a checked form: the prompt with line feeds, nothing else added. */

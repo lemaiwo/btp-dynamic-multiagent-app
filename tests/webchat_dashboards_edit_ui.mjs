@@ -166,7 +166,11 @@ export async function runDashboardEditSections({ check, eq }) {
     check('viewer.js stays at or under 722 lines', lines <= 722, String(lines));
     const css = readFileSync(new URL('../static/chat/dashboards.css', import.meta.url), 'utf8');
     check('css: hidden wins over the flex boxes (the minutes field, the page header of a 404/422 page) and the toast link takes clicks',
-      css.includes('.dash-f-stale-field[hidden]') && css.includes('.dashboard-page [hidden]') && css.includes('.toast.dash-saved-toast { pointer-events: auto; }'));
+      css.includes('.dash-f-stale-field[hidden]') && css.includes('.dashboard-page [hidden]') && css.includes('.toast.has-action { pointer-events: auto; }'));
+    check('css: the list row\'s meta line is --muted (4.5:1 in every theme), not --faint', /\.dash-row \.row-meta \{ color: var\(--muted\); \}/.test(css));
+    check('css: the saved dashboards\' KPI delta in the theme\'s status colours, over the inline colour of charts.js',
+      css.includes('.dash-v2 .kpi-delta.critical :is(.kpi-arrow, .kpi-delta-value) { color: var(--danger) !important; }')
+      && css.includes('.dash-v2 .kpi-delta.good :is(.kpi-arrow, .kpi-delta-value) { color: color-mix(in srgb, var(--ok) 80%, var(--ink)) !important; }'));
   }
 
   console.log('\n== dashboards: the save dialog ==');
@@ -217,12 +221,17 @@ export async function runDashboardEditSections({ check, eq }) {
     check('save: the POST body of the contract', eq(api.last('save')[1], { file_id: 'f9', title: 'My spend', agent_ref: 'admin:deep', refresh_prompt: 'Show spend\nper month', refresh_mode: 'on_open', stale_after_minutes: 30 }));
     const line = q('.form-error');
     check('save: a 422 of the server is shown as it is, the dialog stays', dlg.open && !line.hidden && line.textContent === 'This dashboard has too many columns to be saved');
+    check('save: after a refusal that names no field the focus is on the error line, inside the dialog', document.activeElement === line && line.tabIndex === -1);
     api.calls.length = 0;
     const answers = { save: () => apiError(422, 'body.<unknown field>: Extra inputs are not permitted') };
     Object.assign(api, { saveDashboardFromFile: (body) => { api.calls.push(['save', body]); return Promise.reject(answers.save()); } });
     submit(dlg);
     await tick();
     check('save: a shape 422 naming <unknown field> is shown as it is', line.textContent === 'body.<unknown field>: Extra inputs are not permitted');
+    answers.save = () => apiError(422, D.RULES.title);
+    submit(dlg);
+    await tick();
+    check('save: a 422 that names a field marks it and focuses it', errOf('.dash-f-title') === D.RULES.title && document.activeElement === q('.dash-f-title') && line.hidden);
     answers.save = () => apiError(404, 'No such file');
     submit(dlg);
     await tick();
@@ -240,7 +249,27 @@ export async function runDashboardEditSections({ check, eq }) {
     const toast = [...toasts.querySelectorAll('.toast')].pop();
     const open = toast?.querySelector('a.toast-open');
     check('save: success closes the dialog and shows a toast with Open', !dlg.open && toast && toast.textContent.startsWith(D.TEXTS.saved)
-      && open && open.textContent === 'Open' && open.getAttribute('href') === '#/dashboards/new%2F1');
+      && open && open.textContent === 'Open' && open.getAttribute('href') === '#/dashboards/new%2F1' && toast.classList.contains('has-action'));
+    check('save: the focus is back on "Save as dashboard"', document.activeElement === v.el.querySelector('.viewer-save-dashboard'));
+    check('toast: one path: showToast without an action is a plain toast', (() => {
+      const box = document.createElement('div');
+      const t = S.showToast('Plain', { kind: 'error', box });
+      return t.className === 'toast error' && t.textContent === 'Plain' && box.contains(t) && !t.querySelector('a');
+    })());
+    // a route change closes the dialog; its listener goes with it
+    const adds = [];
+    const removes = [];
+    const origAdd = window.addEventListener;
+    const origRemove = window.removeEventListener;
+    window.addEventListener = function (type, ...rest) { if (type === 'hashchange') adds.push(rest[0]); return origAdd.call(this, type, ...rest); };
+    window.removeEventListener = function (type, ...rest) { if (type === 'hashchange') removes.push(rest[0]); return origRemove.call(this, type, ...rest); };
+    v.el.querySelector('.viewer-save-dashboard').click();
+    await tick();
+    const routed = lastDialog('dash-save');
+    window.dispatchEvent(new window.HashChangeEvent('hashchange'));
+    window.addEventListener = origAdd;
+    window.removeEventListener = origRemove;
+    check('save: a hash route change (Back, the address bar) closes the dialog and removes its listener', !routed.open && adds.length === 1 && removes.length === 1 && removes[0] === adds[0]);
     v.el.remove();
   }
   {
@@ -363,7 +392,8 @@ export async function runDashboardEditSections({ check, eq }) {
     submit(dlg);
     await tick();
     const line = dlg.querySelector('.form-error');
-    check('edit 409: the server\'s text in the error line, the dialog stays', dlg.open && line.textContent === 'The dashboard was changed meanwhile: reload it');
+    check('edit 409: a fixed text says the form shows the current version, the dialog stays', dlg.open && line.textContent === D.TEXTS.changed_elsewhere);
+    check('edit 409: the focus is on the error line, inside the dialog', document.activeElement === line);
     check('edit 409: the dashboard is read again and the form shows it', api.count('get') === 1 && dlg.querySelector('.dash-f-title').value === 'Renamed elsewhere');
     check('edit 409: the page gets the fresh dashboard', saved.length === 1 && saved[0].updated_at === '2026-12-27T10:00:00+00:00');
     conflict = false;
@@ -381,7 +411,49 @@ export async function runDashboardEditSections({ check, eq }) {
     submit(d2);
     await tick();
     check('edit 422: the server\'s text in the error line', d2.open && d2.querySelector('.form-error').textContent === 'This dashboard cannot be shown in this version.');
+    check('edit 422: the focus is on the error line', document.activeElement === d2.querySelector('.form-error'));
+    api2.patchDashboard = (id, body) => { api2.calls.push(['patch', id, body]); return Promise.reject(apiError(422, D.RULES.description)); };
+    setValue(d2.querySelector('.dash-f-desc'), 'x');
+    submit(d2);
+    await tick();
+    check('edit 422 naming a field: the field is marked and focused', document.activeElement === d2.querySelector('.dash-f-desc')
+      && d2.querySelector('.dash-f-desc').closest('.field').querySelector('.field-error').textContent === D.RULES.description);
     d2.close();
+
+    // 409 and the read again fails: a fixed text, Save disabled
+    const api5 = fakeApi({ agents: AGENTS, get: apiError(500, 'boom'), patch: apiError(409, 'The dashboard was changed meanwhile: reload it') });
+    const ed5 = E.createDashboardEdit({ api: api5, notify: () => {} });
+    await ed5.open(dashboard());
+    const d5 = lastDialog('dash-edit');
+    setValue(d5.querySelector('.dash-f-title'), 'Mine');
+    submit(d5);
+    await tick();
+    check('edit 409, read again failed: "could not reload", Save disabled', d5.querySelector('.form-error').textContent === D.TEXTS.reload_failed
+      && d5.querySelector('.dash-edit-submit').disabled && document.activeElement === d5.querySelector('.form-error'));
+    submit(d5);
+    await tick();
+    check('edit 409, read again failed: a further Save sends nothing', api5.count('patch') === 1);
+    d5.close();
+
+    // a route change closes the edit dialog
+    const ed6 = E.createDashboardEdit({ api: fakeApi({ agents: AGENTS }), notify: () => {} });
+    await ed6.open(dashboard());
+    const d6 = lastDialog('dash-edit');
+    window.dispatchEvent(new window.HashChangeEvent('hashchange'));
+    check('edit: a hash route change closes the dialog', !d6.open && !ed6.isOpen());
+
+    // before the agents arrived the current agent is not marked
+    let giveAgents;
+    const api7 = fakeApi({ agents: AGENTS });
+    api7.dashboardAgents = () => new Promise((r) => { giveAgents = r; });
+    const ed7 = E.createDashboardEdit({ api: api7, notify: () => {} });
+    const opening = ed7.open(dashboard());
+    await tick();
+    const d7 = lastDialog('dash-edit');
+    check('edit: before the agent list arrived the current agent is not marked "(no longer available)"', d7.querySelector('.dash-f-agent').selectedOptions[0]?.textContent === 'planner');
+    giveAgents(AGENTS);
+    await opening;
+    d7.close();
 
     // the agent of the dashboard no longer in the list: kept, marked
     const api3 = fakeApi({ agents: AGENTS.slice(0, 1) });
@@ -398,7 +470,8 @@ export async function runDashboardEditSections({ check, eq }) {
     const ed4 = E.createDashboardEdit({ api: api4, notify: () => {} });
     await ed4.open(dashboard());
     const d4 = lastDialog('dash-edit');
-    check('edit: agents that cannot be read: the current agent kept, a fixed text', d4.querySelector('.dash-f-agent').value === 'admin:planner'
+    check('edit: agents that cannot be read: the current agent kept (not marked), a fixed text', d4.querySelector('.dash-f-agent').value === 'admin:planner'
+      && d4.querySelector('.dash-f-agent').selectedOptions[0].textContent === 'planner'
       && d4.textContent.includes(D.TEXTS.agents_failed) && !d4.textContent.includes('boom'));
     d4.close();
   }

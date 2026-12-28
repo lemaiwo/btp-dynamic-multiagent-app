@@ -51,7 +51,8 @@ export function createDashboardsList(root, { api = defaultApi, notify = () => {}
       data.error = null;
     } catch (e) {
       if (mine !== seq) return;
-      if (e?.status !== 401) data.error = TEXTS.load_failed;
+      // signed out: the app shows its session banner; the list says so instead of "Loading…"
+      data.error = e?.status === 401 ? TEXTS.session_expired : TEXTS.load_failed;
     }
     render();
   }

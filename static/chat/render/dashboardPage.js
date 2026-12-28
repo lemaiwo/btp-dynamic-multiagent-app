@@ -12,8 +12,15 @@
 // the page is shown and the idle watch says active (idle.js: visible, input
 // in the last 10 minutes); when it ends the dashboard is read ONCE more (a
 // refresh moves its `updated_at`: an edit after it starts from that read).
-// On open, a stale on_open dashboard that is not refreshing posts /refresh
-// once per page view. Everything of the server or the data is text.
+// A poll answered 401 or 403 stops the polling. On open, a stale on_open
+// dashboard that is not refreshing, whose agent can refresh it and whose last
+// refresh did not fail posts /refresh once per page view.
+//
+// Focus: Refresh stays the same, focusable button while a refresh runs
+// (aria-disabled, aria-busy); when a render removes the element that had the
+// focus (Retry, a chart's toggle) the focus goes to Refresh, else to the back
+// link. A polite live region says that the refresh runs and how it ended.
+// Everything of the server or the data is text.
 
 import * as defaultApi from '../api.js';
 import { TEXTS, summaryView, formatValue, shouldRefreshOnOpen } from '../dashboards.js';
@@ -52,7 +59,7 @@ export function createDashboardPage(root, {
   let view = 0;
   let shown = false;
   let polling = false;
-  let pollBusy = false;
+  let pollBusyView = -1; // the page view whose poll is in flight
   let grid = null;
   let gridKey = null;
   let watcher = watch;
@@ -78,6 +85,7 @@ export function createDashboardPage(root, {
   heading.append(titleEl, descEl);
   const actions = el('div', 'dash-page-actions');
   const refreshBtn = button(TEXTS.refresh, 'btn primary dash-refresh', () => refresh());
+  refreshBtn.setAttribute('aria-disabled', 'false');
   const menuWrap = el('div', 'dash-menu-wrap');
   const moreBtn = button('⋯', 'btn dash-more', () => (menu.hidden ? openMenu() : closeMenu()));
   moreBtn.setAttribute('aria-label', TEXTS.more);
@@ -100,7 +108,9 @@ export function createDashboardPage(root, {
   top.append(heading, actions);
   const meta = el('div', 'dash-page-meta');
   const unusable = el('p', 'dash-page-unusable', TEXTS.agent_unusable);
-  head.append(back, top, meta, unusable);
+  const live = el('p', 'sr-only dash-page-live');
+  live.setAttribute('role', 'status');
+  head.append(back, top, meta, unusable, live);
   const body = el('div', 'dash-page-body');
   page.append(head, body);
   root.appendChild(page);
@@ -132,6 +142,9 @@ export function createDashboardPage(root, {
     if (refocus) moreBtn.focus();
   }
   document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !menu.hidden) closeMenu(true); });
+  // Tab out of the menu: closed, and the Tab goes on from ⋯ (its default action runs after this)
+  menu.addEventListener('keydown', (e) => { if (e.key === 'Tab') closeMenu(true); });
+  const closeEditor = () => { if (editor && typeof editor.close === 'function') editor.close(); };
   document.addEventListener('click', (e) => { if (!menu.hidden && !menuWrap.contains(e.target)) closeMenu(); });
 
   onThemeChange?.((t) => { if (grid && typeof grid.setTheme === 'function') grid.setTheme(t === 'dark' ? 'dark' : 'light'); });
@@ -141,6 +154,8 @@ export function createDashboardPage(root, {
     const v = ++view;
     stopPolling();
     closeMenu();
+    closeEditor();
+    live.textContent = '';
     st.id = String(id);
     st.d = null;
     st.phase = 'loading';
@@ -206,19 +221,21 @@ export function createDashboardPage(root, {
   }
 
   async function pollOnce() {
-    if (!polling || pollBusy || !st.d) return;
     const v = view;
-    pollBusy = true;
+    if (!polling || pollBusyView === v || !st.d) return;
+    pollBusyView = v;
     let s;
     try {
       s = await api.dashboardStatus(st.id);
     } catch (e) {
-      if (v === view && e?.status === 404) failLoad(e);
+      if (v !== view) return;
+      if (e?.status === 404) failLoad(e);
+      else if (e?.status === 401 || e?.status === 403) stopPolling(); // signed out: the app's banner says so
       return; // anything else: the next beat asks again
     } finally {
-      pollBusy = false;
+      if (pollBusyView === v) pollBusyView = -1;
     }
-    if (v !== view || !polling || !s || typeof s !== 'object') return;
+    if (v !== view || !polling || !st.d || !s || typeof s !== 'object') return;
     if (s.refreshing === true) return;
     // the refresh ended: one read of the dashboard (its stamp and snapshot moved)
     stopPolling();
@@ -226,6 +243,8 @@ export function createDashboardPage(root, {
     st.d = { ...st.d, refreshing: false };
     for (const k of ['last_refreshed_at', 'last_refresh_status', 'last_refresh_error']) if (k in s) st.d[k] = s[k];
     await reload();
+    if (v !== view || !st.d) return;
+    live.textContent = st.d.last_refresh_status === 'failed' ? TEXTS.chip_failed : TEXTS.refresh_done;
   }
 
   async function refresh() {
@@ -250,7 +269,9 @@ export function createDashboardPage(root, {
   }
 
   function markRefreshing() {
+    if (!st.d) return;
     st.refreshing = true;
+    live.textContent = TEXTS.chip_running;
     st.d = { ...st.d, refreshing: true };
     render();
     startPolling();
@@ -292,7 +313,17 @@ export function createDashboardPage(root, {
   }
 
   // ---- rendering ----
+  /** Render, and keep the focus on the page when the element that had it is gone. */
   function render() {
+    const had = document.activeElement;
+    const inPage = had && had !== document.body && page.contains(had);
+    draw();
+    if (!inPage || (had.isConnected && !had.closest('[hidden]'))) return; // still there and shown
+    const target = !top.hidden && !refreshBtn.disabled ? refreshBtn : back;
+    target.focus();
+  }
+
+  function draw() {
     const ready = st.phase === 'ready' && st.d;
     top.hidden = !ready;
     meta.hidden = !ready;
@@ -311,7 +342,10 @@ export function createDashboardPage(root, {
     descEl.textContent = v.description;
     descEl.hidden = !v.description;
     const busy = st.refreshing || st.starting;
-    refreshBtn.disabled = busy || !v.agentUsable;
+    // busy: the same button, still focusable (a click is ignored by refresh()); a disabled one would drop the focus
+    refreshBtn.disabled = !busy && !v.agentUsable;
+    refreshBtn.setAttribute('aria-disabled', String(busy));
+    if (busy) refreshBtn.setAttribute('aria-busy', 'true'); else refreshBtn.removeAttribute('aria-busy');
     refreshBtn.textContent = busy ? TEXTS.chip_running : TEXTS.refresh;
     meta.replaceChildren();
     meta.appendChild(el('span', 'dash-page-agent', `${TEXTS.label_agent}: ${v.agentName}`));
@@ -396,6 +430,7 @@ export function createDashboardPage(root, {
       view++;
       stopPolling();
       closeMenu();
+      closeEditor(); // a route change closes the edit dialog
       if (confirm.open) confirm.close();
       page.hidden = true;
     },

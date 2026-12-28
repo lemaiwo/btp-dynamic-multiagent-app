@@ -144,6 +144,16 @@ export async function runDashboardPageSections({ check, eq }) {
     root.remove();
   }
 
+  {
+    const root = mount();
+    const api = fakeApi({ list: apiError(401, 'Unauthorized') });
+    const page = L.createDashboardsList(root, { api, notify: () => {}, ...OPTS });
+    await page.show();
+    check('list: a 401 does not leave "Loading…": a fixed text (the app shows its session banner)', !root.querySelector('.page-loading')
+      && root.querySelector('.page-error')?.textContent === D.TEXTS.session_expired && !root.textContent.includes('Unauthorized'));
+    root.remove();
+  }
+
   console.log('\n== dashboards: the dashboard page, its states ==');
   const openPage = async (answers, extra = {}) => {
     const root = mount();
@@ -192,7 +202,12 @@ export async function runDashboardPageSections({ check, eq }) {
     const r = t.root;
     check('page: refreshing with old data: the old widgets stay, a note says they are from the last refresh',
       r.querySelector('.dash-grid') && r.querySelector('.dash-page-note')?.textContent.startsWith('Refreshing…') && r.querySelector('.dash-page-note').getAttribute('role') === 'status');
-    check('page: refreshing: the chip, Refresh disabled', r.querySelector('.dash-page-head .dash-status').textContent === 'Refreshing…' && r.querySelector('.dash-refresh').disabled);
+    check('page: refreshing: the chip; Refresh says so and is aria-disabled and busy (not disabled: it keeps the focus)', r.querySelector('.dash-page-head .dash-status').textContent === 'Refreshing…'
+      && !r.querySelector('.dash-refresh').disabled && r.querySelector('.dash-refresh').getAttribute('aria-disabled') === 'true'
+      && r.querySelector('.dash-refresh').getAttribute('aria-busy') === 'true' && r.querySelector('.dash-refresh').textContent === 'Refreshing…');
+    r.querySelector('.dash-refresh').click();
+    await tick();
+    check('page: a click on the busy Refresh posts nothing', t.api.count('refresh') === 0);
     await tick(60);
     check('page: a dashboard that is refreshing when it opens is polled', t.api.count('status') >= 2);
     t.page.hide();
@@ -208,8 +223,10 @@ export async function runDashboardPageSections({ check, eq }) {
     check('page: failed: a strip with the error text and Retry', strip?.getAttribute('role') === 'alert' && strip.querySelector('.dash-strip-text').textContent === D.ERROR_TEXTS.timeout
       && strip.querySelector('button.dash-retry') && !strip.querySelector('a[href="#/connectors"]'));
     check('page: failed with old data: the widgets stay', t.root.querySelector('.dash-grid'));
+    strip.querySelector('button.dash-retry').focus();
     strip.querySelector('button.dash-retry').click();
     await tick();
+    check('page: Retry removes the strip; the focus goes to Refresh, not to the page body', document.activeElement === t.root.querySelector('.dash-refresh'));
     check('page: Retry posts a refresh', t.api.count('refresh') === 1 && t.root.querySelector('.dash-page-head .dash-status').textContent === 'Refreshing…' && !t.root.querySelector('.dash-strip'));
     t.page.hide();
     t.root.remove();
@@ -278,11 +295,18 @@ export async function runDashboardPageSections({ check, eq }) {
       status: () => { polls += 1; return { refreshing: polls < 3, last_refresh_status: 'ok' }; },
     });
     await t.page.open('d1');
+    const live = t.root.querySelector('.dash-page-live');
+    check('page: a polite live region for the outcome of a refresh', live?.getAttribute('role') === 'status' && live.textContent === '');
+    t.root.querySelector('.dash-refresh').focus();
     t.root.querySelector('.dash-refresh').click();
     await tick(5);
+    check('page: the focus stays on Refresh while it runs', document.activeElement === t.root.querySelector('.dash-refresh'));
+    check('page: the live region says the refresh runs', live.textContent === 'Refreshing…');
     check('page: Refresh posts once; the chip says Refreshing…', t.api.count('refresh') === 1 && t.root.querySelector('.dash-page-head .dash-status').textContent === 'Refreshing…');
     await tick(150);
     check('page: polled until the refresh ended, then ONE read of the dashboard', polls === 3 && t.api.count('get') === 2);
+    check('page: the live region says the refresh finished', live.textContent === D.TEXTS.refresh_done);
+    check('page: the focus is still on Refresh, now enabled', document.activeElement === t.root.querySelector('.dash-refresh') && t.root.querySelector('.dash-refresh').getAttribute('aria-disabled') !== 'true');
     check('page: the new data is shown, the chip is Up to date', t.root.querySelector('.dash-kpi-value, .kpi-value, .dash-card')?.textContent.includes('29')
       && t.root.querySelector('.dash-page-head .dash-status').textContent === 'Up to date');
     await tick(80);
@@ -327,6 +351,36 @@ export async function runDashboardPageSections({ check, eq }) {
     t.root.remove();
   }
 
+  {
+    const t = await openPage({ get: dashboard({ refreshing: true }), status: apiError(401, 'Unauthorized') });
+    await t.page.open('d1');
+    await tick(60);
+    const n = t.api.count('status');
+    await tick(80);
+    check('page: a poll answered 401 stops the polling', n === 1 && t.api.count('status') === 1, String(t.api.count('status')));
+    t.page.hide();
+    t.root.remove();
+  }
+  {
+    // a poll in flight when the page view changes must not block the next view's polling
+    let release;
+    let first = true;
+    const t = await openPage({ get: dashboard({ refreshing: true }), status: { refreshing: true } });
+    const orig = t.api.dashboardStatus;
+    t.api.dashboardStatus = (id) => {
+      if (first) { first = false; t.api.calls.push(['status', id]); return new Promise((r) => { release = r; }); }
+      return orig(id);
+    };
+    await t.page.open('d1');
+    await tick(30);
+    await t.page.open('d1'); // a new page view while the first poll hangs
+    await tick(60);
+    check('page: the busy flag of a poll belongs to its page view', t.api.count('status') >= 3, String(t.api.count('status')));
+    release?.({ refreshing: true });
+    t.page.hide();
+    t.root.remove();
+  }
+
   console.log('\n== dashboards: the on-open refresh ==');
   {
     const stale = dashboard({ refresh_mode: 'on_open', stale: true, snapshot: { id: 's1', created_at: '2026-12-01T08:00:00Z', data: { totals: { open: 1 } } } });
@@ -339,6 +393,30 @@ export async function runDashboardPageSections({ check, eq }) {
     await t.page.open('d1');
     await tick(40);
     check('page: a new page view posts again', t.api.count('refresh') === 2);
+    t.page.hide();
+    t.root.remove();
+  }
+  {
+    const failed = dashboard({ refresh_mode: 'on_open', stale: true, last_refresh_status: 'failed', last_refresh_error: 'invalid_data',
+      snapshot: { id: 's1', created_at: '2026-12-01T08:00:00Z', data: { totals: { open: 1 } } } });
+    const t = await openPage({ get: failed, refresh: { refreshing: true }, status: { refreshing: true } });
+    await t.page.open('d1');
+    await tick(30);
+    t.page.hide();
+    await t.page.open('d1');
+    await tick(30);
+    check('page: a stale on_open dashboard whose last refresh failed is opened twice: no POST (Retry is by hand)', t.api.count('refresh') === 0 && t.api.count('get') === 2);
+    t.root.querySelector('.dash-retry').click();
+    await tick();
+    check('page: ... and Retry still refreshes it', t.api.count('refresh') === 1);
+    t.page.hide();
+    t.root.remove();
+  }
+  {
+    const t = await openPage({ get: dashboard({ refresh_mode: 'on_open', stale: true, snapshot: null, last_refresh_status: 'never', agent: { ref: 'mine:9', name: null, usable: false } }) });
+    await t.page.open('d1');
+    await tick(30);
+    check('page: an on_open dashboard whose agent cannot refresh it posts nothing', t.api.count('refresh') === 0);
     t.page.hide();
     t.root.remove();
   }
@@ -370,7 +448,12 @@ export async function runDashboardPageSections({ check, eq }) {
     check('page: what the editor saved is shown', t.root.querySelector('.dash-page-title').textContent === 'Renamed');
     more.click();
     document.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Escape' }));
-    check('page: Escape closes the menu', menu.hidden);
+    check('page: Escape closes the menu; the focus is back on ⋯', menu.hidden && document.activeElement === more);
+    more.click();
+    const item = menu.querySelector('.dash-menu-delete');
+    item.focus();
+    item.dispatchEvent(new window.KeyboardEvent('keydown', { key: 'Tab', bubbles: true }));
+    check('page: Tab out of the menu closes it, from ⋯ (the Tab goes on from there)', menu.hidden && document.activeElement === more && more.getAttribute('aria-expanded') === 'false');
     t.root.querySelector('.dash-refresh').click();
     await tick();
     more.click();
@@ -387,6 +470,19 @@ export async function runDashboardPageSections({ check, eq }) {
     const n = t.api.count('status');
     await tick(50);
     check('page: a deleted dashboard is no longer polled', t.api.count('status') === n);
+    t.page.hide();
+    t.root.remove();
+  }
+  {
+    let closed = 0;
+    const editor = { open: () => {}, close: () => { closed += 1; } };
+    const t = await openPage({ get: dashboard() }, { editor });
+    await t.page.open('d1');
+    const before = closed;
+    t.page.hide();
+    check('page: hide closes the edit dialog (a route change)', closed === before + 1);
+    await t.page.open('d1');
+    check('page: opening another page view closes it too', closed >= before + 2);
     t.page.hide();
     t.root.remove();
   }
