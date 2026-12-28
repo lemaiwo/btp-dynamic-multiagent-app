@@ -120,7 +120,7 @@ def acts_as_user(servers: list[dict[str, Any]], *, odata_user: set[str],
     return False
 
 
-async def _reachable(db: AsyncSession, row: AgentConfig) -> list[AgentConfig]:
+async def reachable(db: AsyncSession, row: AgentConfig) -> list[AgentConfig]:
     """``row`` and every agent it can delegate to through ``peers``, level by
     level up to :data:`MAX_PEER_DEPTH` (the registry's delegation bound),
     each once (a cycle ends). Disabled peers count too: towards asking."""
@@ -136,6 +136,9 @@ async def _reachable(db: AsyncSession, row: AgentConfig) -> list[AgentConfig]:
         seen.update(names)
         found.extend(level)
     return found
+
+
+_reachable = reachable  # the older private name
 
 
 async def agent_acts_as_user(db: AsyncSession, row: AgentConfig) -> bool:

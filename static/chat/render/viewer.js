@@ -20,7 +20,9 @@
 //   `api` = { filePreview(id), fileUrl(id, inline), fetchFileBlob(id, href) } (defaults to ../api.js;
 //   with `fileHref(file, inline)` and `filePreviewFor(file)` a file item that carries a channel
 //   `url` is downloaded, shown and previewed through its channel's routes);
-//   `onToggle(open)` is called on every open/close; `onClose()` after a close.
+//   `onToggle(open)` is called on every open/close; `onClose()` after a close;
+//   `canSaveDashboard()` (the /me switch) shows "Save as dashboard" on a dashboard an
+//   answer of the chat conversation carries (never a channel's file: ./dashboardSave.js).
 // Pure helpers (exported for the tests): viewerItems, codeBlocks,
 // codeDownloadName, autoOpenItem, parseCsv, sheetTable, codeBody, MAX_ITEMS,
 // the fixed texts. A dashboard (addendum i) is rendered by ./dashboard.js; its
@@ -32,6 +34,7 @@ import { renderMarkdown, libs } from './markdown.js';
 import { formatSize } from '../util.js';
 import { dashboardBody, dashboardHtml, dashboardFilename, isDashboardFile } from './dashboard.js';
 import { onThemeChange } from '../theme.js';
+import { openSaveDashboard } from './dashboardSave.js';
 
 export const MAX_ITEMS = 50;
 export const AUTO_OPEN_MIN_LINES = 5;
@@ -370,7 +373,7 @@ function textBody(preview) {
 }
 
 // ---------------------------------------------------------------- the panel
-export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
+export function createViewer({ api = defaultApi, onToggle, onClose, canSaveDashboard } = {}) {
   const root = el('section', 'viewer');
   root.setAttribute('role', 'region');
   root.setAttribute('aria-label', 'Viewer');
@@ -396,12 +399,15 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
   const downloadHtml = el('button', 'btn small viewer-download-html', 'Download HTML');
   downloadHtml.type = 'button';
   downloadHtml.hidden = true;
+  const saveDash = el('button', 'btn small viewer-save-dashboard', 'Save as dashboard');
+  saveDash.type = 'button';
+  saveDash.hidden = true;
   const closeBtn = el('button', 'icon-btn viewer-close');
   closeBtn.type = 'button';
   closeBtn.setAttribute('aria-label', 'Close viewer');
   closeBtn.title = 'Close';
   closeBtn.appendChild(svgIcon('M6 6l12 12M18 6L6 18'));
-  actions.append(copy, downloadCode, downloadHtml, download, closeBtn);
+  actions.append(copy, downloadCode, saveDash, downloadHtml, download, closeBtn);
   const top = el('div', 'viewer-top');
   top.append(titleBox, actions);
   head.append(top, pickLabel);
@@ -537,6 +543,9 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
     dashSpec = null;
     downloadHtml.hidden = !dash;
     downloadHtml.disabled = true; // until the preview is loaded
+    // an answer's dashboard in the user's own chat conversation (not an upload, not a channel's file)
+    saveDash.hidden = !(dash && typeof canSaveDashboard === 'function' && canSaveDashboard() && conv && conv.kind !== 'channel' && !item.url
+      && items.files.some((f) => f.key === item.key) && (conv.messages || []).some((m) => m.id === item.messageId && m.role === 'assistant'));
     download.textContent = dash ? 'Download data' : 'Download';
     if (isCode) {
       meta.textContent = `${item.lang} · ${item.lines === 1 ? '1 line' : `${item.lines} lines`}`;
@@ -668,6 +677,9 @@ export function createViewer({ api = defaultApi, onToggle, onClose } = {}) {
   onThemeChange((t) => {
     const dash = body.querySelector('.dash');
     if (dash && typeof dash.setTheme === 'function') dash.setTheme(t);
+  });
+  saveDash.addEventListener('click', () => {
+    if (!saveDash.hidden && currentItem) openSaveDashboard({ api, file: currentItem, conversation: conv, title: dashSpec?.title || currentItem.title || '', returnFocus: saveDash });
   });
   downloadCode.addEventListener('click', () => {
     if (currentItem?.type !== 'code') return;

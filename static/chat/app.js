@@ -1,4 +1,4 @@
-// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines, #/memory[?note=<id>], #/connectors, #/ch/<id>, #/join/<token>), store wiring, streaming
+// Bootstrap: layout, router (#/c/<id>, #/agents, #/routines, #/memory[?note=<id>], #/connectors, #/dashboards[/<id>], #/ch/<id>, #/join/<token>), store wiring, streaming
 // turns; the Basic | Advanced access switch of addendum (d) (developers only:
 // it PATCHes the open conversation, is the default of the next one and is
 // remembered per principal), the catalogue per access and the picker.
@@ -15,6 +15,8 @@ import { createMemoryPage } from './render/memory.js';
 import { parseMemoryHash, memoryHash } from './memory.js';
 import { createConnectorsPage } from './render/connectors.js';
 import { isConnectorsHash } from './connectors.js';
+import { createDashboardsRoute } from './dashboardsRoute.js';
+import { showToast } from './render/toast.js';
 import { createChannelView } from './render/channelView.js';
 import { parseChannelHash, channelHash } from './channels.js';
 import { createIdleWatch, createIdlePoll } from './idle.js';
@@ -110,13 +112,8 @@ function toastBox() {
   }
   return box;
 }
-function notify(text, kind = 'info') {
-  const t = document.createElement('div');
-  t.className = `toast ${kind}`;
-  t.textContent = text;
-  toastBox().appendChild(t);
-  setTimeout(() => { t.classList.add('out'); setTimeout(() => t.remove(), 300); }, 4500);
-}
+// one toast for the whole chat (render/toast.js); `action` {label, href} adds a link
+function notify(text, kind = 'info', action = null) { showToast(text, { kind, action, box: toastBox() }); }
 
 // ---------- theme ----------
 // The button opens a menu of radio items (render/themeMenu.js, shared with the
@@ -152,6 +149,7 @@ const sidebar = createSidebar(sidebarEl, {
   onRoutines: () => setSidebar(false),
   onMemory: () => setSidebar(false),
   onConnectors: () => setSidebar(false),
+  onDashboards: () => setSidebar(false),
   onNewChannel: () => {
     setSidebar(false);
     channelView.newChannel((ch) => {
@@ -184,6 +182,7 @@ const sidebar = createSidebar(sidebarEl, {
 // ---------- the viewer (addendum f): files and, in advanced access, code beside the log ----------
 const viewer = createViewer({
   onToggle: (open) => mainEl.classList.toggle('with-viewer', open),
+  canSaveDashboard: () => store.get().me?.dashboards === true, // "Save as dashboard" on an answer's dashboard
   onClose: (byUser) => {
     // focus was inside the panel that is now hidden: hand it to the composer
     if (byUser && (!document.activeElement || document.activeElement === document.body || viewer.el.contains(document.activeElement))) {
@@ -562,8 +561,10 @@ function memoryOn() { return store.get().me?.memory === true; }
 // ---------- Connectors page (shown only when /me says `connectors: true`) ----------
 const connectorsPage = createConnectorsPage(pageEl, { notify });
 function connectorsOn() { return store.get().me?.connectors === true; }
+// ---------- Dashboards pages (shown only when /me says `dashboards: true`) ----------
+const dashboards = createDashboardsRoute(pageEl, { notify, watch: idleWatch });
 
-const PAGE_LABELS = { routines: 'Routines', memory: 'Memory', connectors: 'Connectors' };
+const PAGE_LABELS = { routines: 'Routines', memory: 'Memory', connectors: 'Connectors', dashboards: 'Dashboards' };
 /** 'chat' | 'agents' | 'routines' | 'memory' | 'connectors' | 'channel': any other view hides the log, the composer and the pickers. */
 function showView(view, { note = null } = {}) {
   const page = view !== 'chat';
@@ -583,6 +584,7 @@ function showView(view, { note = null } = {}) {
   if (view === 'routines') routinesPage.show(); else routinesPage.hide();
   if (view === 'memory') memoryPage.show(note); else memoryPage.hide();
   if (view === 'connectors') connectorsPage.show(); else connectorsPage.hide();
+  if (view !== 'dashboards') dashboards.hide();
 }
 
 // ---------- router ----------
@@ -653,6 +655,14 @@ async function route() {
     routeSeq++;
     store.set({ currentId: null, conversation: null, context: null, contextError: false });
     showView('connectors');
+    return;
+  }
+  if (dashboards.matches(location.hash)) {
+    if (store.get().me?.dashboards !== true) { goTo(null); return; }
+    routeSeq++;
+    store.set({ currentId: null, conversation: null, context: null, contextError: false });
+    showView('dashboards');
+    dashboards.open(location.hash);
     return;
   }
   const mem = parseMemoryHash(location.hash);
@@ -849,7 +859,7 @@ function renderMessages() {
 store.subscribe((s) => {
   sidebar.render({
     conversations: s.conversations, query: s.query, currentId: s.currentId,
-    principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true, memory: s.me?.memory === true, connectors: s.me?.connectors === true,
+    principal: s.me?.principal || '', view: s.view, routines: s.me?.routines === true, memory: s.me?.memory === true, connectors: s.me?.connectors === true, dashboards: s.me?.dashboards === true,
     approver: s.me?.approver === true, inboxCount: s.inboxCount ?? null,
     channelsOn: s.me?.channels === true, channels: s.channels, currentChannelId: s.currentChannelId,
   });

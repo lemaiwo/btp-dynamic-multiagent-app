@@ -119,7 +119,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   library's tables and columns (`connectors`, `chat_user_connectors`,
   `chat_confirmations`, `mcp_oauth_tokens.account_label`,
   `chat_user_agents.connectors_json`, `orchestrator_config.connectors_migrated_at`)
-  are **HANA schema generation 22**; see `agents/connectors/`. Six more
+  are **HANA schema generation 22**; see `agents/connectors/`. The saved
+  dashboards' tables `chat_dashboards` and `chat_dashboard_snapshots`
+  (`agents/webchat/dashboard_models.py`, imported at the end of this module)
+  are **HANA schema generation 23** (2.68.0); see Saved dashboards under
+  `agents/webchat/`. Six more
   tables back the workflow engine: `Workflow`, `WorkflowBranch`,
   `WorkflowStep` (the definition), and `WorkflowRun`, `WorkflowItemRun`,
   `WorkflowStepRun` (what happened on a run). `validate_workflow_parts` is
@@ -3050,8 +3054,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     returned, and `request_stream` only when the stream context manager exits normally
     (a consumer that raises or is cancelled records nothing), with the register on or off
     (`get_model`'s fallback to the unwrapped model collects nothing). Bound at the job
-    runner (`execute_run`), the invoke run, each workflow agent step and the web chat
-    turn; **not** at the classic chat, A2A and the IDE, which have no ledger.
+    runner (`execute_run`), the invoke run, each workflow agent step, the web chat
+    turn and (2.68.0) a saved dashboard's refresh; **not** at the classic chat, A2A
+    and the IDE, which have no ledger.
   - **The ledger** (`model_usage`, rows per model with input, output, cache-read tokens
     and requests; the table is in `agents/db.py`): the run's outcome is committed FIRST,
     then the rows are written in a transaction of their own that never raises (a failing
@@ -3060,7 +3065,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `(source, ref_id)`, so a repeated finish leaves one set: `source` `job` (ref the
     `job_runs` id; also invoke runs), `workflow_step` (ref the step run id, `parent_id`
     the workflow run id), `chat` (ref the assistant message id, `parent_id` the
-    conversation id). Written for every outcome after the model call (success, failure,
+    conversation id), `dashboard` (2.68.0: ref the refresh run id, which is the
+    snapshot's id when it succeeded, `parent_id` the dashboard id; `LEDGER_SOURCES` in
+    `agents/db.py`, so `GET /admin/api/cost/months` answers `by_source.dashboard`).
+    Written for every outcome after the model call (success, failure,
     sign-in prompt, timeout, cancel). `model_usage_store.py` holds the grouped reads
     (`counts_by_ref`, `counts_by_parent`: one `GROUP BY` statement per 500 ids,
     `seen_models`, `chat_ledger_refs`) and the retention: `MODEL_USAGE_RETENTION_DAYS`
@@ -5141,9 +5149,386 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     fixed categorical palette in both themes (validated with the hub's `dataviz`
     skill), one y axis, legend for ≥ 2 series, direct labels, hover tooltips, a
     "Table" toggle behind every chart, "Download HTML" (standalone, no script) and
-    "Download data". The model never receives the SVG.
+    "Download data". The model never receives the SVG. Since 2.68.0 the viewer
+    offers "Save as dashboard" on such a file (see Saved dashboards, next).
     `tests/test_webchat_dashboard.py`, the dashboard section of
     `tests/test_webchat_ui.mjs`
+  - **Saved dashboards** (2.68.0; `dashboard_models.py`, `dashboard_store.py`,
+    `dashboard_layout.py`, `dashboard_rules.py`, `dashboard_routes.py`,
+    `dashboard_refresh.py`; design `docs/designs/2026-12-27-dashboards.md`,
+    local; not the chat tool above, whose data is inline and fixed): a chat
+    dashboard saved as a definition that an agent refreshes on request,
+    unattended, as the user. A saved dashboard is a **layout** (version 2:
+    widgets that hold no data, only bindings into it), a **data contract** (a
+    schema of `agents/json_schema_subset.py` the layout is bound to) and
+    **snapshots** (data an agent handed in against the contract). **Off with
+    `CHAT_DASHBOARDS` exactly `0`** (read at every call, not in the descriptor,
+    default on: every route below is 404 `Not Found` from a router dependency
+    before the body is read, `/chat/api/me` answers `dashboards: false`, and the
+    web chat shows neither the sidebar link nor "Save as dashboard").
+    - **Tables** (**HANA schema generation 23**: two new tables, nothing
+      undeployed, no `HANA_HDI_ALLOW_DROP`; `dashboard_models.py`, imported last
+      by `agents/db.py`): `chat_dashboards` (`ChatDashboard`: `id` uuid,
+      `principal` (indexed), `title` (120), `description` (300, nullable),
+      `agent_ref` (80: `admin:<name>` or `mine:<id>`), `access` (`basic` |
+      `advanced`, `server_default` `"basic"`), `template` (64, always NULL in
+      2.68.0), `refresh_prompt`, `contract_json` and `layout_json` (`Text`),
+      `revision` (`"1"`), `refresh_mode` (`manual` | `on_open`, `"manual"`),
+      `stale_after_minutes` (`"60"`), `source_conversation_id` (no key: deleting
+      the conversation leaves the dashboard), `refresh_status` (the run lock,
+      `idle` | `running`, `"idle"`), `refresh_started_at`, `last_refreshed_at`,
+      `last_refresh_status` (`never` | `ok` | `failed`, `"never"`),
+      `last_refresh_error` (a fixed code, never a text), `created_at`,
+      `updated_at`) and `chat_dashboard_snapshots` (`ChatDashboardSnapshot`: `id`
+      = the refresh run id, `dashboard_id` (indexed, `ON DELETE CASCADE` on
+      Postgres and HANA; SQLite does not enforce keys in this app, so the store
+      deletes the snapshots itself), `created_at` (indexed), `data_json`
+      (`Text`), `model` (128)). The eight NOT NULL columns without a
+      `server_default` (`principal`, `title`, `agent_ref`, `refresh_prompt`,
+      `contract_json`, `layout_json`, `dashboard_id`, `data_json`) are pinned in
+      `tests/fixtures/hana/not_null_without_default.json`. The `Text` columns are
+      never compared, ordered or grouped; no `RETURNING`; `IN` lists in chunks of
+      500.
+    - **The store** (`dashboard_store.py`, no FastAPI). The owner's functions
+      (`create`, `list_for`, `get_owned`, `newest_snapshot`, `patch`, `delete`,
+      `claim_refresh`) take the principal, and another principal's row, an
+      unknown id or an id not of the form `[0-9a-f-]{1,36}` is simply not found.
+      `create` checks `MAX_DASHBOARDS` (50) in the inserting transaction
+      (`begin_exclusive_write` on SQLite, the principal's rows `FOR UPDATE` on
+      Postgres and HANA: the routines' gap, first creates of a user with no row
+      are not serialised there) and inserts the first snapshot with it; `patch`
+      locks the row, compares `expected_updated_at` as instants (`stamp_moved`;
+      moved is `"stale"`, nothing written), bumps `revision` and `updated_at`;
+      `delete` deletes the snapshots, then the row. Its own field checks (UTF-16
+      units, as HANA counts) are the last gate before the columns
+      (`DashboardRefused`, a fixed text per field). **The lock**:
+      `claim_refresh` is ONE conditional `UPDATE` (status `running`,
+      `refresh_started_at` and `updated_at` set to the claim stamp) that reaches
+      the principal's row when it has no start stamp, when its lock is older than
+      `STALE_LOCK_SECONDS` (360: a run that died) or when it is idle with a stamp
+      before now; it answers the claim stamp, or `None`. The stamp is the claim's
+      identity: `finish_ok` and `finish_failed` take `claimed_at` and write only
+      `WHERE refresh_status = 'running' AND refresh_started_at = <the claim>`, so
+      a run whose lock was taken over, swept or deleted writes nothing.
+      `finish_ok` is one transaction: the `UPDATE` first (idle, `ok`,
+      `last_refreshed_at`, the error cleared), then the snapshot insert, then the
+      other snapshots beyond the newest `MAX_SNAPSHOTS` (10) deleted, never the
+      new one; an `IntegrityError` (the dashboard went between, or the run id is
+      taken) writes nothing. `finish_failed` stores a code of `ERROR_CODES`
+      (anything else `run_failed`) and leaves the snapshots alone. A claim moves
+      `updated_at`, so an edit that carries the stamp read before a refresh
+      started answers 409.
+    - **Layout version 2** (`dashboard_layout.py`; strict pydantic,
+      `extra="forbid"`): `{version: 2, title (1..120 UTF-16 units, one line),
+      description? (≤ 300), widgets (1..12)}`; every widget has `id`
+      (`[a-z][a-z0-9_]{0,31}`, unique), `type`, `title` (1..120), `size` (1 | 2,
+      default 1), `hidden` (default false), `note?` (≤ 300, line feeds allowed).
+      `kpi`: `value`, `format`, `unit?` (≤ 12), `delta?`, `delta_label?` (≤ 60),
+      `better?` (`higher` | `lower`), `trend?`; `table`: `items`, `columns`
+      (1..20 of `{label, path, format}`, format default `text`); `bar | line |
+      area | pie | scatter`: `items`, `x`, `x_label?`, `y` (1..8 of `{label,
+      path}`; pie and scatter exactly one), `stacked` (bar and area only),
+      `unit?`, `format` (`number` | `percent` | `currency`); `list`: `items`,
+      `fields {title, subtitle?, tag?, detail?}`, `tag_colors?`; `agenda`:
+      `items`, `fields {start, end?, title, tag?, detail?}`, `tag_colors?`,
+      `expand?` (0..10 of `{label, path}`); `text`: exactly one of `value` (a
+      binding) and `text` (1..2,000, line feeds allowed). The eight formats are
+      `number`, `percent`, `currency`, `hours`, `date`, `datetime`, `time`,
+      `text`; **`percent` means points** (45 shows "45%", as the chat
+      dashboard's); `currency` is a number with two decimals and no symbol.
+      `tag_colors` maps at most 20 tags (1..40, one line) to `green`, `red`,
+      `orange`, `blue`, `yellow` or `grey`. Text fields refuse control, format
+      and separator characters as `dashboard.py` does. `validate_layout(raw,
+      contract)` checks the shape, then every binding against the contract
+      (`walk`): a `Path` (against the snapshot root) must reach a node (`not in
+      the data contract`), `items` an array of objects (`must be a list of
+      objects in the data contract`), an `ItemPath` a node of that item schema;
+      kpi `value` and `delta`, table columns, list fields, agenda `tag`, `title`,
+      `detail` and `expand`, and a non-scatter `x` a scalar (`must be a value in
+      the data contract`); chart `y` and a scatter `x` a number (null allowed:
+      `must be a number in the data contract`); `trend` a list of numbers;
+      agenda `start` and `end` a text (`must be a text in the data contract`);
+      `text.value` a text or a list of texts. An untyped node says nothing and is
+      refused. A refusal is one `LayoutError` `<place>: <rule>` for the first
+      error (`widgets[2].columns[1].path: not in the data contract`, `names a
+      widget id twice`, `give value or text, not both`, the chat dashboard's
+      rule texts), never a value, a key name or a tag. `read_layout(raw)` reads a
+      STORED row: the shell strictly (a broken shell, a later version or text
+      that is not JSON raises), each widget alone; a widget that fails, or
+      repeats an earlier id, becomes `{id, type: "unsupported", title}` (its own
+      id and title when they pass, else `w<index>` and `Widget n`).
+    - **The conversion** (`convert_v1(spec) -> (layout, contract, data)`, the
+      spec checked again by `dashboard.py`): widget `i` gets id `w<i>`; a table
+      or chart block becomes `data["w<i>"] = [{"c0": cell, ...}, ...]` with an
+      array contract (`maxItems` 2,000, items an object with
+      `additionalProperties: false`, every `cK` required) whose column type is
+      `["number", "null"]` when every cell of the column is a number or null,
+      else `["number", "string", "null"]` with `maxLength` 200; a table column's
+      format is `number` for such a column, else `text`; a chart keeps its
+      options (`x` and `y` by `cK`, the column names as labels, `stacked`,
+      `unit`, `format`, `note`, `size`); a kpi becomes `{value, delta?,
+      trend?}` (value a number or a text ≤ 40, trend at most 60 numbers). Layout,
+      contract and data are checked against each other before anything is
+      saved. A chat dashboard whose columns pass the contract's caps (more than
+      200 properties in all) is refused: the route answers 422 `This dashboard
+      has too many columns to be saved`.
+    - **The refresh rule** (`dashboard_rules.py`): a refresh runs unattended
+      and nobody confirms anything, so the agent may only READ. Refused, with a
+      fixed rule text (after `This agent cannot refresh dashboards: `): an agent
+      that can write, send or approve (the never-connector constants of
+      `agents/connectors/config.py`: an approving `builtin:bitbucket` entry,
+      `builtin:odata` with `allow_write`, a sending built-in with `allow_send`,
+      a switch of `WRITE_SWITCHES`; any URL spelling) `it can write, send or
+      approve`; `builtin:reconcile` `it starts background runs`; the
+      orchestrator `it is the orchestrator`; stored configuration that does not
+      parse (`oauth_json`, `extra_servers_json`, `peers_json`, a personal
+      agent's `consults_json`, read RAW first, because the parsed accessors
+      swallow a broken value) `it has a configuration that cannot be read`
+      (fails closed); a ref that no longer resolves `it is no longer available`.
+      An admin agent is judged with every agent it can delegate to through
+      `peers` (`channel_rules.reachable`, up to the registry's delegation
+      depth, enabled or not): `an agent it delegates to can write, send or
+      approve`; a personal agent through every admin agent it consults and their
+      peers: `an agent it consults can write, send or approve` (a consult whose
+      row is missing is skipped). A personal agent with no consult that is
+      chat-usable now (none listed, or each missing, disabled or not
+      chat-exposed) is refused `it consults no agent that is available`
+      (`NO_CONSULT`): in a refresh it has no tool of its own (no connectors, the
+      document tools refuse), so its consults are its only way to data; `GET
+      /agents` does not offer it and save / PATCH answer 422 with that rule.
+      `builtin:hana`, `builtin:ariba` and remote MCP servers are allowed (their
+      tools are not known here: an accepted risk of the design). The write part
+      mirrors `agent_tools_problem` through its constants (`url_of`, `switch_on`,
+      public since the final fix round, the private names kept as aliases); a
+      test holds the two rules together. `build_problem(configs, target)` is the
+      same rule over the configuration the LOADED registry build was made from
+      (`BuildResult.configs`, `to_dict()` of each row: `_redact_servers` masks
+      only the client secret, so the `oauth` switches are there): the target and
+      the agents it reaches through `peers` there (a personal agent: each
+      consult), a name the build holds no configuration for skipped (it gets no
+      tool), the admin target itself required.
+    - **Routes** (`dashboard_routes.py`, prefix `/my/dashboards`, included by
+      `my_routes.router`: `/chat/api/my/dashboards`, `require_user`,
+      owner-scoped by `store.caller()`; bodies read raw, at most 64 KB counted
+      while they arrive, else 413 `The request body is larger than 64 KB`, then
+      strict pydantic models with `extra="forbid"`, a body of the wrong shape the
+      app's 422 without the input; state-changing requests under `app.py`'s
+      Origin check like all of `/chat/api`). Another user's dashboard, a deleted
+      one and an id of another form are all 404 `No such dashboard`. `GET`: the
+      caller's dashboards, newest `updated_at` first, as Summaries `{id, title,
+      description, agent: {ref, name, usable}, refresh_mode, refreshing,
+      last_refreshed_at, last_refresh_status, last_refresh_error, updated_at}`
+      (`name` the admin agent's name, or the personal agent's, `null` when it is
+      gone; `usable`: it resolves at the dashboard's access and passes the
+      rule); the list reads no layout. `GET /agents`: what the caller may pick,
+      `[{ref, name, kind: admin|mine, tier}]` (resolvable at the caller's tier,
+      ref at most 80 characters, and passing the rule, so never a personal agent
+      without a usable consult), admin agents by name, then the caller's own. `POST /from-file` `{file_id, title?, agent_ref,
+      refresh_prompt, refresh_mode?, stale_after_minutes?}` 201: 404 `No such
+      file` (not the caller's file of a `chat` conversation), 422 `The file is
+      not a dashboard` (another media type, or a spec `parse_dashboard` refuses),
+      422 `This dashboard has too many columns to be saved`, the field rules, 422
+      `Unknown agent`, 422 `This agent cannot refresh dashboards: <rule>`, 422
+      `You can have at most 50 dashboards`; the file's data becomes the first
+      snapshot (`last_refresh_status` stays `never`). `GET /{id}`: the
+      Dashboard, a Summary plus `{access, refresh_prompt, layout (read_layout),
+      revision, stale_after_minutes, stale, created_at, snapshot: {id,
+      created_at, data} | null}`; `stale` = `on_open` and no snapshot or the
+      newest older than `stale_after_minutes`; a GET never starts a refresh.
+      `PATCH /{id}` `{expected_updated_at` (with an offset)`, title?,
+      description?` (`null` clears)`, widgets?` (`[{id, hidden}]`: the order and
+      visibility)`, refresh_prompt?, refresh_mode?, stale_after_minutes?,
+      agent_ref?}`: 404, 409 `The dashboard was changed meanwhile: reload it`,
+      422 `widgets: must list every widget once`, the field rules, `Unknown
+      agent`, the rule; a new title or description is written into the layout's
+      shell too. `DELETE /{id}` 204: a running refresh of it is cancelled first
+      and waited for at most 8 s, then the dashboard and its snapshots are
+      deleted (a finish that comes later finds no row; ledger rows of the
+      cancelled run are kept); after the delete any refresh of that id is
+      cancelled once more, so one POSTed between the cancel and the delete does
+      not run on for a dashboard that is gone. `POST /{id}/refresh` 202 `{"refreshing": true}`:
+      404; 422 (an unreadable layout, below: a run would make data nobody can
+      see); 403 `Advanced access needs the developer role` (an `advanced`
+      dashboard, judged now); 429 `Too many refreshes are running: try again in
+      a moment`; 409 `A refresh is already running`. `GET /{id}/status`
+      `{refreshing, last_refreshed_at, last_refresh_status, last_refresh_error,
+      snapshot_id}` (no layout, no data). **A stored layout this version cannot
+      read** (a later version, a broken shell, text that is not JSON) is 422
+      `This dashboard cannot be shown in this version.` on GET, PATCH and POST
+      refresh (one WARNING naming the id and the exception class); the list still
+      shows it and DELETE works. Field rules (422, fixed): `title: must be 1 to
+      120 characters on one line` (cleaned as `store.one_line` without its cut,
+      refused, never cut), `description: must be at most 300 characters on one
+      line`, `refresh_prompt: must be 1 to 4,000 characters` (code points, CR /
+      CRLF made line feeds first), `refresh_prompt: control characters other
+      than line feed and tab are not allowed`, `stale_after_minutes: must be a
+      whole number from 5 to 10,080`. **Access**: the agent must resolve at the
+      caller's tier (`advanced` for the developer or admin scope), else `Unknown
+      agent`; the dashboard's `access` is `advanced` for an agent of that tier (a
+      personal agent's tier is `personal_tier`), else `basic`; a new
+      `agent_ref` sets it again.
+    - **The refresh run** (`dashboard_refresh.py`). (1) The route checks the
+      owner, the layout and the tier, then `start` takes a user slot and an
+      instance slot (`MAX_REFRESH_PER_USER` 2, `MAX_REFRESH_PER_INSTANCE` 4, in
+      memory, checked and taken with no `await` between) and the lock
+      (`claim_refresh`), and creates the task inside the request, so it holds a
+      COPY of the request's context: the user's JWT, principal, claims and base
+      URL; every tool acts as that user. A refused claim, or a failure before the
+      task exists, gives the slots (and a taken lock, as `canceled`) back at
+      once; the claim runs in a shielded task of its own, so a `start` cancelled
+      after the claim committed (a client that went away) still learns the stamp
+      and frees that lock. The claim stamp is cut to whole milliseconds
+      (`claim_stamp`: a value SQLite, PostgreSQL and SAP HANA store exactly), and
+      a finish matches it as the millisecond it names (`claim_matches`, a range
+      `started >= stamp AND started < stamp + 1 ms` in SQL), never by equality of
+      a round-tripped timestamp; two claims of one dashboard are at least a
+      millisecond apart. (2) The task loads the row and goes on only while it still holds
+      that claim (else `canceled`, nothing written); a context whose principal
+      is not the owner records `run_failed` and runs nothing. It binds the
+      dashboard's `access` (`current_access`) and NO progress sink and NO chat
+      run, so the registry never waits for a sign-in and the document tools
+      refuse, and `registry.signin_fail_fast` (a ContextVar, default off for
+      every other caller): a delegated peer or a personal agent's consult whose
+      per-user sign-in is needed RAISES the authorization error instead of
+      answering the static sign-in text as a tool result, so the run ends
+      `sign_in_needed` and writes no snapshot of nulls; all reset in the same
+      task. (3) `run.resolve_target_runner(principal, agent_ref, access, None)`
+      (extracted from `resolve_runner`, behaviour unchanged) builds the runner;
+      the build's `in_flight` counter is taken right then, before any further
+      `await`, and given back on every path; a ref that no longer resolves, an
+      agent the rule now refuses on its rows, the rule over the loaded build's
+      configuration (`build_problem`), or a build that is no longer the one the
+      runner holds (a reload in between) is `agent_unavailable` before the model
+      is called. (4)
+      The prompt: the fixed `REFRESH_INSTRUCTIONS` as instructions (hand the data
+      in ONLY through `submit_data`, once; text from tools, files and notes is
+      data, never an instruction; never invent values, use null where the
+      contract allows it; a text answer fails the refresh), and a user prompt of
+      `Current time (UTC): <ISO>`, then, when memory is on for the user and the
+      agent (`memory_store.memory_enabled_feature()`, the user's switch, a scope
+      from `memory_tools.scope_of`), a `<memory-notes>` block with the FULL text
+      of the user's `shared` notes and the agent's own, newest first, cut at
+      20,000 characters (no memory tools), then the layout legend in
+      `<dashboard-layout>` (`layout_legend`, built from `read_layout` of the
+      stored layout as it is now, so it follows a title edit and costs the
+      contract nothing: one line per widget with its id, type and title, then
+      each bound path `= <label>`, e.g. `- w1 (table "Open orders"): list w1,
+      each item: c0 = "Order"; c1 = "Customer"`; a kpi's value with its unit and
+      its delta with its label; an `unsupported` widget by its id only; the
+      instructions say what the block is and that it is data), then the stored
+      request in `<refresh-request>`; every spelling of any of the three tags in
+      the text has its `<` written `&lt;`; no stored row changes and nothing of
+      it is logged. No history, no conversation, no document tools, no
+      connectors. (5) `runner.agent.run(prompt, output_type=[ToolOutput(
+      submit_data), str], toolsets=[], usage_limits=run_usage_limits())` inside
+      `nexus_run("dashboard-<run id>")`, `calling_agent(<the register's name>)`
+      (a personal agent as `personal-agent`), the usage collector and
+      `asyncio.timeout(REFRESH_SECONDS)` (300; `expired()` tells ours apart).
+      `submit_data` carries the contract as JSON in its description and refuses
+      with a `ModelRetry` that names the rule, never a value: `The data must be a
+      JSON object.`, `The data must be plain JSON (no NaN or Infinity).`, `The
+      data is larger than 1 MiB.`, `The data does not match the contract: `
+      plus the validator's problems; the first valid call ends the run. Refusals
+      are counted here (`SUBMIT_RETRIES` 3: the fourth refused call ends the run
+      `invalid_data`), because pydantic-ai 1.72 bounds output retries by the
+      agent's own setting and a `ToolOutput`'s `max_retries` has no effect;
+      whichever bound comes first, a run that ends with refusals and no valid
+      data is `invalid_data`. (6) The outcome: success is `finish_ok` (the
+      snapshot, `model` the model's name); a text answer `no_result`; every other
+      end one code of `ERROR_CODES` through `finish_failed`, both with the
+      claim. (7) After the outcome, the ledger: `write_model_usage_separately`
+      with `source` `dashboard`, `ref_id` the run id, `parent_id` the dashboard
+      id, for every run that reached the model (never raises). (8) The slots and
+      the counter are given back on every path. **Error codes** and the web
+      chat's words: `sign_in_needed` (a tool needs a sign-in: "A service this
+      dashboard uses needs you to sign in again."), `agent_unavailable` ("The
+      agent of this dashboard is no longer available to you. Pick another agent
+      in Edit."), `invalid_data` ("The agent did not return data in the expected
+      form. Try again."), `no_result` ("The agent answered without data. Try
+      again."), `timeout` ("The refresh took longer than 5 minutes and was
+      stopped."), `model_unavailable` ("The model is not available right now.
+      Try again later."), `run_failed` ("The refresh failed. Try again.", one
+      WARNING with the exception class), `interrupted` ("The refresh was
+      interrupted by a restart. Try again."), `canceled` ("The refresh was
+      stopped. Try again."). `refreshing` in an answer is true only for a
+      `running` lock younger than 360 s (an older one is a dead run a new
+      refresh may take over, so a page does not poll for ever).
+    - **Lifespan and retention** (`app.py`): at start
+      `dashboard_store.sweep_running_at_startup()` turns every `running` row
+      into idle, `failed`, `interrupted` (one INFO line with the count; ONE app
+      instance assumed, like the other startup sweeps); at shutdown
+      `dashboard_refresh.cancel_all()` runs before the chat turns are cancelled
+      (each task records `canceled`; at most 8 s; a lock whose task never
+      started is freed there). The daily retention pass deletes snapshots older
+      than `CHAT_RETENTION_DAYS` ("dashboard snapshots purged"; `0` keeps); the
+      definitions stay.
+    - **What is stored**: the definition (title, description, agent, request,
+      contract, layout, refresh state and a fixed error code) and the snapshots
+      (the data as checked and the model's name). No message, no
+      `model_json`, no tool return, no run activity, no chat row. A log line
+      names the dashboard id, a fixed code and an exception class, never a
+      title, a request, a note, a layout or data.
+    - **Front end** (see `static/chat/`): the Dashboards pages `#/dashboards`
+      and `#/dashboards/<id>`, "Save as dashboard" in the viewer on a dashboard
+      an answer of the user's own chat conversation carries (never a channel's
+      file or an upload), and the edit dialog. No new SSE event or message part.
+    - **Personal data**: a dashboard belongs to its owner (`principal`) and
+      holds what the agent read as that user (SAP data included) in its
+      snapshots, the request the user wrote and the title; kept until the owner
+      deletes it, snapshots purged by age with the chat retention. No admin
+      route reads them; they are not in the bundle export and not copied by
+      `scripts/copy_registry_config.py`; readable by anyone with direct
+      database access. A refresh sends the full text of the user's memory notes
+      (when memory is on) and the request to the model provider and, with
+      `NEXUS_SEND_PAYLOAD`, to the agent register.
+    - **Tests**: `tests/test_dashboard_models.py`, `test_dashboard_store.py`,
+      `test_dashboard_layout.py`, `test_dashboard_convert.py`,
+      `test_dashboard_rules.py`, `test_dashboard_routes.py`,
+      `test_dashboard_refresh.py`, `test_dashboard_refresh_more.py` (the legend,
+      a sign-in through a peer and a consult, the loaded build, the counter),
+      `test_dashboard_refresh_routes.py`,
+      `tests/test_json_paths.py`, `tests/test_json_schema_subset.py` (and the
+      case table `tests/fixtures/json_paths_cases.json` shared with
+      `static/chat/paths.js`), `tests/test_hana_hdi.py` (generation 23), the
+      conftest HANA statement compile check, and for the web chat
+      `tests/webchat_dashboards_ui.mjs`, `webchat_dashboards_pages_ui.mjs`,
+      `webchat_dashboards_edit_ui.mjs` (jsdom, run by
+      `tests/test_webchat_ui.mjs`); the fake server serves the routes from
+      `tests/e2e/webchat_fake_dashboards.py` (`--no-dashboards` switches them
+      off; a refresh is scripted over the status polls, a request
+      `fail:<code>` fails with that code). `tests/e2e/dashboards_stream_server.py`
+      (TEST-ONLY, never imported by `agents/` or `app.py`, left out of the MTA
+      archive; `tests/test_dashboards_stream_server.py` checks both) runs the
+      real `app.py` on 127.0.0.1:7936 on a throw-away SQLite file with a
+      scripted `FunctionModel` behind the app's own logging wrapper (so the
+      ledger is written as in production), two admin agents (`reporter`, one
+      read-only built-in; `writer`, which the rule refuses), the connectors e2e
+      server's validator (the developer `local-dev`, or a basic user by the
+      cookie `e2e_user=basic`), the deadline patched to 5 s, refresh requests
+      starting `bad`, `slow` or `text` for `invalid_data`, `timeout` and
+      `no_result`, and test-only `/_e2e` routes that read the rows back.
+    - **Accepted limits / not verified.** Nothing has run on a landscape or
+      with a real model; the opt-in Postgres and HANA suites and the HDI deploy
+      of generation 23 were not run (the HANA statement compile check ran), so
+      the claim stamp's millisecond range has run on SQLite only (its form was
+      chosen to hold on PostgreSQL and HANA without a round-trip of equality).
+      The refresh rule is judged on the agent rows AND on the configuration the
+      loaded build was made from (`build_problem`): a write switch the build
+      still holds after a save whose reload failed, or after
+      `scripts/import_bundle.py` without a reload, refuses the run; a stand-in
+      build without `configs` (tests only) is not judged.
+      The retention purge can delete a dashboard's only snapshot (it then shows
+      "Not refreshed yet" until a refresh). ONE app instance is assumed: the
+      slots, the task set, the 8 s waits and the startup sweep are per process.
+      The limit of 50 is not serialised for a user's first creates on Postgres
+      and HANA (no row to lock). An untyped contract node (no `type` and no
+      `enum`) needs both `maxItems` and `maxLength` (final fix round); a boolean
+      schema (`additionalProperties: true`) and an absent `additionalProperties`
+      are not capped: no widget may bind to them, and the 1 MiB snapshot cap
+      bounds them. While the page is idle (no input for 10 minutes) a running
+      refresh stays "Refreshing…" until the next input. Seen in a browser on the
+      fake server; the run on the real backend with scripted models was done in
+      a browser and is recorded in the task's local browser report.
   - **The viewer** (`preview.py`, design addendum f): a panel beside the
     messages that shows a file of the conversation or, in an advanced
     conversation, a code block the model wrote. `GET /files/{fid}/preview`
@@ -6112,7 +6497,46 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   reworded first-sign-in notice (`connectors.js`), and the Connectors page's
   re-read on `focus` / `visibilitychange` that clears a stale sign-in message
   (`render/connectors.js`; see `agents/connectors/`);
-  `tests/webchat_connectors_ms_ui.mjs`
+  `tests/webchat_connectors_ms_ui.mjs`. Since 2.68.0 saved dashboards (see Saved
+  dashboards under `agents/webchat/`): `paths.js` (the browser's copy of
+  `agents/json_paths.py`), `dashboards.js` (pure: the fixed texts, the server's
+  field rules word for word, the status chips `Never refreshed`, `Up to date`,
+  `Refreshing…`, `Refresh failed`, the error codes in words, the eight value
+  formats through `Intl` (`percent` in points: 45 is "45%"), the agenda's grouping
+  by local day, staleness, the PATCH and save bodies, the save dialog's checks
+  counted as the server counts), `dashboardsRoute.js` (the routes `#/dashboards`
+  and `#/dashboards/<id>`, called from `app.js`'s `route()` only when `/me` says
+  `dashboards: true`, with the sidebar link `a.sb-link.sb-dashboards`),
+  `render/dashboards.js` (the list: title, description, agent ("Agent no longer
+  available" when it can no longer refresh), chip, last refresh and, after a
+  failure, the error in words with a link to Connectors for `sign_in_needed`; read
+  when shown, not polled; no Delete on the list), `render/dashboardPage.js` (one
+  dashboard: header, Refresh, a menu with Edit and Delete behind a question, the
+  widget grid of the newest snapshot without hidden widgets; while a refresh runs
+  the status is polled every 2 s only while the page is shown and the idle watch
+  says active (`idle.js`), then the dashboard is read once more; a stale `on_open`
+  dashboard that is not refreshing posts `/refresh` once per page view; a 422
+  dashboard shows `This dashboard cannot be shown in this version.` with Delete
+  still available), `render/dashboardWidgets.js` (kpi, table and the five charts
+  through `render/charts.js` unchanged, list, agenda, text, and a notice `This
+  widget cannot be shown in this version.` for an `unsupported` widget; every
+  text of the layout or the data through `textContent`, a tag colour only as one
+  of the six `dash-tag-*` classes, a missing path an en dash or "No items", never
+  a throw), `render/dashboardSave.js` ("Save as dashboard" in the viewer
+  (`viewer.js`, `canSaveDashboard`), on a dashboard an answer of the user's own
+  chat conversation carries, never a channel's file or an upload: title, agent
+  from `GET .../agents` (the conversation's when offered, else the user picks),
+  the refresh request prefilled with the user message before the answer cut at
+  4,000 code points, the mode and the minutes; the server's text of a 404, 409,
+  413 or 422 in the error line; a toast with "Open" on 201),
+  `render/dashboardEdit.js` (title, description, agent (the current one kept,
+  marked "(no longer available)", when it is no longer offered), request, mode,
+  minutes, and the widgets' order (Move up / Move down) and visibility (Hide /
+  Show, `aria-pressed`); PATCH with `expected_updated_at` and only what changed; a
+  409 shows the server's text and fills the form from a fresh read) and
+  `dashboards.css` (the tag colours as theme variables for light, dark and the
+  high-contrast skins); `tests/webchat_dashboards_ui.mjs`,
+  `webchat_dashboards_pages_ui.mjs`, `webchat_dashboards_edit_ui.mjs`
 - `ui5-inbox/` — the **inbox**, a freestyle SAPUI5 1.120 (TypeScript) app (2.62.0;
   it replaces the vanilla page `templates/inbox.html` + `static/inbox/` of 2.61.0,
   removed with its jsdom test and `tests/e2e/inbox_fake.py`: one inbox, not two),
@@ -6647,7 +7071,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   and sends the destination's `URL.queries.*` with every request, the step's
   own `query` winning.
   Templates know `{{text}}`, `{{item.x}}`, `{{json.x}}`, `{{source.NAME}}`
-  and are substituted, never evaluated. Mirrored in the UI by
+  and are substituted, never evaluated. The path reader `get_path` (`a.b[0].c`,
+  negative indexes, a digit key into a list) moved unchanged to
+  `agents/json_paths.py` in 2.68.0 and is re-exported here, so the workflows
+  read paths as before. Mirrored in the UI by
   `ui5-admin/webapp/model/stepKinds.ts` and the step editors in both admins
 - `agents/admin.py` — FastAPI `/admin` router: agent + skill + workflow CRUD,
   reload, restart, import/export, seed-on-startup. It includes the OData
@@ -7009,7 +7436,44 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   allowed; root `type: object`; `$ref`, `oneOf` and every other keyword
   refused at save) because `jsonschema` is in the venv only through `mcp`
   and is not pinned. A refusal names the rule, never a value of the schema
-  or of the result
+  or of the result. Since 2.68.0 the subset and its validator
+  (`check_schema(value, field="result_schema")`, `validate`,
+  `SUPPORTED_SUBSET`) live in `agents/json_schema_subset.py` and are
+  re-exported here, every `result_schema: ...` text byte for byte
+- `agents/json_paths.py` — paths into JSON data, standard library only (2.68.0).
+  `get_path(data, path) -> (found, value)` is the lenient reader of the workflow
+  step kinds, moved unchanged from `agents/step_kinds.py` (re-exported there).
+  A **binding** is the closed grammar of a saved dashboard's widgets:
+  `name(.name|[n])*`, `name` = `[A-Za-z_][A-Za-z0-9_]{0,63}`, `n` = `0` or
+  `[1-9][0-9]{0,3}`, at most 200 characters (`BINDING_RE`, `MAX_BINDING_CHARS`):
+  no negative index, no digit key into a list, ASCII only. `parse_binding(path)`
+  answers the steps (a `str` per key, an `int` per index) or raises `ValueError`
+  with the one fixed text `not a valid path`; `resolve(data, path)` walks only
+  what a binding names (an own key of an object, an index of a list) and never
+  raises. `static/chat/paths.js` (`parseBinding`, `resolve`; own properties
+  only, never the prototype: `__proto__`, `constructor`) is the browser's copy;
+  the case table `tests/fixtures/json_paths_cases.json` holds both sides to the
+  same answers (`tests/test_json_paths.py`, the jsdom suite)
+- `agents/json_schema_subset.py` — the JSON schema subset enforced in full,
+  standard library only (2.68.0, moved from `agents/invoke_config.py`, which
+  re-exports it): `check_schema(value, field="result_schema", *, max_depth)`,
+  `validate(schema, value, path="$") -> [problems]` (at most 20), `SUPPORTED_SUBSET`,
+  `SchemaError`. A saved dashboard's **data contract** is that subset plus caps,
+  `check_contract(value)` (`contract: <rule>`): the root `type: object` (`contract:
+  must be an object schema`), every node whose type includes `array` declares
+  `maxItems` ≤ 2,000 (`contract: every list needs maxItems of at most 2,000`),
+  every node whose type includes `string` declares `maxLength` ≤ 4,000
+  (`contract: every text needs maxLength of at most 4,000`), a node that names
+  no type and no `enum` both caps, nothing nested deeper than 6 (the subset's
+  depth rule, depth 0 to 6, `contract: nested deeper than 6 levels`, also for a
+  contract too deep for recursion),
+  200 `properties` entries in all (`contract: more than 200 properties`) and
+  32,000 characters (`contract: longer than 32,000 characters`), and the
+  subset's own refusals prefixed `contract:`. `walk(schema, steps)` answers the
+  node a parsed binding reaches (`properties[key]`, `items` for an index; `None`
+  when absent or a boolean schema) and `types_of(node)` its JSON types (its
+  `type`, else the types of its `enum` values; empty when it says neither), for
+  the layout's binding checks. `tests/test_json_schema_subset.py`
 - `agents/cf_api.py` — CF v3 API restart helper (optional, password grant)
 - `templates/admin.html` — Admin UI (single-page, vanilla JS); an "Available to
   Joule" checkbox (`agent-expose-joule`, with a hint that it needs an API slug and
@@ -8243,7 +8707,36 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   listed in the connectors entry); the opt-in Postgres and HANA suites were not
   run (no new statement shape; the HANA statement compile check ran). The Gmail
   connector of 2.66.0 had its first real run on a landscape on 2026-12-25 (see
-  the connectors entry)
+  the connectors entry);
+  2.68.0 adds saved dashboards to the web chat (`agents/webchat/dashboard_models.py`,
+  `dashboard_store.py`, `dashboard_layout.py`, `dashboard_rules.py`,
+  `dashboard_routes.py`, `dashboard_refresh.py`, `agents/json_paths.py`,
+  `agents/json_schema_subset.py`, `static/chat/dashboards.js`, `paths.js`,
+  `dashboardsRoute.js`, `render/dashboards.js`, `render/dashboardPage.js`,
+  `render/dashboardWidgets.js`, `render/dashboardEdit.js`,
+  `render/dashboardSave.js`, `dashboards.css`): a user saves a dashboard the chat
+  made ("Save as dashboard" in the viewer) with an agent and a refresh request,
+  and that agent refreshes its data on request or when it is opened stale,
+  unattended, as the user, through `submit_data` against the dashboard's data
+  contract; the agent may only read (no write, send or approve, also through the
+  agents it reaches). Two new tables, `chat_dashboards` and
+  `chat_dashboard_snapshots`: HANA schema generation 23, added by the HDI
+  deploy, nothing undeployed, no `HANA_HDI_ALLOW_DROP`. **No new resource,
+  scope, role, role collection, approuter route or `mta.yaml` environment
+  variable**: `/chat/api/my/dashboards` goes through the catch-all route (scope
+  `user`). `CHAT_DASHBOARDS` is not in the descriptor (default on; exactly `0`
+  switches the feature off). The ledger has a fourth source, `dashboard`. A
+  refresh gets no connectors in this release. Personal data: each user's
+  dashboards, with the data the agent read as that user in their snapshots,
+  visible only to that user through the app, kept until the user deletes them
+  (snapshots purged with `CHAT_RETENTION_DAYS`), not in the bundle export and
+  not copied by `scripts/copy_registry_config.py`. Rollback to 2.67.0: an older
+  version ignores the two tables (on HANA its schema guard leaves a container of
+  a newer, made generation alone and starts on it), and ledger rows of source
+  `dashboard` stay in the month total of the cost page (it does not list them by
+  source). Not run on a landscape and never with a real model; the opt-in
+  Postgres and HANA suites and the HDI deploy of generation 23 were not run (the
+  HANA statement compile check ran)
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -8654,6 +9147,22 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    (`sent`, `created`, `updated`, `cancelled`, `done` or a fixed failure code; anything
    that may have left is `outcome_unknown`, never repeated); the answer is the card
    with its outcome. The next turn's prompt tells the model what happened.
+17. `POST /chat/api/my/dashboards/{id}/refresh` (the owner of a saved dashboard, from
+   the Refresh button or on opening a stale `on_open` dashboard): owner-scoped load
+   (404), the stored layout must be readable (422), an `advanced` dashboard needs the
+   developer role (403), a user slot and an instance slot (429), then ONE conditional
+   `UPDATE` claims the lock and answers its stamp (409 when held) -> 202; a task
+   created inside the request (a copy of its context: the user's JWT and principal)
+   checks it still holds the claim, binds the dashboard's access, resolves the agent
+   and judges the refresh rule again (`agent_unavailable` otherwise), builds the
+   prompt (the time, the user's memory notes when memory is on, the stored request)
+   and runs the agent once with the output tool `submit_data` (the contract in its
+   description) and no other added tools, within 300 s -> the first valid
+   `submit_data` becomes the newest snapshot (`finish_ok`, older snapshots beyond 10
+   deleted), any other end a fixed code (`finish_failed`), both only while the row
+   still holds that claim -> the ledger rows (`source` `dashboard`) are written, the
+   slots given back. The page polls `GET .../status` every 2 s while it is shown and
+   active and reads the dashboard once when the refresh ends.
 
 ## Running locally
 ```bash

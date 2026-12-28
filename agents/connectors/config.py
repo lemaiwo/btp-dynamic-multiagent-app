@@ -531,14 +531,20 @@ def check_secret(type_: str, config: dict[str, Any], secret: Any) -> dict[str, A
 # ---------------------------------------------------------------------------
 # agent_tools: what the offered agent may hold
 # ---------------------------------------------------------------------------
-def _url_of(server: dict[str, Any]) -> str:
+def url_of(server: dict[str, Any]) -> str:
+    """A server entry's URL in the one spelling the rules compare (also read
+    by ``agents/webchat/dashboard_rules.py``)."""
     return str(server.get("url") or "").strip().rstrip("/").lower()
 
 
-def _switch_on(oauth: Any, key: str) -> bool:
+def switch_on(oauth: Any, key: str) -> bool:
     """A switch that holds anything but ``false`` / nothing: a hand-written
     ``"true"`` must not read as off (as `asks_to_approve` reads one)."""
     return isinstance(oauth, dict) and oauth.get(key) is not None and oauth.get(key) is not False
+
+
+_url_of = url_of  # the older private names
+_switch_on = switch_on
 
 
 def agent_tools_problem(servers: Any) -> str | None:

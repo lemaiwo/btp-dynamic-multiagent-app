@@ -1,0 +1,191 @@
+/* Saved dashboards: the widgets of layout version 2 (render/dashboardWidgets.js)
+   beside the chart and KPI styles of styles.css. Built on the variables of
+   styles.css, so every theme (light, dark, the SAP skins) follows; the tag
+   colours are variables of their own, derived from the theme's status colours
+   and set again where a theme needs it (dark, the two high-contrast skins). */
+
+/* ---------- tag colours: the six of the contract ---------- */
+:root {
+  --dash-tag-green: var(--ok);
+  --dash-tag-red: var(--danger);
+  --dash-tag-orange: var(--warn);
+  --dash-tag-blue: var(--accent);
+  --dash-tag-yellow: #8f7200;
+  --dash-tag-grey: var(--muted);
+}
+:root[data-theme="dark"] { --dash-tag-yellow: #e6c94a; }
+/* hcb's accent is yellow: blue gets a blue of its own, so blue and yellow tags differ */
+:root[data-skin="horizon-hcb"] { --dash-tag-yellow: #ffe94d; --dash-tag-grey: #c8c8c8; --dash-tag-blue: #8cc8ff; }
+:root[data-skin="horizon-hcw"] { --dash-tag-yellow: #5c4a00; --dash-tag-grey: #3b3b3b; }
+
+.dash-tag {
+  --tag: var(--dash-tag-grey);
+  display: inline-block; flex: none; max-width: 100%; padding: 1px 8px; border-radius: 999px;
+  font-size: 11.5px; font-weight: 600; line-height: 1.5;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; vertical-align: baseline;
+  color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line);
+}
+.dash-tag:is(.dash-tag-green, .dash-tag-red, .dash-tag-orange, .dash-tag-blue, .dash-tag-yellow, .dash-tag-grey) {
+  color: color-mix(in srgb, var(--tag) 72%, var(--ink));
+  background: color-mix(in srgb, var(--tag) 14%, var(--surface));
+  border-color: color-mix(in srgb, var(--tag) 45%, transparent);
+}
+.dash-tag-green { --tag: var(--dash-tag-green); }
+.dash-tag-red { --tag: var(--dash-tag-red); }
+.dash-tag-orange { --tag: var(--dash-tag-orange); }
+/* the light skins' orange is bright: more ink in its text (measured: 3.4 to 4.3:1 at 72%) */
+:root:not([data-theme="dark"]) .dash-tag.dash-tag-orange { color: color-mix(in srgb, var(--tag) 52%, var(--ink)); }
+.dash-tag-blue { --tag: var(--dash-tag-blue); }
+.dash-tag-yellow { --tag: var(--dash-tag-yellow); }
+.dash-tag-grey { --tag: var(--dash-tag-grey); }
+/* high contrast: the colour itself on the page, a full border */
+:root:is([data-skin="horizon-hcb"], [data-skin="horizon-hcw"]) .dash-tag:is(.dash-tag-green, .dash-tag-red, .dash-tag-orange, .dash-tag-blue, .dash-tag-yellow, .dash-tag-grey) {
+  color: var(--tag); background: transparent; border-color: var(--tag);
+}
+
+/* ---------- every widget card ---------- */
+/* the KPI delta of a saved dashboard: charts.js colours it inline (#d03b3b is 3.3:1 in dark);
+   here the theme's own status colours, 5.2:1 or more on the card in every theme block
+   (good: --ok with a fifth of --ink, as light's --ok alone is 4.4:1) */
+.dash-v2 .kpi-delta.critical :is(.kpi-arrow, .kpi-delta-value) { color: var(--danger) !important; }
+.dash-v2 .kpi-delta.good :is(.kpi-arrow, .kpi-delta-value) { color: color-mix(in srgb, var(--ok) 80%, var(--ink)) !important; }
+.dash-v2 .dash-note { white-space: pre-wrap; overflow-wrap: anywhere; }
+.dash-v2 .dash-card-title { overflow-wrap: anywhere; }
+.dash-empty, .dash-unsupported { margin: 0; padding: 10px 0; font-size: 13.5px; color: var(--muted); }
+.dash-unsupported { padding: 8px 12px; border-radius: var(--radius-s); background: var(--surface-2); border: 1px dashed var(--line-strong); }
+
+/* ---------- list ---------- */
+.dash-list { list-style: none; margin: 0; padding: 0; }
+.dash-list-item {
+  display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: baseline; column-gap: 10px;
+  padding: 8px 0; border-top: 1px solid var(--line);
+}
+.dash-list-item:first-child { border-top: 0; padding-top: 2px; }
+.dash-list-main { min-width: 0; display: flex; flex-direction: column; }
+.dash-list-title { font-weight: 600; font-size: 14px; color: var(--ink); overflow-wrap: anywhere; }
+.dash-list-sub { font-size: 12.5px; color: var(--muted); overflow-wrap: anywhere; }
+.dash-list-detail { grid-column: 1 / -1; margin: 4px 0 0; font-size: 13px; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---------- agenda ---------- */
+.dash-agenda { display: flex; flex-direction: column; gap: 12px; }
+.dash-agenda-date {
+  margin: 0 0 4px; font-size: 12px; font-weight: 600; letter-spacing: 0.02em; text-transform: uppercase; color: var(--muted);
+}
+.dash-agenda-items { list-style: none; margin: 0; padding: 0; }
+.dash-agenda-item {
+  display: grid; grid-template-columns: 9.5em minmax(0, 1fr); column-gap: 10px; padding: 6px 0; border-top: 1px solid var(--line);
+}
+.dash-agenda-item:first-child { border-top: 0; }
+.dash-agenda-time { font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; padding-top: 1px; }
+.dash-agenda-main { min-width: 0; }
+.dash-agenda-line { display: flex; align-items: baseline; gap: 8px; min-width: 0; }
+.dash-agenda-title { min-width: 0; font-weight: 600; font-size: 14px; color: var(--ink); overflow-wrap: anywhere; }
+.dash-agenda-detail { margin: 2px 0 0; font-size: 13px; color: var(--muted); white-space: pre-wrap; overflow-wrap: anywhere; }
+.dash-agenda-more { margin-top: 4px; font-size: 13px; }
+.dash-agenda-more summary { cursor: pointer; color: var(--accent); width: max-content; }
+.dash-agenda-more summary:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.dash-agenda-more dl { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 10px; margin: 6px 0 0; }
+.dash-agenda-more dt { color: var(--muted); }
+.dash-agenda-more dd { margin: 0; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; }
+
+/* ---------- text ---------- */
+.dash-text-body { display: flex; flex-direction: column; gap: 6px; }
+.dash-text { margin: 0; font-size: 14px; line-height: 1.55; color: var(--ink-2); white-space: pre-wrap; overflow-wrap: anywhere; max-width: 72ch; }
+
+@media (max-width: 520px) {
+  .dash-agenda-item { grid-template-columns: minmax(0, 1fr); row-gap: 2px; }
+}
+
+/* ---------- the Dashboards pages (render/dashboards.js, render/dashboardPage.js) ---------- */
+.dashboard-page { max-width: 1180px; }
+.dash-status {
+  --tone: var(--muted);
+  display: inline-flex; align-items: center; flex: none; padding: 1px 9px; border-radius: 999px;
+  font-size: 12px; font-weight: 600; line-height: 1.6; white-space: nowrap;
+  color: color-mix(in srgb, var(--tone) 75%, var(--ink));
+  background: color-mix(in srgb, var(--tone) 13%, var(--surface));
+  border: 1px solid color-mix(in srgb, var(--tone) 40%, transparent);
+}
+.dash-status.tone-ok { --tone: var(--ok); }
+.dash-status.tone-error { --tone: var(--danger); }
+.dash-status.tone-running { --tone: var(--accent); }
+:root:is([data-skin="horizon-hcb"], [data-skin="horizon-hcw"]) .dash-status { color: var(--tone); background: transparent; border-color: var(--tone); }
+
+/* the list */
+.dash-rows { margin-top: 4px; }
+.dash-rows .dash-row { grid-template-columns: minmax(0, 1fr) auto; gap: 14px; padding: 12px 6px; }
+.dash-row-title { font-weight: 600; font-size: 15px; color: var(--ink); text-decoration: none; overflow-wrap: anywhere; width: fit-content; }
+.dash-row-title:hover { color: var(--accent); text-decoration: underline; }
+.dash-row-title:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 3px; }
+.dash-row .row-desc { overflow-wrap: anywhere; }
+.dash-row-agent { color: var(--ink-2); }
+.dash-row-unusable { color: var(--danger); font-weight: 600; }
+.dash-row-error { font-size: 13px; color: var(--danger); overflow-wrap: anywhere; }
+.dash-row-signin { font-size: 13px; color: var(--accent); width: fit-content; }
+/* --faint is 4.1:1 in dark: the row's meta line ("Refreshed …") in --muted, 5.2:1 or more in every theme */
+.dash-row .row-meta { color: var(--muted); }
+
+/* one dashboard */
+.dash-page-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.dash-page-heading { min-width: 0; flex: 1 1 320px; }
+.dash-page-title { overflow-wrap: anywhere; }
+.dash-page-desc { overflow-wrap: anywhere; }
+.dash-page-actions { display: flex; align-items: center; gap: 8px; flex: none; }
+.dash-more { min-width: 38px; font-size: 18px; line-height: 1; padding-inline: 10px; }
+.dash-menu-wrap { position: relative; }
+.dash-menu-wrap > .dash-menu { position: absolute; top: calc(100% + 4px); right: 0; }
+.dash-page-meta { display: flex; align-items: center; gap: 6px 12px; flex-wrap: wrap; margin-top: 12px; font-size: 13px; color: var(--muted); }
+.dash-page-agent { color: var(--ink-2); overflow-wrap: anywhere; }
+.dash-page-unusable { margin: 10px 0 0; font-size: 13.5px; color: var(--danger); }
+.dash-page-body { display: flex; flex-direction: column; gap: 12px; }
+.dash-strip {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px 14px; flex-wrap: wrap;
+  padding: 10px 14px; border-radius: 10px; background: var(--danger-tint);
+  border: 1px solid color-mix(in srgb, var(--danger) 40%, transparent);
+}
+.dash-strip-text { margin: 0; color: var(--ink); font-size: 14px; overflow-wrap: anywhere; }
+.dash-strip-actions { display: flex; gap: 8px; flex: none; }
+.dash-strip-signin { text-decoration: none; }
+.dash-page-note { margin: 0; font-size: 13.5px; color: var(--muted); }
+.dash-page-grid.is-refreshing { opacity: 0.72; transition: opacity 200ms; }
+.dash-page-empty { padding: 36px 20px; text-align: center; border: 1px dashed var(--line-strong); border-radius: 12px; color: var(--muted); }
+.dash-page-error { display: flex; flex-direction: column; align-items: flex-start; gap: 8px; }
+@media (max-width: 640px) {
+  .dash-rows .dash-row { grid-template-columns: minmax(0, 1fr); }
+  .dash-rows .dash-row > .dash-status { justify-self: start; grid-row: 1; }
+  .dash-page-actions { width: 100%; }
+  .dash-page-actions .dash-refresh { flex: 1; }
+}
+@media (prefers-reduced-motion: reduce) { .dash-page-grid.is-refreshing { transition: none; } }
+
+/* the save dialog (render/dashboardSave.js) and the edit dialog (render/dashboardEdit.js) */
+.dash-f-prompt { resize: vertical; min-height: 96px; }
+.dash-f-stale-field[hidden], .dash-f-agent-note[hidden] { display: none; } /* .field is a flex box */
+.dash-edit-widgets-set { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
+.dash-edit-widgets-set > legend { padding: 0; font-weight: 600; font-size: 13.5px; color: var(--ink); }
+.dash-edit-widgets { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.dash-edit-widget {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+}
+.dash-w-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dash-edit-widget.is-hidden .dash-w-title { color: var(--muted); }
+.dash-w-hidden {
+  flex: none; font-size: 12px; padding: 1px 8px; border-radius: 999px;
+  color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line);
+}
+.dash-w-actions { display: flex; gap: 4px; flex: none; }
+.dash-w-actions .dash-w-up, .dash-w-actions .dash-w-down { min-width: 2.25em; }
+/* the toast box lets clicks through; a toast with an action link takes them (render/toast.js) */
+.toast.has-action { pointer-events: auto; }
+.toast .toast-open { margin-left: 6px; color: inherit; font-weight: 600; text-decoration: underline; }
+@media (max-width: 640px) {
+  .dash-edit-widget { flex-wrap: wrap; }
+  .dash-w-actions { width: 100%; justify-content: flex-end; }
+}
+/* the viewer's header with "Save as dashboard": four buttons; the title keeps room, the buttons wrap below it */
+.viewer-top:has(.viewer-save-dashboard:not([hidden])) { flex-wrap: wrap; }
+.viewer-top:has(.viewer-save-dashboard:not([hidden])) > .viewer-titlebox { flex: 1 1 14em; }
+.viewer-top:has(.viewer-save-dashboard:not([hidden])) > .viewer-actions { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; }
+/* the page's header parts are flex boxes: hidden must win (a 404 or 422 page showed the last dashboard's Refresh and chip) */
+.dashboard-page [hidden] { display: none !important; }

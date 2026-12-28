@@ -129,6 +129,7 @@ async def test_the_months_newest_first_with_actual_and_estimate(client, monkeypa
     await ledger("job", "gpt-4o", utc(2026, 11, 3, 12))
     await ledger("chat", "gpt-4o", utc(2026, 11, 1, 0, 0, 1), ref="c1")
     await ledger("workflow_step", "gpt-4o", utc(2026, 10, 31, 23, 59, 59), ref="w1")
+    await ledger("dashboard", "gpt-4o", utc(2026, 10, 2), ref="d1")
     await ledger("job", "gpt-4o", utc(2026, 8, 15), ref="old")   # outside 3 months
     response = await client.get(URL, params={"months": 3})
     assert response.status_code == 200
@@ -141,15 +142,18 @@ async def test_the_months_newest_first_with_actual_and_estimate(client, monkeypa
                              "estimated": True}
     assert nov["actual_status"] == "ok"
     assert nov["estimated"] == {"amount": 12.0, "currency": "EUR", "complete": True}
-    assert nov["by_source"] == {"job": 6.0, "workflow_step": None, "chat": 6.0}
+    assert nov["by_source"] == {"job": 6.0, "workflow_step": None, "chat": 6.0,
+                                 "dashboard": None}
     assert nov["by_model"] == [{"model": "gpt-4o", "input_tokens": 2000,
                                 "output_tokens": 2000, "cache_read_tokens": 0,
                                 "requests": 2, "amount": 12.0}]
     assert oct_["actual"]["amount"] == 7.5 and oct_["actual"]["estimated"] is False
-    assert oct_["by_source"] == {"job": None, "workflow_step": 6.0, "chat": None}
+    assert oct_["by_source"] == {"job": None, "workflow_step": 6.0, "chat": None,
+                                  "dashboard": 6.0}
     assert sep["actual"] is None and sep["actual_status"] == "no_data"
     assert sep["estimated"] is None and sep["by_model"] == []
-    assert sep["by_source"] == {"job": None, "workflow_step": None, "chat": None}
+    assert sep["by_source"] == {"job": None, "workflow_step": None, "chat": None,
+                                "dashboard": None}
 
 
 async def test_the_default_is_six_months_with_the_current_one(client, monkeypatch):

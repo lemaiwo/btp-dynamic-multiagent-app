@@ -105,7 +105,12 @@ from agents.odata.audit import ODATA_AUDIT_RETENTION_DAYS  # noqa: E402
 from agents.reconcile import run as reconcile_run  # noqa: E402
 from agents.reconcile import runs_store as reconcile_runs_store  # noqa: E402
 from agents.registry import registry  # noqa: E402
-from agents.webchat import channel_runner, routine_runner  # noqa: E402
+from agents.webchat import (  # noqa: E402
+    channel_runner,
+    dashboard_refresh,
+    dashboard_store,
+    routine_runner,
+)
 from agents.webchat import run as webchat_run  # noqa: E402
 from agents.webchat import store as webchat_store  # noqa: E402
 from agents.webchat.channel_routes import router as webchat_channel_router  # noqa: E402
@@ -266,6 +271,14 @@ async def _purge_ide_sessions() -> int:
     # Connector confirmation cards nobody decided in time: `expired` (their
     # record goes with the conversation, purged above). Always on.
     await _pass("connector confirmations expired", True, connector_outcomes.expire_due)
+    # Dashboard snapshots age by the chat retention; the definitions stay.
+    await _pass(
+        "dashboard snapshots purged",
+        webchat_store.CHAT_RETENTION_DAYS >= 1,
+        lambda s: dashboard_store.purge_snapshots_older_than(
+            s, webchat_store.CHAT_RETENTION_DAYS
+        ),
+    )
     # Workflow approval steps past their expiry are decided `expired` (the
     # same effect as a rejection). Always on. Not a `_pass`: expire_due opens
     # a session per approval it decides, and never raises.
@@ -385,6 +398,11 @@ async def lifespan(app: FastAPI):
         # A confirmed connector request whose send was in flight when the
         # previous process ended: whether it left is unknown (never resent).
         swept_cf = await connector_outcomes.sweep_at_startup(session)
+        # Dashboard refreshes are tasks of one process: a `running` lock is a
+        # ghost, recorded as `interrupted` (agents/webchat/dashboard_store.py).
+        swept_dash = await dashboard_store.sweep_running_at_startup(session)
+    if swept_dash:
+        logger.info("Marked %d dashboard refresh(es) as interrupted", swept_dash)
     if swept_cf:
         logger.info("Marked %d connector confirmation(s) left sending as unknown", swept_cf)
     # Team channel mentions: a chain's token lived in the previous process's
@@ -491,6 +509,9 @@ async def lifespan(app: FastAPI):
     await routine_runner.stop()
     # Channel workers next: each cancels its turn and records the mention.
     await channel_runner.stop()
+    # Dashboard refreshes before the chat turns: each records `canceled`
+    # (bounded wait, never raises).
+    await dashboard_refresh.cancel_all()
     await webchat_run.cancel_all_chat_runs()
     await embedding_run.cancel_all()
     await reconcile_run.cancel_all()

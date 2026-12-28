@@ -72,6 +72,7 @@ from pydantic import (
     model_validator,
 )
 
+from agents.json_paths import get_path
 from agents.loc_fields import loc_field, one_line_text
 from agents.step_input import INPUT_KIND, InputConfig
 
@@ -509,42 +510,7 @@ def config_from_json(raw: str | None) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # Paths, templates, context
 # ---------------------------------------------------------------------------
-_PATH_TOKEN = re.compile(r"\[(-?\d+)\]|([^.\[\]]+)")
-
-
-def get_path(data: Any, path: str) -> tuple[bool, Any]:
-    """Resolve ``a.b[0].c`` against nested dicts/lists.
-
-    Returns ``(found, value)`` so a missing key and a present ``null`` can be
-    told apart. An empty path is the whole document.
-    """
-    path = (path or "").strip()
-    if not path:
-        return True, data
-    current = data
-    for match in _PATH_TOKEN.finditer(path):
-        index, key = match.group(1), match.group(2)
-        if index is not None:
-            if not isinstance(current, list):
-                return False, None
-            i = int(index)
-            if not -len(current) <= i < len(current):
-                return False, None
-            current = current[i]
-        else:
-            key = key.strip()
-            if isinstance(current, dict):
-                if key not in current:
-                    return False, None
-                current = current[key]
-            elif isinstance(current, list) and key.isdigit():
-                i = int(key)
-                if i >= len(current):
-                    return False, None
-                current = current[i]
-            else:
-                return False, None
-    return True, current
+# get_path lives in agents/json_paths.py (imported above, re-exported here).
 
 
 def _to_text(value: Any) -> str:
