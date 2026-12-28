@@ -202,3 +202,59 @@ def test_help_lists_the_flag():
 
 def test_seed_is_json_safe():
     json.dumps(DashboardFake(store=fake.STORE, admin_agents=fake.ADMIN_AGENTS, developer=lambda: True).listing())
+
+
+# ---- aligned with the real routes (Task 12) ----
+def test_timestamps_are_iso_with_an_offset(client):
+    d = create(client).json()
+    stamps = [d["updated_at"], d["created_at"], d["snapshot"]["created_at"]]
+    stamps += [r["updated_at"] for r in client.get(BASE).json()]
+    assert all(s.endswith("+00:00") and not s.endswith("Z") for s in stamps), stamps
+
+
+def test_refresh_prompt_length_before_control(client):
+    r = create(client, refresh_prompt="\x01" + "a" * 4001, agent_ref="admin:nobody")
+    assert (r.status_code, r.json()["detail"]) == (422, "refresh_prompt: must be 1 to 4,000 characters")
+    d = create(client).json()
+    r = client.patch(f"{BASE}/{d['id']}", json={"expected_updated_at": d["updated_at"], "refresh_prompt": "\x01" + "a" * 4001})
+    assert (r.status_code, r.json()["detail"]) == (422, "refresh_prompt: must be 1 to 4,000 characters")
+
+
+def test_from_file_too_many_columns(client):
+    src = next(f for f in fake.STORE.files.values() if f["media_type"] == fake.DASHBOARD_TYPE)
+    cols = [f"c{k}" for k in range(101)]
+    table = {"type": "table", "title": "Wide", "data": {"columns": cols, "rows": [list(range(101))]}}
+    wide = fake.STORE.add_file(src["conversation_id"], src["message_id"], "generated", "wide.dashboard.json", fake.DASHBOARD_TYPE,
+                               json.dumps({"title": "Wide", "widgets": [table, dict(table, title="Wide 2")]}).encode())
+    r = create(client, file_id=wide["id"], title=" ", agent_ref="admin:nobody")
+    assert (r.status_code, r.json()["detail"]) == (422, "This dashboard has too many columns to be saved")
+    narrow = fake.STORE.add_file(src["conversation_id"], src["message_id"], "generated", "narrow.dashboard.json", fake.DASHBOARD_TYPE,
+                                 json.dumps({"title": "Narrow", "widgets": [table]}).encode())
+    assert create(client, file_id=narrow["id"]).status_code == 201
+
+
+def test_scripted_states_failed_and_unreadable(client):
+    fake.DASHBOARDS = DashboardFake(store=fake.STORE, admin_agents=fake.ADMIN_AGENTS, developer=lambda: fake.DEVELOPER, states=True)
+    rows = {r["title"]: r for r in client.get(BASE).json()}
+    assert set(rows) == {"Team workload", "Failed refresh", "From a newer version"}
+    failed = rows["Failed refresh"]
+    assert (failed["last_refresh_status"], failed["last_refresh_error"]) == ("failed", "sign_in_needed")
+    assert client.post(f"{BASE}/{failed['id']}/refresh").status_code == 202
+    for _ in range(4):
+        s = client.get(f"{BASE}/{failed['id']}/status").json()
+    assert (s["refreshing"], s["last_refresh_status"], s["last_refresh_error"]) == (False, "failed", "sign_in_needed")
+    newer = rows["From a newer version"]
+    r = client.get(f"{BASE}/{newer['id']}")
+    assert (r.status_code, r.json()["detail"]) == (422, "This dashboard cannot be shown in this version.")
+    r = client.patch(f"{BASE}/{newer['id']}", json={"expected_updated_at": "2020-01-01T00:00:00+00:00", "title": "x"})
+    assert (r.status_code, r.json()["detail"]) == (422, "This dashboard cannot be shown in this version.")
+    r = client.patch(f"{BASE}/00000000-0000-4000-8000-000000000000", json={"expected_updated_at": "2020-01-01T00:00:00+00:00"})
+    assert r.status_code == 404
+    assert client.delete(f"{BASE}/{newer['id']}").status_code == 204
+
+
+def test_scripted_states_from_the_environment(monkeypatch):
+    monkeypatch.setenv("FAKE_DASHBOARD_STATES", "1")
+    assert len(DashboardFake(store=fake.STORE, admin_agents=fake.ADMIN_AGENTS, developer=lambda: True).listing()) == 3
+    monkeypatch.delenv("FAKE_DASHBOARD_STATES")
+    assert len(DashboardFake(store=fake.STORE, admin_agents=fake.ADMIN_AGENTS, developer=lambda: True).listing()) == 1

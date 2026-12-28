@@ -9,7 +9,7 @@
 
 import { resolve } from './paths.js';
 
-export const LIMITS = { title: 120, description: 300, prompt: 4000, staleMin: 5, staleMax: 10080, dashboards: 50 };
+export const LIMITS = { title: 120, description: 300, prompt: 4000, staleMin: 5, staleMax: 10080, dashboards: 50, agentRef: 80 };
 
 /** The server's field rules (422), word for word. */
 export const RULES = {
@@ -18,6 +18,7 @@ export const RULES = {
   prompt_length: 'refresh_prompt: must be 1 to 4,000 characters',
   prompt_control: 'refresh_prompt: control characters other than line feed and tab are not allowed',
   stale: 'stale_after_minutes: must be a whole number from 5 to 10,080',
+  agent_ref: 'agent_ref: must be 1 to 80 characters',
 };
 
 /** Fixed texts; a value of the server or of the data never appears in them. */
@@ -86,6 +87,18 @@ export const TEXTS = {
   widget_hide: 'Hide',
   widget_show: 'Show',
   no_date: 'No date',
+  // the save dialog and the edit dialog (Task 12)
+  choose_agent: 'Choose an agent',
+  admin_agents: 'Admin agents',
+  my_agents: 'My agents',
+  agents_failed: 'The agents could not be loaded.',
+  not_available: '(no longer available)',
+  edit_title: 'Edit dashboard',
+  label_widgets: 'Widgets',
+  widgets_hint: 'Change the order with Move up and Move down; a hidden widget is not shown on the page.',
+  hidden_tag: 'Hidden',
+  changes_saved: 'Changes saved.',
+  close: 'Close',
 };
 
 /** The last refresh error (a fixed code of the server) in words. */
@@ -297,10 +310,13 @@ function storedWidgets(d) {
  * ([{id, hidden}] in the new order) becomes a full permutation of the stored
  * widgets: the listed ones in that order (an unknown id or a repeat dropped,
  * a non-boolean `hidden` keeps the stored state), then the others in stored
- * order; it is sent only when order or state changed.
+ * order; it is sent only when order or state changed. Throws when the
+ * dashboard has no `updated_at` (never a body without the stamp).
  */
 export function patchBody(dashboard, edits = {}) {
-  const body = { expected_updated_at: dashboard?.updated_at };
+  // a body without the stamp would be refused (422) or, worse, read as a blind write: never sent
+  if (typeof dashboard?.updated_at !== 'string' || !dashboard.updated_at) throw new Error('patchBody: the dashboard has no updated_at');
+  const body = { expected_updated_at: dashboard.updated_at };
   const e = edits && typeof edits === 'object' ? edits : {};
   for (const key of ['title', 'refresh_prompt', 'refresh_mode', 'stale_after_minutes']) {
     if (own(e, key) && e[key] !== dashboard?.[key]) body[key] = e[key];
@@ -353,9 +369,11 @@ export function validateSaveForm(form) {
   if (!title || title.length > LIMITS.title) errors.title = RULES.title;
   if (form?.description != null && oneLine(form.description).length > LIMITS.description) errors.description = RULES.description;
   if (typeof form?.agent_ref !== 'string' || !form.agent_ref) errors.agent_ref = TEXTS.pick_agent;
+  else if (form.agent_ref.length > LIMITS.agentRef) errors.agent_ref = RULES.agent_ref; // in UTF-16 units: the stricter count (the column is String(80))
   const prompt = lineFeeds(typeof form?.refresh_prompt === 'string' ? form.refresh_prompt : '');
-  if (CONTROL_RE.test(prompt)) errors.refresh_prompt = RULES.prompt_control;
-  else if (!prompt.trim() || [...prompt].length > LIMITS.prompt) errors.refresh_prompt = RULES.prompt_length;
+  // the server's order: the length first, then the control characters
+  if (!prompt.trim() || [...prompt].length > LIMITS.prompt) errors.refresh_prompt = RULES.prompt_length;
+  else if (CONTROL_RE.test(prompt)) errors.refresh_prompt = RULES.prompt_control;
   if (form?.refresh_mode !== undefined && form.refresh_mode !== 'manual' && form.refresh_mode !== 'on_open') errors.refresh_mode = TEXTS.pick_mode;
   if (form && own(form, 'stale_after_minutes') && form.stale_after_minutes !== undefined && !minutesOk(form.stale_after_minutes)) errors.stale_after_minutes = RULES.stale;
   return errors;

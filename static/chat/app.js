@@ -186,6 +186,7 @@ const sidebar = createSidebar(sidebarEl, {
 // ---------- the viewer (addendum f): files and, in advanced access, code beside the log ----------
 const viewer = createViewer({
   onToggle: (open) => mainEl.classList.toggle('with-viewer', open),
+  canSaveDashboard: () => store.get().me?.dashboards === true, // "Save as dashboard" on an answer's dashboard
   onClose: (byUser) => {
     // focus was inside the panel that is now hidden: hand it to the composer
     if (byUser && (!document.activeElement || document.activeElement === document.body || viewer.el.contains(document.activeElement))) {

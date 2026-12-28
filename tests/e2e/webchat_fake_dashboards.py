@@ -27,13 +27,21 @@ refusal texts and statuses in the contract's order:
 
 Off (``--no-dashboards``): every route 404 ``Not Found``, ``/me`` says
 ``dashboards: false``. Seeded: "Team workload", every widget type of layout
-version 2. Every name and number is invented demo data.
+version 2. With ``FAKE_DASHBOARD_STATES=1`` in the environment (or
+``states=True``) two more: "Failed refresh" (its last refresh failed with
+``sign_in_needed``, and so does every refresh of it: its prompt starts with
+``fail:sign_in_needed``) and "From a newer version" (a stored layout this
+version cannot read: GET and PATCH answer 422 ``This dashboard cannot be
+shown in this version.``, as the real routes do). Timestamps are ISO with
+``+00:00``, as the real routes answer them. Every name and number is
+invented demo data.
 """
 # ruff: noqa: E501
 from __future__ import annotations
 
 import copy
 import json
+import os
 import re
 import threading
 import unicodedata
@@ -60,6 +68,9 @@ NOT_FOUND = "No such dashboard"
 FILE_NOT_FOUND = "No such file"
 TOO_LARGE = "The request body is larger than 64 KB"
 NOT_A_DASHBOARD = "The file is not a dashboard"
+TOO_MANY_COLUMNS = "This dashboard has too many columns to be saved"
+UNREADABLE = "This dashboard cannot be shown in this version."
+MAX_CONVERTED_COLUMNS = 200  # the real one is the data contract's 200 properties; a column count is close enough here
 UNKNOWN_AGENT = "Unknown agent"
 CANNOT_REFRESH = "This agent cannot refresh dashboards: "
 TOO_MANY = "You can have at most 50 dashboards"
@@ -80,7 +91,7 @@ def now() -> datetime:
 
 
 def iso(dt: datetime | None) -> str | None:
-    return None if dt is None else dt.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+    return None if dt is None else dt.astimezone(timezone.utc).isoformat()
 
 
 def utf16_units(text: str) -> int:
@@ -162,12 +173,12 @@ def field_rules(body: dict) -> tuple[dict, str | None]:
         if utf16_units(desc) > 300:
             return out, DESCRIPTION_RULE
         out["description"] = desc or None
-    if "refresh_prompt" in body:
+    if "refresh_prompt" in body:  # the real order: the length first, then the control characters
         text = body["refresh_prompt"].replace("\r\n", "\n").replace("\r", "\n")
-        if any(ch not in "\n\t" and unicodedata.category(ch) in ("Cc", "Cs") for ch in text):
-            return out, PROMPT_CONTROL
         if not text.strip() or len(text) > REFRESH_PROMPT_MAX:
             return out, PROMPT_LENGTH
+        if any(ch not in "\n\t" and unicodedata.category(ch) in ("Cc", "Cs") for ch in text):
+            return out, PROMPT_CONTROL
         out["refresh_prompt"] = text
     if "stale_after_minutes" in body:
         if not 5 <= body["stale_after_minutes"] <= 10080:
@@ -233,6 +244,11 @@ def parse_v1(raw: bytes) -> dict | None:
     ok = isinstance(spec, dict) and isinstance(spec.get("title"), str) and isinstance(spec.get("widgets"), list) \
         and 1 <= len(spec["widgets"]) <= 12 and all(isinstance(w, dict) and isinstance(w.get("type"), str) for w in spec["widgets"])
     return spec if ok else None
+
+
+def converted_columns(spec: dict) -> int:
+    """How many columns a conversion makes: every column of a table or chart block, three per kpi."""
+    return sum(3 if w.get("type") == "kpi" else len((w.get("data") or {}).get("columns") or []) for w in spec["widgets"])
 
 
 def nudged(data: dict, n: int) -> dict:
@@ -315,11 +331,14 @@ class DashboardFake:
     the developer role (advanced access).
     """
 
-    def __init__(self, *, store, admin_agents: list[dict], developer: Callable[[], bool], on: bool = True) -> None:
+    def __init__(self, *, store, admin_agents: list[dict], developer: Callable[[], bool], on: bool = True,
+                 states: bool | None = None) -> None:
         self.store, self.admin_agents, self.developer, self.on = store, admin_agents, developer, on
         self.lock = threading.RLock()
         self.rows: dict[str, dict] = {}
         self.seed()
+        if states if states is not None else os.environ.get("FAKE_DASHBOARD_STATES") == "1":
+            self.seed_states()
 
     # ---- data ----
     def seed(self) -> None:
@@ -328,6 +347,18 @@ class DashboardFake:
                            "Show the open work of the platform team this week: tasks per person, overdue and blocked items, and the meetings.",
                            TEAM_LAYOUT, team_data(0), at=t)
         row.update(description=TEAM_LAYOUT["description"], last_refresh_status="ok", last_refreshed_at=t, make=team_data)
+
+    def seed_states(self) -> None:
+        """The two pages a browser check needs: a failed refresh and a layout of a newer version."""
+        t = now() - timedelta(hours=5)
+        failed = self.new_row("Failed refresh", "admin:entitlement-analyst", "basic",
+                              "fail:sign_in_needed Show the open work of the platform team this week.",
+                              TEAM_LAYOUT, team_data(0), at=t)
+        failed.update(description="Its last refresh needed a new sign-in.", last_refresh_status="failed",
+                      last_refresh_error="sign_in_needed", last_refreshed_at=t - timedelta(days=1), make=team_data)
+        newer = self.new_row("From a newer version", "admin:entitlement-analyst", "basic", "Show the team workload.",
+                             TEAM_LAYOUT, team_data(0), at=t - timedelta(minutes=5))
+        newer.update(description=None, unreadable=True, last_refresh_status="ok", last_refreshed_at=t)
 
     def new_row(self, title: str, agent_ref: str, access: str, prompt: str, layout: dict, data: dict, *,
                 at: datetime | None = None, mode: str = "manual", stale: int = 60) -> dict:
@@ -482,7 +513,9 @@ class DashboardFake:
             if method == "GET":
                 with self.lock:
                     row = self.find(did)
-                    return h.send_json(200, self.full(row)) if row else h.detail(404, NOT_FOUND)
+                    if row is None:
+                        return h.detail(404, NOT_FOUND)
+                    return h.detail(422, UNREADABLE) if row.get("unreadable") else h.send_json(200, self.full(row))
             if method == "PATCH":
                 return self.patch(h, did)
             if method == "DELETE":
@@ -521,6 +554,8 @@ class DashboardFake:
         spec = parse_v1(f["data"]) if f["media_type"] == DASHBOARD_TYPE else None
         if spec is None:
             return h.detail(422, NOT_A_DASHBOARD)
+        if converted_columns(spec) > MAX_CONVERTED_COLUMNS:
+            return h.detail(422, TOO_MANY_COLUMNS)
         fields, rule = field_rules({"title": spec["title"]} | body)
         if rule:
             return h.detail(422, rule)
@@ -555,6 +590,8 @@ class DashboardFake:
             row = self.find(did)
             if row is None:
                 return h.detail(404, NOT_FOUND)
+            if row.get("unreadable"):  # the real order: a layout this version cannot read is not edited (422 before 409)
+                return h.detail(422, UNREADABLE)
             if expected != row["updated_at"]:
                 return h.detail(409, CHANGED)
             if "widgets" in body:

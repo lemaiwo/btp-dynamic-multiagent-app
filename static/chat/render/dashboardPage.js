@@ -260,6 +260,7 @@ export function createDashboardPage(root, {
     if (!editor || !st.d || st.refreshing || st.starting) return;
     const v = view;
     editor.open(st.d, {
+      returnFocus: moreBtn, // the menu item is hidden by then: the focus goes back to ⋯
       onSaved: (fresh) => {
         if (v !== view || !fresh || typeof fresh !== 'object' || String(fresh.id) !== st.id) return;
         take(fresh);

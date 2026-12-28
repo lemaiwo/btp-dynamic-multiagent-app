@@ -167,10 +167,10 @@ export async function runDashboardSections({ check, eq }) {
       eq(D.validateSaveForm({ ...ok, refresh_prompt: emoji.repeat(4000) }), {})
       && D.validateSaveForm({ ...ok, refresh_prompt: 'a'.repeat(4001) }).refresh_prompt === 'refresh_prompt: must be 1 to 4,000 characters'
       && D.validateSaveForm({ ...ok, refresh_prompt: ' \n ' }).refresh_prompt === D.RULES.prompt_length);
-    check('refresh_prompt: CR and CRLF are line feeds; other controls are refused first',
+    check('refresh_prompt: CR and CRLF are line feeds; other controls are refused (after the length, as the server)',
       eq(D.validateSaveForm({ ...ok, refresh_prompt: 'a\r\nb\rc\td' }), {})
       && D.validateSaveForm({ ...ok, refresh_prompt: 'a\u0000b' }).refresh_prompt === 'refresh_prompt: control characters other than line feed and tab are not allowed'
-      && D.validateSaveForm({ ...ok, refresh_prompt: `\u0001${'a'.repeat(4001)}` }).refresh_prompt === D.RULES.prompt_control
+      && D.validateSaveForm({ ...ok, refresh_prompt: `\u0001${'a'.repeat(4001)}` }).refresh_prompt === D.RULES.prompt_length
       && D.validateSaveForm({ ...ok, refresh_prompt: 'a\uD800b' }).refresh_prompt === D.RULES.prompt_control);
     check('stale_after_minutes: a whole number from 5 to 10,080',
       [5, 10080].every((n) => eq(D.validateSaveForm({ ...ok, stale_after_minutes: n }), {}))
@@ -235,6 +235,7 @@ export async function runDashboardSections({ check, eq }) {
 
   await runRendererSections({ check, eq, D });
   await (await import('./webchat_dashboards_pages_ui.mjs')).runDashboardPageSections({ check, eq });
+  await (await import('./webchat_dashboards_edit_ui.mjs')).runDashboardEditSections({ check, eq });
 }
 
 // ---------------------------------------------------------------- the widget renderers

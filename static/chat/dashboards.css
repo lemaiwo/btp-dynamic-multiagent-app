@@ -150,3 +150,35 @@
   .dash-page-actions .dash-refresh { flex: 1; }
 }
 @media (prefers-reduced-motion: reduce) { .dash-page-grid.is-refreshing { transition: none; } }
+
+/* the save dialog (render/dashboardSave.js) and the edit dialog (render/dashboardEdit.js) */
+.dash-f-prompt { resize: vertical; min-height: 96px; }
+.dash-f-stale-field[hidden], .dash-f-agent-note[hidden] { display: none; } /* .field is a flex box */
+.dash-edit-widgets-set { border: 0; padding: 0; margin: 18px 0 0; min-width: 0; }
+.dash-edit-widgets-set > legend { padding: 0; font-weight: 600; font-size: 13.5px; color: var(--ink); }
+.dash-edit-widgets { list-style: none; margin: 8px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.dash-edit-widget {
+  display: flex; align-items: center; gap: 8px; padding: 6px 8px 6px 12px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--surface);
+}
+.dash-w-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dash-edit-widget.is-hidden .dash-w-title { color: var(--muted); }
+.dash-w-hidden {
+  flex: none; font-size: 12px; padding: 1px 8px; border-radius: 999px;
+  color: var(--ink-2); background: var(--surface-2); border: 1px solid var(--line);
+}
+.dash-w-actions { display: flex; gap: 4px; flex: none; }
+.dash-w-actions .dash-w-up, .dash-w-actions .dash-w-down { min-width: 2.25em; }
+/* the toast box lets clicks through; this toast has a link */
+.toast.dash-saved-toast { pointer-events: auto; }
+.toast .toast-open { margin-left: 6px; color: inherit; font-weight: 600; text-decoration: underline; }
+@media (max-width: 640px) {
+  .dash-edit-widget { flex-wrap: wrap; }
+  .dash-w-actions { width: 100%; justify-content: flex-end; }
+}
+/* the viewer's header with "Save as dashboard": four buttons; the title keeps room, the buttons wrap below it */
+.viewer-top:has(.viewer-save-dashboard:not([hidden])) { flex-wrap: wrap; }
+.viewer-top:has(.viewer-save-dashboard:not([hidden])) > .viewer-titlebox { flex: 1 1 14em; }
+.viewer-top:has(.viewer-save-dashboard:not([hidden])) > .viewer-actions { flex: 1 1 auto; flex-wrap: wrap; justify-content: flex-end; }
+/* the page's header parts are flex boxes: hidden must win (a 404 or 422 page showed the last dashboard's Refresh and chip) */
+.dashboard-page [hidden] { display: none !important; }
