@@ -2,9 +2,10 @@
 the dashboard names runs once, unattended, and hands in fresh data through
 ``submit_data``; the data becomes the dashboard's newest snapshot.
 
-What runs and as whom. The caller (``POST .../refresh``, Task 11) takes the
-refresh lock (``dashboard_store.claim_refresh``) and starts
-:func:`run_refresh` in a task of its own created inside the request, so the
+What runs and as whom. :func:`start` (called by ``POST .../refresh``) takes
+a user and an instance slot, the refresh lock
+(``dashboard_store.claim_refresh``) and starts :func:`run_refresh` in a task
+of its own created inside the request, so the
 task holds a COPY of the request's context: the signed-in user's JWT,
 principal, claims and base URL. Every tool of the agent therefore acts as
 that user, as a web chat turn does. The task binds itself, and resets in the
@@ -50,6 +51,7 @@ import asyncio
 import json
 import logging
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Annotated, Any
@@ -374,3 +376,170 @@ async def run_refresh(dashboard_id: str, run_id: str, claimed_at: datetime) -> s
             current_access.reset(access_token)
         current_chat_run.reset(chat_token)
         current_progress.reset(progress_token)
+
+
+# ---------------------------------------------------------------------------
+# Orchestration: the slots, the task set, cancel (DELETE) and cancel_all
+# ---------------------------------------------------------------------------
+# In memory, per process (one app instance assumed, like the app's other
+# runners). A slot is taken before the claim and given back when the task
+# ends, on every path; a refused claim or a failure before the task exists
+# gives it back at once.
+MAX_REFRESH_PER_USER = 2
+MAX_REFRESH_PER_INSTANCE = 4
+CANCEL_WAIT_SECONDS = 8.0
+TOO_MANY = "Too many refreshes are running: try again in a moment"
+ALREADY_RUNNING = "A refresh is already running"
+
+
+class RefreshRefused(Exception):
+    """A refresh that may not start: the HTTP ``status`` and the fixed
+    ``detail`` of the contract."""
+
+    def __init__(self, status: int, detail: str) -> None:
+        super().__init__(detail)
+        self.status = status
+        self.detail = detail
+
+
+@dataclass(eq=False)
+class _Run:
+    dashboard_id: str
+    principal: str
+    run_id: str
+    claimed_at: datetime
+    started: bool = False
+
+
+_RUNS: dict[asyncio.Task, _Run] = {}
+_SLOTS: dict[str, int] = {}
+
+
+def slots_in_use() -> tuple[dict[str, int], int]:
+    """The slots held now: per principal, and in all."""
+    return dict(_SLOTS), sum(_SLOTS.values())
+
+
+def _take(principal: str) -> bool:
+    """Check and take a user slot and an instance slot (no ``await`` between
+    the check and the take, so two requests cannot both pass)."""
+    if (sum(_SLOTS.values()) >= MAX_REFRESH_PER_INSTANCE
+            or _SLOTS.get(principal, 0) >= MAX_REFRESH_PER_USER):
+        return False
+    _SLOTS[principal] = _SLOTS.get(principal, 0) + 1
+    return True
+
+
+def _release(principal: str) -> None:
+    left = _SLOTS.get(principal, 0) - 1
+    if left > 0:
+        _SLOTS[principal] = left
+    else:
+        _SLOTS.pop(principal, None)
+
+
+def _spawn(coro: Any) -> asyncio.Task:
+    """The refresh task, created in the CURRENT context: a copy of the
+    request's (its JWT, principal, claims and base URL)."""
+    return asyncio.create_task(coro)
+
+
+async def _guarded(entry: _Run) -> str:
+    entry.started = True
+    return await run_refresh(entry.dashboard_id, entry.run_id, entry.claimed_at)
+
+
+def _done(task: asyncio.Task) -> None:
+    entry = _RUNS.pop(task, None)
+    if entry is not None:
+        _release(entry.principal)
+    if not task.cancelled() and task.exception() is not None:
+        # run_refresh never raises but a cancel; anything else is a bug.
+        logger.warning("dashboard %s: refresh task failed (%s)",
+                       entry.dashboard_id if entry else "?",
+                       type(task.exception()).__name__)
+
+
+async def _give_back(dashboard_id: str, claimed_at: datetime) -> None:
+    """Free a lock whose run never started: ``canceled`` (conditional on the
+    claim, so it never touches a later run's lock). Never raises."""
+    try:
+        async with SessionLocal() as db:
+            await ds.finish_failed(db, dashboard_id, "canceled", claimed_at=claimed_at)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("dashboard %s: freeing the refresh lock failed (%s)", dashboard_id,
+                       type(exc).__name__)
+
+
+async def start(dashboard_id: str, principal: str) -> str:
+    """Start a refresh of the principal's dashboard (the caller checked the
+    owner and the tier): take the slots, claim the lock, start
+    :func:`run_refresh` in a task holding a copy of this request's context;
+    answers the run id. :class:`RefreshRefused` 429 when a slot is not free,
+    409 when the lock is held. Call it from the request (it needs the
+    request's context)."""
+    if not _take(principal):
+        raise RefreshRefused(429, TOO_MANY)
+    claimed: datetime | None = None
+    try:
+        async with SessionLocal() as db:
+            claimed = await ds.claim_refresh(db, principal, dashboard_id)
+        if claimed is None:
+            raise RefreshRefused(409, ALREADY_RUNNING)
+        entry = _Run(dashboard_id, principal, str(uuid.uuid4()), claimed)
+        task = _spawn(_guarded(entry))
+    except BaseException:
+        _release(principal)
+        if claimed is not None:
+            await asyncio.shield(_give_back(dashboard_id, claimed))
+        raise
+    _RUNS[task] = entry
+    task.add_done_callback(_done)
+    return entry.run_id
+
+
+async def _wait(tasks: list[asyncio.Task], timeout: float) -> int:
+    if not tasks:
+        return 0
+    _, pending = await asyncio.wait(tasks, timeout=timeout)
+    return len(pending)
+
+
+async def cancel(dashboard_id: str, timeout: float = CANCEL_WAIT_SECONDS) -> int:
+    """Cancel the refresh of one dashboard (``DELETE``) and wait for it (at
+    most ``timeout``); answers how many were cancelled."""
+    tasks = [t for t, e in list(_RUNS.items()) if e.dashboard_id == dashboard_id]
+    for task in tasks:
+        task.cancel()
+    left = await _wait(tasks, timeout)
+    if left:
+        logger.warning("dashboard %s: a cancelled refresh has not ended", dashboard_id)
+    return len(tasks)
+
+
+async def cancel_all(timeout: float = CANCEL_WAIT_SECONDS) -> int:
+    """At shutdown: cancel every refresh and wait (at most ``timeout``);
+    each records ``canceled`` itself, and a task cancelled before its first
+    step has its lock freed here. Answers how many had not ended."""
+    runs = list(_RUNS.items())
+    for task, _ in runs:
+        task.cancel()
+    left = await _wait([t for t, _ in runs], timeout)
+    for task, entry in runs:
+        if task.done() and not entry.started:
+            await _give_back(entry.dashboard_id, entry.claimed_at)
+    if left:
+        logger.warning("dashboards: %d refresh(es) had not ended at shutdown", left)
+    return left
+
+
+async def drain(timeout: float | None = None) -> int:
+    """Wait for the refreshes in flight (tests); how many were still running
+    when ``timeout`` passed."""
+    try:
+        async with asyncio.timeout(timeout):
+            while _RUNS:
+                await asyncio.gather(*list(_RUNS), return_exceptions=True)
+    except TimeoutError:
+        pass
+    return len(_RUNS)

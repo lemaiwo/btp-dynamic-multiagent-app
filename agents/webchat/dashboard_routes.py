@@ -1,5 +1,5 @@
 """HTTP routes of saved dashboards: ``/chat/api/my/dashboards`` (design
-2026-12-27, local; the refresh and its status are added by the refresh task).
+2026-12-27, local), the refresh of one and its status.
 
 The router's own prefix is ``/my/dashboards``: it is included by
 ``my_routes.router`` (prefix ``/chat/api``, behind ``require_user``), like the
@@ -49,10 +49,12 @@ from agents.json_schema_subset import SchemaError
 from agents.loc_fields import UNKNOWN_FIELD
 from agents.text_units import utf16_units
 from agents.webchat import dashboard_layout as dl
+from agents.webchat import dashboard_refresh as refresh
 from agents.webchat import dashboard_store as ds
 from agents.webchat import store
 from agents.webchat import user_agents as ua
 from agents.webchat.dashboard import DASHBOARD_MEDIA_TYPE, parse_dashboard
+from agents.webchat.dashboard_models import ChatDashboardSnapshot
 from agents.webchat.dashboard_rules import agent_problem
 
 logger = logging.getLogger(__name__)
@@ -79,6 +81,7 @@ PROMPT_CONTROL = ("refresh_prompt: control characters other than line feed and t
                   "are not allowed")
 STALE_RULE = "stale_after_minutes: must be a whole number from 5 to 10,080"
 UNREADABLE = "This dashboard cannot be shown in this version."
+ADVANCED_ONLY = "Advanced access needs the developer role"
 
 
 def dashboards_enabled() -> bool:
@@ -258,6 +261,17 @@ def _iso(value: datetime | None) -> str | None:
     return iso_utc(_utc(value))
 
 
+def _refreshing(row: Any) -> bool:
+    """A refresh holds the lock: ``running`` with a start stamp younger than
+    ``STALE_LOCK_SECONDS``. An older lock is a dead run that a new refresh
+    may take over, so it is not shown as refreshing (else a page would poll
+    for ever)."""
+    started = _utc(row.refresh_started_at)
+    return (row.refresh_status == ds.RUNNING and started is not None
+            and started > datetime.now(timezone.utc)
+            - timedelta(seconds=ds.STALE_LOCK_SECONDS))
+
+
 class _Agents:
     """The ``agent`` block of one request's answers, each ref and access
     looked up once (a listing has at most 50 dashboards)."""
@@ -298,7 +312,7 @@ async def _summary(row: Any, agents: _Agents) -> dict[str, Any]:
         "description": row.description,
         "agent": await agents.block(row.agent_ref, row.access),
         "refresh_mode": row.refresh_mode,
-        "refreshing": row.refresh_status == ds.RUNNING,
+        "refreshing": _refreshing(row),
         "last_refreshed_at": _iso(row.last_refreshed_at),
         "last_refresh_status": row.last_refresh_status,
         "last_refresh_error": row.last_refresh_error,
@@ -522,10 +536,63 @@ async def patch_dashboard(did: str, request: Request) -> dict[str, Any]:
 
 @router.delete("/{did}", status_code=204)
 async def delete_dashboard(did: str) -> Response:
-    """Delete the dashboard with its snapshots. (The refresh task cancels a
-    running refresh here first; until then a refresh that ends afterwards
-    finds no row and records nothing.)"""
+    """Delete the dashboard with its snapshots. A running refresh of it is
+    cancelled first (only once the dashboard is known to be the caller's);
+    whatever it records on its way out, the delete removes, and a finish that
+    comes later finds no row and writes nothing."""
+    principal = store.caller()
     async with SessionLocal() as db:
-        if not await ds.delete(db, store.caller(), did):
+        row = await ds.get_owned(db, principal, did)
+    if row is None:
+        raise _refuse(NOT_FOUND, 404)
+    await refresh.cancel(row.id)
+    async with SessionLocal() as db:
+        if not await ds.delete(db, principal, did):
             raise _refuse(NOT_FOUND, 404)
     return Response(status_code=204)
+
+
+@router.post("/{did}/refresh", status_code=202)
+async def refresh_dashboard(did: str) -> dict[str, Any]:
+    """Start a refresh; it runs in a task that holds a copy of this
+    request's context, so its tools act as the caller. Refusals in this
+    order: 404, 422 (a layout this version cannot show: a run would make
+    data nobody can see), 403 (an advanced dashboard needs the developer
+    role, judged now), 429 (slots), 409 (the lock)."""
+    principal = store.caller()
+    async with SessionLocal() as db:
+        row = await ds.get_owned(db, principal, did)
+    if row is None:
+        raise _refuse(NOT_FOUND, 404)
+    _layout(row)
+    if row.access != BASIC and not caller_is_developer():
+        raise _refuse(ADVANCED_ONLY, 403)
+    try:
+        await refresh.start(row.id, principal)
+    except refresh.RefreshRefused as exc:
+        raise _refuse(exc.detail, exc.status) from None
+    return {"refreshing": True}
+
+
+@router.get("/{did}/status")
+async def dashboard_status(did: str) -> dict[str, Any]:
+    """What a page polls while a refresh runs; reads no layout and no data
+    (the newest snapshot's id only)."""
+    principal = store.caller()
+    async with SessionLocal() as db:
+        row = await ds.get_owned(db, principal, did)
+        if row is None:
+            raise _refuse(NOT_FOUND, 404)
+        snapshot_id = (await db.execute(
+            select(ChatDashboardSnapshot.id)
+            .where(ChatDashboardSnapshot.dashboard_id == row.id)
+            .order_by(ChatDashboardSnapshot.created_at.desc(),
+                      ChatDashboardSnapshot.id.desc())
+            .limit(1))).scalar_one_or_none()
+    return {
+        "refreshing": _refreshing(row),
+        "last_refreshed_at": _iso(row.last_refreshed_at),
+        "last_refresh_status": row.last_refresh_status,
+        "last_refresh_error": row.last_refresh_error,
+        "snapshot_id": snapshot_id,
+    }
