@@ -601,6 +601,34 @@ See [**JOULE_A2A.md**](./JOULE_A2A.md) for the full configuration guide
 covering BTP approuter routes, XSUAA scope/role-collection setup,
 service-key creation, and how to register the agent in Joule.
 
+## Dashboards
+
+In the web chat (`/chat`), an agent can draw a dashboard in an answer (KPI
+tiles, tables and charts). **Save as dashboard** in the viewer keeps it: you
+name it, pick the agent that refreshes it and the refresh request (prefilled
+with the question that produced it), and choose whether it refreshes only when
+you click Refresh or also when you open it and its data is older than a number
+of minutes. Saved dashboards are under **Dashboards** in the sidebar
+(`#/dashboards`). Edit changes the title, description, agent, request, refresh
+mode and the order and visibility of the widgets; Delete removes the dashboard
+and its saved data.
+
+A refresh runs the agent once, unattended and as you (your sign-in, your
+access), and the agent hands in the data through a tool that checks it against
+the dashboard's data contract; the last ten snapshots are kept. Because nobody
+watches a refresh, only agents that can read and not write, send or approve
+(themselves or through the agents they delegate to or consult) are offered,
+and the orchestrator is not. A refresh stops after 5 minutes; a user can run
+two at a time.
+
+For operators: two tables, `chat_dashboards` and `chat_dashboard_snapshots`
+(HANA schema generation 23, added by the deploy), no new service, role or
+route. `CHAT_DASHBOARDS=0` switches the feature off. Snapshots older than
+`CHAT_RETENTION_DAYS` are purged with the chat; the dashboards themselves stay
+until their owner deletes them. The model usage of a refresh is counted in the
+cost estimate under the source `dashboard`. Details, limits and what is not
+verified yet: the "Saved dashboards" entry in `CLAUDE.md`.
+
 ## Workflows
 
 A workflow is a declared, ordered sequence of steps run as one background
