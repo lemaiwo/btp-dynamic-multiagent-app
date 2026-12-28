@@ -258,3 +258,25 @@ def test_scripted_states_from_the_environment(monkeypatch):
     assert len(DashboardFake(store=fake.STORE, admin_agents=fake.ADMIN_AGENTS, developer=lambda: True).listing()) == 3
     monkeypatch.delenv("FAKE_DASHBOARD_STATES")
     assert len(DashboardFake(store=fake.STORE, admin_agents=fake.ADMIN_AGENTS, developer=lambda: True).listing()) == 1
+
+
+def test_a_personal_agent_without_an_available_consult(client):
+    """As agents/webchat/dashboard_rules.py: a personal agent needs at least one
+    consult that is available (NO_CONSULT): not offered, 422 at save and PATCH."""
+    rule = "This agent cannot refresh dashboards: it consults no agent that is available"
+    lonely = fake.STORE.put_agent(None, {"name": "Lonely", "instructions": "x", "consults": []})
+    ghost = fake.STORE.put_agent(None, {"name": "Ghost consult", "instructions": "x", "consults": ["no-such-agent"]})
+    fine = fake.STORE.put_agent(None, {"name": "Analyst helper", "instructions": "x", "consults": ["entitlement-analyst", "no-such-agent"]})
+    try:
+        refs = [r["ref"] for r in client.get(f"{BASE}/agents").json()]
+        assert f"mine:{lonely['id']}" not in refs and f"mine:{ghost['id']}" not in refs
+        assert f"mine:{fine['id']}" in refs  # one available consult is enough
+        for a in (lonely, ghost):
+            r = create(client, agent_ref=f"mine:{a['id']}")
+            assert (r.status_code, r.json()["detail"]) == (422, rule)
+        did = create(client).json()
+        r = client.patch(f"{BASE}/{did['id']}", json={"expected_updated_at": did["updated_at"], "agent_ref": f"mine:{lonely['id']}"})
+        assert (r.status_code, r.json()["detail"]) == (422, rule)
+    finally:
+        for a in (lonely, ghost, fine):
+            fake.STORE.my_agents.pop(a["id"], None)

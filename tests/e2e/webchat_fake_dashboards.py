@@ -10,7 +10,10 @@ refusal texts and statuses in the contract's order:
 - ``GET /my/dashboards/agents`` -> the agents the caller may pick (resolvable
   at the caller's tier and without a refresh problem), admin by name, then
   personal by name. ``REFRESH_BLOCKED`` names the admin agents that "can
-  write" here; a personal agent that consults one is blocked too.
+  write" here; a personal agent that consults one is blocked too, and so is
+  one that consults no admin agent that exists here (``NO_CONSULT``, as
+  ``dashboard_rules.agent_problem``: every admin agent of the fake counts as
+  chat-usable).
 - ``POST /my/dashboards/from-file``: 413, shape 422, 404 ``No such file``,
   422 ``The file is not a dashboard``, the field rules, 422 ``Unknown
   agent``, 422 ``This agent cannot refresh dashboards: <rule>``, 422 ``You
@@ -63,6 +66,8 @@ CODES = {"sign_in_needed", "agent_unavailable", "invalid_data", "no_result", "ti
 # admin agents of the fake that "can write": not offered, refused at save
 REFRESH_BLOCKED = {"btp-admin": "it can write, send or approve"}
 CONSULT_BLOCKED = "an agent it consults can write, send or approve"
+# agents/webchat/dashboard_rules.NO_CONSULT: a personal agent with no available consult has no tool in a refresh
+NO_CONSULT = "it consults no agent that is available"
 
 NOT_FOUND = "No such dashboard"
 FILE_NOT_FOUND = "No such file"
@@ -392,8 +397,16 @@ class DashboardFake:
         if ref.startswith("admin:"):
             return REFRESH_BLOCKED.get(ref[6:])
         a = self.store.my_agents.get(ref[5:]) if ref.startswith("mine:") else None
-        if a and any(c in REFRESH_BLOCKED for c in a.get("consults") or []):
+        if not a:
+            return None
+        consults = a.get("consults") or []
+        if not consults:
+            return NO_CONSULT
+        if any(c in REFRESH_BLOCKED for c in consults):
             return CONSULT_BLOCKED
+        known = {x["name"] for x in self.admin_agents}
+        if not any(c in known for c in consults):
+            return NO_CONSULT
         return None
 
     def caller_access(self) -> str:
