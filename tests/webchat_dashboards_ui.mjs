@@ -234,6 +234,7 @@ export async function runDashboardSections({ check, eq }) {
   }
 
   await runRendererSections({ check, eq, D });
+  await (await import('./webchat_dashboards_pages_ui.mjs')).runDashboardPageSections({ check, eq });
 }
 
 // ---------------------------------------------------------------- the widget renderers

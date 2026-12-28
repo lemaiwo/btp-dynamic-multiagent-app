@@ -78,6 +78,14 @@ export function createSidebar(root, handlers) {
   memoryLink.appendChild(svg('M6 3h12v18l-6-4-6 4V3z', 16));
   memoryLink.appendChild(document.createTextNode('Memory'));
   memoryLink.addEventListener('click', () => handlers.onMemory?.());
+  // Dashboards: shown only when /me says `dashboards: true`
+  const dashboardsLink = document.createElement('a');
+  dashboardsLink.className = 'sb-link sb-dashboards';
+  dashboardsLink.href = '#/dashboards';
+  dashboardsLink.hidden = true;
+  dashboardsLink.appendChild(svg('M4 4h7v7H4zM13 4h7v4h-7zM13 10h7v10h-7zM4 13h7v7H4z', 16));
+  dashboardsLink.appendChild(document.createTextNode('Dashboards'));
+  dashboardsLink.addEventListener('click', () => handlers.onDashboards?.());
   // Connectors: shown only when /me says `connectors: true`
   const connectorsLink = document.createElement('a');
   connectorsLink.className = 'sb-link sb-connectors';
@@ -100,7 +108,7 @@ export function createSidebar(root, handlers) {
   inboxLink.appendChild(inboxCount);
   const who = document.createElement('span');
   who.className = 'sb-who';
-  foot.append(agentsLink, routinesLink, memoryLink, connectorsLink, inboxLink, who);
+  foot.append(agentsLink, routinesLink, dashboardsLink, memoryLink, connectorsLink, inboxLink, who);
 
   root.append(top, newBtn, search, list, foot);
 
@@ -357,7 +365,7 @@ export function createSidebar(root, handlers) {
     current = state;
     const sig = JSON.stringify([
       state.conversations.map((c) => [c.id, c.title, c.updated_at, c.status, c.agent_ref, c.agent_name, c.access]),
-      state.query, state.currentId, state.principal, renaming, state.view, state.routines === true, state.memory === true,
+      state.query, state.currentId, state.principal, renaming, state.view, state.routines === true, state.memory === true, state.dashboards === true,
       state.approver === true, state.inboxCount ?? null, state.channelsOn === true, state.currentChannelId ?? null,
       (state.channels || []).map((c) => [c.id, c.name, c.unread, c.status, c.role]),
     ]);
@@ -369,13 +377,14 @@ export function createSidebar(root, handlers) {
     inboxCount.hidden = !waiting;
     inboxLink.setAttribute('aria-label', waiting ? `Inbox, ${waiting} waiting` : 'Inbox');
     who.textContent = state.principal || '';
-    for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines'], [memoryLink, 'memory'], [connectorsLink, 'connectors']]) {
+    for (const [link, view] of [[agentsLink, 'agents'], [routinesLink, 'routines'], [dashboardsLink, 'dashboards'], [memoryLink, 'memory'], [connectorsLink, 'connectors']]) {
       const on = state.view === view;
       link.classList.toggle('active', on);
       if (on) link.setAttribute('aria-current', 'page'); else link.removeAttribute('aria-current');
     }
     routinesLink.hidden = state.routines !== true;
     memoryLink.hidden = state.memory !== true;
+    dashboardsLink.hidden = state.dashboards !== true;
     connectorsLink.hidden = state.connectors !== true;
     if (search.value !== state.query) search.value = state.query;
     const groups = groupConversations(filterConversations(state.conversations, state.query));
