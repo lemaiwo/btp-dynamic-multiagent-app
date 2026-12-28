@@ -251,11 +251,14 @@ export async function runDashboardEditSections({ check, eq }) {
     check('save: success closes the dialog and shows a toast with Open', !dlg.open && toast && toast.textContent.startsWith(D.TEXTS.saved)
       && open && open.textContent === 'Open' && open.getAttribute('href') === '#/dashboards/new%2F1' && toast.classList.contains('has-action'));
     check('save: the focus is back on "Save as dashboard"', document.activeElement === v.el.querySelector('.viewer-save-dashboard'));
+    const T = await import('../static/chat/render/toast.js');
     check('toast: one path: showToast without an action is a plain toast', (() => {
       const box = document.createElement('div');
-      const t = S.showToast('Plain', { kind: 'error', box });
+      const t = T.showToast('Plain', { kind: 'error', box });
       return t.className === 'toast error' && t.textContent === 'Plain' && box.contains(t) && !t.querySelector('a');
     })());
+    check('toast: in its own module; neither app.js nor the save dialog keeps a copy', !('showToast' in S)
+      && readFileSync(new URL('../static/chat/app.js', import.meta.url), 'utf8').includes("import { showToast } from './render/toast.js';"));
     // a route change closes the dialog; its listener goes with it
     const adds = [];
     const removes = [];

@@ -176,7 +176,7 @@
 }
 .dash-w-actions { display: flex; gap: 4px; flex: none; }
 .dash-w-actions .dash-w-up, .dash-w-actions .dash-w-down { min-width: 2.25em; }
-/* the toast box lets clicks through; a toast with an action link takes them (showToast) */
+/* the toast box lets clicks through; a toast with an action link takes them (render/toast.js) */
 .toast.has-action { pointer-events: auto; }
 .toast .toast-open { margin-left: 6px; color: inherit; font-weight: 600; text-decoration: underline; }
 @media (max-width: 640px) {
