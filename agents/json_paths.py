@@ -119,7 +119,12 @@ def _walk(data: Any, steps: list[Any]) -> tuple[bool, Any]:
 def resolve(data: Any, path: str | list[str | int]) -> tuple[bool, Any]:
     """``(found, value)`` of a binding in ``data``; never raises. ``path`` is
     the binding's text or the steps ``parse_binding`` gave. A path that is no
-    binding, or steps of another form (a negative index), find nothing."""
+    binding, or steps of another form (a negative index), find nothing.
+
+    A list of steps is trusted to come from ``parse_binding`` (only its first
+    step is checked to be a key): build it there, never by hand, or a step
+    outside the grammar (a key with a dot, an index past 9,999) is walked as
+    given."""
     if isinstance(path, list):
         if not path or not isinstance(path[0], str):
             return False, None

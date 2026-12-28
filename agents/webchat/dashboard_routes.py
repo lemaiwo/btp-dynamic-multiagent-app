@@ -549,6 +549,9 @@ async def delete_dashboard(did: str) -> Response:
     async with SessionLocal() as db:
         if not await ds.delete(db, principal, did):
             raise _refuse(NOT_FOUND, 404)
+    # A refresh POSTed between the cancel and the delete would otherwise run
+    # (up to the deadline) for a dashboard that is gone; it writes nothing.
+    await refresh.cancel(row.id)
     return Response(status_code=204)
 
 

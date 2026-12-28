@@ -476,10 +476,11 @@ async def test_a_peer_that_writes_is_agent_unavailable(monkeypatch, real_agents_
 async def test_a_personal_agent_refreshes(monkeypatch, real_agents_and_mcp):
     script = Script(GOOD)
     orch = Agent(FunctionModel(script.respond, model_name="model-a"), retries=3)
-    install(monkeypatch, {}, orchestrator=orch)
+    install(monkeypatch, {"reader": agent_of(Script("never"))}, orchestrator=orch)
+    await admin()  # a personal agent needs a usable consult (its only way to data)
     async with SessionLocal() as s:
         mine = ChatUserAgent(principal=ALICE, name="Mine", name_key="mine",
-                             instructions="Be brief.", consults_json="[]")
+                             instructions="Be brief.", consults_json='["reader"]')
         s.add(mine)
         await s.commit()
         mid = mine.id

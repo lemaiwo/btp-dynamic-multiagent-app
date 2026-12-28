@@ -32,7 +32,7 @@ CONTRACT = {
                   "items": {"type": "string", "maxLength": 200}},
         "meta": {"type": "object", "properties": {
             "owner": {"type": "string", "maxLength": 40}}},
-        "anything": {},
+        "anything": {"maxItems": 10, "maxLength": 10},  # untyped, both caps
         "maybe_rows": {"type": ["array", "null"], "maxItems": 5,
                        "items": {"type": "object", "properties": {}}},
         "matrix": {"type": "array", "maxItems": 5,

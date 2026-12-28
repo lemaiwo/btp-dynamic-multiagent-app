@@ -633,3 +633,90 @@ async def test_the_retention_pass_deletes_old_snapshots_only(monkeypatch):
         await s.commit()
     await app_module._purge_ide_sessions()  # 0 keeps everything
     assert len(await snapshot_ids(keep)) == 1
+
+
+# ---------------------------------------------------------------------------
+# Final fix round: the delete race, a stubborn task, a claim cut short, a tier
+# that changed
+# ---------------------------------------------------------------------------
+async def test_a_refresh_started_between_cancel_and_delete_is_cancelled(
+        client, gate, monkeypatch):
+    did = await dashboard()
+    real_delete = ds.delete
+
+    async def delete_after_a_refresh_started(db, principal, dashboard_id):
+        # A POST .../refresh that lands after the route's first cancel.
+        await drr.start(dashboard_id, principal)
+        await settle()
+        return await real_delete(db, principal, dashboard_id)
+
+    monkeypatch.setattr(ds, "delete", delete_after_a_refresh_started)
+    assert (await client.delete(f"{URL}/{did}")).status_code == 204
+    assert gate.cancelled == [did]
+    await drr.drain(5)
+    assert await row_of(did) is None and await snapshot_ids(did) == []
+    assert drr.slots_in_use() == ({}, 0)
+
+
+async def test_a_task_that_ignores_the_cancel_does_not_hold_up_the_delete(
+        client, monkeypatch):
+    late: list[bool] = []
+    entered = asyncio.Event()
+
+    async def stubborn(did, run_id, claimed_at):
+        entered.set()
+        while True:  # ignores every cancel for a while
+            try:
+                await asyncio.sleep(0.3)
+                break
+            except asyncio.CancelledError:
+                continue
+        async with SessionLocal() as db:
+            late.append(await ds.finish_ok(db, did, run_id, json.dumps(GOOD), "m",
+                                           claimed_at=claimed_at))
+        return "ok"
+
+    monkeypatch.setattr(drr, "run_refresh", stubborn)
+    real_cancel = drr.cancel
+    monkeypatch.setattr(drr, "cancel", lambda did: real_cancel(did, timeout=0.05))
+    did = await dashboard()
+    assert (await client.post(f"{URL}/{did}/refresh")).status_code == 202
+    await asyncio.wait_for(entered.wait(), 5)
+    assert (await client.delete(f"{URL}/{did}")).status_code == 204
+    assert late == []  # the delete did not wait for it
+    assert await drr.drain(5) == 0
+    assert late == [False]  # its late finish wrote nothing
+    assert await row_of(did) is None and await snapshot_ids(did) == []
+
+
+async def test_a_start_cancelled_after_its_claim_frees_the_lock(monkeypatch):
+    did = await dashboard()
+    real_claim = ds.claim_refresh
+    claimed = asyncio.Event()
+
+    async def slow_claim(db, principal, dashboard_id, **kw):
+        stamp = await real_claim(db, principal, dashboard_id, **kw)
+        claimed.set()
+        await asyncio.sleep(0.2)  # committed; the answer is not back yet
+        return stamp
+
+    monkeypatch.setattr(ds, "claim_refresh", slow_claim)
+    starting = asyncio.ensure_future(drr.start(did, ALICE))
+    await asyncio.wait_for(claimed.wait(), 5)
+    starting.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await starting
+    row = await row_of(did)
+    assert (row.refresh_status, row.last_refresh_status, row.last_refresh_error) == (
+        "idle", "failed", "canceled")
+    assert drr.slots_in_use() == ({}, 0)
+
+
+async def test_the_same_owner_without_the_developer_role_anymore_is_403(client, gate, roles):
+    did = await dashboard(access="advanced")
+    assert (await client.post(f"{URL}/{did}/refresh", **DEV)).status_code == 202
+    gate.release.set()
+    await drr.drain(5)
+    # The developer role is withdrawn: the same user, the same dashboard.
+    refused(await client.post(f"{URL}/{did}/refresh"), 403, ADVANCED_ONLY)
+    assert len(gate.calls) == 1 and drr.slots_in_use() == ({}, 0)

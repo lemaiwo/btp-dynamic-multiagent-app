@@ -7366,4 +7366,7 @@ def _clean_ina_entry(src: dict[str, Any]) -> dict[str, Any]:
 # `create_all`, the HDI artifacts and the schema history script. Imported
 # last, once `Base` exists; that module imports nothing else of the app.
 import agents.data_catalog.models  # noqa: E402,F401
+
+# The saved dashboards' tables (agents/webchat/dashboard_models.py), for the
+# same reason; that module imports only `Base` and two helpers from here.
 import agents.webchat.dashboard_models  # noqa: E402,F401  (saved dashboards)

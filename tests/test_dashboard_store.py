@@ -471,14 +471,16 @@ async def test_a_late_finish_failed_of_a_taken_over_claim_changes_nothing():
 
 async def test_a_claim_is_never_stamped_at_or_before_the_stored_stamp():
     row = await create()
-    later = datetime.now(UTC) + timedelta(minutes=5)
+    later = ds.claim_stamp(datetime.now(UTC) + timedelta(minutes=5))
     async with SessionLocal() as s:
         await s.execute(update(ChatDashboard).where(ChatDashboard.id == row.id)
                         .values(refresh_started_at=later))
         await s.commit()
     assert await claim(row.id) is None
     assert await claim(row.id, now=later) is None
-    assert await claim(row.id, now=later + timedelta(microseconds=1)) is not None
+    # Stamps are whole milliseconds: the same millisecond is not later.
+    assert await claim(row.id, now=later + timedelta(microseconds=999)) is None
+    assert await claim(row.id, now=later + timedelta(milliseconds=1)) is not None
 
 
 async def test_a_running_row_without_a_start_stamp_can_be_claimed():
@@ -584,3 +586,39 @@ async def test_purge_deletes_old_snapshots_and_keeps_definitions():
     assert [s.id for s in await snapshots(row.id)] != ["old-run"]
     assert len(await snapshots(row.id)) == 1
     assert await fetch(row.id) is not None
+
+
+# ---------------------------------------------------------------------------
+# The claim stamp is matched as the millisecond it names (final fix round)
+# ---------------------------------------------------------------------------
+async def test_a_claim_stamp_is_whole_milliseconds():
+    row = await create()
+    stamp = await claim(row.id, now=datetime(2026, 12, 28, 10, 0, 0, 123456, tzinfo=UTC))
+    assert stamp == datetime(2026, 12, 28, 10, 0, 0, 123000, tzinfo=UTC)
+    assert aware((await fetch(row.id)).refresh_started_at) == stamp
+
+
+async def test_a_finish_matches_a_stamp_read_back_in_another_sub_millisecond_form():
+    """As a database that stores more (or rounds) digits would hand it back:
+    the finish still finds its own claim, and nothing outside the
+    millisecond."""
+    row = await create()
+    stamp = await claim(row.id)
+    async with SessionLocal() as s:
+        await s.execute(update(ChatDashboard).where(ChatDashboard.id == row.id)
+                        .values(refresh_started_at=stamp + timedelta(microseconds=400)))
+        await s.commit()
+        assert await ds.finish_failed(s, row.id, "timeout",
+                                      claimed_at=stamp - timedelta(milliseconds=1)) is False
+        assert await ds.finish_failed(s, row.id, "timeout",
+                                      claimed_at=stamp + timedelta(milliseconds=1)) is False
+        assert await ds.finish_failed(s, row.id, "timeout", claimed_at=stamp) is True
+
+
+def test_claim_matches_is_the_same_millisecond():
+    stamp = datetime(2026, 12, 28, 10, 0, 0, 5000, tzinfo=UTC)
+    assert ds.claim_matches(stamp, stamp)
+    assert ds.claim_matches(stamp.replace(tzinfo=None) + timedelta(microseconds=999), stamp)
+    assert not ds.claim_matches(stamp + timedelta(milliseconds=1), stamp)
+    assert not ds.claim_matches(stamp - timedelta(microseconds=1), stamp)
+    assert not ds.claim_matches(None, stamp)

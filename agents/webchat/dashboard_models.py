@@ -77,7 +77,10 @@ class ChatDashboard(Base):
 
 
 class ChatDashboardSnapshot(Base):
-    """The data one refresh handed in (``id`` = the refresh run id)."""
+    """The data one refresh handed in. ``id`` is the refresh run's id (also
+    the ``ref_id`` of its model usage ledger rows); snapshot 0, the chat
+    dashboard's own data stored when it is saved, has a fresh uuid4 and no
+    ledger rows and no ``model``."""
 
     __tablename__ = "chat_dashboard_snapshots"
 

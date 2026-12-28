@@ -147,7 +147,9 @@ def _check_caps(node: Any, error: _Refusal, counted: list[int]) -> None:
     """The contract's caps over a schema ``_check_node`` accepted."""
     if not isinstance(node, dict):
         return  # a boolean schema
-    kinds = _kinds(node)
+    # A node that names no type (and lists no enum values) allows a list and
+    # a text too: it needs both caps.
+    kinds = _kinds(node) if "type" in node or "enum" in node else ["array", "string"]
     if "array" in kinds and node.get("maxItems", MAX_CONTRACT_ITEMS + 1) > MAX_CONTRACT_ITEMS:
         raise error(f"every list needs maxItems of at most {MAX_CONTRACT_ITEMS:,}")
     if "string" in kinds and node.get("maxLength", MAX_CONTRACT_TEXT + 1) > MAX_CONTRACT_TEXT:
@@ -172,12 +174,17 @@ def check_contract(value: Any) -> dict[str, Any]:
         raise error("must be an object schema")
     try:
         size = len(json.dumps(value))
+    except RecursionError:
+        raise error(f"nested deeper than {MAX_CONTRACT_DEPTH} levels") from None
     except (TypeError, ValueError):
         raise error("must be an object schema") from None
     if size > MAX_CONTRACT_CHARS:
         raise error(f"longer than {MAX_CONTRACT_CHARS:,} characters")
-    check_schema(value, CONTRACT_FIELD, max_depth=MAX_CONTRACT_DEPTH)
-    _check_caps(value, error, [0])
+    try:
+        check_schema(value, CONTRACT_FIELD, max_depth=MAX_CONTRACT_DEPTH)
+        _check_caps(value, error, [0])
+    except RecursionError:
+        raise error(f"nested deeper than {MAX_CONTRACT_DEPTH} levels") from None
     return value
 
 

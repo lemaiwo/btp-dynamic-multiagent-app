@@ -490,10 +490,13 @@ async def test_agents_lists_exactly_the_eligible_agents(client, roles) -> None:
     await admin("front", peers=("writer",))
     await admin("hidden", chat=False)
     await admin("deep", tier="advanced")
-    helper = await mine(ALICE, "helper")
+    helper = await mine(ALICE, "helper", consults=("beta",))
     await mine(ALICE, "consulter", consults=("writer",))
-    deep_mine = await mine(ALICE, "Deep one", deep=True)
-    await mine(BOB, "bobs")
+    # No usable consult: no way to data in a refresh (final fix round).
+    await mine(ALICE, "lonely")
+    await mine(ALICE, "consults the hidden", consults=("hidden",))
+    deep_mine = await mine(ALICE, "Deep one", consults=("beta",), deep=True)
+    await mine(BOB, "bobs", consults=("beta",))
     res = await client.get(f"{URL}/agents")
     assert res.status_code == 200
     assert res.json() == [
@@ -528,7 +531,7 @@ async def test_the_list_is_the_callers_newest_first(client, reader) -> None:
 
 async def test_a_summary_names_the_agent_and_says_whether_it_is_usable(client) -> None:
     await admin("reader")
-    helper = await mine(ALICE, "Helper")
+    helper = await mine(ALICE, "Helper", consults=("reader",))
     on_admin = await saved(client)
     on_mine = await saved(client, agent_ref=f"mine:{helper}")
     async with SessionLocal() as s:
@@ -591,6 +594,8 @@ async def test_an_unreadable_stored_layout_is_422_never_500(client, reader, capl
                    "widgets": [{"id": w["id"], "hidden": True}
                                for w in out["layout"]["widgets"]]}):
         refused(await client.patch(url, json=patch), 422, UNREADABLE)
+    # A refresh is refused the same way: nothing runs over a layout it cannot read.
+    refused(await client.post(f"{url}/refresh"), 422, UNREADABLE)
     # Another user still gets the usual 404 first.
     refused(await client.get(url, **as_user(BOB)), 404, NOT_FOUND)
     # Nothing was written: the stored layout is not replaced by an empty one.
@@ -806,3 +811,17 @@ async def test_no_title_prompt_or_value_in_the_log(client, reader, caplog) -> No
                      if not r.name.startswith(("aiosqlite", "sqlalchemy")))
     assert SECRET[:12] not in text
     assert "Q1 sales" not in text and "Sales vs costs" not in text
+
+
+
+async def test_a_personal_agent_without_a_usable_consult_is_refused(client, reader) -> None:
+    """In a refresh a personal agent's consults are its only way to data
+    (final fix round): saving or switching to one without is refused."""
+    lonely = await mine(ALICE, "Lonely")
+    fid = await dash_file()
+    refused(await client.post(f"{URL}/from-file", json=body(fid, agent_ref=f"mine:{lonely}")),
+            422, CANNOT + "it consults no agent that is available")
+    out = await saved(client)
+    refused(await client.patch(f"{URL}/{out['id']}", json={
+        "expected_updated_at": out["updated_at"], "agent_ref": f"mine:{lonely}"}),
+        422, CANNOT + "it consults no agent that is available")

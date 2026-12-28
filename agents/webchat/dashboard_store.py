@@ -377,10 +377,17 @@ async def claim_refresh(db: AsyncSession, principal: str, dashboard_id: Any, *,
     UPDATE reached the row, else ``None``. It is the claim's identity, which
     :func:`finish_ok` / :func:`finish_failed` match, so a run whose lock was
     taken over cannot finish the newer run; strictly later than the stamp it
-    replaces (a backward clock refuses until it passes it)."""
+    replaces (a backward clock refuses until it passes it).
+
+    The stamp is cut to whole milliseconds, a value SQLite, PostgreSQL
+    (microseconds) and SAP HANA (seven fractional digits) all store exactly,
+    and a finish matches it as the millisecond it names
+    (:func:`claim_matches`), not by equality of a round-tripped timestamp:
+    two claims of one dashboard are at least a millisecond apart (a claim in
+    the same millisecond is refused by ``started < now``)."""
     if not _id_ok(dashboard_id):
         return None
-    now = _utc(now)
+    now = claim_stamp(now)
     started = ChatDashboard.refresh_started_at
     stale = now - timedelta(seconds=STALE_LOCK_SECONDS)
     count = await _write(db, update(ChatDashboard)
@@ -392,13 +399,38 @@ async def claim_refresh(db: AsyncSession, principal: str, dashboard_id: Any, *,
     return now if count == 1 else None
 
 
+_CLAIM_STEP = timedelta(milliseconds=1)
+
+
+def claim_stamp(now: datetime | None = None) -> datetime:
+    """``now`` (aware UTC; the clock when None) cut to whole milliseconds:
+    the form a claim stamp is written in."""
+    now = _utc(now)
+    return now.replace(microsecond=now.microsecond - now.microsecond % 1000)
+
+
+def claim_matches(stored: datetime | None, claimed_at: datetime) -> bool:
+    """``stored`` (a row's ``refresh_started_at`` as read back) is the claim
+    ``claimed_at``: within the millisecond it names (in Python, as
+    :func:`_claimed_by` in SQL)."""
+    if stored is None:
+        return False
+    start = claim_stamp(claimed_at)
+    return start <= _utc(stored) < start + _CLAIM_STEP
+
+
 def _claimed_by(claimed_at: datetime) -> Any:
     """The WHERE terms of a finish: the row is still running the claim that
-    wrote ``claimed_at``."""
+    wrote ``claimed_at``: its start stamp lies within the millisecond the
+    claim names (a range, so a database that hands the stamp back with a
+    different sub-millisecond form still matches; no later claim can fall in
+    it)."""
     if not isinstance(claimed_at, datetime):
         raise TypeError("claimed_at: the stamp claim_refresh answered")
+    start = claim_stamp(claimed_at)
+    started = ChatDashboard.refresh_started_at
     return and_(ChatDashboard.refresh_status == RUNNING,
-                ChatDashboard.refresh_started_at == _utc(claimed_at))
+                started >= start, started < start + _CLAIM_STEP)
 
 
 # ---------------------------------------------------------------------------

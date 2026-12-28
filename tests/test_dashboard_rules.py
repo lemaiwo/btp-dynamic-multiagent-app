@@ -182,7 +182,9 @@ async def test_a_personal_agent_by_the_agents_it_consults(db) -> None:
     assert await rules.agent_problem(db, RefTarget("mine", "A", user_row=mine_safe)) is None
     assert await rules.agent_problem(db, RefTarget("mine", "B", user_row=mine_unsafe)) == consults
     assert await rules.agent_problem(db, RefTarget("mine", "C", user_row=mine_relay)) == consults
-    assert await rules.agent_problem(db, RefTarget("mine", "D", user_row=mine_gone)) is None
+    # Its only consult does not exist: it has no way to data (final fix round).
+    assert await rules.agent_problem(db, RefTarget("mine", "D", user_row=mine_gone)) == (
+        rules.NO_CONSULT)
 
 
 async def test_a_target_without_its_row_is_refused(db) -> None:
@@ -256,7 +258,9 @@ async def test_healthy_raw_columns_still_pass(db) -> None:
     assert await rules.agent_problem(db, RefTarget("admin", "empty", admin_row=empty)) is None
     mine = ChatUserAgent(principal="user@example.com", name="G", name_key="g",
                          instructions="i", consults_json="")
-    assert await rules.agent_problem(db, RefTarget("mine", "G", user_row=mine)) is None
+    # Readable, but no consult at all: no way to data.
+    assert await rules.agent_problem(db, RefTarget("mine", "G", user_row=mine)) == (
+        rules.NO_CONSULT)
 
 
 # --- the texts -------------------------------------------------------------------------
@@ -282,3 +286,100 @@ def test_the_peer_bound_is_the_registrys() -> None:
     from agents import registry
 
     assert rules.MAX_PEER_DEPTH == registry.MAX_DELEGATION_DEPTH
+
+
+# --- a personal agent needs a usable consult (final fix round) ------------------------
+
+async def test_a_personal_agent_without_a_usable_consult_is_refused(db) -> None:
+    off, hidden, _ = await add(db, agent("off"), agent("hidden"), agent("ok"))
+    off.enabled = 0
+    hidden.expose_chat = 0
+    await db.commit()
+    none, only_off, mixed = await add(db, personal("H", []), personal("I", ["off", "hidden"]),
+                                      personal("J", ["off", "ok"]))
+    assert rules.NO_CONSULT == "it consults no agent that is available"
+    assert await rules.agent_problem(db, RefTarget("mine", "H", user_row=none)) == rules.NO_CONSULT
+    assert await rules.agent_problem(db, RefTarget("mine", "I", user_row=only_off)) == (
+        rules.NO_CONSULT)
+    assert await rules.agent_problem(db, RefTarget("mine", "J", user_row=mixed)) is None
+
+
+# --- the write rule mirrors agent_tools_problem (T4) -----------------------------------
+
+def _write_entries() -> list[dict]:
+    from agents.connectors import config
+
+    out = [entry(config.APPROVING_URL, allow_comment=True, allow_approve=True),
+           entry(config.WRITING_URL, services=["s"], allow_write=True)]
+    out += [entry(url, allow_send=True) for url in sorted(config.SENDING_URLS)]
+    out += [entry(url, **{switch: True})
+            for url, switches in sorted(config.WRITE_SWITCHES.items()) for switch in switches]
+    return out
+
+
+@pytest.mark.parametrize("server", _write_entries())
+def test_every_write_the_connector_rule_refuses_is_refused_here(server) -> None:
+    from agents.connectors.config import agent_tools_problem
+
+    assert agent_tools_problem([server]) is not None
+    assert rules.refresh_problem([server]) == WRITES
+
+
+def test_the_never_connector_urls_are_the_ones_this_rule_allows_or_names() -> None:
+    """NEVER_URLS of the connector rule: reconcile is refused here too (it
+    runs in the background); hana and ariba are the two read-only built-ins
+    the refresh rule allows on purpose."""
+    from agents.connectors.config import NEVER_URLS
+
+    assert NEVER_URLS == {"builtin:hana", "builtin:ariba", rules.RECONCILE_URL}
+
+
+def test_the_public_helpers_keep_their_private_aliases() -> None:
+    from agents.connectors import config
+    from agents.webchat import channel_rules
+
+    assert config._url_of is config.url_of and config._switch_on is config.switch_on
+    assert channel_rules._reachable is channel_rules.reachable
+
+
+# --- the loaded build's configuration (stale build) ------------------------------------
+
+def cfg(name: str, *servers: dict, peers=()) -> dict:
+    return {"name": name, "mcp_servers": list(servers), "peers": list(peers)}
+
+
+def test_build_problem_judges_the_builds_configuration() -> None:
+    target = RefTarget("admin", "reader")
+    clean = [cfg("reader", entry("builtin:hana"))]
+    assert rules.build_problem(clean, target) is None
+    stale = [cfg("reader", entry("builtin:jira", allow_comment=True))]
+    assert rules.build_problem(stale, target) == WRITES
+    peer = [cfg("reader", peers=["poster"]), cfg("poster", entry("builtin:smtp", allow_send=True))]
+    assert rules.build_problem(peer, target) == (
+        "an agent it delegates to can write, send or approve")
+    assert rules.build_problem([cfg("other")], target) == rules.GONE
+    assert rules.build_problem(None, target) is None  # a stand-in build judges nothing
+
+
+def test_build_problem_of_a_personal_agent_follows_its_consults() -> None:
+    mine = RefTarget("mine", "M", user_row=personal("M", ["reader", "missing"]))
+    configs = [cfg("reader", peers=["poster"]),
+               cfg("poster", entry("builtin:git", allow_push=True))]
+    assert rules.build_problem(configs, mine) == "an agent it consults can write, send or approve"
+    assert rules.build_problem([cfg("reader")], mine) is None
+    assert rules.build_problem([], RefTarget("orchestrator", "o")) == rules.ORCHESTRATOR
+
+
+def test_the_build_keeps_the_oauth_switches_in_its_configs() -> None:
+    """BuildResult.configs is to_dict(): only the client secret is masked."""
+    row = agent("w", entry("builtin:odata", services=["s"], allow_write=True,
+                           client_secret="x"))
+    [server] = row.to_dict()["mcp_servers"]
+    assert server["oauth"]["allow_write"] is True and server["oauth"]["client_secret"] == ""
+    assert rules.refresh_problem(row.to_dict()["mcp_servers"]) == WRITES
+
+
+
+def test_a_column_nested_too_deep_for_recursion_is_unreadable() -> None:
+    deep = "[" * 100_000 + "]" * 100_000
+    assert rules._parsed(deep, lambda v: True) is False

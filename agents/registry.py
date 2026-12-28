@@ -103,6 +103,13 @@ _delegation_stack: ContextVar[tuple[str, ...]] = ContextVar(
     "delegation_stack", default=()
 )
 
+# Set (and reset, in the same task) by a run that must FAIL when a delegated
+# agent needs a new sign-in, instead of handing the model the static sign-in
+# text as a tool result: a saved dashboard's refresh, whose model would
+# otherwise fill the data with nulls. Off for every other caller: their
+# behaviour is unchanged.
+signin_fail_fast: ContextVar[bool] = ContextVar("signin_fail_fast", default=False)
+
 
 def _depth_message(agent_name: str) -> str:
     return (
@@ -1688,6 +1695,8 @@ def _attach_delegation_tool(
                 # / background runs there's no popup and no one to stream the
                 # link to, so return the sign-in link immediately instead of
                 # holding the request polling for a sign-in that can't happen.
+                if signin_fail_fast.get():
+                    raise  # the caller records "sign-in needed" (a refresh)
                 user_id = current_principal.get()
                 interactive = is_interactive()
                 if not (

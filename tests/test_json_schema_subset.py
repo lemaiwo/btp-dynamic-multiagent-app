@@ -277,3 +277,29 @@ def test_the_module_imports_only_the_standard_library():
                if line.startswith(("import ", "from "))]
     assert all(name.split(".")[0] in {"__future__", "json", "math", "typing"}
                for name in imports)
+
+
+
+# --- final fix round: untyped nodes and depth that recursion cannot reach ---
+
+@pytest.mark.parametrize("node", [{}, {"maxItems": 10}, {"maxLength": 10}])
+def test_a_node_without_a_type_needs_both_caps(node):
+    with pytest.raises(SchemaError) as refused:
+        check_contract(obj(a=node))
+    assert str(refused.value) in (
+        "contract: every list needs maxItems of at most 2,000",
+        "contract: every text needs maxLength of at most 4,000")
+
+
+def test_an_untyped_node_with_both_caps_or_an_enum_passes():
+    assert check_contract(obj(a={"maxItems": 10, "maxLength": 10}))
+    assert check_contract(obj(a={"enum": ["x", 1]}))
+
+
+def test_a_contract_too_deep_for_recursion_is_the_fixed_refusal():
+    node: Any = {"type": "integer"}
+    for _ in range(5000):
+        node = {"type": "object", "properties": {"a": node}}
+    with pytest.raises(SchemaError) as refused:
+        check_contract(node)
+    assert str(refused.value) == "contract: nested deeper than 6 levels"
