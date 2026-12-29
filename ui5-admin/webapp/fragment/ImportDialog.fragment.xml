@@ -4,6 +4,27 @@
     <Dialog id="importDialog" title="{i18n>importConfig}" contentWidth="40rem">
         <VBox class="sapUiSmallMargin">
             <Text text="{i18n>importHint}" />
+            <HBox alignItems="Center" class="sapUiSmallMarginTop">
+                <Button
+                    id="importChooseFile"
+                    icon="sap-icon://upload"
+                    text="{i18n>importChooseFile}"
+                    tooltip="{i18n>importChooseFileTooltip}"
+                    enabled="{= !${import>/readingFile} }"
+                    press=".onChooseImportFile" />
+                <Text
+                    id="importFileName"
+                    text="{import>/fileName}"
+                    visible="{= !!${import>/fileName} }"
+                    class="sapUiSmallMarginBegin" />
+            </HBox>
+            <MessageStrip
+                id="importFileError"
+                text="{import>/fileError}"
+                type="Error"
+                showIcon="true"
+                visible="{= !!${import>/fileError} }"
+                class="sapUiSmallMarginTop" />
             <TextArea
                 id="importJson"
                 value="{import>/text}"

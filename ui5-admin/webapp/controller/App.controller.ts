@@ -1,7 +1,9 @@
 import JSONModel from "sap/ui/model/json/JSONModel";
 import MessageToast from "sap/m/MessageToast";
+import { URLHelper } from "sap/m/library";
 import BaseController from "./BaseController";
 import formatter from "../model/formatter";
+import { chatUrl } from "../model/chatLink";
 import {
     badgeText, itemKey, newestFinishedAt, newlyFinished, statusIcon, statusState, toastKey
 } from "../model/notifications";
@@ -412,6 +414,11 @@ export default class App extends BaseController {
             return;
         }
         this.getRouter().navTo(item.kind === "workflow" ? "workflowRunDetail" : "runDetail", { runId: item.run_id });
+    }
+
+    /** Opens the web chat, at the root path of this host, in this tab. */
+    public onOpenChat(): void {
+        URLHelper.redirect(chatUrl(window.location.origin), false);
     }
 
     public onToggleSideNav(): void {

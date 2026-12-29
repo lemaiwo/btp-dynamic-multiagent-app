@@ -35,6 +35,11 @@
                     valueStateText="{skill>/errors/content}"
                     rows="18"
                     width="100%" />
+
+                <!-- The agents that attach this skill, read from the agents
+                     list; a new skill is attached to none yet. -->
+                <Label text="{i18n>skillUsedBy}" visible="{= !!${skill>/usedBy} }" />
+                <Text id="skillUsedBy" text="{skill>/usedBy}" visible="{= !!${skill>/usedBy} }" />
             </f:SimpleForm>
         </content>
         <footer>
