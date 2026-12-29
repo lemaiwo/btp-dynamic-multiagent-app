@@ -13,7 +13,7 @@ const check = (label, cond, detail = '') => {
 const eq = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // A DOM before the modules load (render/markdown.js is imported indirectly).
-const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://127.0.0.1:7935/chat' });
+const dom = new JSDOM('<!doctype html><html><body><div id="app"></div></body></html>', { url: 'http://127.0.0.1:7935/' });
 globalThis.window = dom.window;
 globalThis.document = dom.window.document;
 Object.defineProperty(globalThis, "navigator", { value: dom.window.navigator, configurable: true });
@@ -1399,6 +1399,16 @@ console.log('\n== themes ==');
   check('themes: every SAP theme has a mode', skinned.every((t) => t.mode === 'light' || t.mode === 'dark'));
   offMode(); offSkin();
   T.setTheme('system');
+}
+
+console.log('\n== the page at the root: no link to the classic chat ==');
+{
+  const fs = await import('node:fs');
+  const appSrc = fs.readFileSync(new URL('../static/chat/app.js', import.meta.url), 'utf8');
+  const css = fs.readFileSync(new URL('../static/chat/styles.css', import.meta.url), 'utf8');
+  check('header: no "Classic chat" link (the web chat is the page at /)',
+    !appSrc.includes('Classic chat') && !/class="classic"/.test(appSrc) && !/href="\/"/.test(appSrc));
+  check('styles: no rule for the removed link', !/\.classic[\s:{]/.test(css));
 }
 
 // team channels: their own file (tests/webchat_channels_ui.mjs), run here

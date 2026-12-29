@@ -799,8 +799,9 @@ app.include_router(runs_router)
 # Invoke API (POST /api/invoke/{slug}, GET /api/invoke/runs/{id}), `invoke`
 # scope; before the chat mount for the same reason.
 app.include_router(invoke_router)
-# Web chat (GET /chat and /chat/api/...), any signed-in user; before the
-# chat mount, which would otherwise answer every path.
+# Web chat (the page at GET /, GET /chat redirecting there, and
+# /chat/api/...), any signed-in user; before the chat mount, which would
+# otherwise answer every path, the root included.
 app.include_router(webchat_page_router)
 app.include_router(webchat_router)
 app.include_router(webchat_my_router)
@@ -841,7 +842,7 @@ if _STATIC_DIR.is_dir():
 # Mount the dynamic chat UI at /. The pydantic-ai chat UI uses absolute
 # paths for its API (e.g. /api/configure), so it must be served from the
 # root. Admin routes are registered above with prefix /admin and take
-# precedence over the chat mount.
+# precedence over the chat mount; so does the web chat's page at / itself.
 app.mount("/", dynamic_chat_app)
 
 
@@ -850,7 +851,6 @@ if __name__ == "__main__":
 
     host, port = serve_address()
     print(f"Starting SAP BTP Management app on http://{host}:{port}")
-    print(f"  Chat:  http://{host}:{port}/")
-    print(f"  Web chat: http://{host}:{port}/chat")
+    print(f"  Web chat: http://{host}:{port}/")
     print(f"  Admin: http://{host}:{port}/admin")
     uvicorn.run(app, host=host, port=port)

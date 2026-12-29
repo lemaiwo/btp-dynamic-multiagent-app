@@ -321,6 +321,7 @@ async def test_switching_users_by_cookie() -> None:
                                  base_url=server.BASE) as client:
         r = await client.get(f"{server.E2E_PREFIX}/as/basic")
         assert r.status_code == 302 and "e2e_user=basic" in r.headers["set-cookie"]
+        assert r.headers["location"] == "/"  # the web chat's page
         assert (await client.get(f"{server.E2E_PREFIX}/as/nobody")).status_code == 404
 
 

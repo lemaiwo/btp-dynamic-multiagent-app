@@ -744,10 +744,66 @@ async def test_the_real_app_serves_the_routes():
             assert r.status_code == 201
             listed = (await c.get(f"{API}/conversations")).json()
             assert listed[0]["id"] == r.json()["id"]
-            page = await c.get("/chat")
+            page = await c.get("/")
             assert page.status_code == 200 and 'id="app"' in page.text
+            assert "Classic chat" not in page.text
     finally:
         app_module.ON_CF = saved
+
+
+@pytest.mark.parametrize("path", ["/chat", "/chat/", "/chat?next=https://evil.example/x",
+                                  "/chat/?q=%0d%0aSet-Cookie:x"])
+async def test_the_old_page_path_redirects_to_the_root(path):
+    import app as app_module
+
+    saved = app_module.ON_CF
+    app_module.ON_CF = False
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app_module.app),
+                               base_url="http://test") as c:
+            r = await c.get(path, follow_redirects=False)
+            # Relative, and nothing of the query carried over or echoed.
+            assert r.status_code == 307 and r.headers["location"] == "/"
+            assert "evil" not in r.text and "Set-Cookie" not in r.text
+    finally:
+        app_module.ON_CF = saved
+
+
+class _UserValidator:
+    """Accepts the one token ``good`` as a signed-in user."""
+
+    def validate(self, token):
+        from fastapi import HTTPException
+
+        if token != "good":
+            raise HTTPException(status_code=401, detail="Invalid token")
+        return {"user_name": "uma", "grant_type": "authorization_code", "scope": ["user"]}
+
+    def has_scope(self, payload, scope):
+        return scope in payload.get("scope", [])
+
+
+@pytest.mark.parametrize("path", ["/", "/chat"])
+async def test_the_page_and_its_redirect_need_a_signed_in_user(monkeypatch, path):
+    import app as app_module
+
+    monkeypatch.setattr(auth, "get_validator", lambda: _UserValidator())
+    async with AsyncClient(transport=ASGITransport(app=app_module.app),
+                           base_url="http://test") as c:
+        # Tokens enforced (Cloud Foundry): the middleware refuses a request without one.
+        monkeypatch.setattr(app_module, "ON_CF", True)
+        r = await c.get(path, follow_redirects=False)
+        assert r.status_code == 401 and 'id="app"' not in r.text
+        # Not enforced by the middleware: require_user itself refuses.
+        monkeypatch.setattr(app_module, "ON_CF", False)
+        r = await c.get(path, follow_redirects=False)
+        assert r.status_code == 401 and 'id="app"' not in r.text
+        r = await c.get(path, follow_redirects=False, headers={"authorization": "Bearer bad"})
+        assert r.status_code == 401
+        r = await c.get(path, follow_redirects=False, headers={"authorization": "Bearer good"})
+        assert r.status_code == (200 if path == "/" else 307)
+        if path == "/":
+            assert 'id="app"' in r.text
 
 
 def test_generated_docx_from_the_toolset_is_a_zip():

@@ -443,7 +443,7 @@ class ChannelFake:
                     ch["invite"] = secrets.token_urlsafe(32)
                     # as channels_store.invite_url without PUBLIC_BASE_URL: relative, the
                     # token in the fragment (it never reaches a server log)
-                    return h.send_json(200, {"url": f"/chat#/join/{ch['invite']}"})
+                    return h.send_json(200, {"url": f"/#/join/{ch['invite']}"})
             if method == "DELETE":
                 with self.lock:
                     ch["invite"] = None

@@ -54,12 +54,12 @@ any answer):
   ``on_open`` dashboard reads stale;
 - ``POST /_e2e/dashboards/{id}/later-version``: writes layout version 99 into
   the row, which this version cannot show (422 on open);
-- ``GET /_e2e/as/{dev|basic}``: sets the user cookie and goes to ``/chat``.
+- ``GET /_e2e/as/{dev|basic}``: sets the user cookie and goes to ``/`` (the web chat).
 
 Start (from the repo root)::
 
     .venv/Scripts/python tests/e2e/dashboards_stream_server.py
-    # -> http://127.0.0.1:7936/chat#/dashboards
+    # -> http://127.0.0.1:7936/#/dashboards
 
 Every start deletes and recreates the SQLite file (``E2E_DASHBOARDS_DB``,
 default ``<temp dir>/btp-agent-e2e-dashboards.db``); a clean shutdown deletes
@@ -482,7 +482,7 @@ def control_app() -> Starlette:
         who = request.path_params["who"]
         if who not in USERS:
             return JSONResponse({"error": "dev or basic"}, status_code=404)
-        answer = RedirectResponse("/chat", status_code=302)
+        answer = RedirectResponse("/", status_code=302)
         answer.set_cookie("e2e_user", who, path="/", samesite="lax")
         return answer
 
@@ -552,7 +552,7 @@ def main() -> None:
         _remove_db()
 
     app.router.lifespan_context = lifespan
-    print(f"pid {os.getpid()}: dashboards e2e backend on http://{HOST}:{PORT}/chat "
+    print(f"pid {os.getpid()}: dashboards e2e backend on http://{HOST}:{PORT}/ "
           f"(db {DB_FILE})", flush=True)
     try:
         uvicorn.run(E2EApp(app), host=HOST, port=PORT, log_level="info")

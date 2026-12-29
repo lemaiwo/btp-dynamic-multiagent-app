@@ -169,20 +169,27 @@ async def run_tests() -> None:
         check("status 200", r.status_code == 200, f"got {r.status_code}")
         check("body {status: ok}", r.json() == {"status": "ok"})
 
-        # --- Root serves the chat mount --------------------------------------
-        print("\n== / chat mount ==")
+        # --- Root serves the web chat page ---------------------------------
+        print("\n== / web chat ==")
         r = await client.get("/", follow_redirects=False)
-        check("root serves chat", r.status_code == 200 and r.text == "fake-chat",
+        check("root serves the web chat", r.status_code == 200 and 'id="app"' in r.text,
               f"got {r.status_code} {r.text[:50]}")
 
-        # --- Chat mount -----------------------------------------------------
+        # --- /chat redirects to the root ------------------------------------
         print("\n== /chat ==")
-        r = await client.get("/chat/", follow_redirects=True)
-        check(
-            "chat mount responds",
-            r.status_code == 200 and r.text == "fake-chat",
-            f"got {r.status_code} {r.text[:50]}",
-        )
+        r = await client.get("/chat/", follow_redirects=False)
+        check("/chat/ redirects to /",
+              r.status_code == 307 and r.headers.get("location") == "/",
+              f"got {r.status_code} {r.headers.get('location')}")
+        r = await client.get("/chat", follow_redirects=True)
+        check("/chat ends on the web chat", r.status_code == 200 and 'id="app"' in r.text,
+              f"got {r.status_code} {r.text[:50]}")
+
+        # --- The classic chat mount still answers other paths ----------------
+        print("\n== chat mount ==")
+        r = await client.get("/api/configure", follow_redirects=False)
+        check("chat mount responds", r.status_code == 200 and r.text == "fake-chat",
+              f"got {r.status_code} {r.text[:50]}")
 
         # --- Admin UI -------------------------------------------------------
         print("\n== GET /admin ==")

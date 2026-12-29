@@ -115,8 +115,8 @@ export function parseChannelHash(hash) {
   return null;
 }
 
-/** The invite link as a person can paste it: the server answers '<public base>/chat#/join/<token>',
- * relative ('/chat#/join/<token>') when no public base URL is set; made absolute on this origin. */
+/** The invite link as a person can paste it: the server answers '<public base>/#/join/<token>',
+ * relative ('/#/join/<token>') when no public base URL is set; made absolute on this origin. */
 export function absoluteInviteUrl(url, origin) {
   const u = String(url || '');
   if (!u) return '';
