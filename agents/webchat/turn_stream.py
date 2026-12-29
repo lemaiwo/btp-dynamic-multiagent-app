@@ -23,7 +23,7 @@ PING_SECONDS = 15.0
 SSE_HEADERS = {
     # The approuter gzips text/* and so buffers a whole stream; it skips a
     # body marked no-transform. X-Accel-Buffering switches off nginx-style
-    # buffering on the way (the same trick as agents/chat_app.py).
+    # buffering on the way.
     "Cache-Control": "no-cache, no-transform",
     "X-Accel-Buffering": "no",
 }

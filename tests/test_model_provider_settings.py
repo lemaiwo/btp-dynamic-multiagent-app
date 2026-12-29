@@ -56,11 +56,9 @@ async def client(monkeypatch):
     async def fake_reload():
         reloads.append(1)
 
-    from agents.chat_app import dynamic_chat_app
     from agents.registry import registry
 
     monkeypatch.setattr(registry, "reload", fake_reload)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as http:
         http.reloads = reloads  # type: ignore[attr-defined]
         yield http

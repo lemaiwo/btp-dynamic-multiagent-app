@@ -37,7 +37,6 @@ from sqlalchemy import delete  # noqa: E402
 
 import agents.registry as registry_module  # noqa: E402
 import app as app_module  # noqa: E402
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.db import AgentConfig, SessionLocal, SkillConfig, init_db  # noqa: E402
 from agents.ide.readonly import ReadOnlyGuard  # noqa: E402
 from agents.odata import admin_routes  # noqa: E402
@@ -67,7 +66,6 @@ class Live:
     def __init__(self) -> None:
         self.registry = registry_module.registry
         self.reloads = 0
-        self.refreshes = 0
         self.fail: Exception | None = None
 
     async def tools(self, name: str = "reviewer") -> set[str]:
@@ -119,11 +117,7 @@ async def live(monkeypatch, client) -> Live:
             raise world.fail
         return await real_reload()
 
-    def refresh() -> None:
-        world.refreshes += 1
-
     monkeypatch.setattr(world.registry, "reload", reload)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", refresh)
     return world
 
 
@@ -132,7 +126,7 @@ async def test_unticking_approving_closes_it_for_the_next_run(live, client):
     r = await client.put(f"{AGENTS}/{live.id}", json=body(entry(COMMENTING)))
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     names = await live.tools()
     assert "complete_approval" not in names and "submit_review" in names
 
@@ -165,7 +159,7 @@ async def test_an_edit_that_leaves_the_entry_alone_reloads_once_and_keeps_it(liv
                          json=body(entry(same), description="another text"))
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     assert "complete_approval" in await live.tools()
 
 
@@ -260,7 +254,7 @@ async def test_an_import_that_leaves_the_entry_alone_reloads_once_and_keeps_it(l
                           json={"agents": [*agents, body(NOTES, name="notes")]})
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     assert "complete_approval" in await live.tools()
 
 

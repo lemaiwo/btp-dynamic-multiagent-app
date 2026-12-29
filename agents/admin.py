@@ -58,7 +58,6 @@ from agents.bitbucket_config import BUILTIN_BITBUCKET_URL
 from agents.bitbucket_config import check_entry as check_bitbucket_entry
 from agents.bitbucket_config import clean_entry as clean_bitbucket_entry
 from agents.builtins import BUILTIN_URLS, is_builtin_url
-from agents.chat_app import dynamic_chat_app
 from agents.confluence_tools import BUILTIN_CONFLUENCE_URL, normalize_spaces
 from agents.connectors.agent_links import (
     connectors_naming,
@@ -1992,7 +1991,7 @@ async def _reload_after_agent_change(before: Any, after: Any, what: str) -> dict
     delete, called once per request after the commit.
 
     A run takes its specialist from the running build, so every agent save
-    rebuilds the registry and the chat app at once: a new or renamed agent
+    rebuilds the registry at once: a new or renamed agent
     must be runnable (the web chat offers it right away), and a closed write,
     approval or data source (an agent's ``builtin:odata``,
     ``builtin:bitbucket``, ... entry, `_entry_signature`) must not stay open
@@ -2900,7 +2899,6 @@ async def api_update_model(payload: ModelPayload) -> dict[str, Any]:
     async with SessionLocal() as session:
         await set_active_model_name(session, payload.model_name)
     build = await registry.reload()
-    dynamic_chat_app.refresh()
     return {
         "model_name": payload.model_name,
         "agents": len(build.configs),
@@ -2927,7 +2925,6 @@ async def api_reload() -> dict[str, Any]:
     _forget_hana_logins()
     await _reevaluate_agent_register()
     build = await registry.reload()
-    dynamic_chat_app.refresh()
     return {
         "status": "reloaded",
         "agents": len(build.configs),
@@ -2949,7 +2946,6 @@ async def api_restart() -> JSONResponse:
     _forget_hana_logins()
     await _reevaluate_agent_register()
     build = await registry.reload()
-    dynamic_chat_app.refresh()
 
     from agents.cf_api import restart_self
 

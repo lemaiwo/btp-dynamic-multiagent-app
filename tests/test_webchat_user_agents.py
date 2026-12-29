@@ -394,10 +394,9 @@ def test_parse_ref():
 
 def test_personal_agents_never_reach_the_registry_a2a_invoke_or_jobs():
     for module in ("registry.py", "a2a.py", "invoke.py", "job_runner.py",
-                   "workflow_runner.py", "chat_app.py"):
+                   "workflow_runner.py"):
         text = (ROOT / "agents" / module).read_text()
         assert "ChatUserAgent" not in text and "chat_user_agents" not in text, module
-        assert "webchat" not in text or module == "chat_app.py", module
 
 
 

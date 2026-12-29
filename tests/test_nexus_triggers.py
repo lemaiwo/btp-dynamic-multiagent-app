@@ -27,7 +27,6 @@ from sqlalchemy import delete  # noqa: E402
 
 import agents.registry as registry_module  # noqa: E402
 import app as app_module  # noqa: E402
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.db import AgentConfig, SessionLocal, SkillConfig, init_db  # noqa: E402
 from agents.nexus import lifecycle, logged_model, register, sender, state  # noqa: E402
 from tests.nexus_helpers import Recorder, register_on  # noqa: E402
@@ -73,7 +72,6 @@ async def world(monkeypatch):
         return SimpleNamespace(configs=[], specialists={})
 
     monkeypatch.setattr(registry_module.registry, "reload", reload)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
     yield reloads
     _reset()
 

@@ -4,8 +4,8 @@ The target authorization server redirects the user's browser here after they
 sign in. We exchange the code for tokens (PKCE) and persist them per user, then
 show a small page telling the user to return to the chat.
 
-This route is served from the app root (mounted in ``app.py`` before the chat
-catch-all). On Cloud Foundry it is reached through the approuter, so the
+This route is served from the app root (included in ``app.py``). On Cloud
+Foundry it is reached through the approuter, so the
 ``JWTBindingMiddleware`` has already bound the calling user's identity.
 """
 

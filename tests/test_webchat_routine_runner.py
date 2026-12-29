@@ -624,7 +624,6 @@ async def test_the_lifespan_starts_and_stops_the_scheduler(monkeypatch):
     monkeypatch.setattr(app_module.routine_runner, "stop", fake_stop)
     monkeypatch.setattr(app_module.webchat_run, "cancel_all_chat_runs", chat_cancel)
     monkeypatch.setattr(app_module.registry, "reload", noop)
-    monkeypatch.setattr(app_module.dynamic_chat_app, "refresh", lambda: None)
     monkeypatch.setattr(app_module, "seed_from_file_if_empty", noop)
     monkeypatch.setattr(app_module, "ensure_ide_seed", noop)
     monkeypatch.setattr(app_module, "DB_HEARTBEAT_SECONDS", 0)

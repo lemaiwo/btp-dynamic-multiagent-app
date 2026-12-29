@@ -13,13 +13,14 @@ endpoint installs a per-request ``sink`` before driving the orchestrator, and
 each specialist's ``event_stream_handler`` reports its work here, which pushes a
 :class:`ProgressUpdate` through that sink and into the response stream.
 
-The chat endpoint (``agents/chat_app.py``) turns these updates into live UI:
-``tool_start``/``tool_end`` become native tool cards (a pulsing "Running" badge
-that flips to a green "Completed"); ``note`` feeds the "working…" heartbeat that
-fills the otherwise-silent gaps (model calls, MCP connects, synthesis).
+The web chat (``agents/webchat/run.py``) turns these updates into live UI:
+``tool_start``/``tool_end`` become tool cards, ``delegation_*`` agent cards;
+``note`` feeds the "Working…" heartbeat that fills the otherwise-silent gaps
+(model calls, MCP connects, synthesis). A run the scheduler or the invoke API
+starts records them as its activity (``agents/run_activity.py``).
 
 When the upstream event-bus API ships, only the ``report_*`` helpers and the
-chat endpoint's sink need to change; specialists keep calling the same helpers.
+sinks need to change; specialists keep calling the same helpers.
 """
 
 from __future__ import annotations

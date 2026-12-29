@@ -409,7 +409,7 @@ async def _reload_if_in_use(
 
 
 async def reload_running_agents(what: str) -> dict[str, bool]:
-    """Rebuild the registry and the chat app after a COMMITTED change:
+    """Rebuild the registry after a COMMITTED change:
     ``{reloaded, reload_failed}``. Nothing happens while no build exists.
 
     The one failure contract of every save that reloads by itself (a
@@ -423,9 +423,6 @@ async def reload_running_agents(what: str) -> dict[str, bool]:
         return dict(NOT_RELOADED)
     try:
         await live.reload()
-        from agents.chat_app import dynamic_chat_app
-
-        dynamic_chat_app.refresh()
     except Exception as exc:  # noqa: BLE001 - the change is stored; see the docstring
         # The class only, no text and no traceback: what failed can carry a
         # database URL or what a token endpoint answered.

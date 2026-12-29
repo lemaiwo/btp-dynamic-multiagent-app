@@ -769,6 +769,43 @@ async def test_the_old_page_path_redirects_to_the_root(path):
         app_module.ON_CF = saved
 
 
+@pytest.mark.parametrize("path", ["/chat/api/me/", "/healthz/", "/chat/api/conversations/"])
+async def test_a_trailing_slash_is_not_redirected(path):
+    """No slash redirect: Starlette would build it ABSOLUTE from the Host header."""
+    import app as app_module
+
+    saved = app_module.ON_CF
+    app_module.ON_CF = False
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app_module.app),
+                               base_url="http://test") as c:
+            r = await c.get(path, follow_redirects=False)
+            assert r.status_code == 404
+            assert "location" not in r.headers
+    finally:
+        app_module.ON_CF = saved
+
+
+@pytest.mark.parametrize("path", ["/nope", "/favicon.ico", "/api/configure", "/api/chat",
+                                  "/some-conversation-id"])
+async def test_an_unknown_path_is_404(path):
+    """The classic chat's catch-all mount is gone: nothing answers an unknown path."""
+    import app as app_module
+
+    saved = app_module.ON_CF
+    app_module.ON_CF = False
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app_module.app),
+                               base_url="http://test") as c:
+            r = await c.get(path, follow_redirects=False)
+            assert r.status_code == 404
+            assert "location" not in r.headers
+            r = await c.post(path, json={}, follow_redirects=False)
+            assert r.status_code in (404, 405)
+    finally:
+        app_module.ON_CF = saved
+
+
 class _UserValidator:
     """Accepts the one token ``good`` as a signed-in user."""
 

@@ -43,10 +43,6 @@ jobs:
         run: |
           node tests/test_report_render.mjs
           node tests/test_report_sanitize.mjs
-      # The chat UI Playwright scripts (tests/test_chat_*_ui.py) are not run
-      # here: templates/chat.html loads the pydantic-ai chat bundle from
-      # cdn.jsdelivr.net at page load, so they need outbound CDN access and a
-      # browser, and they are run by hand against a local server instead.
 
   ui5-admin:
     name: UI5 admin (tsc + karma)

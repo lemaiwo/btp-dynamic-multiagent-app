@@ -799,5 +799,5 @@ async def token(request: Request) -> Response:
 
 
 def install(app: FastAPI) -> None:
-    """Add the facade's routes; call it before the chat app's catch-all."""
+    """Add the facade's routes to ``app``."""
     app.include_router(router)

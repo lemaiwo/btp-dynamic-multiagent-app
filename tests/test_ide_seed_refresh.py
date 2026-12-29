@@ -32,7 +32,6 @@ from fastapi import FastAPI, HTTPException, Request  # noqa: E402
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 from sqlalchemy import delete  # noqa: E402
 
-from agents import chat_app as chat_app_module  # noqa: E402
 from agents import registry as registry_module  # noqa: E402
 from agents.auth import require_admin, require_developer  # noqa: E402
 from agents.db import (  # noqa: E402
@@ -305,8 +304,6 @@ def reloads(monkeypatch):
         calls.append("registry")
 
     monkeypatch.setattr(registry_module.registry, "reload", reload)
-    monkeypatch.setattr(chat_app_module.dynamic_chat_app, "refresh",
-                        lambda: calls.append("chat"))
     return calls
 
 
@@ -334,34 +331,23 @@ async def test_route_refreshes_and_reloads(client, reloads, tmp_path, monkeypatc
     assert r.status_code == 200, r.text
     assert r.json() == {"updated": ["agent:seedref-ag-a"], "skipped_edited": [],
                         "added": ["agent:seedref-ag-b"], "reload_failed": False}
-    assert reloads == ["registry", "chat"]
+    assert reloads == ["registry"]
     # Nothing left to change: no reload.
     r = await _refresh(client, "admin")
     assert r.json() == {"updated": [], "skipped_edited": [], "added": [],
                         "reload_failed": False}
-    assert reloads == ["registry", "chat"]
+    assert reloads == ["registry"]
 
 
-@pytest.mark.parametrize("broken", ["registry", "chat"])
 async def test_route_reload_failure_after_commit_is_reported(
-        client, tmp_path, monkeypatch, caplog, broken):
+        client, tmp_path, monkeypatch, caplog):
     """Review minor: the seed rows are committed before the rebuild; a
     failing rebuild must not turn that into a 500 the admin would retry.
     It is logged and flagged, and the next reload picks the rows up."""
-    calls: list[str] = []
-
     async def reload():
-        calls.append("registry")
-        if broken == "registry":
-            raise RuntimeError("secret detail https://user:pw@host/x?token=1")
-
-    def refresh():
-        calls.append("chat")
-        if broken == "chat":
-            raise RuntimeError("secret detail")
+        raise RuntimeError("secret detail https://user:pw@host/x?token=1")
 
     monkeypatch.setattr(registry_module.registry, "reload", reload)
-    monkeypatch.setattr(chat_app_module.dynamic_chat_app, "refresh", refresh)
     await ensure_ide_seed(_write_seed(tmp_path / "v1", 1, {"seedref-ag-a": "v1 a"}, {}))
     v2 = _write_seed(tmp_path / "v2", 2, {"seedref-ag-a": "v2 a"}, {},
                      {"agents": {"seedref-ag-a": [sha("v1 a")]}, "skills": {}})

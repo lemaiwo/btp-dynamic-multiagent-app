@@ -4,7 +4,7 @@
 # leaving pydantic-ai unpinned once let the buildpack install a version that
 # moved pydantic_ai.mcp.MCPServerStreamableHTTP and crashed startup.
 # Bump deliberately: change the pin, run the suites, then deploy.
-pydantic-ai[mcp,web,openai,bedrock]==1.72.0
+pydantic-ai[mcp,openai,bedrock]==1.72.0
 sap-ai-sdk-gen[all]==6.6.0
 # The Anthropic SDK behind the direct "anthropic:<model>" provider
 # (agents/shared.py). pydantic-ai names no upper bound for it, and with

@@ -160,28 +160,6 @@ def test_redact_args_hands_back_the_object_to_show():
     assert redact_args("run_select", None) is None
 
 
-def test_the_classic_chat_tool_card_shows_the_length_only():
-    from agents.chat_app import _tool_card_input
-
-    shown = _tool_card_input("hana_run_select", {"system": "erp", "sql": SQL, "top": 100})
-    assert shown == {"system": "erp", "sql": "<57 chars>", "top": 100}
-    assert _tool_card_input("run_check", {"sql": SQL}) == {"sql": SQL}
-    assert _tool_card_input("run_check", None) == {}
-    assert "M_SERVICES" not in str(_tool_card_input("run_select", f"not json {SQL}"))
-
-
-def test_the_classic_chat_sink_uses_the_card_helper():
-    """The sink is a closure inside the ASGI call: its tool card must take
-    its input from `_tool_card_input`, never from `update.args` itself."""
-    import inspect
-
-    import agents.chat_app as chat_app
-
-    source = inspect.getsource(chat_app)
-    assert "input=update.args" not in source
-    assert "input=_tool_card_input(name, update.args)" in source
-
-
 def test_run_select_preview_shows_system_sql_length_and_top_only():
     from agents.run_activity import _detail_for, redact_args
 
@@ -291,7 +269,6 @@ def test_run_select_preview_keeps_offset():
 
 
 def test_a_run_records_export_result_without_its_file_name():
-    from agents.chat_app import _tool_card_input
     from agents.progress import ProgressUpdate
     from agents.run_activity import RunActivity
     from agents.webchat.run import _preview_args
@@ -303,8 +280,6 @@ def test_a_run_records_export_result_without_its_file_name():
                                    args=args))
     assert activity.events[0]["detail"] == "system=erp, sql=<57 chars>, top=100"
     assert _preview_args("export_result", args) == "system=erp, sql=<57 chars>, top=100"
-    assert _tool_card_input("hana_export_result", args) == {
-        "system": "erp", "sql": "<57 chars>", "top": 100}
 
 
 def test_error_line_shows_only_a_listed_code() -> None:

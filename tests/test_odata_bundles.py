@@ -745,7 +745,6 @@ async def test_import_does_not_reload_the_registry(client, monkeypatch):
         calls.append("reload")
 
     monkeypatch.setattr(admin.registry, "reload", reload)
-    monkeypatch.setattr(admin.dynamic_chat_app, "refresh", lambda: calls.append("refresh"))
     r = await client.post(IMPORT, json={"agents": [agent()], "odata_services": [svc()]})
     assert r.status_code == 200, r.text
     assert calls == []

@@ -895,7 +895,7 @@ function reflectUsage(usage) {
   usageChip.hidden = false;
 }
 
-// ---------- sign-in links (same-origin /oauth/login only), as the classic chat ----------
+// ---------- sign-in links (same-origin /oauth/login only) ----------
 function signinUrl(a) {
   let u;
   try { u = new URL(a.href, location.href); } catch { return null; }

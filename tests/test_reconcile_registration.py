@@ -621,7 +621,6 @@ def test_the_reconcile_entry_is_part_of_the_entry_signature():
 async def test_every_save_reloads_once_whether_the_target_changed_or_not(
     client, monkeypatch
 ):
-    from agents.chat_app import dynamic_chat_app
     from agents.odata import admin_routes
 
     reloads: list[int] = []
@@ -631,7 +630,6 @@ async def test_every_save_reloads_once_whether_the_target_changed_or_not(
             reloads.append(1)
 
     monkeypatch.setattr(admin_routes, "_live_registry", lambda: FakeRegistry())
-    monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
 
     r = await client.post("/admin/api/agents",
                           json=_agent("recon-r", [_reconcile(dict(BLOCK)), _arc1()]))

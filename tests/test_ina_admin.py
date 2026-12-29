@@ -50,7 +50,6 @@ for _v in (
 
 import app as app_module  # noqa: E402
 from agents import auth  # noqa: E402
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.db import (  # noqa: E402
     INA_NAME_FIXED,
     INA_NAME_TAKEN,
@@ -411,7 +410,6 @@ class Live:
 def live(monkeypatch) -> Live:
     world = Live()
     monkeypatch.setattr(odata_routes, "_live_registry", lambda: world)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
     return world
 
 

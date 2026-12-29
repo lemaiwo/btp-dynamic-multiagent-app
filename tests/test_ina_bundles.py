@@ -35,7 +35,6 @@ os.environ.pop("VCAP_APPLICATION", None)
 
 import app as app_module  # noqa: E402
 from agents import admin  # noqa: E402
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.db import (  # noqa: E402
     AgentConfig,
     InaQuery,
@@ -377,7 +376,6 @@ async def test_an_import_that_changes_a_query_in_use_reloads(client, monkeypatch
             Live.reloads += 1
 
     monkeypatch.setattr(odata_routes, "_live_registry", lambda: Live())
-    monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
     r = await client.post(IMPORT, json={"ina_queries": [qry(enabled=False)]})
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and Live.reloads == 1

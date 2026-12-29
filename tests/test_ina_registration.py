@@ -61,7 +61,6 @@ import app as app_module  # noqa: E402
 from agents import admin  # noqa: E402
 from agents.admin import AgentPayload, McpServerPayload  # noqa: E402
 from agents.builtins import BUILTIN_URLS, build_builtin_toolset, is_builtin_url  # noqa: E402
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.db import (  # noqa: E402
     INA_SINGLE_ENTRY_MESSAGE,
     AgentConfig,
@@ -410,7 +409,6 @@ async def live(monkeypatch, client):
     from agents.data_catalog import importer
 
     monkeypatch.setattr(registry, "reload", reload)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
     monkeypatch.setattr(importer, "rebuild_safely", rebuild_safely)
     return counts
 

@@ -447,8 +447,7 @@ async def protected_resource_metadata() -> JSONResponse:
 
 def install(app: FastAPI) -> None:
     """Add the metadata route and the MCP endpoint (with and without the
-    trailing slash: a mount would redirect the bare path) to ``app``; call it
-    before the chat app's catch-all mount."""
+    trailing slash: a mount would redirect the bare path) to ``app``."""
     app.include_router(router)
     app.add_route(MOUNT_PATH, mcp_app, include_in_schema=False)
     app.add_route(MOUNT_PATH + "/", mcp_app, include_in_schema=False)

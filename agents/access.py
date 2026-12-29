@@ -11,7 +11,7 @@ The context of a run (:func:`effective_tier`):
 - the web chat binds :data:`current_access` to the conversation's ``access``
   for the length of a turn, in the turn's own task (and resets it there), so
   a developer's basic conversation stays basic;
-- everywhere else (the classic chat, A2A, the IDE) nothing binds it and the
+- everywhere else (A2A, the IDE) nothing binds it and the
   tier follows the bound claims: the developer or the admin scope means
   advanced.
 
