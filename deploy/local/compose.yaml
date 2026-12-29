@@ -3,7 +3,7 @@
 #
 #   ./setup.sh you@example.com        once: secrets, realm, SAML key pair
 #   ./stack.sh up                     build and start
-#   open http://localhost:4180/chat   (admin: /admin)
+#   open http://localhost:4180/       (the chat; the admin: /admin/)
 #
 # Everything is bound to loopback. To reach it from outside, a TLS reverse
 # proxy on this machine publishes the proxy (4180) and Keycloak (8180):
@@ -142,7 +142,7 @@ services:
       OAUTH2_PROXY_SKIP_JWT_BEARER_TOKENS: "true"
       OAUTH2_PROXY_SKIP_AUTH_ROUTES: ^/healthz$$,^/\.well-known/
       # 401 instead of a redirect to the login page, as the UIs expect.
-      OAUTH2_PROXY_API_ROUTES: ^/(admin/api|chat/api|ide/api|api|a2a|ui5admin/backend|ui5ide/backend)
+      OAUTH2_PROXY_API_ROUTES: ^/(admin/api|admin/backend|chat/api|ide/api|api|a2a|ui5admin/backend|ui5ide/backend)
     depends_on:
       web:
         condition: service_started

@@ -43,8 +43,8 @@ const check = (name, ok, detail = '') => {
 async function signIn(browser, user) {
   const context = await browser.newContext({ ignoreHTTPSErrors: localNames });
   const page = await context.newPage();
-  await page.goto(`${BASE}/chat`);
-  check(`${user}: unauthenticated /chat goes to Keycloak`, page.url().includes('/realms/agents/'));
+  await page.goto(`${BASE}/`);
+  check(`${user}: unauthenticated / goes to Keycloak`, page.url().includes('/realms/agents/'));
   await page.fill('#username', user);
   await page.fill('#password', password(user));
   await page.click('#kc-login');
@@ -52,8 +52,8 @@ async function signIn(browser, user) {
   check(`${user}: the password alone is not enough (one-time code asked)`, true);
   await page.fill('#otp', totp(user));
   await page.click('#kc-login');
-  await page.waitForURL(`${BASE}/chat`);
-  check(`${user}: signed in, back on the web chat`, page.url() === `${BASE}/chat`);
+  await page.waitForURL(`${BASE}/`);
+  check(`${user}: signed in, back on the web chat`, page.url() === `${BASE}/`);
   return { context, page };
 }
 
@@ -118,13 +118,19 @@ try {
   const reload = await api(dev.page, 'POST', '/admin/api/reload', {});
   check('admin API: reload the registry', reload.status === 200, `status ${reload.status}`);
 
+  // The UI5 apps, served by the stack's web server (./build-ui5.sh): the admin
+  // at /admin/ (and /ui5admin/, below), the ABAP Assistant at /ui5ide/.
+  const failures = [];
+  dev.page.on('response', (r) => { if (r.status() >= 400 && /\/(admin|ui5admin|ui5ide)\//.test(r.url())) failures.push(`${r.status()} ${new URL(r.url()).pathname}`); });
   await dev.page.goto(`${BASE}/admin`);
-  await dev.page.locator('#agents-tbody').getByText('arc1-reader').first().waitFor({ timeout: 20_000 })
-    .then(() => check('admin page: lists the new agent', true))
-    .catch(() => check('admin page: lists the new agent', false));
+  check('admin: /admin lands on the UI5 admin at /admin/',
+    new URL(dev.page.url()).pathname === '/admin/', new URL(dev.page.url()).pathname);
+  await dev.page.getByText('arc1-reader').first().waitFor({ timeout: 60_000 })
+    .then(() => check('admin (UI5, /admin/): loads and lists the new agent', true))
+    .catch(() => check('admin (UI5, /admin/): loads and lists the new agent', false));
   await dev.page.screenshot({ path: join(shots, 'admin.png') });
 
-  await dev.page.goto(`${BASE}/chat`);
+  await dev.page.goto(`${BASE}/`);
   await say(dev.page, 'Hello from the browser test', 'Test model reply',
     'web chat: a message is answered (streamed through the proxy)');
   await say(dev.page, 'Please ask the arc1-reader which tools it has', 'The specialist answered',
@@ -138,7 +144,7 @@ try {
   const agents = await api(dev.page, 'GET', '/admin/api/agents');
   const list = Array.isArray(agents.json) ? agents.json : (agents.json.agents || []);
   if (list.some((a) => a.name === 'sap-odata-reader' && a.enabled)) {
-    await dev.page.goto(`${BASE}/chat`);
+    await dev.page.goto(`${BASE}/`);
     await say(dev.page, 'Please ask the sap-odata-reader for products', 'Read from SAP as the signed-in user',
       'web chat: the OData agent reads rows from SAP as the signed-in user');
     await dev.page.waitForTimeout(1500);
@@ -147,13 +153,11 @@ try {
     console.log('SKIP  OData agent (run test/odata_agent.py to set it up)');
   }
 
-  // The two UI5 apps, served by the stack's web server (./build-ui5.sh).
-  const failures = [];
-  dev.page.on('response', (r) => { if (r.status() >= 400 && /\/ui5(admin|ide)\//.test(r.url())) failures.push(`${r.status()} ${new URL(r.url()).pathname}`); });
+  // The admin's old address /ui5admin/ (bookmarks) still serves the same app.
   await dev.page.goto(`${BASE}/ui5admin/`);
   await dev.page.getByText('arc1-reader').first().waitFor({ timeout: 60_000 })
-    .then(() => check('UI5 admin: loads and lists the agents from the backend', true))
-    .catch(() => check('UI5 admin: loads and lists the agents from the backend', false));
+    .then(() => check('UI5 admin (/ui5admin/): loads and lists the agents from the backend', true))
+    .catch(() => check('UI5 admin (/ui5admin/): loads and lists the agents from the backend', false));
   await dev.page.screenshot({ path: join(shots, 'ui5admin.png') });
   // Settings: the model providers panel and its API (no key is typed here).
   await dev.page.goto(`${BASE}/ui5admin/#/settings`);
@@ -175,8 +179,10 @@ try {
   await dev.page.screenshot({ path: join(shots, 'ui5ide.png') });
   check('UI5 apps: no failed request', failures.length === 0, failures.slice(0, 4).join('; '));
 
-  const classic = await dev.page.goto(`${BASE}/`);
-  check('classic chat page loads', classic.status() === 200);
+  // The web chat's old address /chat redirects to the web chat at /.
+  await dev.page.goto(`${BASE}/chat`);
+  check('/chat redirects to the web chat at /', new URL(dev.page.url()).pathname === '/',
+    new URL(dev.page.url()).pathname);
   await dev.context.close();
 
   // --- basic (role user only) ------------------------------------------------
