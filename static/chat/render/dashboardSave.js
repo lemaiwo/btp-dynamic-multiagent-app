@@ -22,7 +22,7 @@
 import * as defaultApi from '../api.js';
 import { field } from './agentEditor.js';
 import { showToast } from './toast.js';
-import { LIMITS, TEXTS, validateSaveForm, saveBody, refreshPromptFrom, refusedField } from '../dashboards.js';
+import { LIMITS, TEXTS, validateSaveForm, saveBody, refreshPromptFrom, refersBack, refusedField } from '../dashboards.js';
 
 function el(tag, className, text) {
   const n = document.createElement(tag);
@@ -240,7 +240,15 @@ export async function openSaveDashboard({ api = defaultApi, file, conversation, 
   closeOnRoute(dialog);
 
   f.title.control.value = String(title || file?.title || '');
-  f.prompt.control.value = refreshPromptFrom(conversation?.messages, file?.id);
+  // A message that only makes sense inside the conversation ("make a dashboard
+  // of it") is no refresh request: the field starts empty, with the reason.
+  const asked = refreshPromptFrom(conversation?.messages, file?.id);
+  if (asked && refersBack(asked)) {
+    const note = document.createElement('p');
+    note.className = 'field-hint dash-f-prompt-note';
+    note.textContent = TEXTS.save_prompt_note;
+    f.prompt.control.after(note);
+  } else f.prompt.control.value = asked;
   f.mode.control.value = 'manual';
   f.stale.control.value = '60';
   ui.setMode();
