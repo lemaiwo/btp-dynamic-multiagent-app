@@ -265,6 +265,14 @@
                             valueState="{agent>/errors/api_slugState}"
                             valueStateText="{agent>/errors/api_slug}"
                             maxLength="64" />
+                        <!-- The scheduler endpoint of the slug typed, kept live by
+                             valueLiveUpdate (controller/agent/endpointHints.ts). -->
+                        <Text
+                            id="agentApiSlugHint"
+                            core:require="{ hints: 'com/agent/admin/controller/agent/endpointHints' }"
+                            text="{ parts: ['i18n>agentRunHint', 'agent>/data/api_slug'], formatter: 'hints.agentRunHint' }"
+                            visible="{ path: 'agent>/data/api_slug', formatter: 'hints.hasSlug' }"
+                            class="sapUiTinyMarginTop" />
 
                         <Label text="{i18n>runPrompt}" />
                         <TextArea

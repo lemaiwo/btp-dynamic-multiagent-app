@@ -7,6 +7,7 @@ import BaseController from "./BaseController";
 import ErrorHandler from "../service/ErrorHandler";
 import importBundle, { type BundleOpens } from "../model/importBundle";
 import bitbucketEntry from "../model/bitbucketEntry";
+import llmModel from "../model/llmModel";
 import type { ImportPayload, ImportResult } from "../service/types";
 import type { Router$RouteMatchedEvent } from "sap/ui/core/routing/Router";
 import CostMonths from "./settings/CostMonths";
@@ -54,6 +55,8 @@ export default class Settings extends BaseController {
     public onInit(): void {
         this.setModel(new JSONModel({
             model: { model_name: "", available: [] },
+            modelOptions: [],
+            modelLine: "",
             orchestrator: { instructions: "" }
         }), "settings");
         this.setModel(new JSONModel({ text: "", replace: false }), "import");
@@ -132,14 +135,20 @@ export default class Settings extends BaseController {
         });
     }
 
-    /** The "LLM model" panel: the model in effect and the models on offer. */
+    /** The "LLM model" panel: the model in effect and the models on offer.
+     * The items go in before the model, so the Select never holds a key its
+     * items lack (model/llmModel.ts). */
     private async loadModel(): Promise<void> {
         const modelInfo = await this.run(
             this.getAdminService().getModel(),
             "Could not load the LLM model configuration."
         );
         if (modelInfo) {
-            (this.getModel("settings") as JSONModel).setProperty("/model", modelInfo);
+            const settings = this.getModel("settings") as JSONModel;
+            const text = (key: string, args?: string[]): string => this.text(key, args);
+            settings.setProperty("/modelOptions", llmModel.modelOptions(modelInfo, text));
+            settings.setProperty("/model", modelInfo);
+            settings.setProperty("/modelLine", llmModel.activeLine(modelInfo, text));
         }
     }
 
@@ -179,6 +188,8 @@ export default class Settings extends BaseController {
         );
         if (saved) {
             MessageToast.show(this.text("modelSaved"));
+            // A "(custom)" item of the model replaced is no longer in effect.
+            await this.loadModel();
         }
     }
 

@@ -8,13 +8,22 @@
 
             <Panel headerText="{i18n>llmModel}" expandable="false">
                 <f:SimpleForm layout="ResponsiveGridLayout" editable="true">
-                    <Label text="{i18n>activeModel}" />
-                    <Select
-                        id="modelSelect"
-                        selectedKey="{settings>/model/model_name}"
-                        items="{settings>/model/available}">
-                        <core:Item key="{settings>}" text="{settings>}" xmlns:core="sap.ui.core" />
-                    </Select>
+                    <!-- The items are model/llmModel.ts's: the models on offer
+                         and, first, the model in effect when it is not one of
+                         them ("<name> (custom)"). forceSelection off: a key the
+                         items lack never makes the Select pick (and write back)
+                         another model on its own. -->
+                    <Label text="{i18n>activeModel}" labelFor="modelSelect" />
+                    <VBox>
+                        <Select
+                            id="modelSelect"
+                            forceSelection="false"
+                            selectedKey="{settings>/model/model_name}"
+                            items="{settings>/modelOptions}">
+                            <core:Item key="{settings>key}" text="{settings>text}" xmlns:core="sap.ui.core" />
+                        </Select>
+                        <Text id="modelActiveLine" text="{settings>/modelLine}" visible="{= !!${settings>/modelLine} }" />
+                    </VBox>
                     <Label text="" />
                     <Button
                         id="saveModelButton"

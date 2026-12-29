@@ -37,6 +37,8 @@ sap.ui.define(function () {
             "unit/gitEntry": { title: "Unit: gitEntry" },
             "unit/hanaEntry": { title: "Unit: hanaEntry, the agent's SAP HANA (monitoring) entry" },
             "unit/invokeSettings": { title: "Unit: invokeSettings, the agent's invoke API panel" },
+            "unit/llmModel": { title: "Unit: llmModel, the active model of the Settings page" },
+            "unit/endpointHints": { title: "Unit: endpointHints, the agent's run endpoint and OAuth redirect URI" },
             "unit/importBundle": { title: "Unit: importBundle, what a configuration import opens" },
             "unit/ReportRenderer": { title: "Unit: ReportRenderer" },
             "unit/processFlowGraph": { title: "Unit: processFlowGraph" },

@@ -25,6 +25,7 @@ import formatter from "../model/formatter";
 import { LAST_RUNS_LIMIT, RUN_REFRESH_DELAYS_MS, canonical, isDirty, runsCountLabel } from "../model/runsPanel";
 import invokeSettings from "../model/invokeSettings";
 import type { InvokeField, InvokeForm, InvokeRefusal } from "../model/invokeSettings";
+import { redirectUri } from "./agent/endpointHints";
 import type Dialog from "sap/m/Dialog";
 import type ColumnListItem from "sap/m/ColumnListItem";
 import type Event from "sap/ui/base/Event";
@@ -443,6 +444,7 @@ export default class AgentDetail extends BaseController {
             viewsJson: oauthConfig.formatViews((server.oauth as { views?: unknown } | undefined)?.views),
             registerJson: oauthConfig.formatRegister((server.oauth as { register?: unknown } | undefined)?.register),
             scopeHint: "",
+            redirectUri: redirectUri(this.publicBaseUrl, window.location.origin),
             errors: {}
         });
 
