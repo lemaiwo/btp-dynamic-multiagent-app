@@ -176,10 +176,15 @@ async def run_tests() -> None:
         check("a trailing slash is not redirected", r.status_code == 404,
               f"got {r.status_code} {r.headers.get('location')}")
 
-        # --- Admin UI -------------------------------------------------------
+        # --- Admin page routes (the admin is the SAPUI5 app) ----------------
         print("\n== GET /admin ==")
-        r = await client.get("/admin")
-        check("admin ui html", r.status_code == 200 and "Agent Administration" in r.text)
+        r = await client.get("/admin", follow_redirects=False)
+        check("admin redirects to /admin/",
+              r.status_code == 307 and r.headers.get("location") == "/admin/",
+              f"got {r.status_code} {r.headers.get('location')}")
+        r = await client.get("/admin/", follow_redirects=False)
+        check("admin hint page", r.status_code == 200 and "<script" not in r.text,
+              f"got {r.status_code}")
 
         # --- List seeded agents --------------------------------------------
         print("\n== GET /admin/api/agents (seeded) ==")
@@ -552,9 +557,10 @@ async def run_tests() -> None:
         )
 
         # --- UI round-trip: all six exposure fields must survive a
-        # load-then-save cycle using the exact payload shape
-        # templates/admin.html's saveAgent() builds from editAgent()'s
-        # loaded values. AgentPayload has defaults and PUT is whole-object
+        # load-then-save cycle using the payload shape an admin client builds
+        # from the agent it loaded (the classic admin page's saveAgent() /
+        # editAgent() did; the UI5 admin does the same). AgentPayload has
+        # defaults and PUT is whole-object
         # semantics, so if the form ever omits one of these six fields,
         # saving *any* agent through the UI silently resets it (expose_api
         # -> False, expose_chat -> True, api_slug/run_as_principal/

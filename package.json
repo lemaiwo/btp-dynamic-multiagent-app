@@ -2,9 +2,9 @@
   "name": "pydantic-agent-dev",
   "license": "Apache-2.0",
   "private": true,
-  "description": "Dev-only tooling for the Python app: a DOM for the report-rendering tests. Not deployed — mta.yaml ignores this file, package-lock.json and node_modules/.",
+  "description": "Dev-only tooling for the Python app: a DOM for the web chat's front-end tests. Not deployed — mta.yaml ignores this file, package-lock.json and node_modules/.",
   "scripts": {
-    "test": "node tests/test_report_render.mjs && node tests/test_report_sanitize.mjs && npm --prefix ui5-admin test",
+    "test": "node tests/test_webchat_ui.mjs && npm --prefix ui5-admin test",
     "test:ui5": "npm --prefix ui5-admin test",
     "test:e2e": "npm --prefix ui5-admin run test:e2e"
   },

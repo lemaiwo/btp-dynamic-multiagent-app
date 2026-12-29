@@ -1,7 +1,7 @@
 """Shared pytest helpers.
 
-Several script-style suites (test_a2a, test_admin_api, test_admin_ui,
-test_agent_model, test_auth_middleware, test_deep_agents) stub
+Several script-style suites (test_a2a, test_admin_api, test_agent_model,
+test_auth_middleware, test_deep_agents) stub
 ``agents.shared.create_mcp_server``, ``pydantic_ai.Agent.__init__`` and
 ``Agent.run`` at *import* time, so the stubs leak into every other suite
 collected in the same pytest process. Each stub keeps the function it

@@ -843,5 +843,6 @@ if __name__ == "__main__":
     host, port = serve_address()
     print(f"Starting SAP BTP Management app on http://{host}:{port}")
     print(f"  Web chat: http://{host}:{port}/")
-    print(f"  Admin: http://{host}:{port}/admin")
+    print(f"  Admin: /admin behind the approuter; locally `npm start` in ui5-admin/"
+          f" (its API: http://{host}:{port}/admin/api)")
     uvicorn.run(app, host=host, port=port)
