@@ -196,7 +196,7 @@ DESTINATION_UAA_URL=<url>
 
 ## 4. Admin UI: add the toolset to an agent
 
-1. Open the UI5 admin (`/ui5admin`), then the agent, then **Toolsets** → **Add toolset**.
+1. Open the admin (`/admin/`), then the agent, then **Toolsets** → **Add toolset**.
 2. Under **Toolset**, pick **Slack (bot, through a BTP destination)**. The auth mode is set to *BTP destination* automatically.
 3. Fill in the fields:
 
