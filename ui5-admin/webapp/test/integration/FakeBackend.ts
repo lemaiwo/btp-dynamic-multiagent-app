@@ -100,6 +100,12 @@ export default class FakeBackend {
     private heldCatalogue: (() => void)[] = [];
     /** Set to force the next matching call to fail. */
     public failNext?: FailNext;
+    /** What `GET model` answers (agents/admin.py `api_get_model`); a `PUT
+     *  model` the server accepts moves `model_name`. */
+    public llmModel = FakeBackend.defaultLlmModel();
+    public static readonly PUBLIC_BASE_URL = "https://backend.example.test";
+    /** What `GET config` answers as `public_base_url`. */
+    public publicBaseUrl = FakeBackend.PUBLIC_BASE_URL;
     /**
      * What the routes that reload the running agents report (the catalogue
      * PUT and DELETE, the agent POST, PUT and DELETE, the import): `none`
@@ -154,6 +160,10 @@ export default class FakeBackend {
      * (its caller never awaits it), so the MCP server dialog it builds would
      * simply never appear.
      */
+    private static defaultLlmModel(): { model_name: string; available: string[]; default: string } {
+        return { model_name: "gpt-4o", available: ["gpt-4o", "claude-opus-5"], default: "gpt-4o" };
+    }
+
     public install(): void {
         this.originalFetch = window.fetch;
         const original = this.originalFetch;
@@ -188,6 +198,8 @@ export default class FakeBackend {
         this.costMonths.reset();
         this.workflowApprovals.reset();
         this.hanaRefuseNext = null;
+        this.llmModel = FakeBackend.defaultLlmModel();
+        this.publicBaseUrl = FakeBackend.PUBLIC_BASE_URL;
         this.requests = [];
         this.bodies = {};
         this.runNowCalls = [];
@@ -2004,7 +2016,7 @@ export default class FakeBackend {
             });
         }
         if (path === "config") {
-            return this.json({ public_base_url: "https://backend.example.test" });
+            return this.json({ public_base_url: this.publicBaseUrl });
         }
         if (path === "agents" && method === "GET") {
             return this.json(this.agents.map((agent) => this.withOffers(agent)));
@@ -2233,10 +2245,20 @@ export default class FakeBackend {
             return this.json({ status: "ok" });
         }
         if (path === "model" && method === "GET") {
-            return this.json({ model_name: "gpt-4o", available: ["gpt-4o", "claude-opus-5"] });
+            return this.json({ ...this.llmModel, available: this.llmModel.available.slice() });
         }
         if (path === "model" && method === "PUT") {
-            return this.json({ model_name: String(body?.model_name), available: ["gpt-4o", "claude-opus-5"] });
+            // agents/admin.py ModelPayload: stripped, and with a non-empty
+            // list of models on offer a name outside it is a 422.
+            const name = String(body?.model_name ?? "").trim();
+            const offered = this.llmModel.available;
+            if (name === "" || (offered.length > 0 && offered.indexOf(name) === -1)) {
+                return this.json({
+                    detail: [{ loc: ["body", "model_name"], msg: "Value error, model_name must be one of the models on offer", type: "value_error" }]
+                }, 422);
+            }
+            this.llmModel.model_name = name;
+            return this.json({ model_name: name, agents: this.agents.length, enabled: this.agents.length });
         }
         if (path === "orchestrator" && method === "GET") {
             return this.json({ instructions: "Delegate wisely." });

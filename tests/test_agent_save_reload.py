@@ -42,7 +42,6 @@ from sqlalchemy import delete  # noqa: E402
 
 import agents.registry as registry_module  # noqa: E402
 import app as app_module  # noqa: E402
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.db import AgentConfig, SessionLocal, SkillConfig, get_agent, init_db  # noqa: E402
 from agents.odata import admin_routes  # noqa: E402
 
@@ -67,7 +66,6 @@ class Live:
     def __init__(self) -> None:
         self.registry = registry_module.registry
         self.reloads = 0
-        self.refreshes = 0
         self.catalogue_rebuilds = 0
         self.fail: Exception | None = None
 
@@ -93,8 +91,8 @@ async def _empty_registry() -> None:
 
 @pytest.fixture
 async def live(monkeypatch) -> Live:
-    """An empty registry with a running build; reloads, chat app refreshes
-    and catalogue rebuilds counted from here on."""
+    """An empty registry with a running build; reloads and catalogue
+    rebuilds counted from here on."""
     for var, value in (("DESTINATION_CLIENT_ID", "cid"),
                        ("DESTINATION_CLIENT_SECRET", "placeholder"),
                        ("DESTINATION_URI", "https://destination.example.com"),
@@ -114,16 +112,12 @@ async def live(monkeypatch) -> Live:
             raise world.fail
         return await real_reload()
 
-    def refresh() -> None:
-        world.refreshes += 1
-
     async def rebuild_safely(*_a: Any, **_k: Any) -> None:
         world.catalogue_rebuilds += 1
 
     from agents.data_catalog import importer
 
     monkeypatch.setattr(world.registry, "reload", reload)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", refresh)
     monkeypatch.setattr(importer, "rebuild_safely", rebuild_safely)
     return world
 
@@ -132,7 +126,7 @@ async def test_creating_an_ordinary_agent_makes_it_runnable_at_once(live, client
     r = await client.post(AGENTS, json=body())
     assert r.status_code == 201, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     assert "plain" in live.specialists
     assert live.catalogue_rebuilds == 0
 
@@ -143,7 +137,7 @@ async def test_an_update_of_the_description_alone_reloads_once(live, client):
     r = await client.put(f"{AGENTS}/{agent_id}", json=body(description="another text"))
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (2, 2)
+    assert live.reloads == 2
     assert live.catalogue_rebuilds == 0
 
 
@@ -162,7 +156,7 @@ async def test_deleting_an_ordinary_agent_reloads_once(live, client):
     assert r.status_code == 204, r.text
     assert r.headers["x-odata-reloaded"] == "true"
     assert r.headers["x-odata-reload-failed"] == "false"
-    assert (live.reloads, live.refreshes) == (2, 2)
+    assert live.reloads == 2
     assert "plain" not in live.specialists
 
 
@@ -242,7 +236,7 @@ async def test_a_skill_create_update_and_delete_each_reload_once(live, client):
     r = await client.post(SKILLS, json=skill())
     assert r.status_code == 201, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     skill_id = r.json()["id"]
     r = await client.put(f"{SKILLS}/{skill_id}", json=skill(content="new steps"))
     assert r.status_code == 200, r.text
@@ -317,7 +311,7 @@ async def test_the_orchestrator_save_reloads_once(live, client):
     r = await client.put("/admin/api/orchestrator", json={"instructions": "route well"})
     assert r.status_code == 200, r.text
     assert r.json() == {"instructions": "route well", "reloaded": True, "reload_failed": False}
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
 
 
 async def test_a_failing_reload_after_the_orchestrator_save_is_said(live, client):
@@ -345,7 +339,7 @@ async def test_an_import_of_what_the_build_reads_reloads_once(live, client, bund
     r = await client.post(IMPORT, json=bundle)
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
 
 
 async def test_a_replace_import_that_removes_agents_reloads_once(live, client):

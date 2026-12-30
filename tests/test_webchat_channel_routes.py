@@ -404,7 +404,8 @@ async def test_the_invite_link_is_shown_once_and_a_reset_replaces_it(
     r = await client.post(f"{CH}/{cid}/invite")
     assert r.status_code == 200 and set(r.json()) == {"url"}
     url = r.json()["url"]
-    assert url.startswith("https://approuter.example.com/chat#/join/")
+    # The page is at the root (/chat only redirects there).
+    assert url.startswith("https://approuter.example.com/#/join/")
     assert len(url.split("#/join/", 1)[1]) >= 43
     token = url.split("#/join/", 1)[1]
     detail = (await client.get(f"{CH}/{cid}")).json()
@@ -463,7 +464,7 @@ async def test_without_a_public_base_the_invite_link_is_relative(client, monkeyp
     monkeypatch.delenv("PUBLIC_BASE_URL", raising=False)
     monkeypatch.delenv("A2A_PUBLIC_URL", raising=False)
     cid = (await make(client))["id"]
-    assert (await client.post(f"{CH}/{cid}/invite")).json()["url"].startswith("/chat#/join/")
+    assert (await client.post(f"{CH}/{cid}/invite")).json()["url"].startswith("/#/join/")
 
 
 

@@ -7,6 +7,8 @@ import BaseController from "./BaseController";
 import ErrorHandler from "../service/ErrorHandler";
 import importBundle, { type BundleOpens } from "../model/importBundle";
 import bitbucketEntry from "../model/bitbucketEntry";
+import llmModel from "../model/llmModel";
+import { readImportFile as readPickedFile, type PickedFile } from "../model/importFile";
 import type { ImportPayload, ImportResult } from "../service/types";
 import type { Router$RouteMatchedEvent } from "sap/ui/core/routing/Router";
 import CostMonths from "./settings/CostMonths";
@@ -51,12 +53,21 @@ export default class Settings extends BaseController {
     /** An import is being asked about or sent: no second one meanwhile. */
     private importing = false;
 
+    /** The one file input behind "Choose file…" of the import dialog. */
+    private importFileInput?: HTMLInputElement;
+
+    /** Moves on each opening of the import dialog, so a file read that
+     *  ends after the dialog was closed or opened again is dropped. */
+    private importOpenCount = 0;
+
     public onInit(): void {
         this.setModel(new JSONModel({
             model: { model_name: "", available: [] },
+            modelOptions: [],
+            modelLine: "",
             orchestrator: { instructions: "" }
         }), "settings");
-        this.setModel(new JSONModel({ text: "", replace: false }), "import");
+        this.setModel(new JSONModel(Settings.emptyImport()), "import");
 
         this.embeddings = new Embeddings({
             view: () => this.getView()!,
@@ -132,14 +143,20 @@ export default class Settings extends BaseController {
         });
     }
 
-    /** The "LLM model" panel: the model in effect and the models on offer. */
+    /** The "LLM model" panel: the model in effect and the models on offer.
+     * The items go in before the model, so the Select never holds a key its
+     * items lack (model/llmModel.ts). */
     private async loadModel(): Promise<void> {
         const modelInfo = await this.run(
             this.getAdminService().getModel(),
             "Could not load the LLM model configuration."
         );
         if (modelInfo) {
-            (this.getModel("settings") as JSONModel).setProperty("/model", modelInfo);
+            const settings = this.getModel("settings") as JSONModel;
+            const text = (key: string, args?: string[]): string => this.text(key, args);
+            settings.setProperty("/modelOptions", llmModel.modelOptions(modelInfo, text));
+            settings.setProperty("/model", modelInfo);
+            settings.setProperty("/modelLine", llmModel.activeLine(modelInfo, text));
         }
     }
 
@@ -179,6 +196,8 @@ export default class Settings extends BaseController {
         );
         if (saved) {
             MessageToast.show(this.text("modelSaved"));
+            // A "(custom)" item of the model replaced is no longer in effect.
+            await this.loadModel();
         }
     }
 
@@ -329,7 +348,8 @@ export default class Settings extends BaseController {
     }
 
     public async onOpenImport(): Promise<void> {
-        (this.getModel("import") as JSONModel).setData({ text: "", replace: false });
+        this.importOpenCount += 1;
+        (this.getModel("import") as JSONModel).setData(Settings.emptyImport());
         if (!this.importDialog) {
             this.importDialog = await Fragment.load({
                 id: this.getView()!.getId(),
@@ -343,6 +363,58 @@ export default class Settings extends BaseController {
 
     public onCancelImport(): void {
         this.importDialog?.close();
+    }
+
+    /** The import dialog's state when it opens. */
+    private static emptyImport(): Record<string, unknown> {
+        return { text: "", replace: false, fileName: "", fileError: "", readingFile: false };
+    }
+
+    /** Lets the admin pick an exported configuration file for the text area. */
+    public onChooseImportFile(): void {
+        if (!this.importFileInput) {
+            const input = document.createElement("input");
+            input.type = "file";
+            input.accept = ".json,application/json";
+            input.addEventListener("change", () => {
+                const file = input.files?.[0];
+                // Emptied so that picking the same file again fires `change`.
+                input.value = "";
+                if (file) {
+                    void this.readImportFile(file);
+                }
+            });
+            this.importFileInput = input;
+        }
+        this.importFileInput.click();
+    }
+
+    /**
+     * Puts the text of a picked file into the import dialog's text area,
+     * where the Import button judges it as it judges pasted text. A file
+     * that is too large or cannot be read leaves the text as it was and
+     * shows a fixed text in the dialog; nothing is sent.
+     */
+    public async readImportFile(file: PickedFile & { name?: string }): Promise<void> {
+        const model = this.getModel("import") as JSONModel;
+        if (model.getProperty("/readingFile") === true) {
+            return;
+        }
+        const opening = this.importOpenCount;
+        model.setProperty("/readingFile", true);
+        model.setProperty("/fileError", "");
+        model.setProperty("/fileName", "");
+        const read = await readPickedFile(file);
+        if (opening !== this.importOpenCount) {
+            return;
+        }
+        model.setProperty("/readingFile", false);
+        if ("error" in read) {
+            model.setProperty("/fileError", this.text(read.error));
+            return;
+        }
+        model.setProperty("/text", read.text);
+        model.setProperty("/fileName", this.text("importFileRead", [typeof file.name === "string" ? file.name : ""]));
     }
 
     /**

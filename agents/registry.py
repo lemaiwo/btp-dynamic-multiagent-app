@@ -363,9 +363,9 @@ def _make_progress_handler(agent_name: str):
     A specialist often takes several model+MCP iterations to answer. Those
     iterations happen inside an opaque delegation tool, so without this they are
     completely silent — both in the logs and to anyone watching the chat. We log
-    each step for operators and report it via :mod:`agents.progress` so the chat
-    endpoint can render it live as a native tool card (a pulsing "Running" badge
-    that flips to a green "Completed" / red "Error"; see ``agents/chat_app.py``).
+    each step for operators and report it via :mod:`agents.progress` so the web
+    chat can render it live as a tool card (running, then completed or error;
+    see ``agents/webchat/run.py``).
 
     Tool starts that never see a matching result (the run was cancelled mid-call
     — e.g. a timeout) are closed in the ``finally`` block so the UI never leaves

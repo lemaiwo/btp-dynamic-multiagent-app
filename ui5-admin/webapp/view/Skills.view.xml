@@ -16,6 +16,7 @@
                 <columns>
                     <Column><Text text="{i18n>colName}" /></Column>
                     <Column><Text text="{i18n>colDescription}" /></Column>
+                    <Column minScreenWidth="Tablet" demandPopin="true"><Text text="{i18n>skillUsedBy}" /></Column>
                     <Column hAlign="End"><Text text="{i18n>colActions}" /></Column>
                 </columns>
                 <items>
@@ -23,6 +24,7 @@
                         <cells>
                             <ObjectIdentifier title="{skills>name}" />
                             <Text text="{skills>description}" maxLines="2" />
+                            <Text text="{skills>usedByText}" tooltip="{skills>usedByTooltip}" />
                             <Button
                                 icon="sap-icon://delete"
                                 type="Transparent"

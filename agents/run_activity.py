@@ -107,8 +107,7 @@ def _is_system_slug(value: Any) -> bool:
 
 def redact_args(tool_name: Any, args: Any) -> Any:
     """The arguments of one tool call as every preview may show them: the
-    run activity (:func:`_detail_for`), the web chat's tool card and the
-    classic chat's tool card (``agents/chat_app.py``).
+    run activity (:func:`_detail_for`) and the web chat's tool card.
 
     For a HANA ``run_select`` (plain or prefixed) a new object holds only
     ``system``, ``sql`` as ``"<n chars>"``, ``top`` and ``offset``; for an

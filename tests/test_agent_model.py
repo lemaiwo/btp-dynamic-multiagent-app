@@ -79,25 +79,6 @@ def _patched_init(self, model=None, **kwargs):  # type: ignore[no-untyped-def]
 _patched_init._unpatched = _orig_agent_init  # type: ignore[attr-defined]  # see tests/conftest.py
 pydantic_ai.Agent.__init__ = _patched_init  # type: ignore[method-assign]
 
-
-def _fake_to_web(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-    async def app(scope, receive, send):
-        if scope["type"] != "http":
-            return
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"content-type", b"text/plain")],
-            }
-        )
-        await send({"type": "http.response.body", "body": b"fake-chat"})
-
-    return app
-
-
-pydantic_ai.Agent.to_web = _fake_to_web  # type: ignore[method-assign]
-
 # Now import the app and other modules
 from httpx import ASGITransport, AsyncClient  # noqa: E402
 import app as app_module  # noqa: E402

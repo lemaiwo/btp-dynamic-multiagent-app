@@ -16,13 +16,13 @@ Start it::
     .venv/bin/python tests/e2e/webchat_fake_server.py --admin       # the admin scope (instructions visible)
     CHAT_CONTEXT_WINDOWS='{"gpt-5.6-terra": 24000}' .venv/bin/python tests/e2e/webchat_fake_server.py
 
-then open http://127.0.0.1:7935/chat . ``Ctrl-C`` stops it.
+then open http://127.0.0.1:7935/ . ``Ctrl-C`` stops it.
 
 What it serves:
 
-- ``GET /chat``            -> ``templates/webchat.html``
+- ``GET /``                -> ``templates/webchat.html``
+- ``GET /chat``            -> 307 to ``/`` (as the real app: the page's old address)
 - ``GET /static/...``      -> the ``static/`` folder
-- ``GET /``                -> a one-line stand-in for the classic chat
 - ``GET  /chat/api/me``
 - ``GET  /chat/api/conversations?q=``  ``POST /chat/api/conversations``
 - ``GET|PATCH|DELETE /chat/api/conversations/{id}``
@@ -1194,11 +1194,13 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/inbox/api/count":
             self.inbox_count()
         elif path == "/inbox":
-            self.send_bytes(200, b"<!doctype html><title>Inbox</title><p>Inbox stand-in: the SAPUI5 app ui5-inbox. <a href='/chat'>Back to the chat</a>", MIME[".html"])
-        elif path == "/chat":
-            self.send_bytes(200, TEMPLATE.read_bytes(), MIME[".html"], {"Cache-Control": "no-store"})
+            self.send_bytes(200, b"<!doctype html><title>Inbox</title><p>Inbox stand-in: the SAPUI5 app ui5-inbox. <a href='/'>Back to the chat</a>", MIME[".html"])
         elif path == "/":
-            self.send_bytes(200, b"<!doctype html><title>Classic chat</title><p>Classic chat stand-in. <a href='/chat'>New chat</a>", MIME[".html"])
+            self.send_bytes(200, TEMPLATE.read_bytes(), MIME[".html"], {"Cache-Control": "no-store"})
+        elif path in ("/chat", "/chat/"):
+            # As the real app: the page's old address, a relative redirect (the
+            # browser keeps the #/... fragment); nothing of the query carried over.
+            self.send_bytes(307, b"", MIME[".html"], {"Location": "/"})
         elif path.startswith("/static/"):
             self.serve_static(path)
         elif path.startswith("/chat/api/"):
@@ -1982,7 +1984,7 @@ def main(argv=None) -> int:
     DASHBOARDS = DashboardFake(store=STORE, admin_agents=ADMIN_AGENTS, developer=lambda: DEVELOPER, on=not args.no_dashboards)
     srv = ThreadingHTTPServer((args.host, args.port), Handler)
     srv.daemon_threads = True
-    print(f"webchat fake server on http://{args.host}:{args.port}/chat", flush=True)
+    print(f"webchat fake server on http://{args.host}:{args.port}/", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

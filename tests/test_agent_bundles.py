@@ -1,6 +1,7 @@
 """Validation of the shipped agent config bundles in docs/*.config.json.
 
-Those files are pasted into /admin -> Import, where a typo surfaces as a 422
+Those files are imported through the admin's Import (POST /admin/api/import),
+where a typo surfaces as a 422
 against a live landscape. Validating them against the very models the import
 endpoint uses catches it here instead. The secret check is the other half: a
 bundle is a committed file, so it must never carry a real client_secret.

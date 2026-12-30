@@ -362,11 +362,6 @@ async def test_a_workflow_run_may_take_up_to_one_day():
         payload["steps"][1]["step_timeout_seconds"] = 1801
         r = await c.post("/admin/api/workflows", json=payload)
         assert r.status_code == 422, r.text[:200]
-    # The classic admin's field offers the same range.
-    html = (Path(__file__).resolve().parent.parent / "templates" / "admin.html").read_text(
-        encoding="utf-8")
-    assert '<input type="number" id="workflow-timeout" value="1800" min="60" max="86400">' \
-        in html
 
 
 if __name__ == "__main__":

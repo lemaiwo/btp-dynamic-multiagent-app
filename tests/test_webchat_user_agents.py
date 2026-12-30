@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -392,12 +393,42 @@ def test_parse_ref():
             user_agents.parse_ref(bad)
 
 
+# An import of the web chat package, at module level or inside a function.
+# Matched on code lines only, so a comment or docstring that names a web chat
+# file (``registry.py`` points at ``agents/webchat/run.py``) does not count.
+_WEBCHAT_IMPORTS = (
+    re.compile(r"^\s*(from|import)\s+agents\.webchat", re.M),
+    re.compile(r"^\s*from\s+agents\s+import\s+.*\bwebchat\b", re.M),
+)
+
+
+def _imports_webchat(text: str) -> bool:
+    return any(p.search(text) for p in _WEBCHAT_IMPORTS)
+
+
 def test_personal_agents_never_reach_the_registry_a2a_invoke_or_jobs():
     for module in ("registry.py", "a2a.py", "invoke.py", "job_runner.py",
-                   "workflow_runner.py", "chat_app.py"):
+                   "workflow_runner.py"):
         text = (ROOT / "agents" / module).read_text()
         assert "ChatUserAgent" not in text and "chat_user_agents" not in text, module
-        assert "webchat" not in text or module == "chat_app.py", module
+        assert not _imports_webchat(text), module
+
+
+@pytest.mark.parametrize("line, found", [
+    ("from agents.webchat import user_agents", True),
+    ("    from agents.webchat.run import resolve_runner", True),
+    ("import agents.webchat.user_agents", True),
+    ("from agents import db, webchat", True),
+    ("    from agents import webchat  # noqa", True),
+    ("    see ``agents/webchat/run.py``).", False),
+    ("# from agents.webchat import user_agents was removed", False),
+    ("from agents import webchat_like", False),
+    ("from agents.db import ChatConversation", False),
+])
+def test_the_webchat_import_guard_sees_an_import_and_not_a_comment(line, found):
+    text = (ROOT / "agents" / "registry.py").read_text()
+    assert not _imports_webchat(text)
+    assert _imports_webchat(text + "\n" + line + "\n") is found
 
 
 

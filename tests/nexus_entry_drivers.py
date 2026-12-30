@@ -40,7 +40,6 @@ from sqlalchemy import delete, select
 
 from agents import a2a, auth, invoke, job_runner, workflow_runner
 from agents.auth import current_jwt, current_principal
-from agents.chat_app import dynamic_chat_app
 from agents.db import (
     AgentConfig,
     ChatConversation,
@@ -270,30 +269,6 @@ def bound(inner: FastAPI) -> Callable:
 
 def _build(**specialists: Any) -> BuildResult:
     return BuildResult(orchestrator=None, specialists=specialists, mcp_clients=[], configs=[])
-
-
-# --- classic chat ---------------------------------------------------------------
-
-
-async def drive_classic_chat(ctx: Ctx) -> Outcome:
-    script = Script()
-    agent = ctx.agent(script)
-    ctx.monkeypatch.setattr(registry, "_build", BuildResult(
-        orchestrator=agent, specialists={}, mcp_clients=[], configs=[]))
-    ctx.monkeypatch.setattr(dynamic_chat_app, "_extra_models", [])
-    ctx.monkeypatch.setattr(dynamic_chat_app, "_app", agent.to_web())
-    body = {"trigger": "submit-message", "id": "c1", "messages": [
-        {"id": "u1", "role": "user", "parts": [{"type": "text", "text": "hi"}]}]}
-    async with AsyncClient(transport=ASGITransport(app=dynamic_chat_app),
-                           base_url="http://test") as c:
-        r = await c.post("/api/chat", json=body)
-    text = ""
-    for line in r.text.split("\n"):
-        if line.startswith("data: {"):
-            event = json.loads(line[len("data: "):])
-            if event.get("type") == "text-delta":
-                text += event.get("delta", "")
-    return Outcome({"status": r.status_code, "text": text}, Counter({ORCHESTRATOR: script.calls}))
 
 
 # --- web chat ---------------------------------------------------------------------
@@ -573,7 +548,6 @@ drive_ide_report = _ide_driver("diagnose", report=True)
 
 
 DRIVERS: dict[str, Callable[[Ctx], Awaitable[Outcome]]] = {
-    "classic_chat": drive_classic_chat,
     "webchat_orchestrator": drive_webchat_orchestrator,
     "webchat_admin_agent": drive_webchat_admin_agent,
     "webchat_personal_agent": drive_webchat_personal_agent,

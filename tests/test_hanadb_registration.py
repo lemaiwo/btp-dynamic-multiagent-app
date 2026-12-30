@@ -559,7 +559,6 @@ async def test_an_import_that_drops_allow_select_reloads(monkeypatch):
 
     import agents.registry as registry_module
     import app as app_module
-    from agents.chat_app import dynamic_chat_app
     from agents.db import init_db
     from agents.odata import admin_routes
 
@@ -586,7 +585,6 @@ async def test_an_import_that_drops_allow_select_reloads(monkeypatch):
             return await real_reload()
 
         monkeypatch.setattr(registry, "reload", reload)
-        monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
 
         r = await client.get("/admin/api/export")
         agents = r.json()["agents"]
@@ -796,13 +794,11 @@ async def test_a_save_without_allow_select_all_drops_it_and_reloads(monkeypatch)
     from pydantic_ai.models.test import TestModel
 
     import agents.registry as registry_module
-    from agents.chat_app import dynamic_chat_app
     from agents.odata import admin_routes
 
     monkeypatch.setattr(registry_module, "get_model", lambda *a, **k: TestModel())
     monkeypatch.setattr(admin_routes, "_live_registry", REAL_LIVE_REGISTRY)
     monkeypatch.setattr(registry_module.registry, "_build", None)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", lambda: None)
 
     def agent(block: dict[str, Any]) -> dict[str, Any]:
         return {"name": "dba", "description": "d", "instructions": "i",

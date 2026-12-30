@@ -212,7 +212,7 @@ async def test_the_advanced_delegation_tool_exists_only_in_an_advanced_run(
         assert await tools_in("basic", DEV) == ["delegate_basic_helper"]
         assert await tools_in("advanced", USER) == ["delegate_basic_helper",
                                                     "delegate_dev_helper"]
-        # Outside the web chat: the claims decide (classic chat, A2A).
+        # Outside the web chat: the claims decide (A2A, the IDE).
         assert await tools_in(None, USER) == ["delegate_basic_helper"]
         assert await tools_in(None, DEV) == ["delegate_basic_helper", "delegate_dev_helper"]
         assert await tools_in(None, ADMIN) == ["delegate_basic_helper",

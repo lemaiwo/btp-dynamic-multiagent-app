@@ -16,6 +16,16 @@
                 <ToolbarSpacer />
                 <Title text="{i18n>appTitle}" level="H1" />
                 <ToolbarSpacer />
+                <!-- Back to the web chat, which lives at the root path of
+                     this host. Part of the header: hidden with it in a host
+                     shell. -->
+                <Button
+                    id="chatLink"
+                    icon="sap-icon://discussion-2"
+                    text="{i18n>openChat}"
+                    type="Transparent"
+                    press=".onOpenChat"
+                    tooltip="{i18n>openChatTooltip}" />
                 <!-- Finished agent and workflow runs. The badge is the
                      server's unread count; without one there is no badge
                      rather than a "0". -->

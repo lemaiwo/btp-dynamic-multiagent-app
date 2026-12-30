@@ -1,6 +1,7 @@
 #!/usr/bin/env sh
 # Builds the two UI5 apps (ui5-admin, ui5-ide) into their dist/ folders, which
-# the stack's web server serves at /ui5admin and /ui5ide. Run it once, and
+# the stack's web server serves at /admin/ (and /ui5admin/) and /ui5ide/. The
+# admin exists only as this UI5 app (no classic admin page). Run it once, and
 # again after changing an app. The build replaces the dist folders, so the
 # web server is restarted at the end to see the new ones.
 set -eu

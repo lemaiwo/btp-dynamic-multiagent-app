@@ -1,6 +1,6 @@
 # Vendored browser libraries
 
-Downloaded, not built. The admin UI and the web chat (`static/chat/`) must work with no CDN access.
+Downloaded, not built. The web chat (`static/chat/`) must work with no CDN access.
 
 | File | Source | Version |
 | --- | --- | --- |
@@ -13,7 +13,7 @@ Downloaded, not built. The admin UI and the web chat (`static/chat/`) must work 
 
 To refresh, re-run the curl commands in
 `docs/superpowers/plans/2026-08-21-generic-markdown-run-reports.md` Task 4
-and re-run `node tests/test_report_render.mjs`.
+and re-run `node tests/test_webchat_ui.mjs`.
 
 The web chat (`templates/webchat.html`) loads marked, DOMPurify and
 highlight.js as classic scripts and mermaid on first use; `node

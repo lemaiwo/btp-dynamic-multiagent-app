@@ -63,6 +63,17 @@ def create(c: httpx.Client, **over) -> httpx.Response:
     return c.post(f"{BASE}/from-file", json=body)
 
 
+def test_the_page_is_at_the_root_and_chat_redirects(client):
+    """As the real app: the web chat page at /, /chat a relative 307 to it."""
+    page = client.get("/")
+    assert page.status_code == 200 and 'id="app"' in page.text
+    assert "Classic chat" not in page.text
+    for path in ("/chat", "/chat/", "/chat?x=https://evil.example"):
+        r = client.get(path, follow_redirects=False)
+        assert r.status_code == 307 and r.headers["location"] == "/"
+        assert "evil" not in r.text
+
+
 def test_me_and_list(client):
     assert client.get("/chat/api/me").json()["dashboards"] is True
     rows = client.get(BASE).json()

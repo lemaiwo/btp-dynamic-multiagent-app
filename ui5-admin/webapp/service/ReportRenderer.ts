@@ -1,10 +1,9 @@
 /**
- * Markdown report rendering, carried over from `templates/admin.html`.
+ * Markdown report rendering of the run pages.
  *
  * The libraries are bundled rather than loaded from a CDN because Work Zone's
- * CSP blocks external hosts. The DOMPurify options below are reproduced
- * verbatim from the existing admin and are asserted by
- * `tests/test_report_sanitize.mjs` — changing them is a security change.
+ * CSP blocks external hosts. The DOMPurify options below are asserted by
+ * `webapp/test/unit/ReportRenderer.qunit.ts` — changing them is a security change.
  */
 
 interface MarkedLib { parse(md: string, options: { gfm: boolean }): string }
@@ -120,7 +119,7 @@ export default {
                 mermaidLoading = null;
                 throw new Error("mermaid loaded but window.mermaid is missing");
             }
-            // Mirrors templates/admin.html:1013 verbatim.
+            // Strict and without HTML labels: the SVG is sanitized again below.
             mermaid.initialize({
                 startOnLoad: false,
                 securityLevel: "strict",

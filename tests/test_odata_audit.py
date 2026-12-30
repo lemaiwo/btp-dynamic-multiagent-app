@@ -1134,7 +1134,6 @@ async def test_start_up_warns_when_rows_are_kept_forever_and_shutdown_drains(mon
 
     monkeypatch.setattr(app_module.ide_runner, "cancel_all", noop)
     monkeypatch.setattr(app_module.registry, "reload", noop)
-    monkeypatch.setattr(app_module.dynamic_chat_app, "refresh", lambda: None)
     monkeypatch.setattr(app_module, "seed_from_file_if_empty", noop)
     monkeypatch.setattr(app_module, "ensure_ide_seed", noop)
     monkeypatch.setattr(app_module, "DB_HEARTBEAT_SECONDS", 0)
@@ -1332,8 +1331,8 @@ async def test_the_audit_cannot_be_written_through_the_api():
     await _seed_rows()
     from agents.odata.admin_routes import router
 
-    # On the router alone: in the app an unmatched method falls through to
-    # the chat mount at "/", which is not what this is about.
+    # On the router alone, without the app's middleware and other routes:
+    # what this router answers is what this is about.
     bare = FastAPI()
     bare.include_router(router, prefix="/admin")
     async with AsyncClient(transport=ASGITransport(app=bare), base_url="http://test") as c:

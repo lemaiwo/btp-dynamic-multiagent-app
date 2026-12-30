@@ -6,6 +6,7 @@ import ErrorHandler from "../service/ErrorHandler";
 import { AdminError } from "../service/AdminService";
 import type { Route$PatternMatchedEvent } from "sap/ui/core/routing/Route";
 import type { SkillInput } from "../service/types";
+import { usedBy, usedByFull } from "../model/skillUsage";
 
 const EMPTY: SkillInput = { name: "", description: "", content: "" };
 
@@ -17,7 +18,7 @@ export default class SkillDetail extends BaseController {
     private skillId?: number;
 
     public onInit(): void {
-        this.setModel(new JSONModel({ title: "", data: { ...EMPTY }, errors: {} }), "skill");
+        this.setModel(new JSONModel({ title: "", data: { ...EMPTY }, errors: {}, usedBy: "" }), "skill");
         this.getRouter().getRoute("skillDetail")?.attachPatternMatched((event: Route$PatternMatchedEvent) => {
             const id = (event.getParameter("arguments") as { skillId: string }).skillId;
             void this.load(id);
@@ -28,6 +29,7 @@ export default class SkillDetail extends BaseController {
         return this.withBusy(async () => {
             const model = this.getModel("skill") as JSONModel;
             model.setProperty("/errors", {});
+            model.setProperty("/usedBy", "");
 
             if (id === "new") {
                 this.skillId = undefined;
@@ -37,6 +39,9 @@ export default class SkillDetail extends BaseController {
             }
 
             this.skillId = Number(id);
+            // "Used by" from the agents list (no where-used route for skills);
+            // a failed read says so on that line only.
+            const agents = this.getAdminService().listAgents().catch((): undefined => undefined);
             const skill = await this.run(
                 this.getAdminService().getSkill(this.skillId),
                 "Could not load the skill."
@@ -48,6 +53,8 @@ export default class SkillDetail extends BaseController {
                     content: skill.content
                 });
                 model.setProperty("/title", skill.name);
+                model.setProperty("/usedBy", usedByFull(usedBy(skill.name, await agents),
+                    (key, args) => this.text(key, args)));
             }
         });
     }

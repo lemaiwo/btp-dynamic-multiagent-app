@@ -67,8 +67,8 @@ shared.create_mcp_server = _fake_create_mcp_server  # type: ignore[assignment]
 
 # Patch pydantic_ai.Agent so it accepts our fake model + fake toolsets
 # without touching a real LLM or MCP process. We keep the Agent.tool
-# decorator behaviour intact (the registry uses it) but stub .run and
-# .to_web so nothing external is needed.
+# decorator behaviour intact (the registry uses it) so nothing external is
+# needed.
 import pydantic_ai  # noqa: E402
 
 _orig_agent_init = pydantic_ai.Agent.__init__
@@ -83,24 +83,6 @@ def _patched_init(self, model=None, **kwargs):  # type: ignore[no-untyped-def]
 _patched_init._unpatched = _orig_agent_init  # type: ignore[attr-defined]
 pydantic_ai.Agent.__init__ = _patched_init  # type: ignore[method-assign]
 
-
-def _fake_to_web(self, *args, **kwargs):  # type: ignore[no-untyped-def]
-    async def app(scope, receive, send):
-        if scope["type"] != "http":
-            return
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [(b"content-type", b"text/plain")],
-            }
-        )
-        await send({"type": "http.response.body", "body": b"fake-chat"})
-
-    return app
-
-
-pydantic_ai.Agent.to_web = _fake_to_web  # type: ignore[method-assign]
 
 # Now we can safely import the real app
 from httpx import ASGITransport, AsyncClient  # noqa: E402
@@ -169,25 +151,40 @@ async def run_tests() -> None:
         check("status 200", r.status_code == 200, f"got {r.status_code}")
         check("body {status: ok}", r.json() == {"status": "ok"})
 
-        # --- Root serves the chat mount --------------------------------------
-        print("\n== / chat mount ==")
+        # --- Root serves the web chat page ---------------------------------
+        print("\n== / web chat ==")
         r = await client.get("/", follow_redirects=False)
-        check("root serves chat", r.status_code == 200 and r.text == "fake-chat",
+        check("root serves the web chat", r.status_code == 200 and 'id="app"' in r.text,
               f"got {r.status_code} {r.text[:50]}")
 
-        # --- Chat mount -----------------------------------------------------
+        # --- /chat redirects to the root ------------------------------------
         print("\n== /chat ==")
-        r = await client.get("/chat/", follow_redirects=True)
-        check(
-            "chat mount responds",
-            r.status_code == 200 and r.text == "fake-chat",
-            f"got {r.status_code} {r.text[:50]}",
-        )
+        r = await client.get("/chat/", follow_redirects=False)
+        check("/chat/ redirects to /",
+              r.status_code == 307 and r.headers.get("location") == "/",
+              f"got {r.status_code} {r.headers.get('location')}")
+        r = await client.get("/chat", follow_redirects=True)
+        check("/chat ends on the web chat", r.status_code == 200 and 'id="app"' in r.text,
+              f"got {r.status_code} {r.text[:50]}")
 
-        # --- Admin UI -------------------------------------------------------
+        # --- Nothing is mounted at the root: an unknown path is a 404 --------
+        print("\n== unknown paths ==")
+        r = await client.get("/api/configure", follow_redirects=False)
+        check("the classic chat's API is gone", r.status_code == 404,
+              f"got {r.status_code} {r.text[:50]}")
+        r = await client.get("/chat/api/me/", follow_redirects=False)
+        check("a trailing slash is not redirected", r.status_code == 404,
+              f"got {r.status_code} {r.headers.get('location')}")
+
+        # --- Admin page routes (the admin is the SAPUI5 app) ----------------
         print("\n== GET /admin ==")
-        r = await client.get("/admin")
-        check("admin ui html", r.status_code == 200 and "Agent Administration" in r.text)
+        r = await client.get("/admin", follow_redirects=False)
+        check("admin redirects to /admin/",
+              r.status_code == 307 and r.headers.get("location") == "/admin/",
+              f"got {r.status_code} {r.headers.get('location')}")
+        r = await client.get("/admin/", follow_redirects=False)
+        check("admin hint page", r.status_code == 200 and "<script" not in r.text,
+              f"got {r.status_code}")
 
         # --- List seeded agents --------------------------------------------
         print("\n== GET /admin/api/agents (seeded) ==")
@@ -560,9 +557,9 @@ async def run_tests() -> None:
         )
 
         # --- UI round-trip: all six exposure fields must survive a
-        # load-then-save cycle using the exact payload shape
-        # templates/admin.html's saveAgent() builds from editAgent()'s
-        # loaded values. AgentPayload has defaults and PUT is whole-object
+        # load-then-save cycle using the payload shape an admin client builds
+        # from the agent it loaded (as the UI5 admin does). AgentPayload has
+        # defaults and PUT is whole-object
         # semantics, so if the form ever omits one of these six fields,
         # saving *any* agent through the UI silently resets it (expose_api
         # -> False, expose_chat -> True, api_slug/run_as_principal/
@@ -1114,19 +1111,15 @@ async def run_tests() -> None:
         # offer it. Without this the field is unusable by construction.
         print("\n== whoami ==")
         r = await client.get("/admin/api/whoami")
-        # Note: an unmatched /admin/api/* path falls through to the chat app
-        # mounted at "/", which answers 200 with HTML — so assert on the body
-        # type, not just the status, or a missing route looks like a pass.
+        # Assert on the body type, not just the status: a JSON body proves the
+        # route itself answered.
         body = r.json() if r.headers.get("content-type", "").startswith("application/json") else None
         check("whoami returns JSON", body is not None, r.text[:120])
         check("whoami exposes principal", isinstance(body, dict) and "principal" in body, r.text[:120])
         check("whoami exposes a display label", isinstance(body, dict) and "label" in body, r.text[:120])
 
         # --- Config (public base URL for OAuth sign-in links) ---------------
-        # Same body-type guard as whoami above: an unmatched /admin/api/*
-        # path falls through to the chat app mounted at "/", which answers
-        # 200 with HTML, so asserting on status alone would pass against a
-        # route that doesn't exist.
+        # Same body-type guard as whoami above.
         r = await client.get("/admin/api/config")
         body = r.json() if r.headers.get("content-type", "").startswith("application/json") else None
         check("config returns JSON", body is not None, r.text[:120])

@@ -57,7 +57,7 @@ shared.create_mcp_server = lambda name, base_url: _FakeMCP(name, base_url)  # ty
 shared.create_mcp_server._unpatched = _real_create_mcp_server  # type: ignore[attr-defined]
 
 # Patch pydantic_ai.Agent so its __init__ accepts the fake model and toolsets
-# and .run / .to_web don't hit any external service.
+# and .run doesn't hit any external service.
 import pydantic_ai  # noqa: E402
 
 _orig_init = pydantic_ai.Agent.__init__
@@ -92,23 +92,6 @@ async def _fake_run(self, prompt, message_history=None, **kwargs):  # noqa: ARG0
 
 
 pydantic_ai.Agent.run = _fake_run  # type: ignore[method-assign]
-
-
-def _fake_to_web(self, *args, **kwargs):  # noqa: ARG001
-    async def app(scope, receive, send):
-        if scope["type"] != "http":
-            return
-        await send({
-            "type": "http.response.start",
-            "status": 200,
-            "headers": [(b"content-type", b"text/plain")],
-        })
-        await send({"type": "http.response.body", "body": b"fake-chat"})
-    return app
-
-
-pydantic_ai.Agent.to_web = _fake_to_web  # type: ignore[method-assign]
-
 
 import httpx  # noqa: E402
 from httpx import ASGITransport  # noqa: E402

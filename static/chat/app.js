@@ -59,7 +59,6 @@ root.innerHTML = `
           <svg class="moon" viewBox="0 0 24 24" width="20" height="20" aria-hidden="true"><path d="M20 14.5A8 8 0 019.5 4a8 8 0 1010.5 10.5z"/></svg>
         </button>
         <div class="menu theme-menu" id="theme-menu" role="menu" aria-label="Theme" hidden></div>
-        <a class="classic" href="/">Classic chat</a>
       </div>
     </header>
     <div class="banner" id="banner" role="alert" hidden>
@@ -896,7 +895,7 @@ function reflectUsage(usage) {
   usageChip.hidden = false;
 }
 
-// ---------- sign-in links (same-origin /oauth/login only), as the classic chat ----------
+// ---------- sign-in links (same-origin /oauth/login only) ----------
 function signinUrl(a) {
   let u;
   try { u = new URL(a.href, location.href); } catch { return null; }

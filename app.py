@@ -1,10 +1,10 @@
 """SAP BTP Management — Dynamic Multi-Agent Application.
 
 Combines:
-- A FastAPI admin UI (XSUAA-secured) for CRUD on agent configurations,
+- A FastAPI admin API (XSUAA-secured) for CRUD on agent configurations,
   import/export, and registry reload.
-- A pydantic-ai chat web UI, served from a dynamic wrapper that is
-  refreshed whenever the agent registry is reloaded.
+- The web chat (agents/webchat) at the root path, on the agent registry
+  that an admin reload rebuilds.
 - JWT-forwarding middleware that binds the incoming user token to a
   contextvar, so MCP servers receive the user's identity on each call.
 
@@ -62,7 +62,6 @@ from agents.auth import (  # noqa: E402
     public_base_url,
     token_header,
 )
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.connectors import confirm_outcomes as connector_outcomes  # noqa: E402
 from agents.connectors import confirmations as connector_confirmations  # noqa: E402
 from agents.connectors.confirm_routes import router as connector_confirm_router  # noqa: E402
@@ -459,7 +458,6 @@ async def lifespan(app: FastAPI):
 
     await model_providers.refresh()
     await registry.reload()
-    dynamic_chat_app.refresh()
     # The agent register: never raises itself, but an unexpected error must
     # not keep the app from starting.
     try:
@@ -565,8 +563,8 @@ async def lifespan(app: FastAPI):
 #
 # This is a pure-ASGI middleware (not Starlette's BaseHTTPMiddleware) because
 # BaseHTTPMiddleware runs the endpoint in a separate task whose context is
-# captured at call_next() time — for streaming responses (as pydantic-ai's
-# chat uses) the middleware's `finally` can reset the contextvar before the
+# captured at call_next() time — for streaming responses (as the web chat's
+# SSE turns use) the middleware's `finally` can reset the contextvar before the
 # body has finished streaming, making the bound JWT invisible to downstream
 # MCP calls made during streaming.
 # ---------------------------------------------------------------------------
@@ -625,7 +623,7 @@ class JWTBindingMiddleware:
         method = scope.get("method", "GET")
         # /.well-known/agent-card.json is anonymously readable (Joule
         # and other A2A clients fetch it before authenticating). Admin,
-        # A2A JSON-RPC and the chat UI still require a forwarded JWT.
+        # A2A JSON-RPC and the web chat still require a forwarded JWT.
         is_public = (
             path == "/healthz"
             or path.startswith("/.well-known/")
@@ -782,25 +780,25 @@ async def _send_json(send, status_code: int, body: dict) -> None:
 # ---------------------------------------------------------------------------
 # FastAPI app assembly
 # ---------------------------------------------------------------------------
-app = FastAPI(title="SAP BTP Multi-Agent", lifespan=lifespan)
+# No slash redirects: nothing is mounted at the root, so Starlette would
+# answer `/x/` for a route `/x` with an ABSOLUTE redirect built from the Host
+# header (behind the approuter, the backend's own host). A path with a slash
+# the route does not have is a 404 instead.
+app = FastAPI(title="SAP BTP Multi-Agent", lifespan=lifespan, redirect_slashes=False)
 app.add_middleware(JWTBindingMiddleware)
 app.include_router(admin_router)
 # A2A (Agent-to-Agent) protocol — exposes the orchestrator to SAP Joule
-# and other A2A-capable clients. Must be included before the catch-all
-# chat mount so /.well-known/agent-card.json and /a2a resolve here.
+# and other A2A-capable clients (/.well-known/agent-card.json, /a2a).
 app.include_router(a2a_router)
-# OAuth2 per-user authorization callback (auth_mode="oauth2"). Registered
-# before the chat mount so /oauth/callback resolves here.
+# OAuth2 per-user authorization callback (auth_mode="oauth2"): /oauth/callback.
 app.include_router(oauth_router)
-# Scheduler-facing run endpoint (POST /api/agents/{slug}/run). Registered
-# before the chat mount so it resolves here rather than falling through to
-# the catch-all.
+# Scheduler-facing run endpoint (POST /api/agents/{slug}/run).
 app.include_router(runs_router)
 # Invoke API (POST /api/invoke/{slug}, GET /api/invoke/runs/{id}), `invoke`
-# scope; before the chat mount for the same reason.
+# scope.
 app.include_router(invoke_router)
-# Web chat (GET /chat and /chat/api/...), any signed-in user; before the
-# chat mount, which would otherwise answer every path.
+# Web chat (the page at GET /, GET /chat redirecting there, and
+# /chat/api/...), any signed-in user.
 app.include_router(webchat_page_router)
 app.include_router(webchat_router)
 app.include_router(webchat_my_router)
@@ -808,15 +806,15 @@ app.include_router(webchat_channel_router)
 # The confirmation cards of the connector library (agents/connectors).
 app.include_router(connector_confirm_router)
 # The inbox (GET /inbox and /inbox/api/...), approver or admin scope and a
-# signed-in user; before the chat mount.
+# signed-in user.
 app.include_router(inbox_page_router)
 app.include_router(inbox_router)
-# ABAP IDE API (/ide/api/...), developer scope; before the chat mount.
+# ABAP IDE API (/ide/api/...), developer scope.
 # The two routers share no path, so their order does not matter.
 app.include_router(ide_review_router)
 app.include_router(ide_router)
 # The MCP server for Joule Work (/mcp/agents and its RFC 9728 metadata under
-# /.well-known/), `joule` scope and a signed-in user; before the chat mount.
+# /.well-known/), `joule` scope and a signed-in user.
 joule_mcp.install(app)
 # Its OAuth authorization-server facade (agents/joule_oauth.py): anonymous.
 joule_oauth.install(app)
@@ -832,17 +830,11 @@ async def healthz() -> dict[str, str]:
     return {"status": "ok"}
 
 
-# Serve branding assets (logo, favicon) referenced by templates/chat.html.
+# Static assets: the web chat's scripts and styles (templates/webchat.html)
+# and the brand icon.
 _STATIC_DIR = Path(__file__).resolve().parent / "static"
 if _STATIC_DIR.is_dir():
     app.mount("/static", StaticFiles(directory=str(_STATIC_DIR)), name="static")
-
-
-# Mount the dynamic chat UI at /. The pydantic-ai chat UI uses absolute
-# paths for its API (e.g. /api/configure), so it must be served from the
-# root. Admin routes are registered above with prefix /admin and take
-# precedence over the chat mount.
-app.mount("/", dynamic_chat_app)
 
 
 if __name__ == "__main__":
@@ -850,7 +842,7 @@ if __name__ == "__main__":
 
     host, port = serve_address()
     print(f"Starting SAP BTP Management app on http://{host}:{port}")
-    print(f"  Chat:  http://{host}:{port}/")
-    print(f"  Web chat: http://{host}:{port}/chat")
-    print(f"  Admin: http://{host}:{port}/admin")
+    print(f"  Web chat: http://{host}:{port}/")
+    print(f"  Admin: /admin behind the approuter; locally `npm start` in ui5-admin/"
+          f" (its API: http://{host}:{port}/admin/api)")
     uvicorn.run(app, host=host, port=port)

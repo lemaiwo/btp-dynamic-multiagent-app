@@ -53,7 +53,7 @@ SharePoint upload PUTs).
 Start (from the repo root)::
 
     .venv/Scripts/python tests/e2e/connectors_stream_server.py
-    # -> http://127.0.0.1:7934/chat ; admin API /admin/api/connectors
+    # -> http://127.0.0.1:7934/ ; admin API /admin/api/connectors
 
 Every start deletes and recreates the SQLite file (``E2E_CONNECTORS_DB``,
 default ``<temp dir>/btp-agent-e2e-connectors.db``); a clean shutdown
@@ -666,7 +666,7 @@ def control_app(graph: FakeGraph, idp: FakeIdp) -> Starlette:
         who = request.path_params["who"]
         if who not in USERS:
             return JSONResponse({"error": "dev or basic"}, status_code=404)
-        answer = RedirectResponse("/chat", status_code=302)
+        answer = RedirectResponse("/", status_code=302)
         answer.set_cookie("e2e_user", who, path="/", samesite="lax")
         return answer
 
@@ -750,7 +750,7 @@ def main() -> None:
 
     app.router.lifespan_context = lifespan
     port = PORT  # fixed: the fake sign-in and PUBLIC_BASE_URL name it
-    print(f"pid {os.getpid()}: connectors e2e backend on http://{HOST}:{port}/chat "
+    print(f"pid {os.getpid()}: connectors e2e backend on http://{HOST}:{port}/ "
           f"(db {DB_FILE})", flush=True)
     try:
         uvicorn.run(E2EApp(app, graph, idp), host=HOST, port=port, log_level="info")

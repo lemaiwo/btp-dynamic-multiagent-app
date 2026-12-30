@@ -1,4 +1,5 @@
-"""HTTP routes of the web chat: ``GET /chat`` and ``/chat/api/...``.
+"""HTTP routes of the web chat: the page at ``GET /`` (``GET /chat`` redirects
+there) and ``/chat/api/...``.
 
 Every route is behind ``require_user`` and owner-scoped by the caller's
 principal (``store.caller``): a conversation or file of another user is a
@@ -21,7 +22,7 @@ from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
-from fastapi.responses import HTMLResponse, JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 from fastapi.templating import Jinja2Templates
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -78,9 +79,19 @@ class ConversationIn(BaseModel):
     access: Literal["basic", "advanced"] | None = None
 
 
-@page_router.get("/chat", response_class=HTMLResponse, dependencies=[Depends(require_user)])
+@page_router.get("/", response_class=HTMLResponse, dependencies=[Depends(require_user)])
 async def chat_page(request: Request) -> HTMLResponse:
     return templates.TemplateResponse(request, "webchat.html")
+
+
+@page_router.get("/chat", include_in_schema=False, dependencies=[Depends(require_user)])
+@page_router.get("/chat/", include_in_schema=False, dependencies=[Depends(require_user)])
+async def old_chat_page() -> RedirectResponse:
+    """The page's old address: bookmarks and invite links of earlier
+    versions. The Location is relative and fixed, so nothing of the request
+    is carried over or echoed; the browser keeps the ``#/...`` fragment
+    across the redirect, so ``/chat#/join/<token>`` still joins."""
+    return RedirectResponse("/", status_code=307)
 
 
 def _not_found() -> HTTPException:

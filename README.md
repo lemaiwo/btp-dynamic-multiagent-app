@@ -21,17 +21,19 @@ and admin UI are both protected by XSUAA.
 ```
 User  -->  Approuter (XSUAA)  -->  FastAPI app
                                        |
-                                       +-- /      --> stock pydantic-ai chat UI
-                                       +-- /chat  --> web chat (agents/webchat) --> Dynamic Orchestrator Agent
+                                       +-- /      --> web chat (agents/webchat) --> Dynamic Orchestrator Agent
                                        |                |
                                        |                +-- Specialist A --> MCP server A
                                        |                +-- Specialist B --> MCP server B
                                        |                +-- ...
                                        |
-                                       +-- /admin --> Agent CRUD + reload/restart
+                                       +-- /admin/api --> Agent CRUD + reload/restart
                                                        (scope: admin)
                                                        |
                                                        +-- PostgreSQL (config)
+
+User  -->  Approuter (XSUAA)  -->  HTML5 Application Repository
+                                       +-- /admin/ (and /ui5admin/) --> SAPUI5 admin (ui5-admin/), scope: admin
 ```
 
 - **Dynamic registry**: Agent configs live in PostgreSQL. On startup and
@@ -41,7 +43,8 @@ User  -->  Approuter (XSUAA)  -->  FastAPI app
   backend. A middleware binds the token to a contextvar which the MCP
   httpx client auth reads for every outgoing call — the MCP server sees
   the caller's own identity.
-- **XSUAA-secured admin**: The `/admin` routes require the
+- **XSUAA-secured admin**: The `/admin` routes (the SAPUI5 admin at
+  `/admin/` and its API at `/admin/api`) require the
   `$XSAPPNAME.admin` scope (role collection *Agent Administrator*, see
   `xs-security.json`).
 - **Import / export**: Full configuration can be dumped as JSON and
@@ -101,22 +104,32 @@ python app.py
 
 Open:
 
-- **Chat (stock pydantic-ai UI):** <http://127.0.0.1:7932/>
-- **Web chat (conversations, uploads, Word/PDF/Excel output):** <http://127.0.0.1:7932/chat>
-- **Admin:** <http://127.0.0.1:7932/admin>
+- **Web chat (conversations, uploads, Word/PDF/Excel output):** <http://127.0.0.1:7932/>
+  (`/chat` redirects there)
+- **Admin API:** <http://127.0.0.1:7932/admin/api> (<http://127.0.0.1:7932/admin>
+  redirects to `/admin/`, a hint page: `app.py` serves no admin UI)
 - **Health check:** <http://127.0.0.1:7932/healthz>
 
-### UI5 admin (preview)
+### Admin (SAPUI5)
 
-A SAPUI5 rebuild of the admin UI is available at `/ui5admin`. It is **not** a
-replacement yet — `/admin` remains the supported admin interface. See
-`docs/UI5_ADMIN.md` (local, not in repo) and `ui5-admin/` in the tree below.
+The admin UI is the SAPUI5 app in `ui5-admin/`. Behind the approuter it is
+served at `/admin/` (and, for old bookmarks, at `/ui5admin/`). Locally, with
+`app.py` running:
+
+```bash
+cd ui5-admin
+npm ci
+npm start      # ui5 serve on http://localhost:8080/index.html; /backend is
+               # proxied to http://127.0.0.1:7932/admin/api
+```
+
+See `docs/UI5_ADMIN.md` (local, not in repo) and `ui5-admin/` in the tree below.
 
 On first startup the database is empty, so the app imports
 [`agents.seed.json`](./agents.seed.json) which contains the Cloud Foundry,
 BTP platform, and audit log agents from the previous hard-coded setup.
-You can also re-import this file at any time via the admin UI's
-**Import config** button.
+You can also re-import this file at any time via the admin's
+**Settings → Import and export**.
 
 > **Local auth:** XSUAA validation is skipped when no `VCAP_SERVICES`
 > binding is present, so everyone is treated as an admin. Do not
@@ -133,30 +146,29 @@ You can also re-import this file at any time via the admin UI's
 
 ### 4. First steps in the UI
 
-1. Open <http://127.0.0.1:7932/admin>.
-2. You should see the seeded agent(s).
-3. Click **+ New agent**, fill in name / description / instructions /
+1. Open the admin (locally <http://localhost:8080/index.html> from
+   `npm start` in `ui5-admin/`, see above).
+2. You should see the seeded agent(s) under **Agents**.
+3. Click **New agent**, fill in name / description / instructions /
    MCP URL, save.
-4. Optionally define reusable **skills** in the Skills panel (name,
-   description, content) and attach them to agents from the agent's
-   edit dialog. Attached skills are listed in the specialist's system
+4. Optionally define reusable **skills** under **Skills** (name,
+   description, content) and attach them to agents on the agent's
+   page. Attached skills are listed in the specialist's system
    prompt and the full content is loaded on demand through a
    `load_skill` tool, so large instructions don't inflate every request.
-5. Click **Reload agents** — the orchestrator is rebuilt in place and
-   the new specialist is available in the chat without restarting.
-   **Saving an agent, skill or workflow never rebuilds anything on its
-   own**: after every edit that should reach the chat or the next
-   scheduled run (a changed instruction, a toolset's send switch, a new
-   peer) press **Reload** (in the UI5 admin: Settings → Reload, or
-   `POST /admin/api/reload`).
-6. Use **Export config** to download a JSON snapshot, or **Import
-   config** to load a saved configuration (merge or replace). Skills
-   are included in exports and imported before agents.
+5. Saving an agent or a skill (and the orchestrator instructions)
+   rebuilds the orchestrator in place, so the new specialist is
+   available in the chat without restarting; the admin says when that
+   rebuild failed. **Settings → Reload** (or `POST /admin/api/reload`)
+   rebuilds it by hand, e.g. after `scripts/import_bundle.py`.
+6. Use **Settings → Import and export** to download a JSON snapshot or
+   to load a saved configuration (pasted or read from a `.json` file;
+   merge or replace). Skills are included in exports and imported
+   before agents.
 
 #### Deep agents
 
-The agent form has a collapsible **Deep agent** section (UI5 admin: the
-*Deep agent* panel). Enabling it gives that specialist the
+The agent page has a **Deep agent** panel. Enabling it gives that specialist the
 [deepagents](https://github.com/langchain-ai/deepagents)-style working
 method on top of its MCP servers, built-ins, skills and peers, each part
 switchable on its own:
@@ -186,7 +198,7 @@ a bundle without the key keeps whatever is stored, like `peers` and
 None of the suites needs an external service: the Python ones boot the
 real FastAPI app over an ASGI transport with SAP AI Core and MCP stubbed,
 and store state in throwaway SQLite files. `.github/workflows/ci.yml`
-runs everything below except the Playwright scripts.
+runs everything below except the Playwright end-to-end run.
 
 ```bash
 # Python unit + API tests: registry, auth, OAuth2, connectors (Gmail,
@@ -195,14 +207,10 @@ runs everything below except the Playwright scripts.
 pip install pytest pytest-asyncio
 pytest
 
-# Admin template contract test for templates/admin.html (HTML structure,
-# `node --check` on the inline JS, every fetch() replayed against the app).
-python tests/test_admin_ui.py
-
-# Run-report rendering + DOMPurify sanitising, on jsdom (root package.json).
+# Web chat front end on jsdom (root package.json). `npm test` at the root
+# runs this and then the UI5 admin's tests.
 npm ci
-node tests/test_report_render.mjs
-node tests/test_report_sanitize.mjs
+node tests/test_webchat_ui.mjs
 
 # UI5 admin: TypeScript check, then QUnit units + OPA5 journeys in
 # headless Chrome via karma (ui5-admin/karma.conf.js).
@@ -212,14 +220,6 @@ npm --prefix ui5-admin test
 # UI5 admin end-to-end against a real backend on an isolated database
 # (Playwright; see ui5-admin/playwright.config.ts).
 npm --prefix ui5-admin run test:e2e
-
-# Chat UI scripts (progress panel, heartbeat, OAuth auto-continue). Not in
-# CI: templates/chat.html loads the pydantic-ai chat bundle from
-# cdn.jsdelivr.net, so they need a browser with CDN access and a running
-# local server.
-python tests/test_chat_progress_ui.py
-python tests/test_chat_heartbeat_ui.py
-python tests/test_chat_oauth_autocontinue_ui.py
 ```
 
 `ruff check` (`ruff.toml`: E, F, I at 100 columns) is advisory for now;
@@ -258,8 +258,8 @@ This creates/binds:
 
 After deploy, assign the **Agent Administrator** role collection to your
 user in the BTP cockpit (chat-only users get **Agent User**; the Joule
-technical user gets **Agent A2A Client**), then open `/admin` on the
-approuter URL.
+technical user gets **Agent A2A Client**), then open `/admin/` (the SAPUI5
+admin) on the approuter URL; the web chat is at `/`.
 
 > **`xs-security.json` redirect URIs are landscape pins.** The
 > `oauth2-configuration.redirect-uris` list names the CF domains this app
@@ -271,7 +271,7 @@ approuter URL.
 
 ### Optional: CF API restart
 
-The admin UI exposes a **Restart app** button that performs an in-memory
+The admin's Settings page has a **Restart** button that performs an in-memory
 reload of the orchestrator and, if configured, also triggers a real CF
 app restart via the CF API. To enable the CF API restart, bind a
 user-provided service called `cf-api` with credentials
@@ -531,7 +531,7 @@ line) and `Not checked` (columns and why). Text cells are never formulas.
 │   ├── lookback.py             # shared look-back window parser
 │   ├── registry.py             # Dynamic orchestrator builder, peers, reload
 │   ├── deep.py                 # Deep agents: plan, per-run scratchpad, ephemeral sub-agents
-│   ├── chat_app.py             # Dynamic ASGI wrapper around Agent.to_web()
+│   ├── webchat/                # The web chat at / (routes under /chat/api)
 │   ├── admin.py                # FastAPI /admin router (agent/skill/workflow CRUD, reload, import/export)
 │   ├── api_runs.py             # Scheduler entry points: POST /api/agents|workflows/{slug}/run
 │   ├── job_runner.py           # Scheduled single-agent runs + reports
@@ -539,16 +539,16 @@ line) and `Not checked` (columns and why). Text cells are never formulas.
 │   ├── a2a.py                  # A2A server for SAP Joule (agent card + JSON-RPC)
 │   └── cf_api.py               # CF API restart helper
 ├── templates/
-│   ├── admin.html              # Admin UI (vanilla JS), served at /admin
-│   └── chat.html               # Chat UI shell around the pydantic-ai chat bundle
-├── ui5-admin/                  # SAPUI5 (TypeScript) admin, served at /ui5admin
+│   └── webchat.html            # The web chat page, served at /
+├── static/                     # Web chat front end (chat/), vendored libraries, brand icon
+├── ui5-admin/                  # SAPUI5 (TypeScript) admin, served at /admin/ (and /ui5admin/)
 │   ├── webapp/                 # Component, views, controllers, model/, service/
 │   ├── webapp/test/            # QUnit units + OPA5 journeys (karma)
 │   └── e2e/                    # Playwright end-to-end tests
 ├── approuter/                  # XSUAA-protected approuter (xs-app.json routes)
 ├── scripts/                    # Operator scripts: AI Core setup, model deployment, probes, sap_session.py
-├── tests/                      # pytest suites, admin template test, jsdom report tests, chat UI scripts
-├── .github/workflows/ci.yml    # CI: pytest, template test, jsdom tests, UI5 tsc + karma
+├── tests/                      # pytest suites, the web chat's jsdom tests
+├── .github/workflows/ci.yml    # CI: pytest, web chat jsdom tests, UI5 tsc + karma
 ├── agents.seed.json            # Initial agents to import on first startup
 ├── mta.yaml                    # MTA deployment descriptor (+ .mtaext per landscape, gitignored)
 ├── xs-security.json            # XSUAA scopes, role templates, role collections
@@ -603,7 +603,7 @@ service-key creation, and how to register the agent in Joule.
 
 ## Dashboards
 
-In the web chat (`/chat`), an agent can draw a dashboard in an answer (KPI
+In the web chat (`/`), an agent can draw a dashboard in an answer (KPI
 tiles, tables and charts). **Save as dashboard** in the viewer keeps it: you
 name it, pick the agent that refreshes it and the refresh request (prefilled
 with the question that produced it), and choose whether it refreshes only when

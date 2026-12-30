@@ -6,9 +6,9 @@ specialist reached by delegation, a deep sub-agent and any task started
 inside a run see the values of the code that started them (asyncio copies
 the context when a task is created).
 
-Both context managers are synchronous on purpose: the classic chat and A2A
-wrap the ``asyncio.create_task`` call that starts a run with them, and the
-task must be created while the values are bound.
+Both context managers are synchronous on purpose: A2A wraps the
+``asyncio.create_task`` call that starts a run with them, and the task must
+be created while the values are bound.
 """
 from __future__ import annotations
 

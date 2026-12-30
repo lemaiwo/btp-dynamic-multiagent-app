@@ -156,7 +156,10 @@ export async function runChannelSections({ check, eq, dom }) {
       && eq(C.parseChannelHash('#join=AbC_-9'), { view: 'join', token: 'AbC_-9' })
       && C.parseChannelHash('#/c/1') === null && C.parseChannelHash('') === null && C.channelHash('a b') === '#/ch/a%20b');
     check('absoluteInviteUrl: the server\'s relative link made pasteable',
-      C.absoluteInviteUrl('/chat#join=tok', 'https://app.example.org') === 'https://app.example.org/chat#join=tok'
+      C.absoluteInviteUrl('/#/join/tok', 'https://app.example.org') === 'https://app.example.org/#/join/tok'
+      && C.absoluteInviteUrl('/#join=tok', 'https://app.example.org') === 'https://app.example.org/#join=tok'
+      && C.absoluteInviteUrl('https://ar.example.org/#/join/t', 'https://other') === 'https://ar.example.org/#/join/t'
+      // a link of an earlier version (the page was at /chat, which now redirects to /)
       && C.absoluteInviteUrl('https://ar.example.org/chat#/join/t', 'https://other') === 'https://ar.example.org/chat#/join/t'
       && C.absoluteInviteUrl('', 'https://x') === '');
     check('validateChannelName: 1..120 characters on one line',
@@ -543,14 +546,14 @@ export async function runChannelSections({ check, eq, dom }) {
     check('remove agent: DELETE .../agents/{name}', calls.some((c) => c.method === 'DELETE' && c.path === '/channels/c1/agents/sap-orders'));
     // the invite link
     check('no link yet: the fixed text, Create invite link', p$('.ch-invite-state').textContent === C.TEXTS.inviteNone && p$('.ch-invite-reset').textContent === 'Create invite link');
-    routes['POST /channels/c1/invite'] = { body: { url: '/chat#/join/tok123' } };
+    routes['POST /channels/c1/invite'] = { body: { url: '/#/join/tok123' } };
     p$('.ch-invite-reset').click();
     await tick();
-    check('create: the link shown once with Copy, Reset and Revoke', p$('.ch-invite-url').value === `${dom.window.location.origin}/chat#/join/tok123`
+    check('create: the link shown once with Copy, Reset and Revoke', p$('.ch-invite-url').value === `${dom.window.location.origin}/#/join/tok123`
       && p$('.ch-invite-reset').textContent === 'Reset link' && !!p$('.ch-invite-revoke'));
     p$('.ch-invite-copy').click();
     await tick();
-    check('Copy puts the link on the clipboard', calls.some((c) => c.method === 'CLIP' && c.path === `${dom.window.location.origin}/chat#/join/tok123`) && notes.some(([t]) => t === C.TEXTS.copied));
+    check('Copy puts the link on the clipboard', calls.some((c) => c.method === 'CLIP' && c.path === `${dom.window.location.origin}/#/join/tok123`) && notes.some(([t]) => t === C.TEXTS.copied));
     routes['DELETE /channels/c1/invite'] = { status: 204, body: null };
     p$('.ch-invite-revoke').click();
     await tick();

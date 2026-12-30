@@ -27,8 +27,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   default. The models are the schema on all three
 - **MCP**: Streamable HTTP with JWT forwarding (`JWTForwardAuth` in
   `agents/shared.py`) reading `agents.auth.current_jwt` per request
-- **Framework**: FastAPI app combining admin router + mounted
-  pydantic-ai chat (`DynamicChatApp` rebuilds on reload)
+- **Framework**: FastAPI app (`redirect_slashes=False`) combining the admin
+  API, the web chat at `/` and the other routers; nothing is mounted at the
+  root, so an unknown path is 404. The admin UI is the SAPUI5 app
+  `ui5-admin/`, served by the approuter at `/admin/` (and `/ui5admin/`)
 - **Auth**: Approuter forwards JWT; `agents/auth.py` validates against
   XSUAA JWKS; `require_admin` dependency enforces `$XSAPPNAME.admin` scope
 
@@ -560,8 +562,9 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `agent-app` and `arc1-local` in `aud` by client mappers: a `clientScopes`
     block in the realm file makes Keycloak skip its built-in scopes (email,
     profile, roles). `web/Caddyfile` (a web server between the proxy and the app) serves
-    the built UI5 apps at `/ui5admin/` and `/ui5ide/` (`build-ui5.sh`) with
-    the approuter's backend routes, SAPUI5 from the CDN.
+    the built UI5 apps at `/admin/` (and `/ui5admin/`) and `/ui5ide/`
+    (`build-ui5.sh`) with the approuter's backend routes, SAPUI5 from the CDN;
+    the web chat is at `/`.
 - `agents/errors.py` — `describe_exception` / `mask_text` /
   `exception_class`: the one way exception text leaves the log (to the
   model, a tool card, a `job_runs` / `workflow_runs` row). It keeps the
@@ -580,8 +583,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   (`RequestValidationError`) on every route of the FastAPI app: 422 with
   `detail[]` of `loc`/`msg`/`type` only, never `input`/`ctx`/`url`
   (`install_validation_handler`, re-exported by `agents.ide.routes`, called
-  by `app.py`). Not involved: the mounted chat sub-application (its own
-  handlers, never raises this error), routes that read the body themselves
+  by `app.py`). Not involved: routes that read the body themselves
   (A2A; the session-cookie route answers 400) and routes that validate in
   the handler and answer a string `detail` (OData catalogue, workflow
   gate). `msg` is replaced by fixed text for pydantic types that embed the
@@ -1736,8 +1738,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     the file is stored the call always answers it: over the 60,000 cap the
     previews are emptied (`preview_omitted: true`), and if it still does not
     fit only the counts (`row_count`, `truncated`, `column_count`). Refusals
-    of its own: `no_chat` (no web chat run bound: a scheduled run, A2A, the
-    classic chat), `export_too_large` (over 100 columns, before or after the read, a read over the LOB
+    of its own: `no_chat` (no web chat run bound: a scheduled run, A2A),
+    `export_too_large` (over 100 columns, before or after the read, a read over the LOB
     or the row-character budget, or the store's `too_large`; nothing is
     stored; hint `select fewer columns or rows`, `EXPORT_HINT`),
     `export_failed` (a store error other than `too_large` is one WARNING
@@ -1792,9 +1794,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     only in its own form (`system` a system slug, `check` a check name, `top`
     / `offset` a real integer, else left out; arguments that are not an
     object with a string `sql`, or for `export_result` without `sql`, are
-    shown as the length of the whole), for the run activity, the web chat's
-    tool card and the classic
-    chat's tool card (`agents/chat_app.py`). Known limit: the web chat's
+    shown as the length of the whole), for the run activity and the web chat's
+    tool card. Known limit: the web chat's
     stored history (`chat_messages.model_json`, the next turn's
     `message_history`, kept for `CHAT_RETENTION_DAYS`) holds the real
     tool-call arguments, SQL included, and, in a conversation that runs an
@@ -2337,14 +2338,14 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     moved (lock, compare, write in one transaction); without it (absent or
     `null`) the `PUT` replaces unconditionally, as API clients and scripts
     may, and each such save is one WARNING line naming the service and the
-    caller's principal, never the body (both UIs always send it); a `PUT`
+    caller's principal, never the body (the UI5 admin always sends it); a `PUT`
     is a whole replace, so one without `kind` resets it to `odata` (the
     stricter direction: a UI that edits a generic service must send it);
     `DELETE` answers 409 while
     any agent, enabled or not, attaches the service. After the commit, a
     `PUT` or `DELETE` of a service that is in use (an agent row attaches it,
-    or the running build still holds a copy of it) rebuilds the registry and
-    the chat app (`reload_after_catalogue_change`), so an edit that closes
+    or the running build still holds a copy of it) rebuilds the registry
+    (`reload_after_catalogue_change`), so an edit that closes
     something does not wait for a manual reload; a service nobody uses
     triggers none. The `PUT` answer carries `reloaded` and `reload_failed`,
     the 204 of a `DELETE` the headers `X-OData-Reloaded` and
@@ -3055,8 +3056,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (a consumer that raises or is cancelled records nothing), with the register on or off
     (`get_model`'s fallback to the unwrapped model collects nothing). Bound at the job
     runner (`execute_run`), the invoke run, each workflow agent step, the web chat
-    turn and (2.68.0) a saved dashboard's refresh; **not** at the classic chat, A2A
-    and the IDE, which have no ledger.
+    turn and (2.68.0) a saved dashboard's refresh; **not** at A2A and the IDE, which
+    have no ledger.
   - **The ledger** (`model_usage`, rows per model with input, output, cache-read tokens
     and requests; the table is in `agents/db.py`): the run's outcome is committed FIRST,
     then the rows are written in a transaction of their own that never raises (a failing
@@ -3225,7 +3226,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     returns it** (the real model is at `.wrapped`; the per-name cache holds the wrapped
     object; a failure to import or build the wrapper falls back to the unwrapped model with
     one WARNING per process, class only). Every model request, from every entry point (web
-    chat, classic chat, A2A, jobs, invoke, workflows, IDE, delegation, deep sub-agents),
+    chat, A2A, jobs, invoke, workflows, IDE, delegation, deep sub-agents),
     queues one `logRequest` before and one `logResponse` after, with one `correlationId`,
     `agent` (omitted when blank), `runId`, the model, the resource group (AI Core models
     only) and the use case;
@@ -3523,8 +3524,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   the one reading of the gate, storage and the build: `event_types` (Ariba's
   `eventTypeName`) and `event_statuses` (Ariba's `status`), each optional, a
   list of 1 to 10 distinct strings of 1 to 60 characters, one line, NFC,
-  without a comma (both admin UIs edit a pin list as one comma-separated
-  field; the UI5 admin's `validateAribaPins` refuses it too), edge whitespace
+  without a comma (the UI5 admin edits a pin list as one comma-separated
+  field; its `validateAribaPins` refuses it too), edge whitespace
   or a control or format character, stored exactly as checked; a refusal names the field and the position, never a value; both
   keys on any other server are a 422; a bad pin in a stored row is a
   `ValueError` at build. A match is exact (no case folding); a type or status
@@ -4021,7 +4022,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     SHA-256 is listed in `seed_history.json` (every text ever shipped, per
     name) is replaced (conditional UPDATE, nothing else on the row changes),
     any other text is an admin edit and is reported as `skipped_edited`;
-    the registry and chat app are reloaded when something changed. A reload
+    the registry is reloaded when something changed. A reload
     that fails after the rows were committed is logged and answered as the
     normal result with `reload_failed: true` (default `false`), not a 500. After
     editing `seed.ide.json` run `scripts/ide_seed_history.py` (a test fails
@@ -4135,12 +4136,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   run already marked read is shown as read. The table and the two indexes
   are HANA schema generation 2. The tests are in
   `tests/test_notifications.py`
-- `agents/chat_app.py` — `DynamicChatApp` ASGI wrapper that forwards to
-  the current `Agent.to_web()` and is rebuilt on reload
-- `agents/webchat/` — the **web chat** at `GET /chat` (`templates/webchat.html`
-  + `static/chat/`), a Claude-style client next to the stock chat, which stays
-  at `/` (the stock app's catch-all `/{id}` used to answer `/chat` too; the new
-  route is registered before the mount and wins). Router prefix `/chat/api`,
+- `agents/webchat/` — the **web chat** at `GET /` (`templates/webchat.html`
+  + `static/chat/`), the app's only chat (`require_user`). `GET /chat` and
+  `GET /chat/` answer a 307 with the fixed relative `Location` `/` (nothing
+  of the query carried over; the browser keeps the `#/...` fragment, so an
+  old `/chat#/join/<token>` link still joins). Router prefix `/chat/api`,
   every route `require_user`, owner-scoped by `current_principal` (`local-dev`
   without XSUAA): a conversation or file of another user is 404. Tables
   `chat_conversations`, `chat_messages` (one row per user and assistant turn:
@@ -4167,8 +4167,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     (`BinaryContent` for PNG/JPEG/PDF, a delimited `<attachment>` block for
     extracted text, the user text last), `registry.orchestrator.run(...,
     toolsets=[docgen], event_stream_handler=..., model=<picked or None>,
-    usage_limits=run_usage_limits())` in its own task with the progress sink of
-    `chat_app.py` reproduced (`delegate_*` cards suppressed, specialists' tools
+    usage_limits=run_usage_limits())` in its own task with its own progress sink
+    (`delegate_*` cards suppressed, specialists' tools
     as `spec:` cards, the orchestrator's own tools as `own:` cards, heartbeat
     "Working…" after 1.5 s), finalize through `describe_exception`; ghost
     `running` conversations are reset at startup, live turns cancelled at
@@ -4232,7 +4232,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     change to the specialists' handlers), `delegation_start` with `prompt`
     and `parent`, `delegation_end` with `ok`, `output`, `usage`,
     `duration_ms`; all keyword arguments with defaults, so
-    `agents/run_activity.py` and `agents/chat_app.py` are unchanged.
+    `agents/run_activity.py` needs none of them.
     `tests/test_delegation_usage.py`. **Cost**: a turn's per-model counts go to the
     ledger (`source` `chat`, `ref_id` the assistant message id, `parent_id` the
     conversation id) by `finish_turn`, after the turn is stored; the context view's
@@ -4532,8 +4532,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     the owner (`MAX_PEOPLE`, 422 `A channel has at most 50 people`), or by the
     invite link. **The invite link**: `POST .../invite` (owner) makes a token of
     32 random bytes (`secrets.token_urlsafe(32)`, `INVITE_BYTES`) and answers
-    `{url}` = `<public base>/chat#/join/<token>` (`auth.public_base_url`;
-    relative without it) ONCE: only its SHA-256 is stored, a reset replaces the
+    `{url}` = `<public base>/#/join/<token>` (`INVITE_PATH`,
+    `auth.public_base_url`; relative without it; a link of the older form
+    `/chat#/join/<token>` still joins through the `/chat` redirect) ONCE:
+    only its SHA-256 is stored, a reset replaces the
     row (the old link stops working), `DELETE .../invite` revokes it; the detail
     says only `invite: {active}`. The token is in the fragment, so it reaches no
     server or approuter log; the web chat posts it to `POST
@@ -4854,7 +4856,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     kind `chat` (a regular web chat conversation and a routine's run; the
     channel runner builds its own `TurnInput` and never has it); the user's
     switch (`memory_enabled`: on unless switched off); and a scope from
-    `scope_of`. Never in team channels, the classic chat, A2A, jobs,
+    `scope_of`. Never in team channels, A2A, jobs,
     workflows, the invoke API, Joule or the IDE (none of them runs a web chat
     turn). A failure to read the switch or the notes at turn start is logged
     by class and the turn runs without memory. **Only the answering agent**
@@ -5035,7 +5037,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     advanced, as `require_developer` admits everyone locally).
     `AgentConfig.tier` (`basic` default | `advanced`; `AgentPayload.tier`
     lax: absent keeps the stored value; in list/detail, export, import,
-    `scripts/import_bundle.py`, the seed loop; both admin UIs have a Tier
+    `scripts/import_bundle.py`, the seed loop; the UI5 admin has a Tier
     field) marks the developer agents (ABAP on ARC-1, UI5/Fiori, CAP deep
     agents). `effective_tier()` = `current_access` (a contextvar the web chat
     binds from the conversation's `access` column for the run) else the tier
@@ -5044,7 +5046,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     in a basic run (peer tools are not gated; the "only ONE specialist" rule
     is not applied when that one is advanced), and the orchestrator
     instructions list advanced specialists under "Developer specialists
-    (advanced access only)". The classic chat, A2A and the IDE are gated by
+    (advanced access only)". A2A and the IDE are gated by
     the claims; jobs, workflows and invoke run named agents and are not. Web
     chat: `/me` answers `developer`, `access_default`, `tiers`; `GET
     /catalog?access=advanced` lists advanced admin agents only for a
@@ -5930,7 +5932,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `TurnInput.connectors` is set by `run.prepare_turn` only for a conversation of
     kind `chat` that is interactive, so a routine's run, a team channel's turn,
     an admin agent run straight (it gets `INACTIVE`, no tools and no outcomes
-    block), the classic chat, A2A, jobs, workflows, the invoke API, Joule and the
+    block), A2A, jobs, workflows, the invoke API, Joule and the
     IDE never have connectors). The entries are the caller's enablement rows,
     narrowed by the personal agent's `connectors_json`, in slug order, at most
     10; an `advanced` entry is skipped silently in a basic conversation. An
@@ -6300,7 +6302,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `test_connectors_config.py`, `_signin.py`, `_store_signin.py`, `_turn.py`,
     `_admin_routes.py`), `tests/test_hana_hdi.py` (generation 22), the
     conftest HANA statement compile check, the UI5 admin's `npm test` (1211 of
-    1211 at the last run), the classic admin's `tests/test_admin_ui.py`, and the
+    1211 at the last run), and the
     real-backend run for a browser: `tests/e2e/connectors_stream_server.py`
     (TEST-ONLY, never imported by `agents/` or `app.py`, left out of the MTA
     archive; `tests/test_connectors_stream_server.py` checks both and proves its
@@ -6453,9 +6455,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   ES modules, no build step, nothing from a CDN (`static/vendor/`: marked,
   DOMPurify, mermaid, highlight.js 11.12.0 with two GitHub themes). The brand
   icon is our own `static/agent-icon.svg` (sidebar, empty state, the favicon
-  of this page and of `templates/chat.html`, which also swaps the stock
-  chat's header logo for it): the SAP logo must not be used anywhere in the
-  app. `api.js`
+  of this page): the SAP logo must not be used anywhere in the
+  app. The page is served at `/` (`/chat` redirects there); its routes are
+  `#/...` hashes and its assets absolute `/static/...` paths, so neither
+  depends on the page's path. `api.js`
   (every call with `X-Requested-With`, a hand-written SSE parser over the
   `fetch` POST body, 401 → "Session expired" banner), `state.js` (parts
   reducer), `render/*` (sidebar grouped Today/Yesterday/Previous 7 days/Older,
@@ -6465,7 +6468,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   each answer and a conversation token total in the header, file cards, image
   thumbnails), `composer.js` (Enter sends,
   attach / drag-and-drop / paste, chips, Stop), `theme.js`. Same-origin
-  `/oauth/login` popup handling as `templates/chat.html`. Tests:
+  `/oauth/login` popup handling for an MCP sign-in. Tests:
   `node tests/test_webchat_ui.mjs` (jsdom); `tests/e2e/webchat_fake_server.py`
   serves the page on a scripted backend for browser work. `routines.js` (pure:
   local time and weekday to the API's UTC schedule and back, the wording, the
@@ -6835,11 +6838,11 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   - **Logged.** INFO lines for a run that waits, a decision, an expiry, the
     rejections finished and the startup sweep's count; WARNINGs name the
     approval or run id and the exception class. Never the text, the note or
-    the title. The approval text is model and SAP output: both admin UIs show
-    it as text, never as HTML.
+    the title. The approval text is model and SAP output: the UI5 admin and
+    the inbox show it as text, never as HTML.
   - **Unchanged without the step.** A workflow with no approval step runs
     exactly as before (the summary of a finished run is byte for byte the old
-    one, pinned by a test). Both UIs word the new statuses.
+    one, pinned by a test). The UI5 admin words the new statuses.
   - **Accepted limits.** One app instance is assumed, as for every runner (the
     per-run settle lock, the continuation slots and the task set are in
     memory). A later run of the workflow may overlap a continuation on the
@@ -6861,8 +6864,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     `tests/test_workflow_approval_decider_name.py` (2.63.0: `display_name`, the
     column, the claims, expiry, the routes),
     `tests/test_hana_hdi.py` (generation 16), the conftest HANA statement
-    compile check, and for the UIs `tests/test_admin_ui.py` and `ui5-admin`'s
-    `npm test`. **Unit-tested only: never run on a landscape; the opt-in
+    compile check, and for the UI `ui5-admin`'s `npm test`. **Unit-tested only: never run on a landscape; the opt-in
     Postgres and HANA suites and the HDI deploy of generation 16 were not
     run.**
 - `agents/inbox_routes.py` + the `input` step (`agents/step_input.py`) + the
@@ -6974,7 +6976,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     step that ran, its one output; resumed after its last step, what the
     waiting step handed on, so an approval there passes its one received source
     through.) A declined input has the effect of a rejected approval. **The
-    three UIs differ on a typed answer**: the inbox and the classic admin TRIM
+    two UIs differ on a typed answer**: the inbox TRIMS
     it before checking and sending it, the UI5 admin sends it as typed and
     refuses edge whitespace (`answerProblem`, `inputAnswerEdge`), as the
     server does.
@@ -7077,9 +7079,21 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   negative indexes, a digit key into a list) moved unchanged to
   `agents/json_paths.py` in 2.68.0 and is re-exported here, so the workflows
   read paths as before. Mirrored in the UI by
-  `ui5-admin/webapp/model/stepKinds.ts` and the step editors in both admins
+  `ui5-admin/webapp/model/stepKinds.ts` and the UI5 admin's step editors
 - `agents/admin.py` — FastAPI `/admin` router: agent + skill + workflow CRUD,
-  reload, restart, import/export, seed-on-startup. It includes the OData
+  reload, restart, import/export, seed-on-startup. It serves no admin UI:
+  `GET /admin` is a 307 to the fixed relative `Location` `/admin/` (nothing
+  of the query carried over) and `GET /admin/` a fixed HTML hint page (no
+  script, `Cache-Control: no-store`, nothing of the request echoed) saying
+  that the admin is the SAPUI5 app, served by the approuter at `/admin/`
+  (and `/ui5admin/`), and locally by `npm start` in `ui5-admin/`; both
+  behind `require_admin`, not in the schema (`tests/test_admin_page_routes.py`).
+  The admin UI itself is `ui5-admin/`. The admin payload (`AgentPayload`)
+  treats an ABSENT `expose_invoke` / `result_schema` / `invoke_limits` key
+  as "keep what is stored" (`invoke_kwargs`, by `model_fields_set`), so a
+  client that does not know them cannot wipe them, and an explicit `false`
+  / `null` switches off or clears: a client that edits them must always
+  send all three. It includes the OData
   catalogue router (`agents/odata/admin_routes.py`) and the InA router
   (`agents/ina/admin_routes.py`). Export carries `odata_services` and
   `ina_queries` (the latter imported right after the former, with the same
@@ -7094,7 +7108,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   error); `scripts/import_bundle.py` writes agent by agent, skips a refused
   one with a `FAIL agent <name>: <rule>` line and exits 1; it runs outside
   the app and cannot reload it, so a running app needs Reload (or a
-  restart) after it. The HTTP import reloads the registry and the chat app
+  restart) after it. The HTTP import reloads the registry
   at most once after the commit (answer keys `reloaded`, `reload_failed`, as
   for the catalogue routes): when it created, changed or removed a
   catalogue service or InA query that is in use, and otherwise whenever it
@@ -7104,7 +7118,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   definition from the database when it starts and takes only its agents
   from the build (`tests/test_agent_save_reload.py`).
   **Every successful agent create, update and delete** (`POST`, `PUT`,
-  `DELETE /admin/api/agents...`) reloads the registry and the chat app the
+  `DELETE /admin/api/agents...`) reloads the registry the
   same way, once, after the commit (`_reload_after_agent_change`, through
   `reload_running_agents`): a run takes its specialist, and so its pins,
   from the running build, so a new or renamed agent is runnable at once (the
@@ -7168,8 +7182,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   several alike); the manager can run once, so `joule_mcp.running()` makes a new
   one for each run of the lifespan (`app.py`, around the `yield`, so it ends before
   the shutdown drains). `joule_mcp.install(app)` adds the two exact routes
-  `/mcp/agents` and `/mcp/agents/` (a mount would redirect the bare path) before
-  the chat app's catch-all. **The handlers are registered directly** in
+  `/mcp/agents` and `/mcp/agents/` (a mount would redirect the bare path).
+  **The handlers are registered directly** in
   `server.request_handlers` (`ListToolsRequest`, `CallToolRequest`) and not
   through the SDK's `list_tools` / `call_tool` decorators: those answer an
   exception or a schema violation with its text (the input included) and share
@@ -7323,7 +7337,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `/.well-known/agent-card.json`, JSON-RPC at `/a2a` (`message/send`,
   `message/stream`, `tasks/get`, `tasks/cancel`). Used by SAP Joule. The
   anonymous card publishes every enabled agent's name and description plus
-  `documentationUrl: <base>/admin` (Joule reads the skills list; an opt-in
+  `documentationUrl: <base>/admin` (behind the approuter that address leads to
+  the UI5 admin at `/admin/`; Joule reads the skills list; an opt-in
   per agent would be a design change). A failed run answers the exception
   class and a fixed sentence, never its text. Each run is its own asyncio
   task by task id: `tasks/cancel` cancels it, and a `message/stream` whose
@@ -7477,176 +7492,37 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `type`, else the types of its `enum` values; empty when it says neither), for
   the layout's binding checks. `tests/test_json_schema_subset.py`
 - `agents/cf_api.py` — CF v3 API restart helper (optional, password grant)
-- `templates/admin.html` — Admin UI (single-page, vanilla JS); an "Available to
-  Joule" checkbox (`agent-expose-joule`, with a hint that it needs an API slug and
-  that answers leave the app to SAP Joule), always sent as `expose_joule`, and a
-  "Joule" tag on the list row; a "Safe for channels" checkbox
-  (`agent-channel-safe`, with the hint `agent-channel-safe-hint`: it answers in
-  team channels without asking first and covers the agents it delegates to),
-  always sent as the boolean `channel_safe` (a loaded agent without the key is
-  off), and a "Safe for channels" tag (`channel-safe-tag`) on the list row; a
-  "Memory in the web chat" checkbox (`agent-chat-memory`, ticked by default,
-  with the hint `agent-chat-memory-hint`: per-user notes between web chat
-  conversations, each user sees and deletes their own), always sent as the
-  boolean `chat_memory` (`setChatMemoryField` / `readChatMemoryField`; a loaded
-  agent without the key is on), and a "No memory" tag (`chat-memory-off-tag`)
-  on the list row of an agent whose `chat_memory` is `false`; since 2.66.0 the
-  "Tools usable by personal agents" checkbox and its hint are gone (`saveAgent()`
-  and the dirty snapshot no longer carry `share_tools`): a fixed note says chat
-  users get tools through Connectors (UI5 admin), `p#agent-offered-as` lists
-  "Offered as connector: a, b" / "none" from `offered_as` (`textContent`), and
-  the list tag reads "Connector" (for the derived `share_tools`); there is no
-  Connectors area in the classic admin; the fan-out step of a workflow has "Max new items per run" (blank = no cap, else a whole number 1 to 500, refused before the save with a toast, as is text the number input cannot parse (`validity.badInput`); sent as `config: {max_new_items: n}`, and `config` left out when blank); attaches
-  catalogue services to an agent (checkbox list and Allow writes), the
-  catalogue itself is edited only in `ui5-admin/`. An agent save or delete
-  reads the outcome (`reloaded` / `reload_failed`, the `X-OData-*` headers
-  of a delete): "Saved and active." / "Deleted and active.", a warning toast
-  "Saved, but not active yet: click "Reload agents"." for a failed reload,
-  the old "Click "Reload agents" to activate." when the answer says neither
-  (`changeToast`, `reloadState`, `reloadOutcomeOfHeaders`); the skill save
-  and delete and the orchestrator save use the same helper, and the import
-  toast ends in "Active.", "Not active yet: click "Reload agents"." (a
-  warning) or "Reload to activate." (warnings from the server still make it
-  an error toast). Every other save on this page does not read the two
-  keys. It
-  offers `builtin:sharepoint` in destination mode only, with the views
-  edited as JSON and the three pins sent through `DESTINATION_EXACT_KEYS`
-  (as typed, never trimmed). Since 2.51.0 a SharePoint row also has "Upload
-  folder" (sent as typed, never trimmed, absent when blank) and an "Allow
-  upload" checkbox (enabled only with a folder, sent only as `true`); path and
-  views may both be blank when an upload folder is given ("SharePoint requires
-  at least one view" only when a path is given or no upload folder is), and a
-  stored entry round-trips unchanged. Since 2.56.0 a SharePoint row also has
-  "Documents folder" (sent as typed, blank = absent) and "Register (JSON)"
-  (edited as JSON like the views, the object sent as typed; the server judges
-  its fields), both editable only while "Allow upload" is ticked. An Ariba row has "Event types" and
-  "Event statuses", comma-separated (each item sent as typed apart from the
-  split on `,` and the blanks around it; blank = the key absent); the server
-  judges the pins. Fixed hint texts, no value in an error text. A server stored on an auth mode this page does
-  not offer for its toolset (`app_only`, for every built-in; such an entry
-  is made in `ui5-admin/`) keeps that mode: it gets an option of its own,
-  the loaded block is posted back as it was loaded (no secret: the server
-  keeps the stored one) while that mode stays selected, and the row carries
-  a fixed note saying where the server is edited; before, such an agent
-  could not be saved here. It offers `builtin:bitbucket` (destination mode):
-  workspace and target branch sent as typed, repositories as a
-  comma-separated field (blank = the key is absent), three checkboxes (Allow
-  commenting, Allow approving, which needs the first, and "Approve only when
-  all builds are successful", sent only as `false`); two such rows are
-  refused before the save. Workspace and branch are filled for a bitbucket
-  row only, and a URL edit that makes a jira row a bitbucket row or the
-  other way round unticks "Allow commenting" (one checkbox for
-  `builtin:jira` and `builtin:bitbucket`) and "Allow approving"; what the
-  URL passes through while it is typed (a half-typed name, another type)
-  unticks nothing. An approving agent that is
-  still exposed to chat is refused by the server (422, fixed text). It asks
-  no question when approving is switched on. It does not offer
-  `builtin:ina` (no hint or option names it): a STORED `builtin:ina` row on
-  `destination` keeps its block on the row (`dataset.keptIna`) and is posted
-  back exactly as loaded (`has_client_secret` left out), shown as a
-  "Queries: a, b" line (`textContent`, names are data) with the fixed note
-  "Edited in the UI5 admin (Analytical queries)" and no destination field;
-  a typed one, a row without the kept block or one whose mode changed is
-  refused before the save with the fixed `INA_REFUSAL`, and a kept row whose
-  URL is edited to another built-in is an ordinary row. The invoke API's settings
-  ("Expose to the invoke API", "Result schema (JSON)", the four attachment
-  limits) sit under the run-endpoint hint: a schema that is not JSON or not
-  an object and a count that is not a whole number are refused before the
-  save with a fixed text; all limits blank sends `invoke_limits: null`; an
-  untouched max-MB field sends the stored byte count back unchanged; the
-  list row shows an "Invoke" tag. A **Tier** select (Basic / Advanced, next to
-  "Available in chat", with a hint) is always sent as `tier`; an advanced
-  agent's row carries an "Advanced" tag; an agent loaded without `tier` is
-  shown and sent as basic (`agents/access.py`). list row shows an "Invoke" tag. The admin payload (`AgentPayload`) treats
-  an ABSENT `expose_invoke` / `result_schema` / `invoke_limits` key as "keep
-  what is stored" (`invoke_kwargs`, by `model_fields_set`), so an older
-  client cannot wipe them, and an explicit `false` / `null` switches off or
-  clears: a client that edits them must always send all three.
-  It offers `builtin:hana` (destination mode only, refused before the save
-  otherwise): a Systems text area with one `name destination` per line
-  (blank lines dropped, the names sent as typed for the server to judge, a
-  line without exactly two names refused by its line number, never its
-  text) and an "Allow SELECT" checkbox whose ticking asks first (Cancel
-  leaves it unticked; the question names no system); below it "Allow SELECT
-  on all schemas (read-only)" (`allow_select_all`), enabled only while Allow
-  SELECT is ticked (unticking that one unticks and disables it, a URL edit to
-  another toolset unticks both), with a fixed question of its own at the
-  tick and again at the save when the row lists a system its answer did not
-  cover, and sent only as `true` next to `allow_select: true`; two such rows
-  are refused before the save. The runs list, the workflow runs list, both run details
-  and the workflow step rows show the answer's `cost` as an estimate under the token
-  counts (`runCost`, `runCostText`, `runCostHtml`: `≈ € 0.04`, `< € 0.01` below a cent,
-  `(partly priced)` when `complete` is false, `no price for this model` in place of an
-  amount when `complete` is false and the amount 0; nothing for `null`); `tests/test_admin_ui.py`.
-  **Workflow approval steps** (2.58.0): the step editor offers the kind
-  `approval` (`STEP_KINDS`, with a hint) with a title input (no `maxlength`: a browser counts UTF-16 units) and
-  "expires after (hours)" (default 168); `approvalStepConfig` is the one
-  reading: the title is TRIMMED before it is sent (the server refuses edge
-  whitespace; the other pin fields on this page are sent as typed), 1 to 200
-  characters counted in code points (`Array.from(title).length`, as the server
-  counts), and the hours a whole number 1 to 720 (`validity.badInput`
-  refused), each refusal a fixed toast before the save. The config is sent as
-  exactly `{title, expires_after_hours}` with `agent_name` empty, and a row of
-  this kind is never the fan-out step; "not the first main-line step" is left
-  to the server's 422. The run detail has an "Approvals" section before the
-  items when the run has approvals: a table and, per waiting approval, a card
-  with the text (`GET /workflow-approvals/{id}`, read once per approval and
-  cached), a note textarea (maxlength 2000; since 2.61.0 no `maxlength`, see
-  below) and Approve and Reject buttons. The Decided column shows who decided
-  as "Name (user id)" when the answer carries a `decided_by_name`, the user id
-  alone otherwise (`deciderLabel`, 2.63.0; set as text).
-  Titles, item titles, principals and the text are set with `textContent`, so
-  model or SAP output is never markup; a typed note and its focus survive the
-  re-render of a polled run. A decision POSTs `{decision}` plus `note` only
-  when the note is not blank (sent as typed): 2xx is a toast and a reload; 409
-  shows the server's `detail` as an error toast and reloads; another failure
-  shows `Decision failed: <detail>` and enables the buttons again, no reload.
-  `showWorkflowRun` reports a `waiting` run as live while an approval has
-  `resume_status` `running` or none is waiting any more (only when the answer
-  carries `approvals`), so the detail keeps refreshing while a continuation
-  runs: the reload right after an approve can read `waiting` before the run is
-  settled (seen in the browser). New badges `status-waiting`,
-  `status-rejected`, `status-approved`, `status-expired`. Seen in a local
-  browser: a main-line approval, approve with a note and a 409; not seen: an
-  item-level approval (the jsdom harness "approval steps" in
-  `tests/test_admin_ui.py` renders one), and nothing on a landscape.
-  `tests/test_admin_ui.py` needs `PYTHONUTF8=1` on Windows.
-  **Workflow input steps** (2.61.0): the step editor offers the kind `input`
-  (with a hint) with a title input, a question textarea (no `maxlength` on
-  either) and "expires after (hours)" (default 168); `inputStepConfig` is the
-  one reading: title and question TRIMMED at the edges (inner line feeds and
-  tabs kept), title 1 to 200 and question 1 to 2,000 code points, the hours
-  through `waitingStepHours` (shared with `approvalStepConfig`, same texts), the
-  fixed toasts `Input step: a title of 1 to 200 characters is required`, `Input
-  step: a question of 1 to 2,000 characters is required` and `Input step:
-  expires after a whole number of hours from 1 to 720`; control and format
-  characters are left to the server's 422. Sent as exactly `{title, question,
-  expires_after_hours}` with `agent_name` empty, never the fan-out step. The
-  run detail's Approvals table has a Kind column (an item without `kind` is an
-  approval), and an input's status reads `answered` / `declined` for
-  `approved` / `rejected`. `loadApprovalTexts` caches `{text, question,
-  answer}` per id, with `readWhile` (the status the detail answered with),
-  and reads every waiting item and every answered input (the list carries no
-  `answer`); a decided item's read is kept, and a copy read while the item
-  waited is read again once the list says it no longer waits (decided
-  elsewhere, e.g. in the inbox), then kept. The note textarea of both card
-  kinds has no `maxlength` (a browser counts UTF-16 units): the note is
-  checked in code points before anything is sent, at most 2,000, toast `Note:
-  at most 2,000 characters`. A waiting input card shows the question,
-  then the rest of `text` after it (the whole text when it does not start
-  with the question), an Answer textarea, the optional note and Send answer
-  / Decline; the answer is trimmed and checked before anything is sent (1 to
-  20,000 code points, toast `Answer: 1 to 20,000 characters are required`),
-  the POST is `{decision: "answer", answer}` or `{decision: "reject"}` plus
-  `note` only when not blank, toasts `Answer sent.` / `Declined.`, 409 and
-  other failures as for approvals; typed answers, notes and their focus
-  survive a re-render. An answered input shows its answer as text. Everything
-  with `textContent`; approval cards unchanged. The jsdom harness "input
-  steps" in `tests/test_admin_ui.py`; not run in a browser or against
-  `app.py`.
-- `ui5-admin/` — SAPUI5 (TypeScript) rebuild of the admin UI (the workflow detail's fan-out step has an "Max new items per run" input, `stepMaxNewItems`: blank = no cap, 1 to 500 checked by `validators.ts`, sent as the step's `config`), deployed to the
-  BTP HTML5 Application Repository and served at `/ui5admin`. Runs **alongside**
-  `templates/admin.html`, which is still the supported admin at `/admin`. All HTTP goes through `webapp/service/AdminService.ts`, which sends
+- `ui5-admin/` — the admin UI, SAPUI5 (TypeScript), app id `comagentadmin`
+  (the workflow detail's fan-out step has an "Max new items per run" input, `stepMaxNewItems`: blank = no cap, 1 to 500 checked by `validators.ts`, sent as the step's `config`), deployed to the
+  BTP HTML5 Application Repository and served by the approuter at `/admin/`
+  and, for old bookmarks, at `/ui5admin/` (the same app; its paths are
+  relative, `backend/...` and `resources/...`, so it runs under either
+  prefix); locally `npm start` (`ui5 serve --config ui5-local.yaml`, which
+  proxies `/backend` to `http://127.0.0.1:7932/admin/api`). It is the only
+  admin UI: the backend's `/admin/` is a hint page (`agents/admin.py`).
+  **Closed in 2.69.0** (each with QUnit and OPA tests on the fake backend):
+  Settings "LLM model" shows a stored model that is not on offer as
+  "`<name>` (custom)" and keeps it selected (`model/llmModel.ts`,
+  `forceSelection` off: before, `sap.m.Select` selected the first model on
+  offer and wrote it back into the bound model, so opening Settings and
+  pressing Save switched the active model), with a line "Active: X ·
+  default: Y" under it; the MCP server dialog shows, for auth mode `oauth2`
+  without DCR, the redirect URI to register (the config's public base URL,
+  else the page's origin, plus `/oauth/callback`; for a NEW agent always the
+  page's origin) with a Copy button (`controller/agent/endpointHints.ts`);
+  the agent's Job settings show a live hint naming `POST
+  /api/agents/<slug>/run` under the API slug; the Skills list has a "Used
+  by" column and the skill page a "Used by" line, read from the agents
+  list's `skills` (exact names; the server has no where-used route for
+  skills; `model/skillUsage.ts`); the import dialog reads a chosen `.json`
+  file of at most 5 MB (`MAX_IMPORT_FILE_BYTES`, the UI's own limit: the
+  server has none) into its text area, sending nothing until Import
+  (`model/importFile.ts`); the header has a "Chat" button to the web chat at
+  `<origin>/` (`model/chatLink.ts`), hidden with the header inside a host
+  shell. The DOMPurify option set of the run report renderer
+  (`webapp/service/ReportRenderer.ts`) is pinned only by
+  `test/unit/ReportRenderer.qunit.ts` (whether it pins the same FORBID lists
+  the removed node test did was not checked). All HTTP goes through `webapp/service/AdminService.ts`, which sends
   `X-Requested-With: XMLHttpRequest` on every call, GET included (so the
   approuter answers an expired session with 401 and the notification poll
   stops, instead of a redirect `fetch` cannot follow); see
@@ -8065,7 +7941,7 @@ SAP AI Core's Generative AI Hub is the LLM provider.
     note read-only. The approvals table and the dialog word a decided input
     item's status as Answered (`approved`) / Declined (`rejected`)
     (`statusTextKey`, i18n `approvalStatusAnswered` / `approvalStatusDeclined`),
-    as the inbox and the classic admin do; approval items, and waiting or
+    as the inbox does; approval items, and waiting or
     expired input items, read as before. In the process flow an input node reads "✎" with "a person
     answers" (`INPUT_GLYPH`, `INPUT_STATE_TEXT`). The admin route answers no
     separate `question`, so the dialog shows `text` (question first). Tests:
@@ -8738,7 +8614,71 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `dashboard` stay in the month total of the cost page (it does not list them by
   source). Not run on a landscape and never with a real model; the opt-in
   Postgres and HANA suites and the HDI deploy of generation 23 were not run (the
-  HANA statement compile check ran)
+  HANA statement compile check ran);
+  2.69.0 removes the classic admin page and the classic chat and puts the web chat
+  and the SAPUI5 admin in their place. Removed: `templates/admin.html` with its
+  jsdom harness `tests/test_admin_ui.py` and the report tests
+  `tests/test_report_render.mjs` and `tests/test_report_sanitize.mjs` (the DOMPurify
+  forbid list of the run report is now pinned only by the UI5 admin's
+  `ReportRenderer.qunit.ts`; CI's two classic-admin steps are one step "Web chat UI
+  tests (jsdom)", and the root `package.json` `test` script runs `node
+  tests/test_webchat_ui.mjs` and the UI5 admin's tests); the classic chat
+  `agents/chat_app.py` (`DynamicChatApp`) and `templates/chat.html` with its
+  hand-run Playwright scripts and their server, its tool card, run id and nexus
+  entry driver tests; and the `web` extra of pydantic-ai in `requirements.txt`.
+  Moved: the web chat is served at `/`; `GET /chat` and `/chat/` answer a 307 to
+  `/` (nothing of the query carried over), new invite links are `<public
+  base>/#/join/<token>` and an old `/chat#/join/<token>` link still joins through
+  the redirect; `/chat/api` does not move. The UI5 admin (`comagentadmin`) is
+  served at `/admin/` through six approuter routes that replace the one
+  `^/admin(/.*)?$` route at the same place (in the file's order `/admin/api/...`,
+  `/admin/resources/...`, `/admin/backend/...`, `/admin` (no slash, with or
+  without a query), `/admin/` and `/admin/...`;
+  `tests/test_admin_approuter_routes.py`), `/ui5admin/` unchanged;
+  the backend answers `GET /admin` with a 307 to `/admin/` and `GET /admin/` with a
+  fixed hint page (`tests/test_admin_page_routes.py`), the admin API under
+  `/admin/api` unchanged; the local Docker stack (`deploy/local/web/Caddyfile`,
+  `compose.yaml`, `test/e2e.mjs`, `build-ui5.sh`, `deploy/local/README.md`) serves
+  the admin at `/admin/` and the chat at `/` too. Behaviour changes:
+  `FastAPI(redirect_slashes=False)` and nothing mounted at the root, so an unknown
+  path (`/api/chat`, `/api/configure`, `/favicon.ico`, ...) and a trailing-slash
+  variant of a route (`/chat/api/me/`) are 404, where the classic chat's catch-all
+  answered every unknown path with its page; the models are no longer all built at
+  startup and at each reload (`DynamicChatApp.refresh()` did), so a broken
+  non-default model shows at its first use; `/admin?x=1` (no slash, with a query)
+  used to fall to the approuter's catch-all route (scope `user`) and now needs the
+  `admin` scope and reaches the backend's redirect; `CHAT_HEARTBEAT_TICK_SECONDS`
+  is read by nothing now. Six gaps of the UI5 admin closed (see `ui5-admin/`): the
+  LLM model select keeps a stored model that is not on offer (before, opening
+  Settings and pressing Save switched to the first model on offer: `sap.m.Select`
+  with `forceSelection` wrote its first item back into the bound model), the OAuth
+  redirect URI with Copy in the MCP server dialog, the scheduler route hint under
+  the API slug, "Used by" for skills, import from a `.json` file of at most 5 MB,
+  and a "Chat" button in the header. No new resource, scope, role, role
+  collection, environment variable, table or column (HANA schema generation
+  unchanged, still 23). Rollback: nothing in the data changes; an older version
+  serves the classic pages again, with the single `/admin` route of its approuter
+  descriptor. Seen in a local browser only (2026-12-30): on the real `app.py` with a
+  scripted model (`tests/e2e/dashboards_stream_server.py`) the web chat at `/` with one
+  chat turn, `/chat` with an old invite link's fragment (it lands on `/` and the join is
+  attempted) and the `/admin/` hint page; and, through `ui5 serve` against that backend,
+  the UI5 admin's model select with AI Core unreadable, the redirect URI of a new
+  agent's server dialog (the backend's public base, not the page's origin), "Used by" on
+  the Skills list, the "Choose file…" button and the Chat button with its
+  unsaved-changes question on the connector page (the run-endpoint hint, the native file
+  dialog and the clipboard write were not looked at). Not verified: nothing of this
+  change ran behind a real approuter or on a landscape; the approuter routes are checked
+  by a first-match walk with Python `re`, not by the approuter's matcher; the HTML5
+  Application Repository serving `comagentadmin` at a second path prefix was not seen;
+  the local Docker stack was not run (Caddy is not installed on the build machine;
+  `test/e2e.mjs` was syntax-checked only); the UI5 admin's tests run on the fake backend
+  (`npm test` 1264 of 1264), and the Copy button's clipboard write and the native file
+  dialog are not driven by a test; `pip install -r requirements.txt` from scratch
+  without the `web` extra was not run locally (the first CI run does it). Known and
+  left: after a failed read of the public base URL the server dialog shows the page's
+  own origin as the redirect URI next to the error text; only the OData service,
+  analytical query and connector pages ask before leaving with unsaved changes, so the
+  Chat button, like the side navigation, leaves an agent, skill or workflow form at once
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -8957,7 +8897,19 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   invoke API as a technical caller (`tests/test_xs_security_invoke.py`). Its `redirect-uris` are
   landscape-wide wildcards (`https://*.cfapps.<region>.hana.ondemand.com/**`);
   a landscape should pin them to its approuter route(s) in the `.mtaext`
-- `approuter/xs-app.json` — `/admin` requires admin scope, `/a2a`
+- `approuter/xs-app.json` — six routes for the admin, first in the file
+  (2.69.0; every one `xsuaa` with exactly the `admin` scope and csrf off
+  except `resources`), in the file's order: `^/admin/api/(.*)$` -> the
+  backend's `/admin/api/$1`; `^/admin/resources/(.*)$` -> the `ui5`
+  destination's `/1.120.50/resources/$1` (no authentication);
+  `^/admin/backend/(.*)$` -> the backend's `/admin/api/$1`;
+  `^/admin(\\?.*)?$` (no slash) -> the backend's `/admin$1` (its 307 to
+  `/admin/`); `^/admin/(\\?.*)?$` -> `/comagentadmin/index.html` and
+  `^/admin/(.*)$` -> `/comagentadmin/$1` (`html5-apps-repo-rt`, the UI5
+  admin). The four `/ui5admin` routes serve the same app and are unchanged.
+  `tests/test_admin_approuter_routes.py` pins the admin and `/ui5admin`
+  routes whole, walks first matches with Python `re` (a stand-in for the
+  approuter's matcher) and pins `ui5-admin/xs-app.json`. `/a2a`
   requires `a2a` scope, `/ui5ide` and `/ide/api` require `developer`,
   `/api/invoke/...` requires `invoke` (server-to-server, `csrfProtection`
   off, placed before the catch-all; `tests/test_ide_csrf_config.py` pins
@@ -8982,8 +8934,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `cacheControl` as `/ui5ide`), every one but `resources` approver OR admin.
   2.62.0 removed 2.61.0's `^/static/(.*)$` route (user, approver or admin):
   only the vanilla inbox page loaded `/static/` for an approver-only user;
-  `/static/` is the catch-all's again (`user`; the web chat and the admin,
-  whose role template includes `user`). The approuter matches `source` against the URL WITH its query
+  `/static/` is the catch-all's again (`user`; the web chat loads it, the
+  UI5 admin does not). The approuter matches `source` against the URL WITH its query
   string, so a route that takes query parameters needs `(\\?.*)?` before `$` (and
   no `target`, which would drop the query; seen on a landscape 2026-12-10). The two IDE backend routes
   (`/ui5ide/backend/...` and `/ide/api/...`, also in `ui5-ide/xs-app.json`)
@@ -8995,14 +8947,15 @@ SAP AI Core's Generative AI Hub is the LLM provider.
    artifacts, a no-op when the container is current or holds a newer schema
    generation) →
    `seed_from_file_if_empty(SEED_FILE)` →
-   `registry.reload()` → `dynamic_chat_app.refresh()`
+   `registry.reload()` (models are built when a run first asks for them,
+   not at startup)
 2. Request: `JWTBindingMiddleware` extracts bearer token → sets
    `current_jwt` contextvar → downstream code (chat → orchestrator →
    specialist → MCP httpx client) inherits the token via contextvar
    propagation across asyncio tasks
 3. Admin reload: `POST /admin/api/reload` → `registry.reload()` rebuilds
-   orchestrator from DB → `dynamic_chat_app.refresh()` swaps the ASGI
-   inner app → next chat request gets the new agents
+   orchestrator from DB and swaps the build → the next run (web chat turn,
+   A2A call, job, workflow step) gets the new agents
 4. `POST /api/workflows/{slug}/run` is the second scheduler entry point
    alongside `POST /api/agents/{slug}/run`: both acknowledge within the BTP
    Job Scheduling Service's 15s synchronous budget and run in the background
@@ -9171,9 +9124,13 @@ SAP AI Core's Generative AI Hub is the LLM provider.
 pip install -r requirements.txt
 cp .env.example .env  # AICORE_* + (optional) DATABASE_URL
 python app.py         # listens on 127.0.0.1; HOST=0.0.0.0 to open it up
-# Chat:  http://127.0.0.1:7932/       (stock pydantic-ai UI)
-# Web chat: http://127.0.0.1:7932/chat  (agents/webchat; conversations, uploads, Word/PDF/Excel)
-# Admin: http://127.0.0.1:7932/admin  (no XSUAA locally → open access)
+# Web chat: http://127.0.0.1:7932/  (agents/webchat; conversations, uploads, Word/PDF/Excel;
+#           /chat redirects there)
+# Admin API: http://127.0.0.1:7932/admin/api  (no XSUAA locally → open access);
+#        http://127.0.0.1:7932/admin redirects to /admin/, a hint page: app.py
+#        serves no admin UI. Run the SAPUI5 admin instead (its /backend is
+#        proxied to http://127.0.0.1:7932/admin/api):
+cd ui5-admin && npm ci && npm start   # ui5 serve on http://localhost:8080/index.html
 # Inbox: http://127.0.0.1:7932/inbox redirects to /ui5inbox/, which app.py does
 #        not serve: run the SAPUI5 app instead (its /backend is proxied to app.py)
 cd ui5-inbox && npm ci && npm start   # ui5 serve on http://localhost:8080/index.html
@@ -9185,11 +9142,13 @@ needs `HANA_HDI_USER` / `HANA_HDI_PASSWORD` as well (see `agents/db.py`).
 ## Dependencies
 All pinned in `requirements.txt` to the versions the suites last ran on;
 bump a pin, rerun the suites, then deploy.
-- `pydantic-ai[mcp,web,openai,bedrock]`, `sap-ai-sdk-gen[all]`, `mcp`,
+- `pydantic-ai[mcp,openai,bedrock]` (no `web` extra since 2.69.0: it
+  served the removed classic chat UI), `sap-ai-sdk-gen[all]`, `mcp`,
   `httpx`, `uvicorn`, `python-dotenv` (pip warns that the `pydantic-ai`
   meta package declares none of those extras; the imports work because it
   pulls them in anyway)
-- `fastapi`, `jinja2`, `python-multipart` — admin UI
+- `fastapi`, `jinja2`, `python-multipart` — the API, the web chat page
+  (`templates/webchat.html`) and multipart uploads
 - `builtin:odata` adds no dependency: `$metadata` is parsed with the standard
   library's expat
 - `reportlab` — the web chat's `create_pdf_document` (`agents/webchat/docgen.py`);
@@ -9222,10 +9181,10 @@ bump a pin, rerun the suites, then deploy.
   (`ruff.toml`, advisory in CI). Script-style suites patch
   `create_mcp_server` and `Agent.__init__` at import; `tests/conftest.py`'s
   `real_agents_and_mcp` fixture restores the real ones for tests that build
-  real agents. `tests/test_admin_ui.py` (the classic admin in jsdom) is
-  script-style: run it as
-  `NODE_PATH=$(npm root) .venv/bin/python tests/test_admin_ui.py`; pytest
-  collects nothing from it. After a pydantic-ai bump rerun the deferred-tool
+  real agents. The web chat's front end is tested in jsdom with
+  `node tests/test_webchat_ui.mjs` (CI step "Web chat UI tests (jsdom)"; the
+  root `package.json` `test` script runs it and then `npm --prefix ui5-admin
+  test`). After a pydantic-ai bump rerun the deferred-tool
   spike with
   `IDE_SPIKE_ALL=1 .venv/bin/python -m pytest tests/test_ide_deferred_spike.py`
 - Real-stream e2e backend (test-only, never imported by `agents/` or

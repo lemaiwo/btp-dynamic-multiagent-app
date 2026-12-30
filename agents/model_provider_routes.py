@@ -50,16 +50,14 @@ async def save_provider(provider: str, request: Request) -> dict[str, Any]:
         raise HTTPException(status_code=422, detail=str(exc)) from None
 
     # The models on offer changed: the registry (its orchestrator and every
-    # specialist hold a model) and the chats' model lists must follow.
+    # specialist hold a model) and the web chat's model list must follow.
     reloaded, reload_failed = False, False
     try:
-        from agents.chat_app import dynamic_chat_app
         from agents.registry import registry
         from agents.webchat import run as webchat_run
 
         webchat_run.catalog._names = None  # noqa: SLF001 - drop its 60 s cache
         await registry.reload()
-        dynamic_chat_app.refresh()
         reloaded = True
     except Exception as exc:  # noqa: BLE001 - the save itself is committed
         reload_failed = True

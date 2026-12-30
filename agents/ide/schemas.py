@@ -555,7 +555,7 @@ class SeedRefreshOut(BaseModel):
     updated: list[str]
     skipped_edited: list[str]
     added: list[str]
-    # The rows were saved but rebuilding the registry/chat app failed; the
+    # The rows were saved but rebuilding the registry failed; the
     # next reload or restart uses them.
     reload_failed: bool = False
 

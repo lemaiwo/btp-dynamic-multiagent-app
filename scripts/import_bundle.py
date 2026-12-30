@@ -9,7 +9,7 @@ prints a secret. Two modes:
 
     python scripts/import_bundle.py <bundle> --out filled.json
         Write the same bundle with secrets filled in and import nothing. Use it
-        to feed /admin -> Import on a landscape this machine cannot reach
+        to feed the admin's Import (POST /admin/api/import) on a landscape this machine cannot reach
         directly, then delete the file.
 
 Agents are written one by one, each in its own commit, through the storage

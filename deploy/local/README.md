@@ -30,7 +30,7 @@ cd deploy/local
 ./stack.sh up
 ```
 
-- Chat: <http://localhost:4180/chat> · classic chat: <http://localhost:4180/> · admin: <http://localhost:4180/admin>
+- Chat: <http://localhost:4180/> · admin: <http://localhost:4180/admin/> (also at `/ui5admin/`; the admin is the UI5 app, built by `./build-ui5.sh`, see below)
 - Sign in as `developer` (roles user, developer, admin) or `basic` (role user); the passwords are in `secrets/logins.txt`.
 - Keycloak console: <http://localhost:8180> (user `admin`, password in `secrets/stack.env`).
 - `./stack.sh logs app`, `./stack.sh ps`, `./stack.sh down` (`down -v` also drops the database).
@@ -41,11 +41,13 @@ recreate the Keycloak container after changing `realm.json`).
 
 The UI5 apps: run `./build-ui5.sh` once (and after changing an app; it
 restarts the stack's web server); they
-are then at `/ui5admin/` and `/ui5ide/`. The stack's inner web server
-(`web/Caddyfile`) does what the approuter routes and the HTML5 repository do
-on BTP: it serves the built apps, maps `/ui5admin/backend/*` to `/admin/api/*`
-and `/ui5ide/backend/*` to `/ide/api/*`, and fetches SAPUI5 from SAP's CDN
-(without the user's cookie or token).
+are then at `/admin/` (and, as on BTP, also at `/ui5admin/`) and `/ui5ide/`.
+There is no classic chat and no classic admin page any more. The stack's inner
+web server (`web/Caddyfile`) does what the approuter routes and the HTML5
+repository do on BTP: it serves the built apps, maps `/admin/backend/*` and
+`/ui5admin/backend/*` to `/admin/api/*` and `/ui5ide/backend/*` to
+`/ide/api/*`, passes `/admin/api/*` to the app, and fetches SAPUI5 from SAP's
+CDN (without the user's cookie or token).
 
 ## Models
 
@@ -216,7 +218,7 @@ node test/e2e.mjs                    # drives the installed Chrome, headless
 
 It signs in through Keycloak as `developer` and as `basic` (password and
 one-time code), opens the web
-chat, the classic chat and the admin, creates an agent on the `ARC1`
+chat at `/` and the UI5 admin at `/admin/` and `/ui5admin/`, creates an agent on the `ARC1`
 destination, chats, has the orchestrator delegate to that agent, and checks
 that the user without the admin role gets 403. Screenshots land in
 `secrets/e2e/`. The stand-in model (`test/fake_model.py`) answers fixed text

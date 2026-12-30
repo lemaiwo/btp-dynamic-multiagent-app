@@ -246,7 +246,8 @@ app. If you are using a jwt-bearer flow from Joule: assign the
 
 **Agent card shows no skills**
 The registry is empty or all agents are disabled. Open
-`/admin`, enable at least one specialist, click **Reload agents**.
+the admin (`/admin/`), enable at least one specialist and save it (or
+press **Settings → Reload**).
 The card is rebuilt from the live registry on every request.
 
 **Joule shows "Agent unreachable"**

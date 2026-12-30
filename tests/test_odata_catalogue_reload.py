@@ -46,7 +46,6 @@ from sqlalchemy import delete  # noqa: E402
 
 import agents.registry as registry_module  # noqa: E402
 import app as app_module  # noqa: E402
-from agents.chat_app import dynamic_chat_app  # noqa: E402
 from agents.db import (  # noqa: E402
     AgentConfig,
     ODataAuditLog,
@@ -82,7 +81,6 @@ class Live:
     def __init__(self) -> None:
         self.registry = registry_module.registry
         self.reloads = 0
-        self.refreshes = 0
         self.fail: Exception | None = None
 
     @property
@@ -120,11 +118,7 @@ async def live(monkeypatch) -> Live:
             raise world.fail
         return await real_reload()
 
-    def refresh() -> None:
-        world.refreshes += 1
-
     monkeypatch.setattr(world.registry, "reload", reload)
-    monkeypatch.setattr(dynamic_chat_app, "refresh", refresh)
     return world
 
 
@@ -192,7 +186,7 @@ async def test_disabling_a_service_in_use_closes_it_for_the_next_run(live, clien
     body = r.json()
     assert body["enabled"] is False
     assert body["reloaded"] is True and body["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
 
     # No manual reload: a new run of the agent no longer finds or reaches it.
     assert await services_found(live.buyer) == {JOBS}
@@ -212,7 +206,7 @@ async def test_a_service_no_agent_uses_triggers_no_reload(live, client):
     r = await client.put(f"{BASE}/stock", json=payload(name="stock", enabled=False))
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is False and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (0, 0)
+    assert live.reloads == 0
 
 
 async def test_a_failing_reload_does_not_turn_a_stored_save_into_a_500(live, client, caplog):
@@ -366,7 +360,7 @@ async def saved(live, client) -> dict[str, Any]:
     r = await client.post(AGENTS, json=agent_body(odata_server(PR, JOBS, allow_write=True)))
     assert r.status_code == 201, r.text
     await live.registry.reload()
-    live.reloads = live.refreshes = 0
+    live.reloads = 0
     return r.json()
 
 
@@ -383,7 +377,7 @@ async def test_unticking_allow_writes_closes_writes_for_the_next_run(live, clien
     )
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     assert await write_code(live.buyer) == "write_not_allowed"
 
 
@@ -410,7 +404,7 @@ async def test_an_agent_edit_that_leaves_the_odata_entry_alone_reloads_once(
     body = agent_body(odata_server(JOBS, PR, allow_write=True))
     r = await client.put(f"{AGENTS}/{saved['id']}", json=body)
     assert r.status_code == 200 and r.json()["reloaded"] is True
-    assert (live.reloads, live.refreshes) == (2, 2)
+    assert live.reloads == 2
 
 
 async def test_a_failing_reload_after_an_agent_save_is_said_not_raised(live, client, saved):
@@ -473,7 +467,7 @@ async def test_an_import_that_closes_an_agents_writes_reloads(live, client, save
     assert r.status_code == 200, r.text
     body = r.json()
     assert body["reloaded"] is True and body["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     assert await write_code(live.buyer) == "write_not_allowed"
 
 
@@ -505,7 +499,7 @@ async def test_an_import_that_leaves_every_odata_entry_alone_reloads_once(live, 
     r = await client.post("/admin/api/import", json={"agents": [*agents, plain]})
     assert r.status_code == 200, r.text
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
 
 
 async def test_an_import_reloads_once_when_a_service_and_an_entry_change(live, client, saved):
@@ -539,7 +533,7 @@ async def test_disabling_an_agent_with_an_odata_entry_reloads(live, client, save
     assert r.status_code == 200, r.text
     assert r.json()["enabled"] is False
     assert r.json()["reloaded"] is True and r.json()["reload_failed"] is False
-    assert (live.reloads, live.refreshes) == (1, 1)
+    assert live.reloads == 1
     # No new run of it can start: the build no longer has the agent.
     assert "buyer" not in live.registry.build.specialists
 

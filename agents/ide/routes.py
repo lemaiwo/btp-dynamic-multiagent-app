@@ -975,7 +975,7 @@ async def refresh_seed(_admin: dict[str, Any] = Depends(require_admin)):
     approuter's CSRF check covers it. Rows still holding an earlier seed
     text are updated, admin-edited rows are reported and kept, missing ones
     are added (``agents.ide.seed.refresh_ide_seed``). When anything changed
-    the registry and the chat app are rebuilt, as ``POST /admin/api/reload``
+    the registry is rebuilt, as ``POST /admin/api/reload``
     does, so the next run uses the new prompts; a run in flight keeps the
     build it started with. The seed rows are committed before that rebuild:
     when the rebuild fails the change is still in the database, so the
@@ -1002,12 +1002,10 @@ async def refresh_seed(_admin: dict[str, Any] = Depends(require_admin)):
     if result["updated"] or result["added"]:
         # Imported here: the registry builds the IDE agents and imports
         # this package.
-        from agents.chat_app import dynamic_chat_app
         from agents.registry import registry
 
         try:
             await registry.reload()
-            dynamic_chat_app.refresh()
         except Exception:
             log.exception("IDE seed refresh by %s: rows saved, reload failed", actor)
             reload_failed = True

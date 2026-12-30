@@ -13,7 +13,15 @@ IDE_ROUTES = {
 # (None = key absent).
 BASELINE = {
     "approuter/xs-app.json": {
-        "^/admin(/.*)?$": False,
+        # The admin: its API, and the SAPUI5 admin (ui5-admin/) at /admin/
+        # as at /ui5admin/; /admin itself goes to the backend's redirect
+        # (tests/test_admin_approuter_routes.py pins the whole routes).
+        "^/admin/api/(.*)$": False,
+        "^/admin/resources/(.*)$": False,
+        "^/admin/backend/(.*)$": False,
+        "^/admin(\\?.*)?$": False,
+        "^/admin/(\\?.*)?$": False,
+        "^/admin/(.*)$": False,
         "^/healthz$": False,
         "^/.well-known/(agent-card|agent).json$": False,
         "^/a2a$": False,

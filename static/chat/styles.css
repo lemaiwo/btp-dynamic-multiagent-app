@@ -247,8 +247,6 @@ img { max-width: 100%; }
   font-size: 13px; color: var(--ink);
 }
 .model-pick select[hidden] { display: none; }
-.classic { font-size: 13px; color: var(--muted); text-decoration: none; padding: 6px 4px; }
-.classic:hover { color: var(--accent); text-decoration: underline; }
 .icon-btn {
   display: inline-flex; align-items: center; justify-content: center;
   width: 34px; height: 34px; border-radius: 8px; border: 0; background: transparent; color: var(--muted);
@@ -916,7 +914,6 @@ dialog.panel.context { width: min(560px, 100vw); }
   .scrim { position: fixed; inset: 0; z-index: 30; background: rgba(10, 20, 30, 0.4); }
   .scrim[hidden] { display: none; }
   .icon-btn.hamburger { display: inline-flex; }
-  .classic { display: none; }
   .model-pick select { max-width: 140px; }
   .agent-pick select { max-width: 120px; }
   .access-switch .seg { padding: 4px 8px; font-size: 12px; }

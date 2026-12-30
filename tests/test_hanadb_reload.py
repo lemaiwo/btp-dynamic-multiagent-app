@@ -106,7 +106,6 @@ def _fake_reload(monkeypatch, connection, seen):
         return _Build()
 
     monkeypatch.setattr(admin.registry, "reload", reload)
-    monkeypatch.setattr(admin.dynamic_chat_app, "refresh", lambda: None)
 
 
 async def test_admin_reload_forgets_the_login_state_before_it_reloads(monkeypatch):

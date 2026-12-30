@@ -7,6 +7,7 @@ import type Event from "sap/ui/base/Event";
 import type ColumnListItem from "sap/m/ColumnListItem";
 import type Control from "sap/ui/core/Control";
 import type { Skill } from "../service/types";
+import { usedBy, usedByShort, usedByTooltip } from "../model/skillUsage";
 
 /**
  * @namespace com.agent.admin.controller
@@ -22,12 +23,21 @@ export default class Skills extends BaseController {
 
     private load(): Promise<void> {
         return this.withBusy(async () => {
+            // "Used by" is read from the agents list (the server has no
+            // where-used route for skills); a failed read leaves the skills
+            // listed and says so in that column only.
+            const agents = this.getAdminService().listAgents().catch((): undefined => undefined);
             const skills = await this.run(
                 this.getAdminService().listSkills(),
                 "Could not load the skills."
             );
             if (skills) {
-                (this.getModel("skills") as JSONModel).setProperty("/items", skills);
+                const stored = await agents;
+                const text = (key: string, args?: (string | number)[]): string => this.text(key, args);
+                (this.getModel("skills") as JSONModel).setProperty("/items", skills.map((skill) => {
+                    const names = usedBy(skill.name, stored);
+                    return { ...skill, usedByText: usedByShort(names, text), usedByTooltip: usedByTooltip(names) };
+                }));
             }
         });
     }

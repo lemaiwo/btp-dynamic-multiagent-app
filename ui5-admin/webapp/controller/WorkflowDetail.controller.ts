@@ -224,8 +224,8 @@ export default class WorkflowDetail extends BaseController {
      * The branch choices for one step's `<Select>`: the main line, plus every
      * branch row *currently in the model* -- not a snapshot taken at load --
      * so a branch added moments ago is selectable without saving first.
-     * Blank-keyed (not yet named) branch rows are omitted, same as the
-     * classic admin's `addWorkflowStepRow`.
+     * Blank-keyed (not yet named) branch rows are omitted: a step cannot
+     * name a branch that has no key yet.
      *
      * `branchKey` is carried forward as a disabled placeholder when it names
      * no current branch, for the same reason `buildAgentOptions` does: a
@@ -788,10 +788,8 @@ export default class WorkflowDetail extends BaseController {
     }
 
     /** The scheduler endpoint hint under the API slug field, kept live by
-     * `valueLiveUpdate` on the `<Input>` it is bound from. The classic admin
-     * shows this only as a static parenthetical next to the label; this
-     * fills in the entered slug the way its own agent-endpoint hint does
-     * (`updateEndpointHint()` in templates/admin.html), since an operator
+     * `valueLiveUpdate` on the `<Input>` it is bound from. It fills in the
+     * entered slug, as the agent page's run hint does, since an operator
      * copying the shown path is less likely to typo it than one filling in
      * a placeholder by hand. */
     public endpointHint(apiSlug: string): string {

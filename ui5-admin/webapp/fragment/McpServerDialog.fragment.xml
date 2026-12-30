@@ -188,6 +188,24 @@
                 placeholder="{server>/scopeHint}"
                 visible="{= (${server>/auth_mode} === 'oauth2' || ${server>/auth_mode} === 'app_only') &amp;&amp; ${server>/auth_mode} !== 'destination' }" />
 
+            <!-- oauth2 with a client of its own: where the provider sends the
+                 user back after sign-in (/oauth/callback on the public base
+                 URL), to register at the provider. Read-only; the Copy
+                 handler lives in controller/agent/endpointHints.ts. -->
+            <Label text="{i18n>oauthRedirectUri}" labelFor="oauthRedirectUri"
+                visible="{= ${server>/auth_mode} === 'oauth2' &amp;&amp; !${server>/oauth/dcr} }" />
+            <VBox
+                core:require="{ hints: 'com/agent/admin/controller/agent/endpointHints' }"
+                visible="{= ${server>/auth_mode} === 'oauth2' &amp;&amp; !${server>/oauth/dcr} }">
+                <HBox alignItems="Center">
+                    <Text id="oauthRedirectUri" text="{server>/redirectUri}" class="sapUiTinyMarginEnd" />
+                    <Button id="oauthCopyRedirectUri" icon="sap-icon://copy" tooltip="{i18n>oauthRedirectUriCopy}"
+                        type="Transparent"
+                        press="hints.copyText(${server>/redirectUri}, ${i18n>oauthRedirectUriCopied}, ${i18n>oauthRedirectUriCopyFailed})" />
+                </HBox>
+                <Text id="oauthRedirectUriHint" text="{i18n>oauthRedirectUriHint}" class="odataHint" />
+            </VBox>
+
             <Label text="{i18n>mailbox}" required="true" visible="{= (${server>/auth_mode} === 'app_only' &amp;&amp; ${server>/url} !== 'builtin:teams' &amp;&amp; ${server>/url} !== 'builtin:sharepoint') || (${server>/auth_mode} === 'destination' &amp;&amp; (${server>/url} === 'builtin:outlook' || ${server>/url} === 'builtin:gmail') &amp;&amp; !${server>/oauth/user_context}) }" />
             <Input
                 id="oauthMailbox"
