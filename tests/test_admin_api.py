@@ -558,8 +558,7 @@ async def run_tests() -> None:
 
         # --- UI round-trip: all six exposure fields must survive a
         # load-then-save cycle using the payload shape an admin client builds
-        # from the agent it loaded (the classic admin page's saveAgent() /
-        # editAgent() did; the UI5 admin does the same). AgentPayload has
+        # from the agent it loaded (as the UI5 admin does). AgentPayload has
         # defaults and PUT is whole-object
         # semantics, so if the form ever omits one of these six fields,
         # saving *any* agent through the UI silently resets it (expose_api
