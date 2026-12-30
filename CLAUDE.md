@@ -8658,16 +8658,27 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   collection, environment variable, table or column (HANA schema generation
   unchanged, still 23). Rollback: nothing in the data changes; an older version
   serves the classic pages again, with the single `/admin` route of its approuter
-  descriptor. Not verified: nothing of this change ran in a browser, behind a real
-  approuter or on a landscape; the approuter routes are checked by a first-match
-  walk with Python `re`, not by the approuter's matcher; the HTML5 Application
-  Repository serving `comagentadmin` at a second path prefix was not seen; the
-  local Docker stack was not run (Caddy is not installed on the build machine;
-  `test/e2e.mjs` was syntax-checked only); the six UI5 admin changes ran on the
-  fake backend only (`npm test` 1256 of 1256), the Copy button's clipboard write
-  and the native file dialog are not driven by a test; `pip install -r
-  requirements.txt` from scratch without the `web` extra was not run locally (the
-  first CI run does it)
+  descriptor. Seen in a local browser only (2026-12-30): on the real `app.py` with a
+  scripted model (`tests/e2e/dashboards_stream_server.py`) the web chat at `/` with one
+  chat turn, `/chat` with an old invite link's fragment (it lands on `/` and the join is
+  attempted) and the `/admin/` hint page; and, through `ui5 serve` against that backend,
+  the UI5 admin's model select with AI Core unreadable, the redirect URI of a new
+  agent's server dialog (the backend's public base, not the page's origin), "Used by" on
+  the Skills list, the "Choose file…" button and the Chat button with its
+  unsaved-changes question on the connector page (the run-endpoint hint, the native file
+  dialog and the clipboard write were not looked at). Not verified: nothing of this
+  change ran behind a real approuter or on a landscape; the approuter routes are checked
+  by a first-match walk with Python `re`, not by the approuter's matcher; the HTML5
+  Application Repository serving `comagentadmin` at a second path prefix was not seen;
+  the local Docker stack was not run (Caddy is not installed on the build machine;
+  `test/e2e.mjs` was syntax-checked only); the UI5 admin's tests run on the fake backend
+  (`npm test` 1264 of 1264), and the Copy button's clipboard write and the native file
+  dialog are not driven by a test; `pip install -r requirements.txt` from scratch
+  without the `web` extra was not run locally (the first CI run does it). Known and
+  left: after a failed read of the public base URL the server dialog shows the page's
+  own origin as the redirect URI next to the error text; only the OData service,
+  analytical query and connector pages ask before leaving with unsaved changes, so the
+  Chat button, like the side navigation, leaves an agent, skill or workflow form at once
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
