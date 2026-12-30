@@ -1,8 +1,11 @@
-"""Admin API + UI for dynamic agent configuration.
+"""Admin API for dynamic agent configuration.
 
 Endpoints (all require `<xsappname>.admin` XSUAA scope):
 
-    GET    /admin                          — HTML admin UI
+    GET    /admin                          — 307 redirect to /admin/
+    GET    /admin/                         — fixed hint page (behind the
+                                             approuter, /admin/ is the SAPUI5
+                                             admin from the HTML5 repository)
     GET    /admin/api/agents               — list agents
     POST   /admin/api/agents               — create or upsert an agent
     GET    /admin/api/agents/{id}          — fetch one agent

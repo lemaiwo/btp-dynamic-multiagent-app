@@ -1,7 +1,7 @@
 """SAP BTP Management — Dynamic Multi-Agent Application.
 
 Combines:
-- A FastAPI admin UI (XSUAA-secured) for CRUD on agent configurations,
+- A FastAPI admin API (XSUAA-secured) for CRUD on agent configurations,
   import/export, and registry reload.
 - The web chat (agents/webchat) at the root path, on the agent registry
   that an admin reload rebuilds.

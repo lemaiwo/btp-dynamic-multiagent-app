@@ -242,6 +242,36 @@ def test_html5_repo_urls(url, target):
            target=target)
 
 
+@pytest.mark.parametrize("url, target", [
+    # Without the trailing slash these are no API, backend or resources
+    # prefix: the HTML5 repository route answers them, behind the admin scope.
+    ("/admin/api", "/comagentadmin/api"),
+    ("/admin/backend", "/comagentadmin/backend"),
+    ("/admin/resources", "/comagentadmin/resources"),
+    # A query that holds the resources prefix does not make the request
+    # unauthenticated: the source is matched from the start of the path.
+    ("/admin/x?a=/admin/resources/", "/comagentadmin/x?a=/admin/resources/"),
+])
+def test_near_misses_stay_on_the_admin_scoped_html5_route(url, target):
+    route, _ = resolve(url)
+    assert route["source"] == "^/admin/(.*)$", (url, route)
+    assert route.get("destination") != BACKEND, (url, route)
+    _check(url, kind="service", name=REPO, auth="xsuaa", scope=ADMIN,
+           target=target)
+
+
+def test_a_dot_segment_after_resources_goes_to_ui5_never_the_backend():
+    # The walk sees the raw text: ``..`` is not resolved, so the request is
+    # handed to the ``ui5`` destination under its resources path, and never
+    # reaches the backend's admin API without authentication.
+    url = "/admin/resources/../api/x"
+    route, _ = resolve(url)
+    assert route["source"] == "^/admin/resources/(.*)$", route
+    assert route.get("destination") != BACKEND, route
+    _check(url, kind="destination", name="ui5", auth="none", scope=None,
+           target="/1.120.50/resources/../api/x")
+
+
 @pytest.mark.parametrize("url", ["/administrator", "/adminx", "/adminx?y=1"])
 def test_look_alikes_fall_to_the_catch_all(url):
     route, resolved = resolve(url)

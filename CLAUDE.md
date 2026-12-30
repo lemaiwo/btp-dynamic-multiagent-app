@@ -8631,9 +8631,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   base>/#/join/<token>` and an old `/chat#/join/<token>` link still joins through
   the redirect; `/chat/api` does not move. The UI5 admin (`comagentadmin`) is
   served at `/admin/` through six approuter routes that replace the one
-  `^/admin(/.*)?$` route at the same place (`/admin/api`, `/admin/backend`,
-  `/admin/resources`, `/admin` with or without a query, `/admin/` and
-  `/admin/...`; `tests/test_admin_approuter_routes.py`), `/ui5admin/` unchanged;
+  `^/admin(/.*)?$` route at the same place (in the file's order `/admin/api/...`,
+  `/admin/resources/...`, `/admin/backend/...`, `/admin` (no slash, with or
+  without a query), `/admin/` and `/admin/...`;
+  `tests/test_admin_approuter_routes.py`), `/ui5admin/` unchanged;
   the backend answers `GET /admin` with a 307 to `/admin/` and `GET /admin/` with a
   fixed hint page (`tests/test_admin_page_routes.py`), the admin API under
   `/admin/api` unchanged; the local Docker stack (`deploy/local/web/Caddyfile`,
@@ -8665,8 +8666,8 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   `test/e2e.mjs` was syntax-checked only); the six UI5 admin changes ran on the
   fake backend only (`npm test` 1256 of 1256), the Copy button's clipboard write
   and the native file dialog are not driven by a test; `pip install -r
-  requirements.txt` from scratch without the `web` extra and the full pytest suite
-  were not run
+  requirements.txt` from scratch without the `web` extra was not run locally (the
+  first CI run does it)
 - `scripts/copy_registry_config.py` — copies the registry's configuration
   from one database to the other (a landscape that switches from PostgreSQL
   to HANA, or back). **It is the only supported way to carry stored secrets
@@ -8887,9 +8888,10 @@ SAP AI Core's Generative AI Hub is the LLM provider.
   a landscape should pin them to its approuter route(s) in the `.mtaext`
 - `approuter/xs-app.json` — six routes for the admin, first in the file
   (2.69.0; every one `xsuaa` with exactly the `admin` scope and csrf off
-  except `resources`): `^/admin/api/(.*)$` and `^/admin/backend/(.*)$` ->
-  the backend's `/admin/api/$1`; `^/admin/resources/(.*)$` -> the `ui5`
+  except `resources`), in the file's order: `^/admin/api/(.*)$` -> the
+  backend's `/admin/api/$1`; `^/admin/resources/(.*)$` -> the `ui5`
   destination's `/1.120.50/resources/$1` (no authentication);
+  `^/admin/backend/(.*)$` -> the backend's `/admin/api/$1`;
   `^/admin(\\?.*)?$` (no slash) -> the backend's `/admin$1` (its 307 to
   `/admin/`); `^/admin/(\\?.*)?$` -> `/comagentadmin/index.html` and
   `^/admin/(.*)$` -> `/comagentadmin/$1` (`html5-apps-repo-rt`, the UI5
@@ -9129,8 +9131,8 @@ needs `HANA_HDI_USER` / `HANA_HDI_PASSWORD` as well (see `agents/db.py`).
 ## Dependencies
 All pinned in `requirements.txt` to the versions the suites last ran on;
 bump a pin, rerun the suites, then deploy.
-- `pydantic-ai[mcp,openai,bedrock]` (no `web` extra since 2.69.0: the
-  stock chat UI it serves is not used), `sap-ai-sdk-gen[all]`, `mcp`,
+- `pydantic-ai[mcp,openai,bedrock]` (no `web` extra since 2.69.0: it
+  served the removed classic chat UI), `sap-ai-sdk-gen[all]`, `mcp`,
   `httpx`, `uvicorn`, `python-dotenv` (pip warns that the `pydantic-ai`
   meta package declares none of those extras; the imports work because it
   pulls them in anyway)

@@ -143,7 +143,7 @@ modules:
       # --- OData services (builtin:odata) ---
       # Days an odata_audit_log row is kept; 0 keeps them forever.
       ODATA_AUDIT_RETENTION_DAYS: "365"
-      # --- Web chat (/chat, agents/webchat) ---
+      # --- Web chat (/, agents/webchat) ---
       # Days a conversation is kept from its last activity, with its
       # messages and files; 0 keeps them forever.
       CHAT_RETENTION_DAYS: "180"
