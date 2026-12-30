@@ -174,9 +174,9 @@ export default class AgentDetail extends BaseController {
             this.saving = false;
             this.hanaRefusal = null;
 
-            // Issued together, not one after another: none of the three reads
+            // Issued together, not one after another: none of the four reads
             // the others' result, so awaiting them in sequence made opening an
-            // agent cost three round trips instead of one. `run()` still
+            // agent cost four round trips instead of one. `run()` still
             // reports each failure on its own, and resolves undefined for it,
             // so one failing call no longer decides whether the others are
             // even attempted.
@@ -185,7 +185,7 @@ export default class AgentDetail extends BaseController {
             // options, or a model list that fell back to just the stored
             // override, still leaves the agent editable. See the model
             // control's "not currently available" handling below.
-            const [skills, agents, modelInfo] = await Promise.all([
+            const [skills, agents, modelInfo, config] = await Promise.all([
                 this.run(
                     this.getAdminService().listSkills(),
                     "Could not load the skill list."
@@ -197,10 +197,14 @@ export default class AgentDetail extends BaseController {
                 this.run(
                     this.getAdminService().getModel(),
                     "Could not load the LLM model list."
-                )
+                ),
+                this.run(this.getAdminService().getConfig(), "Could not read the public base URL.")
             ]);
             model.setProperty("/availableSkills", skills ?? []);
             const availableModelNames = modelInfo?.available ?? [];
+            // Read for a new agent too (the redirect URI of its server dialog);
+            // a failed read leaves none, never the previous agent's.
+            this.publicBaseUrl = config?.public_base_url ?? "";
 
             if (id === "new") {
                 this.agentId = undefined;
@@ -225,19 +229,13 @@ export default class AgentDetail extends BaseController {
 
             this.agentId = Number(id);
             model.setProperty("/isExisting", true);
-            // Also independent of each other, so also issued together. The
-            // base URL is only read further down, and fetching it for an agent
-            // that turns out not to exist costs nothing. The last runs load
-            // alongside; loadRuns() reports its own failure with a toast and
-            // leaves the panel empty, so it can never take the form with it.
-            const [agent, config] = await Promise.all([
+            // The last runs load alongside; loadRuns() reports its own failure
+            // with a toast and leaves the panel empty, so it can never take
+            // the form with it.
+            const [agent] = await Promise.all([
                 this.run(
                     this.getAdminService().getAgent(this.agentId),
                     "Could not load the agent."
-                ),
-                this.run(
-                    this.getAdminService().getConfig(),
-                    "Could not read the public base URL."
                 ),
                 this.loadRuns()
             ]);
@@ -293,8 +291,6 @@ export default class AgentDetail extends BaseController {
                 "/availableModels",
                 this.buildModelOptions(availableModelNames, agent.model_name ?? "")
             );
-
-            this.publicBaseUrl = config?.public_base_url ?? "";
             void this.loadCredentials();
             void this.loadWhereUsed();
         });
@@ -307,8 +303,8 @@ export default class AgentDetail extends BaseController {
      *
      * Without that last entry, a `Select` with an unknown `selectedKey` shows
      * blank, which looks like a deliberate "use the active model" and
-     * destroys the override on the next save. See `templates/admin.html`'s
-     * `renderAgentModelOptions`, where this exact bug was found once already.
+     * destroys the override on the next save (a bug found once already in
+     * the classic admin page, which is gone since).
      */
     private buildModelOptions(available: string[], selected: string): ModelOption[] {
         const options: ModelOption[] = [{ key: "", text: this.text("useActiveModel") }];

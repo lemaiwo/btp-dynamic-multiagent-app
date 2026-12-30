@@ -416,9 +416,13 @@ export default class App extends BaseController {
         this.getRouter().navTo(item.kind === "workflow" ? "workflowRunDetail" : "runDetail", { runId: item.run_id });
     }
 
-    /** Opens the web chat, at the root path of this host, in this tab. */
-    public onOpenChat(): void {
-        URLHelper.redirect(chatUrl(window.location.origin), false);
+    /** Opens the web chat, at the root path of this host, in this tab, unless
+     *  the page that is shown objects (unsaved changes), as for the side
+     *  navigation. */
+    public async onOpenChat(): Promise<void> {
+        if (await this.getOwnerComponentTyped().canLeave()) {
+            URLHelper.redirect(chatUrl(window.location.origin), false);
+        }
     }
 
     public onToggleSideNav(): void {

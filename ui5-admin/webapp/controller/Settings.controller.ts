@@ -8,7 +8,7 @@ import ErrorHandler from "../service/ErrorHandler";
 import importBundle, { type BundleOpens } from "../model/importBundle";
 import bitbucketEntry from "../model/bitbucketEntry";
 import llmModel from "../model/llmModel";
-import { readImportFile, type PickedFile } from "../model/importFile";
+import { readImportFile as readPickedFile, type PickedFile } from "../model/importFile";
 import type { ImportPayload, ImportResult } from "../service/types";
 import type { Router$RouteMatchedEvent } from "sap/ui/core/routing/Router";
 import CostMonths from "./settings/CostMonths";
@@ -404,7 +404,7 @@ export default class Settings extends BaseController {
         model.setProperty("/readingFile", true);
         model.setProperty("/fileError", "");
         model.setProperty("/fileName", "");
-        const read = await readImportFile(file);
+        const read = await readPickedFile(file);
         if (opening !== this.importOpenCount) {
             return;
         }

@@ -43,3 +43,33 @@ QUnit.test("strips inline event handlers", function (assert) {
 QUnit.test("an empty report renders as empty, not as 'undefined'", function (assert) {
     assert.strictEqual(ReportRenderer.renderMarkdown(""), "");
 });
+
+/** The rendered HTML as a detached tree, to look at elements and attributes. */
+function treeOf(html: string): HTMLElement {
+    const holder = document.createElement("div");
+    holder.innerHTML = html;
+    return holder;
+}
+
+QUnit.test("removes a javascript: href from a link and keeps its text", function (assert) {
+    const tree = treeOf(ReportRenderer.renderMarkdown("[click](javascript:alert(1)) and <a href=\"javascript:alert(2)\">two</a>"));
+    assert.strictEqual(tree.innerHTML.toLowerCase().indexOf("javascript:"), -1, "no javascript: URL survives");
+    tree.querySelectorAll("a").forEach((link) => {
+        assert.notOk((link.getAttribute("href") ?? "").toLowerCase().startsWith("javascript:"), "the link has no javascript: href");
+    });
+    assert.ok(tree.textContent?.indexOf("two") !== -1, "the link text stays");
+});
+
+QUnit.test("keeps the href of an https:// link", function (assert) {
+    const tree = treeOf(ReportRenderer.renderMarkdown("[docs](https://example.com/guide)"));
+    const link = tree.querySelector("a");
+    assert.ok(link, "the link is rendered");
+    assert.strictEqual(link?.getAttribute("href"), "https://example.com/guide", "with its href");
+});
+
+QUnit.test("a mermaid fence keeps the code.language-mermaid the diagram renderer looks for", function (assert) {
+    const tree = treeOf(ReportRenderer.renderMarkdown("```mermaid\ngraph TD; A-->B\n```"));
+    const fence = tree.querySelector("pre > code.language-mermaid");
+    assert.ok(fence, "pre > code.language-mermaid is there");
+    assert.strictEqual(fence?.textContent?.trim(), "graph TD; A-->B", "with the diagram's text");
+});

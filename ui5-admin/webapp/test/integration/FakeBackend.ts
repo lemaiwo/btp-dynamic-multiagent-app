@@ -103,6 +103,9 @@ export default class FakeBackend {
     /** What `GET model` answers (agents/admin.py `api_get_model`); a `PUT
      *  model` the server accepts moves `model_name`. */
     public llmModel = FakeBackend.defaultLlmModel();
+    public static readonly PUBLIC_BASE_URL = "https://backend.example.test";
+    /** What `GET config` answers as `public_base_url`. */
+    public publicBaseUrl = FakeBackend.PUBLIC_BASE_URL;
     /**
      * What the routes that reload the running agents report (the catalogue
      * PUT and DELETE, the agent POST, PUT and DELETE, the import): `none`
@@ -196,6 +199,7 @@ export default class FakeBackend {
         this.workflowApprovals.reset();
         this.hanaRefuseNext = null;
         this.llmModel = FakeBackend.defaultLlmModel();
+        this.publicBaseUrl = FakeBackend.PUBLIC_BASE_URL;
         this.requests = [];
         this.bodies = {};
         this.runNowCalls = [];
@@ -2012,7 +2016,7 @@ export default class FakeBackend {
             });
         }
         if (path === "config") {
-            return this.json({ public_base_url: "https://backend.example.test" });
+            return this.json({ public_base_url: this.publicBaseUrl });
         }
         if (path === "agents" && method === "GET") {
             return this.json(this.agents.map((agent) => this.withOffers(agent)));
